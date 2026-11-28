@@ -36,6 +36,7 @@ use crate::{Error, Failure, FrontendError, Result};
 
 const PATCH: usize = 16;
 const MERGE: usize = 2;
+#[cfg(test)]
 const FEATURES: usize = 3 * 2 * PATCH * PATCH;
 const IMAGE_TOKEN: &str = "<|image_pad|>";
 

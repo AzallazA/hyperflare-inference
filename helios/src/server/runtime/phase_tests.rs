@@ -5639,6 +5639,200 @@ fn prepared_image_window_stays_global_until_pack_or_cancellation() {
 }
 
 #[test]
+fn park_and_device_error_teardown_release_prepared_image_slot_for_next_request() {
+    use crate::frontend::images::{
+        ImageInput, ImageLimits, ImageProcessor, ImageSettings, ImageSource, PreparedImageInput,
+        RgbImage,
+    };
+    let make_worker = || {
+        let mut fixture = Fixture::new();
+        fixture.config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 2,
+            features_per_request: 64,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![256],
+        };
+        fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
+            include_str!("../../../tests/support/contracts/qwen38.json"),
+        )
+        .unwrap()
+        .frontend;
+        let processor = Arc::new(
+            ImageProcessor::load(ImageSettings::Moonvit {}, ImageLimits::default()).unwrap(),
+        );
+        let pixels = Arc::new(RgbImage::new(112, 112, vec![42; 112 * 112 * 3]).unwrap());
+        let descriptor = PreparedImageInput::new(
+            ImageInput {
+                description: processor.describe_image(&pixels).unwrap(),
+                source: ImageSource::Decoded(pixels),
+            },
+            10..26,
+            0..16,
+            processor.clone(),
+        );
+        (fixture, processor, descriptor)
+    };
+
+    // Case 1: parking an active request that already holds `prepared_image` must release
+    // `worker.preparing_image` so the second multimodal request proceeds.
+    let (fixture, processor, descriptor) = make_worker();
+    let (sender, receiver) = mpsc::channel();
+    let (mut first, _first_generation) = fixture.incoming(vec![0; 30], 4);
+    first.prompt.conditioned_inputs = vec![descriptor.clone()];
+    let (mut second, _second_generation) = fixture.incoming(vec![1; 30], 4);
+    second.prompt.conditioned_inputs = vec![descriptor.clone()];
+    sender.send(vec![first, second]).unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker.image_preparation = Some(ImagePreparation::new(None));
+    let _ = worker.admit().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while worker.active[0].as_ref().unwrap().prepared_image.is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        let _ = worker.admit().unwrap();
+        std::thread::yield_now();
+    }
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+    let second_handle = worker.active[1].as_ref().unwrap().request;
+    assert_eq!(worker.preparing_image, Some(first_handle));
+    assert!(worker.active[1].as_ref().unwrap().prepared_image.is_none());
+
+    // Move slot 0 into Finishing via a completed Init step so `worker.park` executes cleanly
+    // while `active[0].prepared_image` is populated.
+    let step = worker.scheduler.plan().unwrap();
+    assert_eq!(step.kind, GraphKind::Init);
+    assert!(step.lanes.iter().any(|lane| lane.request == first_handle));
+    worker.scheduler.commit(&step, Fence(1)).unwrap();
+    let mut records = vec![CompletionRecord::default(); 4];
+    for lane in &step.lanes {
+        records[lane.request.slot as usize] = CompletionRecord {
+            generation: lane.request.generation as i64,
+            submission_sequence: 1,
+            token_id: -1,
+            status: if lane.request == first_handle { 3 } else { 1 },
+            error_code: if lane.request == first_handle { 1 } else { 0 },
+            ..Default::default()
+        };
+    }
+    worker
+        .scheduler
+        .complete(Fence(1), &records, Default::default())
+        .unwrap();
+
+    worker.park(0, &[], 4).unwrap();
+    assert!(worker.active[0].is_none());
+    assert!(worker.admissions[0].is_none());
+    assert_eq!(worker.preparing_image, None);
+
+    while worker.active[1].as_ref().unwrap().prepared_image.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "second VLM request deadlocked after park()"
+        );
+        let _ = worker.admit().unwrap();
+        std::thread::yield_now();
+    }
+    assert_eq!(worker.preparing_image, Some(second_handle));
+    assert_eq!(processor.preparation_counts().prepared_images, 2);
+
+    // Case 2: device error teardown in `publish()` while holding `prepared_image` must
+    // release `worker.preparing_image` so the second multimodal request proceeds.
+    let (fixture, processor, descriptor) = make_worker();
+    let (sender, receiver) = mpsc::channel();
+    let (mut first, mut first_generation) = fixture.incoming(vec![0; 30], 4);
+    first.prompt.conditioned_inputs = vec![descriptor.clone()];
+    let (mut second, _second_generation) = fixture.incoming(vec![1; 30], 4);
+    second.prompt.conditioned_inputs = vec![descriptor];
+    sender.send(vec![first, second]).unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker.image_preparation = Some(ImagePreparation::new(None));
+    let _ = worker.admit().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while worker.active[0].as_ref().unwrap().prepared_image.is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        let _ = worker.admit().unwrap();
+        std::thread::yield_now();
+    }
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+    let second_handle = worker.active[1].as_ref().unwrap().request;
+    assert_eq!(worker.preparing_image, Some(first_handle));
+
+    // Drive an Initialize step for slot 0 that completes with a device error (status = 3).
+    let step = worker.scheduler.plan().unwrap();
+    assert_eq!(step.kind, GraphKind::Init);
+    assert!(step.lanes.iter().any(|lane| lane.request == first_handle));
+    worker.scheduler.commit(&step, Fence(1)).unwrap();
+    let mut records = vec![CompletionRecord::default(); 4];
+    for lane in &step.lanes {
+        records[lane.request.slot as usize] = CompletionRecord {
+            generation: lane.request.generation as i64,
+            submission_sequence: 1,
+            token_id: -1,
+            status: if lane.request == first_handle { 3 } else { 1 },
+            error_code: if lane.request == first_handle { 77 } else { 0 },
+            ..Default::default()
+        };
+    }
+    worker
+        .scheduler
+        .complete(Fence(1), &records, Default::default())
+        .unwrap();
+    assert!(worker.publish().unwrap());
+    assert!(worker.active[0].is_none());
+    assert!(worker.admissions[0].is_none());
+    assert_eq!(worker.preparing_image, None);
+    assert!(matches!(
+        first_generation.events.try_recv().unwrap(),
+        GenerationEvent::Error(Error::Execution(ExecutionError::Device { code: 77 }))
+    ));
+
+    while worker.active[1].as_ref().unwrap().prepared_image.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "second VLM request deadlocked after publish() error teardown"
+        );
+        let _ = worker.admit().unwrap();
+        std::thread::yield_now();
+    }
+    assert_eq!(worker.preparing_image, Some(second_handle));
+    assert_eq!(processor.preparation_counts().prepared_images, 2);
+}
+
+#[test]
+fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, _generation) = fixture.incoming(vec![0; 8], 4);
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = fixture.worker(receiver);
+    let _ = worker.admit().unwrap();
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let (_job_tx, _job_rx) = mpsc::sync_channel::<ImagePreparationJob>(1);
+    let (res_tx, res_rx) = mpsc::sync_channel::<ImagePreparationResult>(1);
+    worker.image_preparation = Some(ImagePreparation {
+        sender: Some(_job_tx),
+        receiver: Some(res_rx),
+        stop: Arc::new(AtomicBool::new(false)),
+        thread: None,
+    });
+    // Simulate a job currently in flight on the background thread (prepared_image is None).
+    worker.preparing_image = Some(handle);
+    assert!(worker.active[0].as_ref().unwrap().prepared_image.is_none());
+    worker.clear_active_slot(0);
+    assert_eq!(worker.preparing_image, Some(handle));
+
+    // When the stale reply finally arrives, complete_image_preparation clears preparing_image.
+    res_tx
+        .send((
+            handle,
+            Ok(Some(crate::frontend::images::ProcessedImages::default())),
+        ))
+        .unwrap();
+    worker.complete_image_preparation().unwrap();
+    assert_eq!(worker.preparing_image, None);
+}
+
+#[test]
 fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampling() {
     use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, InputBinding, SamplingMode};
     use crate::frontend::images::{
