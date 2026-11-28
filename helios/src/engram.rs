@@ -292,8 +292,7 @@ impl AdvisoryMailbox {
     /// overwrite the mapped-host mailbox. The mailbox is not separately registered in
     /// `State::prepare`/`finish`; `CachedReader::warm` clamps every copied ID against plane
     /// bounds and drops negatives.
-    fn snapshot(self, sequence: u64, out: &mut Vec<i64>) {
-        out.clear();
+    fn append_snapshot(self, sequence: u64, out: &mut Vec<i64>) {
         let ready = unsafe { &*(self.flag as *const AtomicU64) };
         if ready.load(Ordering::Acquire) != sequence {
             return;
@@ -305,6 +304,12 @@ impl AdvisoryMailbox {
         let count = (raw_count as usize).min(self.max_rows);
         let slice = unsafe { std::slice::from_raw_parts(self.address as *const i64, count) };
         out.extend_from_slice(slice);
+    }
+
+    #[cfg(test)]
+    fn snapshot(self, sequence: u64, out: &mut Vec<i64>) {
+        out.clear();
+        self.append_snapshot(sequence, out);
     }
 }
 
@@ -431,13 +436,25 @@ fn engram_spin_us() -> u64 {
 #[cfg(target_arch = "x86_64")]
 const ENGRAM_MWAITX_LIMIT_US: u64 = 100;
 
-fn parse_engram_mwaitx_env(value: Option<&str>, has_mwaitx: bool) -> bool {
+fn parse_engram_mwaitx_env(
+    value: Option<&str>,
+    host_wait: Option<&str>,
+    has_mwaitx: bool,
+) -> bool {
     if !has_mwaitx {
         return false;
     }
-    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+    match value
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .as_deref()
+    {
         Some("0" | "false" | "off" | "no") => false,
-        _ => true,
+        Some(_) => true,
+        None => !matches!(
+            host_wait.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("pause")
+        ),
     }
 }
 
@@ -447,8 +464,10 @@ fn engram_mwaitx_enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(|| {
             let env_val = std::env::var("FLARE_ENGRAM_MWAITX").ok();
+            let host_wait = std::env::var("FLARE_HOST_WAIT").ok();
             parse_engram_mwaitx_env(
                 env_val.as_deref(),
+                host_wait.as_deref(),
                 crate::execution::host_wait::mwaitx_available(),
             )
         })
@@ -475,8 +494,15 @@ const NAP_MAX: Duration = Duration::from_micros(250);
 /// nap there could delay the ids by more than the decode step this wait stays
 /// under.
 #[cfg(not(windows))]
+fn nap_duration(rounds: u32) -> Duration {
+    NAP_GROWTH
+        .saturating_mul(rounds.saturating_add(1))
+        .min(NAP_MAX)
+}
+
+#[cfg(not(windows))]
 fn yield_core(rounds: u32) {
-    thread::sleep(NAP_GROWTH.saturating_mul(rounds.saturating_add(1)).min(NAP_MAX));
+    thread::sleep(nap_duration(rounds));
 }
 
 #[cfg(windows)]
@@ -487,6 +513,100 @@ fn yield_core(_: u32) {
 /// Rows warmed per advisory disk micro-batch before re-checking for a ready real gather.
 const WARM_BATCH_ROWS: usize = 1024;
 
+/// Per-step advisory warming accumulator supporting both single-lane (`lanes == 1`) and
+/// multi-lane shared disk tables (`per_rank = true`, `lanes > 1`).
+///
+/// On multi-lane tables, all lanes participating in `sequence` append their lookahead rows
+/// without discarding sibling lanes' snapshots, and synchronous disk warming is gated until
+/// every lane for `sequence` has completed its live gather.
+struct WarmAccumulator {
+    lanes: usize,
+    all_lanes_mask: u32,
+    current_sequence: u64,
+    served_mask: u32,
+    pending_warm: Vec<i64>,
+    warm_cursor: usize,
+}
+
+impl WarmAccumulator {
+    fn new(lanes: usize, prefetch_cap: usize) -> Self {
+        debug_assert!(lanes >= 1 && lanes <= u32::BITS as usize);
+        let all_lanes_mask = if lanes == u32::BITS as usize {
+            u32::MAX
+        } else {
+            (1u32 << lanes) - 1
+        };
+        Self {
+            lanes,
+            all_lanes_mask,
+            current_sequence: 0,
+            served_mask: 0,
+            pending_warm: Vec::with_capacity(prefetch_cap.saturating_mul(lanes)),
+            warm_cursor: 0,
+        }
+    }
+
+    fn begin_gather(&mut self, sequence: u64) {
+        if sequence > self.current_sequence {
+            // A newer step supersedes any unconsumed advisory tail from earlier steps.
+            self.current_sequence = sequence;
+            self.served_mask = 0;
+            self.pending_warm.clear();
+            self.warm_cursor = 0;
+        }
+    }
+
+    fn finish_gather(&mut self, sequence: u64, lane: usize, advisory: Option<(u64, AdvisoryMailbox)>) {
+        if sequence != self.current_sequence {
+            return;
+        }
+        debug_assert!(lane < self.lanes);
+        self.served_mask |= 1u32 << lane;
+        if let Some((adv_seq, mailbox)) = advisory {
+            mailbox.append_snapshot(adv_seq, &mut self.pending_warm);
+            self.warm_cursor = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pending_warm.clear();
+        self.warm_cursor = 0;
+    }
+
+    fn has_warm_work(&self) -> bool {
+        self.warm_cursor < self.pending_warm.len()
+            && (self.lanes <= 1 || self.served_mask == self.all_lanes_mask)
+    }
+
+    fn next_batch(&self, max_rows: usize) -> (&[i64], usize) {
+        let batch = WARM_BATCH_ROWS.min(max_rows).max(1);
+        let end = (self.warm_cursor + batch).min(self.pending_warm.len());
+        (&self.pending_warm[self.warm_cursor..end], end)
+    }
+
+    fn advance(&mut self, end: usize) {
+        self.warm_cursor = end;
+        if self.warm_cursor >= self.pending_warm.len() {
+            self.pending_warm.clear();
+            self.warm_cursor = 0;
+        }
+    }
+}
+
+fn poison_layer(all_buffers: &[Arc<[Staging; STAGING_FRAMES]>], stop: &AtomicBool, error: Error) {
+    for lane_buffers in all_buffers {
+        for frame in lane_buffers.iter() {
+            frame
+                .error
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| error.clone());
+        }
+    }
+    stop.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 enum ReaderAction {
     Gather,
@@ -496,6 +616,7 @@ enum ReaderAction {
     Exit,
 }
 
+#[cfg(test)]
 fn next_reader_action(
     held: &mut Option<Job>,
     receiver: &mpsc::Receiver<Job>,
@@ -652,7 +773,7 @@ fn serve(
     .unwrap_or_else(|_| Err("Engram reader panicked".into()));
     if let Err(error) = result {
         output.fill(0);
-        *buffers.error.lock().unwrap() = Some(error);
+        buffers.error.lock().unwrap().get_or_insert(error);
         stop.store(true, Ordering::Release);
     }
     // Release failed reads too, so graph shutdown can drain before reporting the error.
@@ -854,6 +975,14 @@ impl Shared {
                 // TP3 fork (perf/engram-readahead): only a disk table with a row cache and a
                 // predictable hash, with FLARE_ENGRAM_READ_AHEAD=1, gets advisory state.
                 let advisory = read_ahead::advisory_for(&reader, table.hash.as_ref());
+                if advisory.is_some() && prefetch_cap != 0 {
+                    static ANNOUNCED_OVERRIDE: std::sync::Once = std::sync::Once::new();
+                    ANNOUNCED_OVERRIDE.call_once(|| {
+                        eprintln!(
+                            "[flare] FLARE_ENGRAM_READ_AHEAD=1 overrides graph-driven advisory prefetch for disk-backed Engram tables"
+                        );
+                    });
+                }
                 let worker_advisory = advisory.clone();
                 let hash = advisory.as_ref().and(table.hash.clone());
                 let pin_cpu = next_pin_cpu;
@@ -871,24 +1000,57 @@ impl Shared {
                             );
                             return;
                         }
-                        let mut held: Option<Job> = None;
-                        let mut pending_warm: Vec<i64> = Vec::with_capacity(prefetch_cap);
-                        let mut warm_cursor = 0usize;
+                        let mut held: Vec<Job> = Vec::with_capacity(STAGING_FRAMES * lanes);
+                        let mut warm = WarmAccumulator::new(lanes, prefetch_cap);
+                        let mut multi_lane_spins = 0u32;
+                        let mut channel_closed = false;
                         loop {
-                            match next_reader_action(
-                                &mut held,
-                                &receiver,
-                                warm_cursor < pending_warm.len(),
-                                &stop,
-                            ) {
-                                // When no advisory warming remains, WaitReady enters the gather
-                                // path directly so Requests::read uses AMD Zen 4 MWAITX (or
-                                // spin+nap) instead of burning CPU in a busy spin_loop.
-                                ReaderAction::Gather | ReaderAction::WaitReady => {
-                                    let job = held.take().unwrap();
-                                    // Any unconsumed advisory tail from the previous step is superseded.
-                                    pending_warm.clear();
-                                    warm_cursor = 0;
+                            if !channel_closed {
+                                loop {
+                                    match receiver.try_recv() {
+                                        Ok(job) => held.push(job),
+                                        Err(mpsc::TryRecvError::Empty) => break,
+                                        Err(mpsc::TryRecvError::Disconnected) => {
+                                            channel_closed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let ready_idx = held
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, job)| job.requests.is_ready(&stop))
+                                .min_by_key(|(_, job)| job.sequence)
+                                .map(|(idx, _)| idx);
+
+                            let action = if let Some(idx) = ready_idx {
+                                Some(Ok(held.swap_remove(idx)))
+                            } else if warm.has_warm_work() && !stop.load(Ordering::Acquire) {
+                                None
+                            } else if held.is_empty() {
+                                if channel_closed {
+                                    break;
+                                }
+                                match receiver.recv() {
+                                    Ok(job) => {
+                                        held.push(job);
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            } else if lanes == 1 {
+                                // Single-lane WaitReady enters Requests::read directly so AMD
+                                // Zen 4 MWAITX (or spin+nap) handles the wait with < 1 us wake.
+                                Some(Ok(held.remove(0)))
+                            } else {
+                                Some(Err(()))
+                            };
+
+                            match action {
+                                Some(Ok(job)) => {
+                                    multi_lane_spins = 0;
+                                    warm.begin_gather(job.sequence);
                                     // Each frame stays owned until every rank retires its consuming graph.
                                     // The reader alone writes its data before publishing the ready flag.
                                     let buffers = &all_buffers[job.lane][job.frame];
@@ -918,34 +1080,57 @@ impl Shared {
                                     .unwrap_or_else(|_| Err("Engram reader panicked".into()));
                                     if let Err(error) = result {
                                         output.fill(0);
-                                        *buffers.error.lock().unwrap() = Some(error);
+                                        buffers.error.lock().unwrap().get_or_insert(error);
                                         stop.store(true, Ordering::Release);
-                                    } else if let Some((sequence, mailbox)) = advisory {
+                                        warm.clear();
+                                    } else {
                                         // Snapshot the step's lookahead IDs before signalling the ready
                                         // flag so the GPU graph cannot advance and overwrite the mailbox.
-                                        mailbox.snapshot(sequence, &mut pending_warm);
-                                        warm_cursor = 0;
+                                        warm.finish_gather(job.sequence, job.lane, advisory);
                                     }
                                     // Release failed reads too, so graph shutdown can drain before reporting the error.
                                     buffers.signal(job.generation);
                                 }
-                                ReaderAction::Warm => {
-                                    let end = (warm_cursor + WARM_BATCH_ROWS).min(pending_warm.len());
-                                    // Advisory warming is best-effort and never poisons a staging frame.
-                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                        || reader.warm(&planes, &pending_warm[warm_cursor..end]),
-                                    ));
-                                    warm_cursor = end;
-                                    if warm_cursor >= pending_warm.len() {
-                                        pending_warm.clear();
-                                        warm_cursor = 0;
+                                None => {
+                                    multi_lane_spins = 0;
+                                    let (batch, end) = warm.next_batch(reader.max_warm_rows());
+                                    let warm_result = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| {
+                                            reader.warm(&planes, batch)
+                                        }),
+                                    );
+                                    match warm_result {
+                                        Ok(Ok(_)) => warm.advance(end),
+                                        Ok(Err(_)) if !reader.is_poisoned() => {
+                                            // Benign non-poisoned advisory I/O error (counted in prefetch_errors).
+                                            warm.advance(end);
+                                        }
+                                        Ok(Err(error)) => {
+                                            eprintln!(
+                                                "Engram advisory warm poisoned disk reader; failing the table: {error}"
+                                            );
+                                            poison_layer(&all_buffers, &stop, error);
+                                            warm.clear();
+                                        }
+                                        Err(_) => {
+                                            let error: Error =
+                                                "Engram advisory warm panicked".into();
+                                            eprintln!("{error}; failing the table");
+                                            poison_layer(&all_buffers, &stop, error);
+                                            warm.clear();
+                                        }
                                     }
                                 }
-                                ReaderAction::BlockRecv => match receiver.recv() {
-                                    Ok(job) => held = Some(job),
-                                    Err(_) => break,
-                                },
-                                ReaderAction::Exit => break,
+                                Some(Err(())) => {
+                                    // Multi-lane WaitReady: poll held jobs and incoming sibling lanes
+                                    // without head-of-line blocking on one unpublished lane.
+                                    if multi_lane_spins < SPIN_ROUNDS {
+                                        std::hint::spin_loop();
+                                    } else {
+                                        yield_core(multi_lane_spins - SPIN_ROUNDS);
+                                    }
+                                    multi_lane_spins = multi_lane_spins.saturating_add(1);
+                                }
                             }
                         }
                     })
@@ -1272,6 +1457,7 @@ impl Transfers {
     pub fn cancel(&self) {
         for layer in &self.binding.shared.layers {
             layer.cancelled.store(true, Ordering::Release);
+            layer.wake();
         }
     }
     pub fn drain(&self) -> Result<()> {
@@ -1426,12 +1612,17 @@ mod tests {
 
     #[test]
     fn engram_mwaitx_env_gating_and_fast_wake() {
-        assert!(!parse_engram_mwaitx_env(None, false));
-        assert!(!parse_engram_mwaitx_env(Some("1"), false));
-        assert!(parse_engram_mwaitx_env(None, true));
-        assert!(parse_engram_mwaitx_env(Some("1"), true));
-        assert!(!parse_engram_mwaitx_env(Some("0"), true));
-        assert!(!parse_engram_mwaitx_env(Some("off"), true));
+        assert!(!parse_engram_mwaitx_env(None, None, false));
+        assert!(!parse_engram_mwaitx_env(Some("1"), None, false));
+        assert!(parse_engram_mwaitx_env(None, None, true));
+        assert!(parse_engram_mwaitx_env(None, Some("auto"), true));
+        assert!(parse_engram_mwaitx_env(None, Some("mwaitx"), true));
+        assert!(!parse_engram_mwaitx_env(None, Some("pause"), true));
+        assert!(!parse_engram_mwaitx_env(Some(""), Some("PAUSE"), true));
+        assert!(parse_engram_mwaitx_env(Some("1"), Some("pause"), true));
+        assert!(parse_engram_mwaitx_env(Some("1"), None, true));
+        assert!(!parse_engram_mwaitx_env(Some("0"), None, true));
+        assert!(!parse_engram_mwaitx_env(Some("off"), None, true));
 
         if !engram_mwaitx_enabled() {
             return;
@@ -1677,5 +1868,51 @@ mod tests {
             next_reader_action(&mut held, &receiver, true, &cancelled),
             ReaderAction::Exit
         );
+    }
+
+    #[test]
+    fn multi_lane_per_rank_warm_accumulates_all_lanes_and_waits_for_step_completion() {
+        let lane0_buf = [10i64, 11, 2, 5];
+        let lane1_buf = [20i64, 21, 22, 3, 5];
+        let lane2_buf = [30i64, 1, 5];
+        let mk_mailbox = |buf: &[i64]| AdvisoryMailbox {
+            address: buf.as_ptr() as usize,
+            count: unsafe { buf.as_ptr().add(buf.len() - 2) } as usize,
+            flag: unsafe { buf.as_ptr().add(buf.len() - 1) } as usize,
+            max_rows: buf.len() - 2,
+        };
+
+        let mut warm = WarmAccumulator::new(3, 8);
+        assert!(!warm.has_warm_work());
+
+        // Lane 0 finishes step 5: accumulates lane 0 rows, but warming MUST NOT run yet.
+        warm.begin_gather(5);
+        warm.finish_gather(5, 0, Some((5, mk_mailbox(&lane0_buf))));
+        assert!(!warm.has_warm_work());
+
+        // Lane 1 finishes step 5: must NOT discard lane 0's rows, warming still gated.
+        warm.begin_gather(5);
+        warm.finish_gather(5, 1, Some((5, mk_mailbox(&lane1_buf))));
+        assert!(!warm.has_warm_work());
+
+        // Lane 2 finishes step 5: all 3 lanes complete -> warming enabled with all 6 rows!
+        warm.begin_gather(5);
+        warm.finish_gather(5, 2, Some((5, mk_mailbox(&lane2_buf))));
+        assert!(warm.has_warm_work());
+
+        // Clamped micro-batch respects reader max_rows = 4 without dropping the tail.
+        let (first, end1) = warm.next_batch(4);
+        assert_eq!(first, &[10, 11, 20, 21]);
+        warm.advance(end1);
+        assert!(warm.has_warm_work());
+        let (second, end2) = warm.next_batch(4);
+        assert_eq!(second, &[22, 30]);
+        warm.advance(end2);
+        assert!(!warm.has_warm_work());
+
+        // Starting step 6 clears any unconsumed tail from step 5 and re-gates warming.
+        warm.begin_gather(6);
+        warm.finish_gather(6, 0, Some((5, mk_mailbox(&lane0_buf))));
+        assert!(!warm.has_warm_work());
     }
 }

@@ -183,9 +183,27 @@ pub(crate) mod host_wait {
         })
     }
 
+    pub(super) fn is_amd_or_hygon_vendor(vendor: &[u8; 12]) -> bool {
+        vendor == b"AuthenticAMD" || vendor == b"HygonGenuine"
+    }
+
+    fn cpuid_vendor() -> [u8; 12] {
+        // SAFETY: CPUID leaf 0 is always available on x86_64.
+        #[allow(unused_unsafe)]
+        let leaf0 = unsafe { core::arch::x86_64::__cpuid(0) };
+        let mut vendor = [0u8; 12];
+        vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+        vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+        vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+        vendor
+    }
+
     pub(crate) fn mwaitx_available() -> bool {
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         *AVAILABLE.get_or_init(|| {
+            if !is_amd_or_hygon_vendor(&cpuid_vendor()) {
+                return false;
+            }
             // SAFETY: CPUID is always available on x86_64.
             #[allow(unused_unsafe)]
             let max_ext = unsafe { core::arch::x86_64::__cpuid(0x8000_0000) }.eax;
@@ -240,20 +258,106 @@ pub(crate) mod host_wait {
         }
     }
 
-    fn tsc_ticks_per_us() -> u64 {
+    const MIN_TSC_TICKS_PER_US: u64 = 100;
+    const MAX_TSC_TICKS_PER_US: u64 = 10_000;
+    const MAX_SAMPLE_OVERHEAD_NS: u64 = 50_000;
+    const MAX_SAMPLE_ELAPSED_NS: u64 = 2_000_000;
+
+    #[inline]
+    fn rdtsc_serialized() -> u64 {
+        // SAFETY: LFENCE and RDTSC are baseline x86_64 instructions.
+        unsafe {
+            core::arch::x86_64::_mm_lfence();
+            let tsc = core::arch::x86_64::_rdtsc();
+            core::arch::x86_64::_mm_lfence();
+            tsc
+        }
+    }
+
+    fn cpuid_tsc_ticks_per_us() -> Option<u64> {
+        // SAFETY: CPUID leaf 0 is always available on x86_64.
+        #[allow(unused_unsafe)]
+        let max_leaf = unsafe { core::arch::x86_64::__cpuid(0) }.eax;
+        if max_leaf >= 0x15 {
+            // SAFETY: Leaf 0x15 is supported (`max_leaf >= 0x15`).
+            #[allow(unused_unsafe)]
+            let leaf15 = unsafe { core::arch::x86_64::__cpuid(0x15) };
+            if leaf15.eax != 0 && leaf15.ebx != 0 && leaf15.ecx != 0 {
+                let hz = (leaf15.ecx as u128 * leaf15.ebx as u128) / leaf15.eax as u128;
+                let ticks_per_us = (hz / 1_000_000) as u64;
+                if (MIN_TSC_TICKS_PER_US..=MAX_TSC_TICKS_PER_US).contains(&ticks_per_us) {
+                    return Some(ticks_per_us);
+                }
+            }
+        }
+        if max_leaf >= 0x16 {
+            // SAFETY: Leaf 0x16 is supported (`max_leaf >= 0x16`).
+            #[allow(unused_unsafe)]
+            let leaf16 = unsafe { core::arch::x86_64::__cpuid(0x16) };
+            let mhz = (leaf16.eax & 0xffff) as u64;
+            if (MIN_TSC_TICKS_PER_US..=MAX_TSC_TICKS_PER_US).contains(&mhz) {
+                return Some(mhz);
+            }
+        }
+        None
+    }
+
+    /// Compute calibrated TSC ticks/us from `(delta_tsc, elapsed_ns, bracket_overhead_ns)` samples,
+    /// keeping clean (non-preempted, low-overhead) samples and clamping the median to a sane range.
+    pub(super) fn calibrate_tsc_samples(samples: &[(u64, u64, u64)]) -> u64 {
+        let rate = |&(delta, elapsed_ns, _): &(u64, u64, u64)| -> u64 {
+            ((delta as u128 * 1_000) / elapsed_ns.max(1) as u128) as u64
+        };
+        let mut clean: Vec<u64> = samples
+            .iter()
+            .filter(|&&(delta, elapsed_ns, overhead_ns)| {
+                delta > 0
+                    && elapsed_ns > 0
+                    && elapsed_ns <= MAX_SAMPLE_ELAPSED_NS
+                    && overhead_ns <= MAX_SAMPLE_OVERHEAD_NS
+            })
+            .map(rate)
+            .collect();
+        if clean.is_empty() {
+            clean = samples.iter().map(rate).collect();
+        }
+        if clean.is_empty() {
+            return 2_000;
+        }
+        clean.sort_unstable();
+        clean[clean.len() / 2].clamp(MIN_TSC_TICKS_PER_US, MAX_TSC_TICKS_PER_US)
+    }
+
+    pub(super) fn tsc_ticks_per_us() -> u64 {
         static TICKS_PER_US: OnceLock<u64> = OnceLock::new();
         *TICKS_PER_US.get_or_init(|| {
-            let start_instant = Instant::now();
-            // SAFETY: RDTSC is always available on x86_64.
-            let start_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-            let target = Duration::from_micros(200);
-            while start_instant.elapsed() < target {
-                core::hint::spin_loop();
+            if let Some(cpuid_rate) = cpuid_tsc_ticks_per_us() {
+                return cpuid_rate;
             }
-            let elapsed_ns = start_instant.elapsed().as_nanos().max(1) as u64;
-            let end_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-            let delta = end_tsc.saturating_sub(start_tsc);
-            ((delta as u128 * 1_000) / elapsed_ns as u128).max(1) as u64
+            let target = Duration::from_micros(200);
+            let mut samples = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let start_tsc = rdtsc_serialized();
+                let t1 = Instant::now();
+                while t1.elapsed() < target {
+                    core::hint::spin_loop();
+                }
+                let t2 = Instant::now();
+                let end_tsc = rdtsc_serialized();
+                let t3 = Instant::now();
+                let overhead_ns = (t1.duration_since(t0) + t3.duration_since(t2))
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                // Midpoint elapsed time between the two bracketed serialized RDTSC reads.
+                let elapsed_ns = ((t2.duration_since(t0).as_nanos()
+                    + t3.duration_since(t1).as_nanos())
+                    / 2)
+                .clamp(1, u64::MAX as u128) as u64;
+                let delta = end_tsc.saturating_sub(start_tsc);
+                samples.push((delta, elapsed_ns, overhead_ns));
+            }
+            calibrate_tsc_samples(&samples)
         })
     }
 
@@ -2112,6 +2216,31 @@ mod input_copy_tests {
         assert_eq!(parse_wait_mode(Some("mwaitx"), true, true), WaitMode::Mwaitx);
         assert_eq!(parse_wait_mode(Some("mwaitx"), false, false), WaitMode::Pause);
         assert_eq!(parse_wait_mode(Some("waitpkg"), false, true), WaitMode::Pause);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mwaitx_vendor_check_and_tsc_calibration_reject_outliers_and_clamp() {
+        assert!(host_wait::is_amd_or_hygon_vendor(b"AuthenticAMD"));
+        assert!(host_wait::is_amd_or_hygon_vendor(b"HygonGenuine"));
+        assert!(!host_wait::is_amd_or_hygon_vendor(b"GenuineIntel"));
+        assert!(!host_wait::is_amd_or_hygon_vendor(b"CentaurHauls"));
+
+        // Preempted / high-overhead outliers are discarded before taking median.
+        let samples = [
+            (700_000, 200_000, 200),          // 3500 ticks/us (clean)
+            (720_000, 200_000, 300),          // 3600 ticks/us (clean)
+            (710_000, 200_000, 250),          // 3550 ticks/us (clean)
+            (50_000, 5_000_000, 200),         // preempted (> 2 ms elapsed)
+            (9_000_000, 200_000, 100_000),    // high bracket overhead (> 50 us)
+        ];
+        assert_eq!(host_wait::calibrate_tsc_samples(&samples), 3550);
+        // Extreme rates clamp to 100..=10_000.
+        assert_eq!(host_wait::calibrate_tsc_samples(&[(1, 200_000, 100)]), 100);
+        assert_eq!(host_wait::calibrate_tsc_samples(&[(50_000_000, 200_000, 100)]), 10_000);
+        // Live calibration is within sane bounds.
+        let live = host_wait::tsc_ticks_per_us();
+        assert!((100..=10_000).contains(&live), "unexpected live tsc_ticks_per_us={live}");
     }
 
     #[cfg(target_arch = "x86_64")]

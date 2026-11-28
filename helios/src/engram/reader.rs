@@ -17,7 +17,10 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::{
+    fd::{AsRawFd, FromRawFd},
+    unix::fs::FileExt,
+};
 
 #[cfg(test)]
 use std::path::Path;
@@ -536,14 +539,42 @@ fn open_ring(entries: u32) -> std::io::Result<IoUring> {
 }
 
 #[cfg(unix)]
+enum UnixBackend {
+    IoUring {
+        // Drop the ring before releasing the registered staging mapping.
+        ring: IoUring,
+        staging: MappedRegion,
+        depth: usize,
+        fixed_buffers: bool,
+        fixed_files: bool,
+        free_slots: Vec<u16>,
+        slot_read: Vec<usize>,
+    },
+    Pread {
+        // Page-aligned staging buffer for O_DIRECT-compatible pread fallback.
+        staging: MappedRegion,
+    },
+}
+
+#[cfg(unix)]
 struct UnixLane {
-    // Drop the ring before releasing the registered staging mapping.
-    ring: IoUring,
-    staging: MappedRegion,
-    depth: usize,
-    fixed_files: bool,
-    free_slots: Vec<u16>,
-    slot_read: Vec<usize>,
+    backend: UnixBackend,
+    poisoned: bool,
+}
+
+#[cfg(unix)]
+struct InFlightPoisonGuard<'a> {
+    poisoned: &'a mut bool,
+    in_flight: usize,
+}
+
+#[cfg(unix)]
+impl Drop for InFlightPoisonGuard<'_> {
+    fn drop(&mut self) {
+        if self.in_flight > 0 {
+            *self.poisoned = true;
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -574,8 +605,25 @@ impl UnixOutput {
 #[cfg(unix)]
 impl UnixLane {
     fn new(depth: usize, files: &[Arc<File>]) -> Result<Self> {
+        let ring = match open_ring(depth as u32) {
+            Ok(ring) => ring,
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EPERM | libc::ENOSYS | libc::EINVAL)
+                ) =>
+            {
+                static ANNOUNCED_PREAD: std::sync::Once = std::sync::Once::new();
+                ANNOUNCED_PREAD.call_once(|| {
+                    eprintln!(
+                        "[flare] Engram io_uring unavailable ({error}); falling back to pread"
+                    );
+                });
+                return Self::new_pread();
+            }
+            Err(error) => return Err(format!("Engram io_uring: {error}").into()),
+        };
         let staging = MappedRegion::new(depth * CHUNK)?;
-        let ring = open_ring(depth as u32).map_err(|e| format!("Engram io_uring: {e}"))?;
         let buffers: Vec<_> = (0..depth)
             .map(|i| libc::iovec {
                 iov_base: staging.at(i).cast(),
@@ -584,21 +632,65 @@ impl UnixLane {
             .collect();
         // SAFETY: Each descriptor addresses `CHUNK` bytes inside `staging`, which
         // is declared after `ring` so the kernel releases registered buffers first.
-        unsafe { ring.submitter().register_buffers(&buffers) }
-            .map_err(|e| format!("register Engram staging: {e}"))?;
+        let fixed_buffers = match unsafe { ring.submitter().register_buffers(&buffers) } {
+            Ok(()) => true,
+            Err(error)
+                if matches!(error.raw_os_error(), Some(libc::ENOMEM | libc::EPERM)) =>
+            {
+                static ANNOUNCED_UNFIXED: std::sync::Once = std::sync::Once::new();
+                ANNOUNCED_UNFIXED.call_once(|| {
+                    eprintln!(
+                        "[flare] Engram io_uring register_buffers failed ({error}); falling back to unfixed buffers"
+                    );
+                });
+                false
+            }
+            Err(error) => return Err(format!("register Engram staging: {error}").into()),
+        };
         let raw_fds: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
         let fixed_files = !raw_fds.is_empty()
             && u32::try_from(raw_fds.len()).is_ok()
             && ring.submitter().register_files(&raw_fds).is_ok();
         debug_assert!(depth <= u16::MAX as usize);
         Ok(Self {
-            ring,
-            staging,
-            depth,
-            fixed_files,
-            free_slots: Vec::with_capacity(depth),
-            slot_read: vec![0; depth],
+            backend: UnixBackend::IoUring {
+                ring,
+                staging,
+                depth,
+                fixed_buffers,
+                fixed_files,
+                free_slots: Vec::with_capacity(depth),
+                slot_read: vec![0; depth],
+            },
+            poisoned: false,
         })
+    }
+
+    fn new_pread() -> Result<Self> {
+        Ok(Self {
+            backend: UnixBackend::Pread {
+                staging: MappedRegion::new(CHUNK)?,
+            },
+            poisoned: false,
+        })
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    #[cfg(test)]
+    fn set_fixed_files(&mut self, enabled: bool) {
+        if let UnixBackend::IoUring { fixed_files, .. } = &mut self.backend {
+            *fixed_files = enabled;
+        }
+    }
+
+    #[cfg(test)]
+    fn set_fixed_buffers(&mut self, enabled: bool) {
+        if let UnixBackend::IoUring { fixed_buffers, .. } = &mut self.backend {
+            *fixed_buffers = enabled;
+        }
     }
 
     fn gather(
@@ -609,6 +701,9 @@ impl UnixLane {
         output: UnixOutput,
         stats: &Stats,
     ) -> Result<()> {
+        if self.poisoned {
+            return Err("Engram disk lane is poisoned after incomplete I/O".into());
+        }
         if reads.is_empty() {
             return Ok(());
         }
@@ -619,122 +714,209 @@ impl UnixLane {
             wait: 0,
             complete: 0,
         };
-        // Refill freed slots across the full gather so the submission queue stays
-        // saturated without draining to zero at chunk boundaries.
-        self.free_slots.clear();
-        self.free_slots.extend((0..self.depth as u16).rev());
-        let wait_target = (self.depth / 4).clamp(1, 16);
-        let mut next_read = 0usize;
-        let mut in_flight = 0usize;
-        let mut queued_reads = 0u64;
-        let mut queued_bytes = 0u64;
-        let mut failure: Option<String> = None;
-
-        while (failure.is_none() && next_read < reads.len()) || in_flight > 0 {
-            let mut now = Instant::now();
-            if failure.is_none() && next_read < reads.len() && !self.free_slots.is_empty() {
-                {
-                    let mut sq = self.ring.submission();
-                    while next_read < reads.len() && !sq.is_full() {
-                        let Some(slot) = self.free_slots.pop() else {
-                            break;
-                        };
-                        let read = &reads[next_read];
-                        let entry = if self.fixed_files {
-                            opcode::ReadFixed::new(
-                                types::Fixed(read.file as u32),
-                                self.staging.at(slot as usize),
-                                read.nbytes as u32,
-                                slot,
-                            )
-                            .offset(read.offset)
-                            .build()
-                            .user_data(slot as u64)
-                        } else {
-                            opcode::ReadFixed::new(
-                                types::Fd(files[read.file].as_raw_fd()),
-                                self.staging.at(slot as usize),
-                                read.nbytes as u32,
-                                slot,
-                            )
-                            .offset(read.offset)
-                            .build()
-                            .user_data(slot as u64)
-                        };
-                        // SAFETY: `slot` came from `free_slots`, so no in-flight read
-                        // references its registered buffer, and `sq` was checked non-full.
-                        if unsafe { sq.push(&entry) }.is_err() {
-                            self.free_slots.push(slot);
-                            failure = Some("Engram submission queue full".to_string());
-                            break;
+        match &mut self.backend {
+            UnixBackend::Pread { staging } => {
+                let mut queued_reads = 0u64;
+                let mut queued_bytes = 0u64;
+                for read in reads {
+                    let wait_start = Instant::now();
+                    // SAFETY: `staging` holds `CHUNK` page-aligned bytes exclusively owned by this lane.
+                    let buf = unsafe { std::slice::from_raw_parts_mut(staging.at(0), read.nbytes) };
+                    let mut total = 0usize;
+                    while total < read.required {
+                        match files[read.file].read_at(&mut buf[total..], read.offset + total as u64) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                total += n;
+                                if total < read.required && total % BLOCK != 0 {
+                                    break;
+                                }
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            Err(error) => {
+                                timing.wait += wait_start.elapsed().as_nanos() as u64;
+                                stats.disk_reads.fetch_add(queued_reads, Ordering::Relaxed);
+                                stats.disk_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
+                                return Err(format!("Engram pread at {}: {error}", read.offset).into());
+                            }
                         }
-                        self.slot_read[slot as usize] = next_read;
-                        next_read += 1;
-                        in_flight += 1;
-                        queued_reads += 1;
-                        queued_bytes += read.nbytes as u64;
                     }
-                }
-                let after_submit = Instant::now();
-                timing.submit += after_submit.duration_since(now).as_nanos() as u64;
-                now = after_submit;
-            }
-            if in_flight == 0 {
-                break;
-            }
-            let remaining = reads.len() - next_read;
-            let want = if failure.is_some() || remaining == 0 {
-                1
-            } else {
-                in_flight.min(wait_target).min(remaining)
-            };
-            let result = self.ring.submit_and_wait(want);
-            let after_wait = Instant::now();
-            timing.wait += after_wait.duration_since(now).as_nanos() as u64;
-            match result {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    failure = Some(format!("submit Engram reads: {error}"));
-                    break;
-                }
-            }
-            for entry in self.ring.completion() {
-                in_flight -= 1;
-                let slot = entry.user_data() as usize;
-                let read = &reads[self.slot_read[slot]];
-                let count = entry.result();
-                if count < 0 || (count as usize) < read.required {
-                    failure.get_or_insert_with(|| {
-                        format!(
-                            "Engram read at {} returned {count}, requires {} bytes",
+                    queued_reads += 1;
+                    queued_bytes += read.nbytes as u64;
+                    let after_wait = Instant::now();
+                    timing.wait += after_wait.duration_since(wait_start).as_nanos() as u64;
+                    if total < read.required {
+                        stats.disk_reads.fetch_add(queued_reads, Ordering::Relaxed);
+                        stats.disk_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
+                        return Err(format!(
+                            "Engram read at {} returned {total}, requires {} bytes",
                             read.offset, read.required
                         )
-                    });
-                } else if failure.is_none() {
+                        .into());
+                    }
                     for fragment in &fragments[read.fragments.clone()] {
-                        // SAFETY: This lane exclusively owns each fragment; the
-                        // staging slot stays untouched until returned to `free_slots`.
+                        // SAFETY: This lane exclusively owns each fragment; `staging` holds the completed read.
                         unsafe {
                             output.copy(
                                 fragment,
-                                self.staging
-                                    .at(slot)
-                                    .add((fragment.source - read.offset) as usize),
+                                staging.at(0).add((fragment.source - read.offset) as usize),
                             );
                         }
                     }
+                    timing.complete += after_wait.elapsed().as_nanos() as u64;
                 }
-                self.free_slots.push(slot as u16);
+                stats.disk_reads.fetch_add(queued_reads, Ordering::Relaxed);
+                stats.disk_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
+                Ok(())
             }
-            timing.complete += after_wait.elapsed().as_nanos() as u64;
+            UnixBackend::IoUring {
+                ring,
+                staging,
+                depth,
+                fixed_buffers,
+                fixed_files,
+                free_slots,
+                slot_read,
+            } => {
+                // Refill freed slots across the full gather so the submission queue stays
+                // saturated without draining to zero at chunk boundaries.
+                free_slots.clear();
+                free_slots.extend((0..*depth as u16).rev());
+                let wait_target = (*depth / 4).clamp(1, 16);
+                let mut next_read = 0usize;
+                let mut guard = InFlightPoisonGuard {
+                    poisoned: &mut self.poisoned,
+                    in_flight: 0,
+                };
+                let mut queued_reads = 0u64;
+                let mut queued_bytes = 0u64;
+                let mut failure: Option<String> = None;
+
+                while (failure.is_none() && next_read < reads.len()) || guard.in_flight > 0 {
+                    let mut now = Instant::now();
+                    if failure.is_none() && next_read < reads.len() && !free_slots.is_empty() {
+                        {
+                            let mut sq = ring.submission();
+                            while next_read < reads.len() && !sq.is_full() {
+                                let Some(slot) = free_slots.pop() else {
+                                    break;
+                                };
+                                let read = &reads[next_read];
+                                let entry = match (*fixed_buffers, *fixed_files) {
+                                    (true, true) => opcode::ReadFixed::new(
+                                        types::Fixed(read.file as u32),
+                                        staging.at(slot as usize),
+                                        read.nbytes as u32,
+                                        slot,
+                                    )
+                                    .offset(read.offset)
+                                    .build()
+                                    .user_data(slot as u64),
+                                    (true, false) => opcode::ReadFixed::new(
+                                        types::Fd(files[read.file].as_raw_fd()),
+                                        staging.at(slot as usize),
+                                        read.nbytes as u32,
+                                        slot,
+                                    )
+                                    .offset(read.offset)
+                                    .build()
+                                    .user_data(slot as u64),
+                                    (false, true) => opcode::Read::new(
+                                        types::Fixed(read.file as u32),
+                                        staging.at(slot as usize),
+                                        read.nbytes as u32,
+                                    )
+                                    .offset(read.offset)
+                                    .build()
+                                    .user_data(slot as u64),
+                                    (false, false) => opcode::Read::new(
+                                        types::Fd(files[read.file].as_raw_fd()),
+                                        staging.at(slot as usize),
+                                        read.nbytes as u32,
+                                    )
+                                    .offset(read.offset)
+                                    .build()
+                                    .user_data(slot as u64),
+                                };
+                                // SAFETY: `slot` came from `free_slots`, so no in-flight read
+                                // references its staging buffer, and `sq` was checked non-full.
+                                if unsafe { sq.push(&entry) }.is_err() {
+                                    free_slots.push(slot);
+                                    failure = Some("Engram submission queue full".to_string());
+                                    break;
+                                }
+                                slot_read[slot as usize] = next_read;
+                                next_read += 1;
+                                guard.in_flight += 1;
+                                queued_reads += 1;
+                                queued_bytes += read.nbytes as u64;
+                            }
+                        }
+                        let after_submit = Instant::now();
+                        timing.submit += after_submit.duration_since(now).as_nanos() as u64;
+                        now = after_submit;
+                    }
+                    if guard.in_flight == 0 {
+                        break;
+                    }
+                    let remaining = reads.len() - next_read;
+                    let want = if failure.is_some() || remaining == 0 {
+                        1
+                    } else {
+                        guard.in_flight.min(wait_target).min(remaining)
+                    };
+                    let result = ring.submit_and_wait(want);
+                    let after_wait = Instant::now();
+                    timing.wait += after_wait.duration_since(now).as_nanos() as u64;
+                    match result {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            failure = Some(format!("submit Engram reads: {error}"));
+                            break;
+                        }
+                    }
+                    for entry in ring.completion() {
+                        guard.in_flight -= 1;
+                        let slot = entry.user_data() as usize;
+                        let read = &reads[slot_read[slot]];
+                        let count = entry.result();
+                        if count < 0 || (count as usize) < read.required {
+                            failure.get_or_insert_with(|| {
+                                format!(
+                                    "Engram read at {} returned {count}, requires {} bytes",
+                                    read.offset, read.required
+                                )
+                            });
+                        } else if failure.is_none() {
+                            for fragment in &fragments[read.fragments.clone()] {
+                                // SAFETY: This lane exclusively owns each fragment; the
+                                // staging slot stays untouched until returned to `free_slots`.
+                                unsafe {
+                                    output.copy(
+                                        fragment,
+                                        staging
+                                            .at(slot)
+                                            .add((fragment.source - read.offset) as usize),
+                                    );
+                                }
+                            }
+                        }
+                        free_slots.push(slot as u16);
+                    }
+                    timing.complete += after_wait.elapsed().as_nanos() as u64;
+                }
+                drop(guard);
+                stats.disk_reads.fetch_add(queued_reads, Ordering::Relaxed);
+                stats.disk_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
+                if let Some(error) = failure {
+                    return Err(error.into());
+                }
+                Ok(())
+            }
         }
-        stats.disk_reads.fetch_add(queued_reads, Ordering::Relaxed);
-        stats.disk_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
-        if let Some(error) = failure {
-            return Err(error.into());
-        }
-        Ok(())
     }
 }
 
@@ -803,6 +985,17 @@ impl DiskReader {
             resident_scales: None,
             stats,
         })
+    }
+
+    pub(super) fn is_poisoned(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.lanes.iter().any(UnixLane::is_poisoned)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     pub fn gather(&mut self, planes: &[Plane; 2], ids: &[i64], output: &mut [u8]) -> Result<()> {
@@ -1169,58 +1362,67 @@ impl CachedReader {
         Ok(())
     }
 
+    fn is_poisoned(&self) -> bool {
+        self.disk.is_poisoned()
+    }
+
     fn warm(&mut self, planes: &[Plane; 2], ids: &[i64]) -> Result<usize> {
         let [weights, scales] = planes.map(|plane| plane.row_bytes);
         let limit = planes[0].nbytes / weights;
-        let ids = &ids[..ids.len().min(self.max_rows)];
-        self.miss_ids.clear();
-        for &id in ids {
-            if id >= 0 && (id as usize) < limit {
-                self.miss_ids.push(id);
+        let mut total_admitted = 0usize;
+        for chunk in ids.chunks(self.max_rows) {
+            self.miss_ids.clear();
+            for &id in chunk {
+                if id >= 0 && (id as usize) < limit {
+                    self.miss_ids.push(id);
+                }
             }
-        }
-        if self.miss_ids.is_empty() {
-            return Ok(0);
-        }
-        self.miss_ids.sort_unstable();
-        self.miss_ids.dedup();
-        let mut misses = 0usize;
-        for index in 0..self.miss_ids.len() {
-            let id = self.miss_ids[index];
-            if !self.cache.pin_if_present(id) {
-                self.miss_ids[misses] = id;
-                misses += 1;
+            if self.miss_ids.is_empty() {
+                continue;
             }
+            self.miss_ids.sort_unstable();
+            self.miss_ids.dedup();
+            let mut misses = 0usize;
+            for index in 0..self.miss_ids.len() {
+                let id = self.miss_ids[index];
+                if !self.cache.pin_if_present(id) {
+                    self.miss_ids[misses] = id;
+                    misses += 1;
+                }
+            }
+            self.miss_ids.truncate(misses);
+            if self.miss_ids.is_empty() {
+                continue;
+            }
+            let count = self.miss_ids.len();
+            self.disk.gather(
+                planes,
+                &self.miss_ids,
+                &mut self.miss_output[..count * (weights + scales)],
+            )?;
+            let mut admitted = 0usize;
+            let mut added = 0u64;
+            let mut evicted = 0u64;
+            for (index, &id) in self.miss_ids.iter().enumerate() {
+                let w = &self.miss_output[index * weights..(index + 1) * weights];
+                let s = &self.miss_output
+                    [count * weights + index * scales..count * weights + (index + 1) * scales];
+                let inserted = self.cache.insert_advisory(id, w, s);
+                admitted += usize::from(inserted.admitted);
+                added += u64::from(inserted.added);
+                evicted += u64::from(inserted.evicted);
+            }
+            self.disk
+                .stats
+                .resident_rows
+                .fetch_add(added, Ordering::Relaxed);
+            self.disk
+                .stats
+                .evictions
+                .fetch_add(evicted, Ordering::Relaxed);
+            total_admitted += admitted;
         }
-        self.miss_ids.truncate(misses);
-        if self.miss_ids.is_empty() {
-            return Ok(0);
-        }
-        let count = self.miss_ids.len();
-        self.disk.gather(
-            planes,
-            &self.miss_ids,
-            &mut self.miss_output[..count * (weights + scales)],
-        )?;
-        let mut added = 0u64;
-        let mut evicted = 0u64;
-        for (index, &id) in self.miss_ids.iter().enumerate() {
-            let w = &self.miss_output[index * weights..(index + 1) * weights];
-            let s = &self.miss_output
-                [count * weights + index * scales..count * weights + (index + 1) * scales];
-            let inserted = self.cache.insert_advisory(id, w, s);
-            added += u64::from(inserted.added);
-            evicted += u64::from(inserted.evicted);
-        }
-        self.disk
-            .stats
-            .resident_rows
-            .fetch_add(added, Ordering::Relaxed);
-        self.disk
-            .stats
-            .evictions
-            .fetch_add(evicted, Ordering::Relaxed);
-        Ok(count)
+        Ok(total_admitted)
     }
 }
 
@@ -1582,6 +1784,21 @@ impl Reader {
             data: Data::Ram(data),
             stats,
             gather_threads: default_gather_threads(),
+        }
+    }
+    /// Whether any underlying disk lane is poisoned after incomplete in-flight I/O.
+    pub(super) fn is_poisoned(&self) -> bool {
+        match &self.data {
+            Data::Disk(reader) => reader.is_poisoned(),
+            Data::Cached(reader) => reader.is_poisoned(),
+            Data::Ram(_) => false,
+        }
+    }
+    /// Maximum rows one cached warm micro-batch can process without exceeding the miss workspace.
+    pub(super) fn max_warm_rows(&self) -> usize {
+        match &self.data {
+            Data::Cached(reader) => reader.max_rows,
+            Data::Disk(_) | Data::Ram(_) => usize::MAX,
         }
     }
     /// Whether rows read ahead can be kept: a disk table with a row cache.
@@ -2600,7 +2817,7 @@ mod tests {
                 let mut reader = DiskReader::from_files(&files, stats.clone(), workers).unwrap();
                 if force_raw_fd {
                     for lane in &mut reader.lanes {
-                        lane.fixed_files = false;
+                        lane.set_fixed_files(false);
                     }
                 }
                 for count in [0, 1, 17, ids.len()] {
@@ -2697,6 +2914,181 @@ mod tests {
         let mut still_warm = vec![0u8; expected.len()];
         reader.gather(&planes, &ids, &mut still_warm).unwrap();
         assert_eq!(still_warm, expected);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn advisory_warm_chunks_past_max_rows_and_does_not_overcount_refused_admissions() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-warm-limits-{}.bin",
+            std::process::id()
+        ));
+        let rows = 64;
+        let weight_bytes = 64;
+        let scale_bytes = 8;
+        let first = 4096;
+        let second = first + rows * weight_bytes;
+        let bytes: Vec<u8> = (0..second + rows * scale_bytes)
+            .map(|i| ((i * 13 + 7) % 251) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = [
+            Plane {
+                file: 0,
+                offset: first as u64,
+                nbytes: rows * weight_bytes,
+                row_bytes: weight_bytes,
+            },
+            Plane {
+                file: 0,
+                offset: second as u64,
+                nbytes: rows * scale_bytes,
+                row_bytes: scale_bytes,
+            },
+        ];
+
+        // Part 1: max_rows = 4, warm 10 distinct IDs — none are silently dropped.
+        let stats = Arc::new(Stats::default());
+        let mut reader = Reader::open(&path, &planes, false, 65536, 4, stats.clone()).unwrap();
+        assert_eq!(reader.max_warm_rows(), 4);
+        let many: Vec<i64> = (0..10).collect();
+        let loaded = reader.warm(&planes, &many).unwrap();
+        assert_eq!(loaded, 10);
+        assert_eq!(stats.prefetch_rows_loaded.load(Ordering::Relaxed), 10);
+        let reads_before = stats.disk_reads.load(Ordering::Relaxed);
+        // Gather in 4-row batches should hit 100% in RowCache with zero extra disk reads.
+        for chunk in many.chunks(4) {
+            let mut out = vec![0u8; chunk.len() * (weight_bytes + scale_bytes)];
+            reader.gather(&planes, chunk, &mut out).unwrap();
+        }
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), reads_before);
+        assert_eq!(stats.hits.load(Ordering::Relaxed), 10);
+
+        // Part 2: Tiny 1-set (4-way) cache: once all 4 ways are pinned by advisory warm,
+        // warming a 5th row is refused and must not inflate prefetch_rows_loaded.
+        let row_bytes = weight_bytes + scale_bytes;
+        let workspace = 4
+            * (size_of::<(i64, usize)>()
+                + size_of::<i64>()
+                + size_of::<(usize, usize)>()
+                + size_of::<(usize, usize, usize)>()
+                + row_bytes)
+            + size_of::<CachedReader>();
+        let tiny_budget = workspace + 400;
+        let tiny_stats = Arc::new(Stats::default());
+        let mut tiny = Reader::open(&path, &planes, false, tiny_budget, 4, tiny_stats.clone()).unwrap();
+        assert_eq!(tiny_stats.capacity_rows.load(Ordering::Relaxed), 4);
+        assert_eq!(tiny.warm(&planes, &[0, 1, 2, 3]).unwrap(), 4);
+        assert_eq!(tiny_stats.prefetch_rows_loaded.load(Ordering::Relaxed), 4);
+        assert_eq!(tiny.warm(&planes, &[4]).unwrap(), 0);
+        assert_eq!(tiny_stats.prefetch_rows_loaded.load(Ordering::Relaxed), 4);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_unfixed_buffers_pread_fallback_and_lane_poisoning() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-unix-fallback-{}.bin",
+            std::process::id()
+        ));
+        let rows = 512;
+        let width = 256;
+        let scale = 8;
+        let first = 4093;
+        let second = first + rows * width + 7;
+        let bytes: Vec<u8> = (0..second + rows * scale)
+            .map(|i| ((i * 29 + i / 41) % 251) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = [
+            Plane {
+                file: 0,
+                offset: first as u64,
+                nbytes: rows * width,
+                row_bytes: width,
+            },
+            Plane {
+                file: 0,
+                offset: second as u64,
+                nbytes: rows * scale,
+                row_bytes: scale,
+            },
+        ];
+        let ids: Vec<i64> = vec![-1, 0, 17, 17, 255, 511, -1, 63];
+        let mut expected = Vec::new();
+        for plane in &planes {
+            for &id in &ids {
+                if id < 0 {
+                    expected.extend(std::iter::repeat_n(0, plane.row_bytes));
+                } else {
+                    let start = plane.offset as usize + id as usize * plane.row_bytes;
+                    expected.extend_from_slice(&bytes[start..start + plane.row_bytes]);
+                }
+            }
+        }
+        let files = [Arc::new(open_file(&path).unwrap())];
+
+        // Test unfixed buffers with both fixed_files=true and fixed_files=false.
+        for fixed_files in [true, false] {
+            let stats = Arc::new(Stats::default());
+            let mut disk = DiskReader::from_files(&files, stats, 1).unwrap();
+            disk.lanes[0].set_fixed_buffers(false);
+            disk.lanes[0].set_fixed_files(fixed_files);
+            let mut out = vec![0xAAu8; expected.len()];
+            disk.gather(&planes, &ids, &mut out).unwrap();
+            assert_eq!(out, expected);
+            assert!(!disk.is_poisoned());
+        }
+
+        // Test pread fallback backend directly (as used when io_uring returns EPERM/ENOSYS/EINVAL).
+        let stats = Arc::new(Stats::default());
+        let mut pread_disk = DiskReader {
+            lanes: vec![UnixLane::new_pread().unwrap()],
+            files: files.to_vec(),
+            fragments: Vec::new(),
+            reads: Vec::new(),
+            resident_scales: None,
+            stats: stats.clone(),
+        };
+        let mut out = vec![0x55u8; expected.len()];
+        pread_disk.gather(&planes, &ids, &mut out).unwrap();
+        assert_eq!(out, expected);
+        assert!(stats.disk_reads.load(Ordering::Relaxed) > 0);
+        assert!(!pread_disk.is_poisoned());
+
+        // Truncated file fails cleanly on pread backend without poisoning, then recovers.
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert!(pread_disk.gather(&planes, &ids, &mut vec![0u8; expected.len()]).is_err());
+        assert!(!pread_disk.is_poisoned());
+        std::fs::write(&path, &bytes).unwrap();
+        let mut recovered = vec![0u8; expected.len()];
+        pread_disk.gather(&planes, &ids, &mut recovered).unwrap();
+        assert_eq!(recovered, expected);
+
+        // InFlightPoisonGuard marks the lane poisoned if dropped with in_flight > 0, and
+        // a poisoned lane refuses all future gathers immediately.
+        let mut disk = DiskReader::from_files(&files, Arc::default(), 1).unwrap();
+        assert!(!disk.is_poisoned());
+        {
+            let mut guard = InFlightPoisonGuard {
+                poisoned: &mut disk.lanes[0].poisoned,
+                in_flight: 1,
+            };
+            let _ = &mut guard.in_flight;
+        }
+        assert!(disk.is_poisoned());
+        let err = disk
+            .gather(&planes, &ids, &mut vec![0u8; expected.len()])
+            .unwrap_err();
+        assert!(err.to_string().contains("poisoned"), "{err}");
+
         std::fs::remove_file(path).unwrap();
     }
 }

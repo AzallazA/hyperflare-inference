@@ -603,7 +603,8 @@ impl RankCodec {
             }
         }
 
-        // Batch contiguous runs of GKV1 pages on GPU (handles mixed GKV1 + Literal windows cleanly).
+        // Batch contiguous runs of GKV1 pages on GPU, decoding intervening non-batchable or
+        // singleton pages inline so later GKV1 runs in the same window still batch on GPU.
         if remaining_pages_offset < job.pages.len()
             && self.cpu.gpu_page.num_mats() == 0
             && self.cpu.gpu_page.num_chunks() > 0
@@ -689,8 +690,23 @@ impl RankCodec {
                         transferred += (page_bytes * run_chunks.len()) as u64;
                         i = j;
                     } else {
-                        // Single GPU or non-GPU page: fall through to the per-unit loop below.
-                        break;
+                        // Single GPU or non-GPU page: decode this page inline and keep scanning
+                        // so subsequent contiguous GKV1 runs still batch on GPU.
+                        let (unit_stored, unit_transferred) = self.restore_single_unit(
+                            geometry,
+                            layout,
+                            rank,
+                            window,
+                            false,
+                            first + i as u64,
+                            u64::from(job.pages[i].0.0),
+                            stream,
+                            event,
+                            stats,
+                        )?;
+                        stored += unit_stored;
+                        transferred += unit_transferred;
+                        i += 1;
                     }
                 }
                 remaining_pages_offset = i;
@@ -705,68 +721,123 @@ impl RankCodec {
             .map(|(i, (page, _))| (false, first + i as u64, u64::from(page.0)))
             .chain(job.row.iter().map(|(slot, _)| (true, 0, u64::from(slot.0))));
         for (row, index, id) in ids {
-            let n = self.original_bytes(row);
-            let spans = device_spans(geometry, layout, row, id)?;
-            let (u, representation, chunks) = select_packet(window, row, index, rank, n)?;
-            let mut route = self.decode_route(u, representation)?;
-            stored += u.stored_length;
-            if route == DecodeRoute::GpuOnDevice {
-                let plan = if row {
-                    &self.cpu.gpu_row
-                } else {
-                    &self.cpu.gpu_page
-                };
-                let start = Instant::now();
-                let gpu_ran = {
-                    if let Ok(mut guard) = self.gpu.as_mut().unwrap().codec.try_lock() {
-                        let res = guard.decode_to_device(
-                            plan,
-                            &chunks,
-                            &spans,
-                            u.stored_crc,
-                            u.original_crc,
-                            stream,
-                            event,
-                        );
-                        sync_on_err(stream, res).map_err(decode_error)?;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if gpu_ran {
-                    stats.transform_ns += start.elapsed().as_nanos() as u64;
-                } else {
-                    route = DecodeRoute::GpuOnCpu;
-                }
-            }
-            if route != DecodeRoute::GpuOnDevice {
-                let cpu_plan = if row { &self.cpu.row } else { &self.cpu.page };
-                let gpu_plan = if row {
-                    &self.cpu.gpu_row
-                } else {
-                    &self.cpu.gpu_page
-                };
-                let raw = &mut self.cpu.staging.bytes_mut()[..n];
-                let pool = (route != DecodeRoute::Literal).then(cpu_pool).transpose()?;
-                let start = Instant::now();
-                decode_unit_cpu(u, route, &chunks, raw, cpu_plan, gpu_plan, pool)?;
-                if route != DecodeRoute::Literal {
-                    stats.transform_ns += start.elapsed().as_nanos() as u64;
-                }
-                copy_spans_batch(
-                    stream,
-                    event,
-                    Direction::In,
-                    &[(0, spans)],
-                    self.cpu.staging_alias,
-                )?;
-            }
-            transferred += n as u64;
+            let (unit_stored, unit_transferred) = self.restore_single_unit(
+                geometry,
+                layout,
+                rank,
+                window,
+                row,
+                index,
+                id,
+                stream,
+                event,
+                stats,
+            )?;
+            stored += unit_stored;
+            transferred += unit_transferred;
         }
         stats.stored_bytes = stored;
         Ok(transferred)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_single_unit(
+        &mut self,
+        geometry: &CacheGeometry,
+        layout: &RankLayout,
+        rank: usize,
+        window: &Window,
+        row: bool,
+        index: u64,
+        id: u64,
+        stream: &Stream,
+        event: &Event,
+        stats: &mut DecodeStats,
+    ) -> Result<(u64, u64)> {
+        let n = self.original_bytes(row);
+        let spans = device_spans(geometry, layout, row, id)?;
+        let (u, representation, chunks) = select_packet(window, row, index, rank, n)?;
+        let mut route = self.decode_route(u, representation)?;
+        let stored = u.stored_length;
+        if route == DecodeRoute::GpuOnDevice {
+            let plan = if row {
+                &self.cpu.gpu_row
+            } else {
+                &self.cpu.gpu_page
+            };
+            let start = Instant::now();
+            let gpu_ran = {
+                if let Ok(mut guard) = self.gpu.as_mut().unwrap().codec.try_lock() {
+                    let res = guard.decode_to_device(
+                        plan,
+                        &chunks,
+                        &spans,
+                        u.stored_crc,
+                        u.original_crc,
+                        stream,
+                        event,
+                    );
+                    sync_on_err(stream, res).map_err(decode_error)?;
+                    true
+                } else {
+                    false
+                }
+            };
+            if gpu_ran {
+                stats.transform_ns += start.elapsed().as_nanos() as u64;
+            } else {
+                route = DecodeRoute::GpuOnCpu;
+            }
+        }
+        if route != DecodeRoute::GpuOnDevice {
+            let cpu_plan = if row { &self.cpu.row } else { &self.cpu.page };
+            let gpu_plan = if row {
+                &self.cpu.gpu_row
+            } else {
+                &self.cpu.gpu_page
+            };
+            let raw = &mut self.cpu.staging.bytes_mut()[..n];
+            let pool = (route != DecodeRoute::Literal).then(cpu_pool).transpose()?;
+            let start = Instant::now();
+            decode_unit_cpu(u, route, &chunks, raw, cpu_plan, gpu_plan, pool)?;
+            if route != DecodeRoute::Literal {
+                stats.transform_ns += start.elapsed().as_nanos() as u64;
+            }
+            copy_spans_batch(
+                stream,
+                event,
+                Direction::In,
+                &[(0, spans)],
+                self.cpu.staging_alias,
+            )?;
+        }
+        Ok((stored, n as u64))
+    }
+}
+
+#[cfg(test)]
+fn partition_gpu_restore_runs(
+    routes: &[DecodeRoute],
+    gpu_batch_cap: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut batches = Vec::new();
+    let mut i = 0usize;
+    while i < routes.len() {
+        let mut j = i;
+        while j < routes.len()
+            && j - i < gpu_batch_cap
+            && routes[j] == DecodeRoute::GpuOnDevice
+        {
+            j += 1;
+        }
+        if j - i > 1 {
+            batches.push(i..j);
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    batches
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1428,5 +1499,25 @@ mod tests {
 
         cpu_xfer.close().unwrap();
         gpu_xfer.close().unwrap();
+    }
+
+    #[test]
+    fn mixed_literal_and_gkv1_window_batches_all_contiguous_gkv1_runs() {
+        use DecodeRoute::{GpuOnDevice, Literal};
+        let routes = [
+            Literal,
+            GpuOnDevice,
+            GpuOnDevice,
+            Literal,
+            GpuOnDevice,
+            GpuOnDevice,
+        ];
+        assert_eq!(partition_gpu_restore_runs(&routes, 8), vec![1..3, 4..6]);
+
+        let singleton_then_run = [GpuOnDevice, Literal, GpuOnDevice, GpuOnDevice, GpuOnDevice];
+        assert_eq!(
+            partition_gpu_restore_runs(&singleton_then_run, 2),
+            vec![2..4]
+        );
     }
 }

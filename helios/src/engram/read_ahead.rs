@@ -263,6 +263,44 @@ fn warm(
     }
 }
 
+/// Tracks per-lane completion for a step sequence so multi-lane tables (`per_rank = true`)
+/// only advance `Advisory::served(sequence)` once every lane for `sequence` has been served.
+struct ServedLanes {
+    lanes: usize,
+    all_lanes_mask: u32,
+    slots: [(u64, u32); STAGING_FRAMES],
+}
+
+impl ServedLanes {
+    fn new(lanes: usize) -> Self {
+        let lanes = lanes.max(1);
+        debug_assert!(lanes <= u32::BITS as usize);
+        let all_lanes_mask = if lanes == u32::BITS as usize {
+            u32::MAX
+        } else {
+            (1u32 << lanes) - 1
+        };
+        Self {
+            lanes,
+            all_lanes_mask,
+            slots: [(0, 0); STAGING_FRAMES],
+        }
+    }
+
+    fn mark(&mut self, sequence: u64, lane: usize) -> bool {
+        if self.lanes <= 1 {
+            return true;
+        }
+        debug_assert!(lane < self.lanes);
+        let slot = &mut self.slots[sequence as usize % STAGING_FRAMES];
+        if slot.0 != sequence {
+            *slot = (sequence, 0);
+        }
+        slot.1 |= 1u32 << lane;
+        slot.1 == self.all_lanes_mask
+    }
+}
+
 /// The reader thread of a table that reads ahead (the tp3-main loop serves every other table).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_reader(
@@ -278,15 +316,21 @@ pub(super) fn run_reader(
 ) {
     let mut held = None;
     let mut scratch = Scratch::default();
+    let mut served_lanes = ServedLanes::new(buffers.len());
+    let mut spin_rounds = 0u32;
     loop {
         match next_work(&receiver, advisory, &mut held, stop) {
             Work::Gather(job) => {
+                spin_rounds = 0;
                 let sequence = job.sequence;
                 let lane = job.lane;
                 serve(reader, planes, &buffers[lane], row_bytes, stop, job);
-                advisory.served(sequence);
+                if served_lanes.mark(sequence, lane) {
+                    advisory.served(sequence);
+                }
             }
             Work::Warm(window) => {
+                spin_rounds = 0;
                 if let Err(error) = warm(advisory, hash, reader, planes, &window, &mut scratch, stats) {
                     // A failed disk read may leave the reader's ring or staging in a state the
                     // next gather must not trust, and the real gather of these rows would meet
@@ -304,8 +348,21 @@ pub(super) fn run_reader(
                 }
                 advisory.recycle(window.tokens);
             }
-            Work::Spin => std::hint::spin_loop(),
-            Work::Park => thread::park(),
+            Work::Spin => {
+                if spin_rounds < super::SPIN_ROUNDS {
+                    std::hint::spin_loop();
+                } else {
+                    #[cfg(not(windows))]
+                    thread::park_timeout(super::nap_duration(spin_rounds - super::SPIN_ROUNDS));
+                    #[cfg(windows)]
+                    std::hint::spin_loop();
+                }
+                spin_rounds = spin_rounds.saturating_add(1);
+            }
+            Work::Park => {
+                spin_rounds = 0;
+                thread::park();
+            }
             Work::Stop => break,
         }
     }
@@ -623,5 +680,25 @@ mod tests {
         assert!(warm(&advisory, &hash, &mut reader, &planes, &ahead, &mut scratch, &stats).unwrap());
         assert!(stats.disk_reads.load(Ordering::Relaxed) > reads);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn multi_lane_served_only_advances_once_all_lanes_complete() {
+        let mut tracker = ServedLanes::new(3);
+        let advisory = Advisory::default();
+        let tokens = [1u32; 64];
+        advisory.launch(0, 1, 5, 16);
+        let w = window(0, 1, 0, 16, &tokens);
+
+        assert!(!tracker.mark(5, 0));
+        assert!(!advisory.stale(&w));
+        assert!(!tracker.mark(5, 2));
+        assert!(!advisory.stale(&w));
+        // Duplicate lane mark must not falsely complete the step.
+        assert!(!tracker.mark(5, 0));
+        // Completing the final lane advances served(5).
+        assert!(tracker.mark(5, 1));
+        advisory.served(5);
+        assert!(advisory.stale(&w));
     }
 }

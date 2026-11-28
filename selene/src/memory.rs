@@ -1779,6 +1779,15 @@ impl Core {
     /// pinned chains are released. No event follows.
     fn abandon(&mut self) {
         self.deferred.clear();
+        self.pending_compress.clear();
+        let compressing = std::mem::take(&mut self.compressing);
+        for key in compressing {
+            if self.index.node(&key).is_some_and(|node| !node.ready) {
+                let _ = self.remove_record(&key);
+            } else {
+                let _ = self.unpin_record(&key);
+            }
+        }
         let outbound = std::mem::take(&mut self.outbound);
         for (_, mut outbound) in outbound {
             outbound.pending.error = Some(invalid("host copy abandoned"));
@@ -1970,6 +1979,20 @@ struct AsyncCompressor {
 }
 
 #[cfg(feature = "codec")]
+struct ActiveGuard(Arc<(Mutex<usize>, Condvar)>);
+
+#[cfg(feature = "codec")]
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let mut count = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.0.1.notify_all();
+        }
+    }
+}
+
+#[cfg(feature = "codec")]
 impl AsyncCompressor {
     fn new(encoder: crate::codec_copy::HostEncoder, layout: Arc<Layout>, slab_bytes: usize) -> Self {
         let (tx, rx) = mpsc::channel();
@@ -1988,6 +2011,17 @@ impl AsyncCompressor {
     fn is_idle(&self) -> bool {
         self.queue.is_empty()
             && *self.active.0.lock().unwrap_or_else(PoisonError::into_inner) == 0
+    }
+
+    fn wait_idle(&self) {
+        let mut count = self.active.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while *count > 0 {
+            count = self
+                .active
+                .1
+                .wait(count)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     fn pump_spawns(&mut self) {
@@ -2022,13 +2056,30 @@ impl AsyncCompressor {
         let tx = self.tx.clone();
         let active = self.active.clone();
         pool.spawn(move || {
-            let record = encode_host_task(pool, &encoder, &layout, slab_bytes, scratch, task);
+            // RAII guard guarantees `active` is decremented and waiters are notified even on panic.
+            let _guard = ActiveGuard(active);
+            let meta = (
+                task.checkpoint,
+                task.key,
+                task.refill,
+                task.raw_bytes,
+                task.first_page,
+                task.tail_pages,
+            );
+            let record = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                encode_host_task(pool, &encoder, &layout, slab_bytes, scratch, task)
+            }))
+            .unwrap_or_else(|_| CompressedRecord {
+                checkpoint: meta.0,
+                key: meta.1,
+                refill: meta.2,
+                raw_bytes: meta.3,
+                first_page: meta.4,
+                tail_pages: meta.5,
+                scratch: CompressScratch::default(),
+                result: Err("host KV compression panicked".into()),
+            });
             let _ = tx.send(record);
-            let mut count = active.0.lock().unwrap_or_else(PoisonError::into_inner);
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                active.1.notify_all();
-            }
         });
     }
 }
@@ -2036,14 +2087,7 @@ impl AsyncCompressor {
 #[cfg(feature = "codec")]
 impl Drop for AsyncCompressor {
     fn drop(&mut self) {
-        let mut count = self.active.0.lock().unwrap_or_else(PoisonError::into_inner);
-        while *count > 0 {
-            count = self
-                .active
-                .1
-                .wait(count)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+        self.wait_idle();
     }
 }
 
@@ -3069,7 +3113,13 @@ impl HostStore for MemoryStore {
     /// threads and abandon whatever remains after a confirmed drain. Events
     /// raised meanwhile are dropped: nothing polls a closed store.
     fn close(&mut self) -> Result<()> {
-        let deadline = Instant::now() + CLOSE_TIMEOUT;
+        self.close_with_timeout(CLOSE_TIMEOUT)
+    }
+}
+
+impl MemoryStore {
+    fn close_with_timeout(&mut self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
         let mut events = Vec::new();
         let busy = |store: &Self| {
             #[cfg(feature = "codec")]
@@ -3089,13 +3139,24 @@ impl HostStore for MemoryStore {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+        let still_busy = busy(self);
         self.transfers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .close()
             .inspect_err(|_| self.core.pool.leak())?;
+        #[cfg(feature = "codec")]
+        if let Some(compressor) = self.compressor.as_mut() {
+            compressor.queue.clear();
+            compressor.wait_idle();
+        }
         self.core.abandon();
         self.events.clear();
+        if still_busy {
+            return Err(invalid(
+                "host memory store timed out waiting for in-flight transfers during close",
+            ));
+        }
         Ok(())
     }
 }
@@ -6259,5 +6320,67 @@ mod tests {
         }
         assert_eq!(gpu.rows.lock().unwrap()[&12], expected_row);
         store.close().unwrap();
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn async_compressor_active_guard_decrements_and_notifies_on_panic() {
+        let active = Arc::new((Mutex::new(1usize), Condvar::new()));
+        let worker_active = active.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _guard = ActiveGuard(worker_active);
+                panic!("simulated compressor panic");
+            }));
+        });
+        let (guard, timeout) = active
+            .1
+            .wait_timeout_while(active.0.lock().unwrap(), Duration::from_secs(2), |c| {
+                *c > 0
+            })
+            .unwrap();
+        assert!(!timeout.timed_out());
+        assert_eq!(*guard, 0);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn memory_store_close_returns_error_when_busy_past_timeout() {
+        struct StuckCopier {
+            layout: Layout,
+            in_flight: usize,
+        }
+        impl crate::copier::PageCopier for StuckCopier {
+            fn layout(&self) -> &Layout {
+                &self.layout
+            }
+            fn submit(&mut self, _job: Job) -> Result<()> {
+                self.in_flight += 1;
+                Ok(())
+            }
+            fn poll(&mut self, _replies: &mut Vec<Reply>) {}
+            fn in_flight(&self) -> usize {
+                self.in_flight
+            }
+            fn close(&mut self) -> Result<()> {
+                self.in_flight = 0;
+                Ok(())
+            }
+        }
+        let layout = Layout::new(&[geometry(PT, &[("kv", PAGE)], PAGE)]).unwrap();
+        let copier: SharedCopier = Arc::new(Mutex::new(StuckCopier {
+            layout: layout.clone(),
+            in_flight: 0,
+        }));
+        let pool = SlabPool::new(layout.page_record_bytes, 16, 0).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+
+        let h = history(PT + 1, 1);
+        let c = published(&h, PT + 1, None, 0, 1);
+        assert_eq!(store.store(&c).unwrap(), StoreOutcome::Queued);
+        let err = store
+            .close_with_timeout(Duration::from_millis(5))
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 }

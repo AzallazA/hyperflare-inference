@@ -595,6 +595,29 @@ enum Reply {
     Complete(FrameCompletion),
     Drained,
 }
+/// Wait until a startup-phase peer confirms drain or exits cleanly after reporting a startup error.
+/// Returns `Err` only on timeout or an unexpected protocol reply.
+fn drain_startup_peer(
+    receiver: &mpsc::Receiver<Result<Reply>>,
+    deadline: Instant,
+) -> Result<()> {
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(invalid("startup rank cleanup timed out"));
+        };
+        match receive(receiver, Some(remaining)) {
+            Ok(Ok(Reply::Drained))
+            | Ok(Err(_))
+            | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(Ok(Reply::Started)) => continue,
+            Ok(Ok(_)) => return Err(invalid("unexpected reply during startup rank cleanup")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(invalid("startup rank cleanup timed out"));
+            }
+        }
+    }
+}
+
 struct Peer {
     sender: mpsc::Sender<Command>,
     receiver: mpsc::Receiver<Result<Reply>>,
@@ -802,17 +825,14 @@ impl ThreadedExecutor {
             // Every issued tuning command has a completed acknowledgement here.
             result.ring.request_drain();
             let sent: Vec<_> = result.peers.iter().map(|peer| peer.send(Command::Drain).is_ok()).collect();
+            let deadline = Instant::now() + TIMEOUT;
             for (peer, sent) in result.peers.iter_mut().zip(sent) {
                 if sent {
-                    loop {
-                        match peer.receive() {
-                            Ok(Reply::Drained) => break,
-                            Ok(Reply::Started) => continue,
-                            reply => {
-                                eprintln!("startup rank cleanup was not confirmed: {:?}; terminating the CUDA process", reply.err());
-                                std::process::abort();
-                            }
-                        }
+                    if let Err(cleanup_err) = drain_startup_peer(&peer.receiver, deadline) {
+                        eprintln!(
+                            "startup rank cleanup was not confirmed: {cleanup_err}; terminating the CUDA process"
+                        );
+                        std::process::abort();
                     }
                 }
                 if let Some(thread) = peer.thread.take() {
@@ -1021,11 +1041,11 @@ impl ThreadedExecutor {
             // Best-effort drain and join of any peers that can still exit cleanly so live
             // peer threads are not detached on poisoned teardown.
             self.ring.request_drain();
+            let deadline = Instant::now() + TIMEOUT;
             for peer in &mut self.peers {
                 if peer.thread.is_none() {
                     continue;
                 }
-                let deadline = Instant::now() + TIMEOUT;
                 let mut exited = false;
                 while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
                     match receive(&peer.receiver, Some(remaining)) {
@@ -3162,6 +3182,35 @@ mod tests {
         for (before, action, after) in edges {
             println!("DISPATCH_RING_EDGE [{before:?}, {action:?}, {after:?}]");
         }
+    }
+
+    #[test]
+    fn startup_peer_cleanup_accepts_startup_error_and_disconnect_without_aborting() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        // Peer reported a FinishStartup failure and exited cleanly.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err(invalid("peer finish_startup failed"))).unwrap();
+        assert!(drain_startup_peer(&rx, deadline).is_ok());
+
+        // Peer already dropped its reply channel after exiting cleanly.
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        assert!(drain_startup_peer(&rx, deadline).is_ok());
+
+        // Peer sent Started then drained cleanly.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Reply::Started)).unwrap();
+        tx.send(Ok(Reply::Drained)).unwrap();
+        assert!(drain_startup_peer(&rx, deadline).is_ok());
+
+        // Unexpected reply or timeout still fails cleanup.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Reply::Initialized)).unwrap();
+        assert!(drain_startup_peer(&rx, deadline).is_err());
+
+        let (_tx, rx) = mpsc::channel();
+        assert!(drain_startup_peer(&rx, Instant::now()).is_err());
     }
 }
 
