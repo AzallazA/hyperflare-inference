@@ -44,4 +44,4 @@ jobs:
       - name: Set up Kani compiler
         run: cargo kani setup
       - name: Prove sequential validator properties
-        run: cargo kani --manifest-path helios/Cargo.toml --lib
+        run: cargo kani --manifest-path helios/Cargo.toml --features runtime-core --lib
