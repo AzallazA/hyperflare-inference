@@ -178,6 +178,11 @@ def tuning_limits(device, workers, *, pools=1, headroom_bytes=0, race_budget=Non
         # Candidate fixtures and loaded modules grow after reserving the kernel scratch arena.
         # Bound each device independently; compiler processes still share the host RAM budget.
         usable = free - headroom_bytes - tuning_growth_bytes
+        if usable <= 0:
+            raise MemoryError(
+                f"kernel tuning needs more than {(headroom_bytes + tuning_growth_bytes) >> 20} MiB "
+                f"available device memory; found {free >> 20} MiB"
+            )
         race = max(1, usable // 4)
         if race_budget is not None:
             race = min(race, race_budget)
@@ -188,7 +193,7 @@ def tuning_limits(device, workers, *, pools=1, headroom_bytes=0, race_budget=Non
     headroom = max(compile_headroom_bytes, headroom_bytes)
     usable = (available - headroom) // pools - tuning_growth_bytes
     if usable <= 0:
-        raise MemoryError(f"kernel tuning needs more than {(headroom + pools * _TUNING_GROWTH_BYTES) >> 20} MiB "
+        raise MemoryError(f"kernel tuning needs more than {(headroom + pools * tuning_growth_bytes) >> 20} MiB "
                           f"available shared memory; found {available >> 20} MiB")
     race = max(1, usable // 4)
     if race_budget is not None:

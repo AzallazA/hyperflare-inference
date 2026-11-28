@@ -78,3 +78,67 @@ def test_windows_host_range_stays_below_stalling_wddm_addresses():
     # RTX Spark's driver stalls on host-address hints at 16 TiB and 32 TiB.
     assert CoreStorage.DEVICE_BASE + CoreStorage.RESERVATION_BYTES <= CoreStorage.HOST_BASE
     assert CoreStorage.HOST_BASE + CoreStorage.HOST_RESERVATION_BYTES <= 16 << 40
+
+
+def test_scratch_pool_retire_guards_unbacked_and_materialize_syncs_with_gpudirect(monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation import core_storage
+    from ignition.preparation.core_storage import ScratchPool
+
+    synced = []
+    emptied = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: synced.append(device))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(True))
+
+    # retire() rejects an unbacked pool.
+    pool = ScratchPool.__new__(ScratchPool)
+    pool.storage = SimpleNamespace(cuda=object(), device=2, gpudirect=True)
+    pool.pool = object()
+    pool.unbacked = [(0x1000, 4096), (0x2000, 8192)]
+    with pytest.raises(RuntimeError, match="cannot retire unbacked ScratchPool"):
+        pool.retire()
+    assert pool.pool is not None and not emptied
+
+    # Partial OOM during materialize() still synchronizes after >= 1 remapped segment and passes gpudirect.
+    calls = []
+
+    def fake_region(cuda, address, size, device, *, gpudirect=False):
+        calls.append((address, size, device, gpudirect))
+        if len(calls) == 2:
+            raise MemoryError("simulated OOM on second segment")
+
+    monkeypatch.setattr(core_storage, "DeviceRegion", fake_region)
+    with pytest.raises(MemoryError, match="simulated OOM"):
+        pool.materialize()
+    assert calls == [
+        (0x2000, 8192, 2, True),
+        (0x1000, 4096, 2, True),
+    ]
+    assert synced == [2]
+    assert pool.unbacked == [(0x1000, 4096)]
+
+    # OOM on the very first segment (0 remapped) must not spuriously synchronize.
+    synced.clear()
+    monkeypatch.setattr(
+        core_storage,
+        "DeviceRegion",
+        lambda *args, **kwargs: (_ for _ in ()).throw(MemoryError("immediate OOM")),
+    )
+    with pytest.raises(MemoryError, match="immediate OOM"):
+        pool.materialize()
+    assert synced == []
+    assert pool.unbacked == [(0x1000, 4096)]
+
+    # Successful materialization drains unbacked, synchronizes, and allows retire().
+    calls.clear()
+    monkeypatch.setattr(
+        core_storage,
+        "DeviceRegion",
+        lambda cuda, address, size, device, *, gpudirect=False: calls.append((address, size, device, gpudirect)),
+    )
+    pool.materialize()
+    assert calls == [(0x1000, 4096, 2, True)]
+    assert synced == [2]
+    assert pool.unbacked == []
+    pool.retire()
+    assert pool.pool is None and emptied == [True]

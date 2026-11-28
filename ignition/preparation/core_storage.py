@@ -602,6 +602,8 @@ class ScratchPool:
         """Close allocations and return cached segments after all allocation contexts have exited."""
         import torch
 
+        if self.unbacked:
+            raise RuntimeError("cannot retire unbacked ScratchPool; call materialize() first")
         self.pool = None
         torch.cuda.empty_cache()
 
@@ -629,13 +631,24 @@ class ScratchPool:
             return
         import torch
 
-        while self.unbacked:
-            address, size = self.unbacked[-1]
-            DeviceRegion(self.storage.cuda, address, size, self.storage.device)
-            self.unbacked.pop()
-        # DeviceRegion zeros via cuMemsetD8_v2 (async w.r.t. host on device memory);
-        # drain before any non-blocking stream access or retire() cuMemUnmap.
-        torch.cuda.synchronize(self.storage.device)
+        remapped = False
+        try:
+            while self.unbacked:
+                address, size = self.unbacked[-1]
+                DeviceRegion(
+                    self.storage.cuda,
+                    address,
+                    size,
+                    self.storage.device,
+                    gpudirect=self.storage.gpudirect,
+                )
+                self.unbacked.pop()
+                remapped = True
+        finally:
+            if remapped:
+                # DeviceRegion zeros via cuMemsetD8_v2 (async w.r.t. host on device memory);
+                # drain before any non-blocking stream access or retire() cuMemUnmap.
+                torch.cuda.synchronize(self.storage.device)
 
 
 class MixedRegion:
