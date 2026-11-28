@@ -717,16 +717,21 @@ fn sampling_number(
         .get(name)
         .filter(|value| !value.is_null())
         .map(|value| {
-            value
-                .as_f64()
-                .filter(|v| v.is_finite())
-                .map(|v| v.clamp(f64::from(range.min), f64::from(range.max)) as f32)
-                .ok_or_else(|| {
-                    Error::admission(
-                        AdmissionError::Invalid,
-                        format!("{name} must be a finite number"),
-                    )
-                })
+            let finite = value.as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    format!("{name} must be a finite number"),
+                )
+            })?;
+            let clamped = finite.clamp(f64::from(range.min), f64::from(range.max));
+            let narrowed = clamped as f32;
+            if name == "steering_scale" && clamped > 0. && narrowed < f32::MIN_POSITIVE {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "steering_scale must be 0 or a positive normal FP32 value",
+                ));
+            }
+            Ok(if narrowed == 0. { 0. } else { narrowed })
         })
         .unwrap_or(Ok(default))
 }
@@ -1128,6 +1133,47 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn steering_scale_rejects_subnormal_and_underflowing_values_and_normalizes_negative_zero() {
+        let defaults = SamplingParameters::default();
+        let ranges = SamplingRanges {
+            steering_scale: Some(SamplingRange { min: 0., max: 1. }),
+            ..SamplingRanges::default()
+        };
+        // -0.0 normalizes cleanly to +0.0.
+        let zero = sampling_parameters(
+            serde_json::json!({"steering_scale": -0.0}).as_object().unwrap(),
+            &defaults,
+            &ranges,
+        )
+        .unwrap();
+        assert_eq!(zero.steering_scale.to_bits(), 0.0f32.to_bits());
+        // Subnormal f32 (1e-40) and f64 values that underflow to 0.0 in f32 (1e-50) are rejected.
+        for tiny in [1e-40_f64, 1e-45_f64, 1e-50_f64] {
+            let err = sampling_parameters(
+                serde_json::json!({"steering_scale": tiny}).as_object().unwrap(),
+                &defaults,
+                &ranges,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))), "{err}");
+        }
+        // Direct SamplingParameters::validate() also rejects subnormal f32 steering_scale.
+        let subnormal = SamplingParameters {
+            steering_scale: f32::from_bits(1),
+            ..SamplingParameters::default()
+        };
+        assert!(subnormal.validate().is_err());
+        // Normal positive values stay valid.
+        let normal = sampling_parameters(
+            serde_json::json!({"steering_scale": f64::from(f32::MIN_POSITIVE)}).as_object().unwrap(),
+            &defaults,
+            &ranges,
+        )
+        .unwrap();
+        assert_eq!(normal.steering_scale, f32::MIN_POSITIVE);
     }
 }
 

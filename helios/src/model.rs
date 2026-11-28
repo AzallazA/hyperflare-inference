@@ -256,7 +256,12 @@ impl SamplingParameters {
             || !(0. ..=1.).contains(&self.min_p)
             || !(0. ..=1.).contains(&self.steering_scale)
             || self.repetition_penalty <= 0.
-            || [self.temperature, self.top_p, self.repetition_penalty]
+            || [
+                self.temperature,
+                self.top_p,
+                self.repetition_penalty,
+                self.steering_scale,
+            ]
                 .iter()
                 .any(|value| *value > 0. && *value < f32::MIN_POSITIVE)
             || self.top_k < -1

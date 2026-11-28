@@ -1629,7 +1629,10 @@ impl RequestScheduler {
             }
         }
         if self.refresh_ready() {
-            let mut targets: Vec<_> = self.costs.stale_keys().filter(|key| *key != ordinary.cost_key())
+            let mut targets: Vec<_> = self
+                .costs
+                .stale_keys_for(self.proposal_source)
+                .filter(|key| *key != ordinary.cost_key())
                 .map(|key| (self.costs.refresh_order(key), key)).collect();
             targets.sort_by_key(|(order, _)| *order);
             let mut best: Option<(u64, cost::Key, Candidate)> = None;

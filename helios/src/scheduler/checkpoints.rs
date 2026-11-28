@@ -60,6 +60,7 @@ struct Cut {
     role: RetentionRole,
     split_ns: u64,
     copy_ns: u64,
+    protected_budget: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -402,6 +403,7 @@ impl RequestScheduler {
                 role: RetentionRole::Anchor,
                 split_ns: 0,
                 copy_ns: 0,
+                protected_budget: None,
             });
         }
         let Some(prefill) = accounting.initial_prefill_ns else {
@@ -522,6 +524,7 @@ impl RequestScheduler {
                 role,
                 split_ns,
                 copy_ns,
+                protected_budget,
             });
         }
         accounting.cuts.sort_unstable_by_key(|cut| cut.endpoint);
@@ -602,9 +605,11 @@ impl RequestScheduler {
                 .len()
                 .saturating_sub(usize::from(request.anchor_guard.is_some()))
                 .max(rows);
-            let protected_budget = cut
-                .filter(|cut| cut.role == RetentionRole::Endpoint)
-                .map(|cut| (cut.endpoint as u64).saturating_sub(request.prefix_tokens));
+            let protected_budget = cut.and_then(|cut| {
+                cut.protected_budget.map(|budget| {
+                    budget.min((cut.endpoint as u64).saturating_sub(request.prefix_tokens))
+                })
+            });
             let quote = if cut.is_some_and(|cut| cut.role == RetentionRole::Anchor)
                 && request.anchor_guard.is_some()
             {
@@ -2175,5 +2180,62 @@ mod tests {
         assert_eq!(s.stats().checkpoint_skip_storage, 1);
         s.release_snapshot(row);
         s.cancel(pending).unwrap();
+    }
+
+    #[test]
+    fn plan_checkpoints_matches_selection_protected_budget_when_anchor_exceeds_prefix_tokens() {
+        // Request starts at prefix_tokens = 0 with message boundary anchor = 512 and
+        // prompt_tokens = 528 (so Endpoint marginal span past anchor is 16 tokens, NOT 528).
+        let mut scheduler = super::super::tests::scheduler(2, 64, 2);
+        linear_costs(&mut scheduler);
+        let doc_a = publish_test_checkpoint(&mut scheduler, None, 101, 256, RetentionRole::Anchor);
+        let doc_b = publish_test_checkpoint(&mut scheduler, None, 202, 256, RetentionRole::Anchor);
+        assert_eq!(scheduler.free_snapshot_count(), 0);
+
+        let mut spec = super::super::tests::spec(528, 16);
+        spec.prompt.fill(303);
+        spec.message_boundaries = vec![512];
+        let handle = scheduler.admit(spec).unwrap();
+        assert_eq!(scheduler.request(handle).unwrap().prefix_tokens, 0);
+
+        // Manually simulate a selected Endpoint cut at 528 whose protected_budget from selection
+        // is 528 - 512 = 16 (anchor > prefix_tokens = 0). If plan_checkpoints erroneously used
+        // 528 - prefix_tokens = 528, it would quote eviction of a 256-token anchor (cost <= 128)!
+        {
+            let req = scheduler.request_mut(handle).unwrap();
+            req.consumed_tokens = 512;
+            req.checkpoints.cuts.push(Cut {
+                endpoint: 528,
+                role: RetentionRole::Endpoint,
+                split_ns: 0,
+                copy_ns: 0,
+                protected_budget: Some(16),
+            });
+        }
+        let step = ScheduledStep {
+            kind: GraphKind::TerminalPrefill,
+            batch_capacity: 1,
+            token_capacity: 64,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            draft_source: None,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: handle,
+                start_position: 512,
+                tokens: 16,
+            }],
+            requires_feedback: false,
+        };
+        let plans = scheduler.plan_checkpoints(&step);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].cut.map(|c| (c.endpoint, c.protected_budget)), Some((528, Some(16))));
+        assert!(
+            plans[0].quote.is_none(),
+            "plan_checkpoints must use Endpoint's 16-token marginal budget, not 528 - prefix_tokens"
+        );
+        assert!(scheduler.cache.checkpoint(doc_a).is_ok());
+        assert!(scheduler.cache.checkpoint(doc_b).is_ok());
+        scheduler.cancel(handle).unwrap();
     }
 }

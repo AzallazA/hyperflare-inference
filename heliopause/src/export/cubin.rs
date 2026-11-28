@@ -229,6 +229,38 @@ pub(crate) fn global_symbols(image: &[u8]) -> ExportResult<Vec<String>> {
     Ok(result.into_iter().collect())
 }
 
+/// Returns true if the cubin carries any module-level state section (`.nv.global*`,
+/// `.nv.texref*`, `.nv.surfref*`, `.nv.samplerref*`, or non-parameter `.nv.constant*`,
+/// i.e. anything other than kernel parameter bank `.nv.constant0.<func>`) or any object symbol
+/// in `.nv.global*`/`.nv.constant*` across both standard and CUDA-alternate symbol tables.
+pub(crate) fn has_module_state_sections(image: &[u8]) -> ExportResult<bool> {
+    let elf = Elf::parse(image)?;
+    for s in &elf.sections {
+        if s.size == 0 {
+            continue;
+        }
+        let name = elf.string(elf.names, s.name)?;
+        if name.starts_with(b".nv.global")
+            || name.starts_with(b".nv.texref")
+            || name.starts_with(b".nv.surfref")
+            || name.starts_with(b".nv.samplerref")
+            || (name.starts_with(b".nv.constant") && !name.starts_with(b".nv.constant0."))
+        {
+            return Ok(true);
+        }
+    }
+    for (_, _, _, kind, index, _, size) in elf.symbols(true)? {
+        if kind != 1 || size == 0 || index == 0 || index >= elf.sections.len() {
+            continue;
+        }
+        let section_name = elf.string(elf.names, elf.sections[index].name)?;
+        if section_name.starts_with(b".nv.global") || section_name.starts_with(b".nv.constant") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +385,92 @@ mod tests {
             strip_global_source("other", b"/private/file").unwrap(),
             b"/private/file"
         );
+    }
+
+    fn cubin_with_section(section_name: &[u8], data: &[u8], alt_symtab: bool) -> Vec<u8> {
+        let mut names = b"\0.strtab\0.symtab\0.text.k\0.shstrtab\0".to_vec();
+        let sec_name_off = names.len();
+        names.extend_from_slice(section_name);
+        names.push(0);
+        let strings = b"\0k\0hidden_global\0";
+        let find =
+            |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle).unwrap();
+        let mut symbols = vec![0; 24];
+        if alt_symtab {
+            let mut sym = vec![0; 24];
+            put(&mut sym, 0, find(strings, b"hidden_global") as u64, 4);
+            sym[4] = 0x11; // STB_GLOBAL | STT_OBJECT
+            put(&mut sym, 6, 5, 2); // section 5
+            put(&mut sym, 16, data.len().max(4) as u64, 8);
+            symbols.extend(sym);
+        }
+        let symtab_kind = if alt_symtab { 0x70000085u64 } else { 2u64 };
+        let entries: Vec<(&[u8], u64, u64, Vec<u8>, u64, u64)> = vec![
+            (b"", 0, 0, vec![], 0, 0),
+            (b".strtab", 3, 0, strings.to_vec(), 0, 0),
+            (b".symtab", symtab_kind, 0, symbols, 1, 24),
+            (b".text.k", 1, 6, vec![0; 16], 0, 0),
+            (b".shstrtab", 3, 0, names.clone(), 0, 0),
+            (section_name, 1, 3, data.to_vec(), 0, 0),
+        ];
+        let mut image = vec![0; 64 + entries.len() * 64];
+        image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        put(&mut image, 40, 64, 8);
+        put(&mut image, 54, 56, 2);
+        put(&mut image, 58, 64, 2);
+        put(&mut image, 60, entries.len() as u64, 2);
+        put(&mut image, 62, 4, 2);
+        for (i, (name, kind, flags, sec_data, link, stride)) in entries.iter().enumerate() {
+            let p = 64 + i * 64;
+            let name_off = if name.is_empty() {
+                0
+            } else if i == 5 {
+                sec_name_off
+            } else {
+                find(&names, name)
+            };
+            put(&mut image, p, name_off as u64, 4);
+            put(&mut image, p + 4, *kind, 4);
+            put(&mut image, p + 8, *flags, 8);
+            let offset = image.len();
+            put(&mut image, p + 24, offset as u64, 8);
+            put(&mut image, p + 32, sec_data.len() as u64, 8);
+            put(&mut image, p + 40, *link, 4);
+            put(&mut image, p + 56, *stride, 8);
+            image.extend(sec_data);
+        }
+        image
+    }
+
+    #[test]
+    fn module_state_sections_and_alt_symtab_block_dedup_while_param_bank_is_stateless() {
+        // Non-empty module state sections block dedup even with zero exported symbols.
+        for section in [
+            b".nv.global".as_slice(),
+            b".nv.global.init",
+            b".nv.texref",
+            b".nv.surfref",
+            b".nv.samplerref",
+            b".nv.constant2",
+            b".nv.constant3",
+            b".nv.constant0",
+        ] {
+            let img = cubin_with_section(section, &[1, 2, 3, 4], false);
+            assert!(global_symbols(&img).unwrap().is_empty());
+            assert!(
+                has_module_state_sections(&img).unwrap(),
+                "expected state section for {:?}",
+                std::str::from_utf8(section)
+            );
+        }
+        // Kernel parameter bank `.nv.constant0.<func>` without globals is stateless.
+        let param_only = cubin_with_section(b".nv.constant0.my_kernel", &[0; 16], false);
+        assert!(!has_module_state_sections(&param_only).unwrap());
+        // Empty `.nv.global` section with no symbols is stateless.
+        let empty_global = cubin_with_section(b".nv.global", &[], false);
+        assert!(!has_module_state_sections(&empty_global).unwrap());
+        // Alternate CUDA symbol table (0x70000085) object in `.nv.constant0.<func>` blocks dedup.
+        let alt_sym = cubin_with_section(b".nv.constant0.my_kernel", &[0; 16], true);
+        assert!(has_module_state_sections(&alt_sym).unwrap());
     }
 }

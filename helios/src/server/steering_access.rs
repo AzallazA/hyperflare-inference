@@ -39,9 +39,16 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// Compares two digests without an early exit.
+/// Strip an RFC 7235/6750 ASCII-case-insensitive `"Bearer "` prefix from an Authorization header.
+pub(super) fn strip_bearer(value: &[u8]) -> Option<&[u8]> {
+    let (scheme, rest) = value.split_at_checked(7)?;
+    scheme.eq_ignore_ascii_case(b"bearer ").then_some(rest)
+}
+
+/// Compares two digests in constant time via `ring`.
+#[allow(deprecated)]
 fn digests_equal(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    left.iter().zip(right).fold(0u8, |difference, (a, b)| difference | (a ^ b)) == 0
+    ring::constant_time::verify_slices_are_equal(left, right).is_ok()
 }
 
 impl SteeringAccess {
@@ -77,7 +84,7 @@ impl SteeringAccess {
         }
         headers
             .get(axum::http::header::AUTHORIZATION)
-            .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
+            .and_then(|value| strip_bearer(value.as_bytes()))
             .is_some_and(|key| self.matches(key))
     }
 }
@@ -155,6 +162,8 @@ mod tests {
         assert!(!access.authorized(&headers(&[("x-steering-key", "key-one ")])));
         assert!(!access.authorized(&headers(&[("x-steering-key", "")])));
         assert!(access.authorized(&headers(&[("authorization", "Bearer key-two")])));
+        assert!(access.authorized(&headers(&[("authorization", "bearer key-two")])));
+        assert!(access.authorized(&headers(&[("authorization", "BEARER key-two")])));
         assert!(!access.authorized(&headers(&[("authorization", "Bearer key-thre")])));
         assert!(!access.authorized(&headers(&[("authorization", "key-one")])));
         assert!(!access.authorized(&headers(&[("authorization", "Basic key-one")])));

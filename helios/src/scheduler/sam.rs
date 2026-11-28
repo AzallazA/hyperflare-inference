@@ -1267,10 +1267,22 @@ impl PromptOutputSAM {
     }
 }
 
+/// Maximum pending long-prompt SAM builds accepted before dropping excess background work.
+pub(crate) const MAX_PENDING_SAM_JOBS: usize = 64;
+
+struct SamJob {
+    handle: super::RequestHandle,
+    prompt_tail: Vec<u32>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Persistent off-thread builder for long-prompt `PromptOutputSAM` instances so
 /// automaton construction overlaps GPU prefill without blocking the scheduler loop.
+///
+/// Uses a bounded queue and per-job cancellation flags so disconnected or cancelled
+/// prompts are skipped before starting expensive SAM construction.
 pub(crate) struct BackgroundSamBuilder {
-    tx: Option<std::sync::mpsc::Sender<(super::RequestHandle, Vec<u32>)>>,
+    tx: Option<std::sync::mpsc::SyncSender<SamJob>>,
     rx: std::sync::mpsc::Receiver<(super::RequestHandle, PromptOutputSAM)>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -1278,21 +1290,32 @@ pub(crate) struct BackgroundSamBuilder {
 
 impl BackgroundSamBuilder {
     pub(crate) fn spawn() -> Option<Self> {
-        let (job_tx, job_rx) = std::sync::mpsc::channel::<(super::RequestHandle, Vec<u32>)>();
+        Self::spawn_with_capacity(MAX_PENDING_SAM_JOBS)
+    }
+
+    pub(crate) fn spawn_with_capacity(capacity: usize) -> Option<Self> {
+        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<SamJob>(capacity.max(1));
         let (res_tx, res_rx) = std::sync::mpsc::channel::<(super::RequestHandle, PromptOutputSAM)>();
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown);
         let worker = std::thread::Builder::new()
             .name("helios-sam-builder".into())
             .spawn(move || {
-                while let Ok((handle, prompt_tail)) = job_rx.recv() {
+                while let Ok(job) = job_rx.recv() {
                     if worker_shutdown.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
-                    let sam = PromptOutputSAM::new(&prompt_tail);
-                    if worker_shutdown.load(std::sync::atomic::Ordering::Acquire)
-                        || res_tx.send((handle, sam)).is_err()
-                    {
+                    if job.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        continue;
+                    }
+                    let sam = PromptOutputSAM::new(&job.prompt_tail);
+                    if worker_shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    if job.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        continue;
+                    }
+                    if res_tx.send((job.handle, sam)).is_err() {
                         break;
                     }
                 }
@@ -1306,12 +1329,22 @@ impl BackgroundSamBuilder {
         })
     }
 
-    pub(crate) fn enqueue(&self, handle: super::RequestHandle, prompt: &[u32]) -> bool {
-        let Some(tx) = self.tx.as_ref() else {
-            return false;
-        };
+    /// Attempts to enqueue a bounded background SAM build without blocking.
+    /// Returns a cancellation handle when accepted, or `None` if the queue is full or closed.
+    pub(crate) fn enqueue(
+        &self,
+        handle: super::RequestHandle,
+        prompt: &[u32],
+    ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        let tx = self.tx.as_ref()?;
         let start = prompt.len().saturating_sub(DEFAULT_MAX_PROMPT_TOKENS);
-        tx.send((handle, prompt[start..].to_vec())).is_ok()
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = SamJob {
+            handle,
+            prompt_tail: prompt[start..].to_vec(),
+            cancelled: Arc::clone(&cancelled),
+        };
+        tx.try_send(job).ok().map(|()| cancelled)
     }
 
     pub(crate) fn try_recv(&self) -> Option<(super::RequestHandle, PromptOutputSAM)> {
@@ -1640,6 +1673,72 @@ mod tests {
         let capped = PromptSAM::build_capped(&huge, 512);
         assert_eq!(capped.len(), 512);
         assert!(capped.state_count() <= 2 * 512);
+    }
+
+    #[test]
+    fn background_sam_builder_bounds_queue_and_skips_cancelled_jobs() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let builder = BackgroundSamBuilder::spawn_with_capacity(2).unwrap();
+        let make_handle = |slot: u32, generation: u64| super::super::RequestHandle { slot, generation };
+        // Enqueue a medium prompt so the worker stays busy long enough to fill the bounded queue.
+        let busy_prompt: Vec<u32> = (0..16_384u32)
+            .map(|i| i.wrapping_mul(2654435761u32) % 4096)
+            .collect();
+        let h0 = make_handle(0, 1);
+        let c0 = builder.enqueue(h0, &busy_prompt).unwrap();
+        let _ = c0;
+
+        // Enqueue cancelled jobs behind it and confirm overflow returns None without blocking.
+        let mut accepted = Vec::new();
+        let mut rejected = 0usize;
+        for i in 1..=8u32 {
+            if let Some(flag) = builder.enqueue(make_handle(i, 1), &busy_prompt) {
+                flag.store(true, Ordering::Release);
+                accepted.push(i);
+            } else {
+                rejected += 1;
+            }
+        }
+        assert!(rejected > 0, "bounded queue must reject excess jobs without blocking");
+
+        // Drain h0 (and ensure none of the pre-cancelled jobs produce a result).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = Vec::new();
+        while Instant::now() < deadline {
+            if let Some((h, _)) = builder.try_recv() {
+                received.push(h);
+                if h == h0 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(received.contains(&h0));
+
+        // Now enqueue a live job and verify it completes promptly while cancelled ones stay absent.
+        let live_handle = make_handle(9, 2);
+        let live_prompt: Vec<u32> = (1..=32).collect();
+        let _live_cancel = builder.enqueue(live_handle, &live_prompt).unwrap();
+        let mut got_live = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some((h, sam)) = builder.try_recv() {
+                assert!(
+                    !accepted.contains(&h.slot),
+                    "cancelled SAM job for slot {} should have been skipped",
+                    h.slot
+                );
+                if h == live_handle {
+                    assert_eq!(sam.prompt_len(), 32);
+                    got_live = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(got_live, "live SAM job behind cancelled jobs did not complete");
     }
 
     #[test]

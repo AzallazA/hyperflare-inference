@@ -765,20 +765,19 @@ fn error_code(failure: &Error) -> &'static str {
     }
 }
 
+#[allow(deprecated)]
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-            == 0
+    use sha2::{Digest, Sha256};
+    let left_digest = Sha256::digest(left);
+    let right_digest = Sha256::digest(right);
+    ring::constant_time::verify_slices_are_equal(&left_digest, &right_digest).is_ok()
 }
 
 async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: Next) -> Response {
     let protocol = protocol::Protocol::from_path(request.uri().path());
     if let Some(key) = &state.api_key {
         let authorization = request.headers().get(axum::http::header::AUTHORIZATION);
-        let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+        let bearer = authorization.and_then(|value| steering_access::strip_bearer(value.as_bytes()));
         let anthropic = (protocol == protocol::Protocol::Messages)
             .then(|| request.headers().get("x-api-key"))
             .flatten()
@@ -1074,5 +1073,19 @@ mod observation_tests {
         assert_eq!(raw["worker_sm_count"], 8);
         assert_eq!(raw["state"], "running");
         assert_eq!(raw["counters"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn api_key_constant_time_compare_and_bearer_scheme_are_hardened() {
+        assert!(constant_time_eq(b"secret-key", b"secret-key"));
+        assert!(!constant_time_eq(b"secret-key", b"secret-kez"));
+        assert!(!constant_time_eq(b"secret-key", b"short"));
+        assert!(!constant_time_eq(b"", b"nonempty"));
+        assert!(constant_time_eq(b"", b""));
+        assert_eq!(steering_access::strip_bearer(b"Bearer tok"), Some(&b"tok"[..]));
+        assert_eq!(steering_access::strip_bearer(b"bearer tok"), Some(&b"tok"[..]));
+        assert_eq!(steering_access::strip_bearer(b"BEARER tok"), Some(&b"tok"[..]));
+        assert_eq!(steering_access::strip_bearer(b"Basic tok"), None);
+        assert_eq!(steering_access::strip_bearer(b"Bearer"), None);
     }
 }

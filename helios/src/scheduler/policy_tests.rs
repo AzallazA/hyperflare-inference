@@ -7286,11 +7286,193 @@ fn copy_only_wide_graphs_stay_isolated_from_mtp_normalization_refresh_and_accept
         "commit must reject AcceptanceStart on a copy-only step"
     );
 
-    // Stale Copy 1x16 must NOT appear in stale_keys() or compete in RefreshStart.
+    // Stale Copy 1x16 must NOT appear in MTP stale_keys_for() or compete in RefreshStart.
     hybrid.advance_to(hybrid.now_ns + hybrid.policy.estimate_ttl_ns + MS).unwrap();
     assert!(
-        hybrid.costs.stale_keys().all(|k| k.draft_source != Some(ProposalSource::Copy)),
-        "ActionCosts::stale_keys() must exclude Copy-source shapes"
+        hybrid
+            .costs
+            .stale_keys_for(hybrid.proposal_source)
+            .all(|k| k.draft_source != Some(ProposalSource::Copy)),
+        "stale_keys_for(Mtp) must exclude Copy-source shapes"
+    );
+    hybrid.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let refresh_plan = hybrid.plan().unwrap();
+    assert!(
+        !matches!(
+            refresh_plan.origin,
+            PlanOrigin::RefreshStart(target) if target.draft_source == Some(ProposalSource::Copy)
+        ),
+        "MTP mode RefreshStart must never target a Copy-source shape"
+    );
+}
+
+#[test]
+fn copy_mode_refreshes_stale_copy_shapes() {
+    use crate::execution::{PrefixAllocation, TokenVector};
+    use crate::scheduler::speculation::ProposalSource;
+
+    let limits = SchedulerLimits {
+        max_active: 1,
+        request_slots: 1,
+        max_sequence_tokens: 4096,
+        prefill_chunk_size: 512,
+        pages: 64,
+        snapshots: 8,
+    };
+    let mut capabilities = super::tests::scheduler(1, 64, 8).capabilities.clone();
+    capabilities.completion_token_capacity = 8;
+    capabilities.vocabulary = 1024;
+    capabilities.speculative_allocations = vec![
+        (1, 0, 1, 1, PrefixAllocation::Host),
+        (1, 3, 4, 4, PrefixAllocation::Host),
+    ];
+    let mut graphs = super::tests::duration_graphs(1);
+    graphs.retain(|g| g.kind != GraphKind::Speculative);
+    graphs.push(crate::execution::GraphDescriptor {
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        draft_tokens: 0,
+        draft_source: Some(ProposalSource::Copy),
+        packed_token_capacity: 1,
+        name: "copy-speculative1x1".into(),
+        kind: GraphKind::Speculative,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: 1,
+        token_capacity: 1,
+        prefill_capacity: 0,
+        estimated_duration_ns: 2_000_000,
+        input_bindings: vec![],
+    });
+    graphs.push(crate::execution::GraphDescriptor {
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        draft_tokens: 3,
+        draft_source: Some(ProposalSource::Copy),
+        packed_token_capacity: 4,
+        name: "copy-speculative1x4".into(),
+        kind: GraphKind::Speculative,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: 1,
+        token_capacity: 4,
+        prefill_capacity: 0,
+        estimated_duration_ns: 50_000_000,
+        input_bindings: vec![],
+    });
+    let mut s = RequestScheduler::new([0; 32], limits, capabilities).unwrap();
+    s.proposal_source(ProposalSource::Copy).unwrap();
+    s.enable_speculation(&[1, 4]).unwrap();
+    s.speculative_graphs(&[(1, 1), (1, 4)]).unwrap();
+    s.enable_history_drafts().unwrap();
+    s.measured_graph_durations(&graphs).unwrap();
+
+    let mut prompt: Vec<u32> = (10..30).collect();
+    prompt.extend(10..17);
+    let prompt_len = prompt.len();
+    let h = s
+        .admit(RequestSpec {
+            prompt,
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: false,
+            host_stops: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            tools: false,
+            reasoning_prompt: false,
+        })
+        .unwrap();
+    for _ in 0..4 {
+        let plan = s.plan().unwrap();
+        if plan.kind == GraphKind::Speculative {
+            break;
+        }
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        let (live_consumed, live_generated) = {
+            let live = s.request(h).unwrap();
+            (live.consumed_tokens as i64, live.generated_tokens as i64)
+        };
+        let is_prefill = plan.kind.is_prefill();
+        let mut tv = TokenVector {
+            emitted_count: i64::from(is_prefill),
+            verification_width: 1,
+            tokens: vec![-1; 16],
+            ..Default::default()
+        };
+        if is_prefill {
+            tv.tokens[0] = 17;
+        }
+        s.advance_to(s.now_ns + MS).unwrap();
+        s.complete(
+            f,
+            &[CompletionRecord {
+                generation: h.generation as i64,
+                submission_sequence: f.0 as i64,
+                consumed_tokens: if is_prefill {
+                    prompt_len as i64
+                } else {
+                    live_consumed
+                },
+                generated_tokens: live_generated + i64::from(is_prefill),
+                token_id: if is_prefill { 17 } else { -1 },
+                status: 1,
+                vector: Some(tv),
+                ..Default::default()
+            }],
+            gpu_time(MS),
+        )
+        .unwrap();
+    }
+    let copy_w4_step = ScheduledStep {
+        draft_tokens: 3,
+        draft_source: Some(ProposalSource::Copy),
+        kind: GraphKind::Speculative,
+        batch_capacity: 1,
+        token_capacity: 4,
+        packed_token_capacity: 4,
+        mixed: None,
+        lanes: vec![],
+        requires_feedback: false,
+    };
+    let copy_w1_step = ScheduledStep {
+        draft_tokens: 0,
+        draft_source: Some(ProposalSource::Copy),
+        kind: GraphKind::Speculative,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 1,
+        mixed: None,
+        lanes: vec![],
+        requires_feedback: false,
+    };
+    let base = s.now_ns;
+    s.advance_to(base + MS).unwrap();
+    s.costs.set_measured(&copy_w4_step, 50 * MS);
+    s.advance_to(base + 2 * MS).unwrap();
+    s.costs.set_measured(&copy_w1_step, 2 * MS);
+    s.advance_to(base + s.policy.estimate_ttl_ns + 2 * MS).unwrap();
+    // Keep non-speculative shapes fresh so the stale Copy 1x4 key is the oldest refresh target.
+    let copy_w4_key = cost::Key::from_step(&copy_w4_step);
+    let copy_w1_key = cost::Key::from_step(&copy_w1_step);
+    let others: Vec<_> = s
+        .costs
+        .stale_keys()
+        .filter(|k| *k != copy_w4_key && *k != copy_w1_key)
+        .map(|k| (k, s.costs.duration_key(k).unwrap()))
+        .collect();
+    for (k, nanos) in others {
+        set_cost(&mut s, k.kind, k.batch, k.tokens, nanos);
+    }
+    s.costs.set_measured(&copy_w1_step, 2 * MS);
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let plan = s.plan().unwrap();
+    assert_eq!(
+        plan.origin,
+        PlanOrigin::RefreshStart(copy_w4_key),
+        "Copy mode must refresh stale Copy speculative shapes"
     );
 }
 

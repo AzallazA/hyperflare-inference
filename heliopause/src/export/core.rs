@@ -1965,31 +1965,30 @@ fn rank_plan(
             .resources
             .get(&module.file)
             .ok_or_else(|| invalid("module names an absent resource"))?;
-        let path = materialize_span(
-            &rank.payload,
-            span,
-            staging,
-            &format!("rank{rank_index}-cubin-{index}.plain"),
-        )?;
-        let cubin_bytes = fs::read(&path)?;
+        let cubin_bytes = read_span(&rank.payload, span)?;
         let digest: [u8; 32] = {
             use sha2::{Digest, Sha256};
             Sha256::digest(&cubin_bytes).into()
         };
-        let cubin_index = if let Some(existing) = cubins_by_sha256
-            .get(&digest)
-            .and_then(|candidates| {
-                candidates.iter().find_map(|(idx, prev_path)| {
-                    fs::read(prev_path)
-                        .ok()
-                        .filter(|prev| prev.as_slice() == cubin_bytes.as_slice())
-                        .map(|_| *idx)
-                })
-            })
-        {
-            let _ = fs::remove_file(&path);
+        let mut existing = None;
+        if let Some(candidates) = cubins_by_sha256.get(&digest) {
+            for (idx, prev_path) in candidates {
+                if fs::read(prev_path)?.as_slice() == cubin_bytes.as_slice() {
+                    existing = Some(*idx);
+                    break;
+                }
+            }
+        }
+        let cubin_index = if let Some(existing) = existing {
             existing
         } else {
+            let path = staging.join(format!("rank{rank_index}-cubin-{index}.plain"));
+            {
+                use std::io::Write;
+                let mut file = File::create(&path)?;
+                file.write_all(&cubin_bytes)?;
+                file.sync_all()?;
+            }
             let resource_index = resources.len() as u32;
             resources.push(payload_export::PublishResource {
                 kind: pwire::ExecutableKind::Cubin,
@@ -2202,6 +2201,23 @@ fn materialize_payload_spans(
         total,
         path,
     ))
+}
+
+fn read_span(payload: &[FilePart], span: &wire::Span) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let total = usize::try_from(span.nbytes)
+        .map_err(|_| invalid("payload span exceeds host memory"))?;
+    let mut bytes = Vec::with_capacity(total);
+    for piece in locate(payload, span)? {
+        let len = usize::try_from(piece.nbytes)
+            .map_err(|_| invalid("payload piece exceeds host memory"))?;
+        let mut source = File::open(&piece.path)?;
+        source.seek(SeekFrom::Start(piece.offset))?;
+        let start = bytes.len();
+        bytes.resize(start + len, 0);
+        source.read_exact(&mut bytes[start..])?;
+    }
+    Ok(bytes)
 }
 
 fn materialize_span(
@@ -5384,5 +5400,44 @@ mod packing_metadata_tests {
         };
         let (_, packing, _) = super::prepared_provenance(&absent);
         assert!(packing.is_none());
+    }
+
+    #[test]
+    fn read_span_reassembles_multi_part_cubin_in_memory() {
+        let dir = std::env::temp_dir().join(format!(
+            "heliopause-read-span-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p0 = dir.join("part0.bin");
+        let p1 = dir.join("part1.bin");
+        std::fs::write(&p0, b"AAAA123456").unwrap();
+        std::fs::write(&p1, b"7890ZZZZ").unwrap();
+        let payload = vec![
+            super::FilePart {
+                offset: 0,
+                source: super::super::FileSource {
+                    path: p0,
+                    offset: 0,
+                    nbytes: 10,
+                },
+            },
+            super::FilePart {
+                offset: 10,
+                source: super::super::FileSource {
+                    path: p1,
+                    offset: 0,
+                    nbytes: 8,
+                },
+            },
+        ];
+        let span = super::wire::Span {
+            offset: 4,
+            nbytes: 10,
+            filename: String::new(),
+        };
+        assert_eq!(super::read_span(&payload, &span).unwrap(), b"1234567890");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

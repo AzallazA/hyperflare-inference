@@ -322,7 +322,7 @@ async fn read_raw_body(limit: usize, request: Request) -> std::result::Result<Ra
         Ok(Err(error)) => {
             return Err(http::error(
                 protocol::Protocol::Chat,
-                StatusCode::PAYLOAD_TOO_LARGE,
+                http::body_read_status(&error),
                 error,
             ));
         }

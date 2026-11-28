@@ -3350,6 +3350,7 @@ pub(crate) fn capture_rank(
             continue;
         };
         if global_symbols.is_empty()
+            && !cubin::has_module_state_sections(&image)?
             && module_dedup
                 .try_deduplicate(&name, &exported, &mut output.index.ranks[0].functions)
                 .is_some()

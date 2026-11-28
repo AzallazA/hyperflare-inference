@@ -294,6 +294,7 @@ pub struct LiveRequest {
     sam: Option<sam::PromptOutputSAM>,
     sam_pending: bool,
     sam_pending_tokens: Vec<u32>,
+    sam_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     copy_calibration: Option<speculation::CopyCalibration>,
     growable_output: bool,
     tools: bool,
@@ -1263,6 +1264,7 @@ impl RequestScheduler {
                 }
                 request.sam = Some(sam);
                 request.sam_pending = false;
+                request.sam_cancel = None;
                 attached += 1;
             }
             // Otherwise the request finished/cancelled (or the slot moved to a newer
@@ -2068,12 +2070,16 @@ impl RequestScheduler {
         let message_boundaries = spec.message_boundaries;
         let mut sam = None;
         let mut sam_pending = false;
+        let mut sam_cancel = None;
         if self.decoded_history.is_some() {
             if spec.prompt.len() > sam::ASYNC_PROMPT_THRESHOLD {
-                if let Some(builder) = self.sam_builder.as_ref()
-                    && builder.enqueue(handle, &spec.prompt)
-                {
-                    sam_pending = true;
+                if let Some(builder) = self.sam_builder.as_ref() {
+                    if let Some(cancel) = builder.enqueue(handle, &spec.prompt) {
+                        sam_pending = true;
+                        sam_cancel = Some(cancel);
+                    }
+                    // When the bounded SAM queue is full, skip building synchronously on the
+                    // scheduler thread to avoid head-of-line blocking active GPU steps.
                 } else {
                     sam = Some(sam::PromptOutputSAM::new(&spec.prompt));
                 }
@@ -2119,6 +2125,7 @@ impl RequestScheduler {
             sam,
             sam_pending,
             sam_pending_tokens: Vec::new(),
+            sam_cancel,
             copy_calibration,
             history,
             tokens: spec.prompt,
@@ -3540,6 +3547,9 @@ impl RequestScheduler {
             }
         }
         let mut request = self.slots[handle.slot as usize].request.take().unwrap();
+        if let Some(cancel) = request.sam_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(guard) = request.anchor_guard.take() { self.release_snapshot(guard); }
         let mut snapshot = request.terminal_snapshot;
         if matches!(result, Some(PublishResult::Created { .. })) {

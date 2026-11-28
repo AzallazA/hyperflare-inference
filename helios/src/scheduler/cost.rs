@@ -350,12 +350,25 @@ impl ActionCosts {
     pub fn stale_keys(&self) -> impl Iterator<Item = Key> + '_ {
         self.entries
             .iter()
-            .filter(|(key, estimate)| {
-                key.draft_source != Some(super::speculation::ProposalSource::Copy)
-                    && estimate.nanos != 0
-                    && !estimate.fresh(self.now_ns, self.ttl_ns)
+            .filter(|(_, estimate)| {
+                estimate.nanos != 0 && !estimate.fresh(self.now_ns, self.ttl_ns)
             })
             .map(|(key, _)| *key)
+    }
+
+    /// Stale keys eligible for cost-refresh probes under `source`.
+    ///
+    /// In `ProposalSource::Mtp` mode, secondary `Copy` shapes remain excluded so copy-only wide
+    /// graphs never steal MTP refresh credit; in `ProposalSource::Copy` mode, `Copy` shapes are
+    /// the primary speculative shapes and refresh normally.
+    pub fn stale_keys_for(
+        &self,
+        source: super::speculation::ProposalSource,
+    ) -> impl Iterator<Item = Key> + '_ {
+        self.stale_keys().filter(move |key| {
+            !(source == super::speculation::ProposalSource::Mtp
+                && key.draft_source == Some(super::speculation::ProposalSource::Copy))
+        })
     }
 
     pub fn refresh_order(&self, key: Key) -> u64 {
@@ -618,7 +631,14 @@ mod tests {
         assert_eq!(costs.packed_round_duration_for(ProposalSource::Mtp, 1, 8), Some(6_000_000));
         assert_eq!(costs.packed_round_duration_for(ProposalSource::Mtp, 1, 16), None);
         costs.advance_to(1_000 + ttl, ttl);
-        let stale: Vec<_> = costs.stale_keys().collect();
-        assert_eq!(stale, vec![super::Key::from_step(&step_for(7, 8, 8, ProposalSource::Mtp))]);
+        // In MTP mode, stale_keys_for(Mtp) excludes secondary Copy shapes.
+        let mtp_stale: Vec<_> = costs.stale_keys_for(ProposalSource::Mtp).collect();
+        assert_eq!(mtp_stale, vec![super::Key::from_step(&step_for(7, 8, 8, ProposalSource::Mtp))]);
+        // Unfiltered stale_keys() and stale_keys_for(Copy) include stale Copy shapes so Copy mode can refresh them.
+        let copy_stale: Vec<_> = costs.stale_keys_for(ProposalSource::Copy).collect();
+        assert_eq!(copy_stale.len(), 3);
+        assert!(copy_stale.contains(&super::Key::from_step(&step_for(7, 8, 8, ProposalSource::Copy))));
+        assert!(copy_stale.contains(&super::Key::from_step(&step_for(15, 16, 16, ProposalSource::Copy))));
+        assert_eq!(costs.stale_keys().count(), 3);
     }
 }
