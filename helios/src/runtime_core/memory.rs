@@ -783,6 +783,11 @@ impl NativeModel {
         #[cfg(feature = "images")]
         let source_window = if input_window == 0 {
             0
+        } else if contract.vision.enabled() {
+            let context_tokens = usize::try_from(context)
+                .map_err(|_| invalid("prepared context ceiling exceeds usize"))?;
+            crate::frontend::images::ImageLimits::for_vision(&contract.vision, context_tokens)?
+                .source_retention_bytes()?
         } else {
             crate::frontend::images::ImageLimits::default().source_retention_bytes()?
         };
