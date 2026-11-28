@@ -16,7 +16,7 @@ Install Java 11 or later and download the
 The check uses Python 3, Cargo, `protoc`, and the build dependencies of Helios's
 `server` feature, including CMake and a C compiler for the bundled libjpeg-turbo.
 It requires no CUDA device or model checkpoint. The `Helios lifecycle` workflow
-in `.github/workflows/helios-lifecycle.yml` pins Java 21.0.13.
+in `.github/workflows/helios-lifecycle.yml` uses Java 21.
 
 From the repository root, run:
 
