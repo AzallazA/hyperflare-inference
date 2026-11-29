@@ -131,7 +131,6 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
         conditioning: vec![],
         max_new_tokens: 2,
         grammar_constrained: false,
-        host_stops: false,
         prompt_logprobs: false,
         growable_output: false,
     };
@@ -379,7 +378,6 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
         conditioning: vec![],
         max_new_tokens: 2,
         grammar_constrained: false,
-        host_stops: false,
         prompt_logprobs: false,
         growable_output: false,
     };
@@ -528,7 +526,6 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -677,7 +674,6 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -990,7 +986,6 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: true,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -1128,7 +1123,6 @@ fn copy_staging_uses_physical_slots_stochastic_defaults_and_bonus_mask() {
                     conditioning: vec![],
                     max_new_tokens: 16,
                     grammar_constrained: slot == 2,
-                    host_stops: false,
                     prompt_logprobs: false,
                     growable_output: false,
                 })
@@ -1366,7 +1360,6 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
                     conditioning: vec![],
                     max_new_tokens: 16,
                     grammar_constrained: false,
-                    host_stops: false,
                     prompt_logprobs: false,
                     growable_output: false,
                 })
@@ -1580,7 +1573,6 @@ fn state_transfer_and_resume_upload_fixture() {
                 conditioning: vec![],
                 max_new_tokens: 2,
                 grammar_constrained: false,
-                host_stops: false,
                 prompt_logprobs: false,
                 growable_output: false,
             })
@@ -1800,7 +1792,6 @@ fn grammar_packing_fixture() -> (
                 conditioning: vec![],
                 max_new_tokens: 512,
                 grammar_constrained: false,
-                host_stops: false,
                 prompt_logprobs: false,
                 growable_output: false,
             })
@@ -2034,7 +2025,6 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: true,
         })
@@ -2146,7 +2136,7 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
             }
             scheduler.measured_graph_durations(&manifest.graphs).unwrap();
             let handle = scheduler.admit(RequestSpec { message_boundaries: vec![], prompt: vec![7; 64], conditioning: vec![],
-                max_new_tokens: 64, grammar_constrained: false, host_stops: false, prompt_logprobs: false, growable_output: false }).unwrap();
+                max_new_tokens: 64, grammar_constrained: false, prompt_logprobs: false, growable_output: false }).unwrap();
             let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
             admissions[handle.slot as usize] = Some(Admission { handle, sampling: SamplingParameters::default(),
                 core_parameters: Default::default(),
@@ -2404,7 +2394,6 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
                 conditioning: vec![],
                 max_new_tokens: 16,
                 grammar_constrained: false,
-                host_stops: false,
                 prompt_logprobs: false,
                 growable_output: false,
             })

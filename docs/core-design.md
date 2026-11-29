@@ -1227,7 +1227,7 @@ program allocates within P. Both paths reserve cache against their full
 submitted lane limits. Confidence producers declare `confidence_width` and write
 FP32 `[2, request_slots, draft_capacity]` completion frames.
 
-Host pending-token, grammar, history, stop, cost-discovery, and phase-transition
+Host pending-token, grammar, history, cost-discovery, and phase-transition
 dependencies serialize the affected program. Prefill, terminal prefill, scored
 prefill, mixed, resume, vision, and state operations drain the queue. A copy stream transfers
 records behind production events; input staging and completion frames remain

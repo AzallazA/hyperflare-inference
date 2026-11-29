@@ -308,8 +308,7 @@ impl RequestScheduler {
         if request.pending > 0
             && !(request.phase == RequestPhase::Decode
                 && request.pending < 2
-                && !request.grammar_constrained
-                && !request.host_stops)
+                && !request.grammar_constrained)
         {
             return false;
         }
@@ -999,7 +998,6 @@ impl RequestScheduler {
             || bits(selected).any(|slot| {
                 let r = self.slots[slot].request.as_ref().unwrap();
                 r.grammar_constrained
-                    || r.host_stops
                     || (kind.is_prefill()
                         && (r.consumed_tokens + self.prefill_work(r, capacity) as u64
                             == r.prompt_tokens as u64

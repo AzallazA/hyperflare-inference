@@ -545,10 +545,10 @@ owned through their last submitted fence.
 The transport has two frame slots. Only ordinary decode and complete speculative
 generation may occupy both. Prefill, scored prefill, mixed execution, resume,
 vision, and state operations drain the window. Unknown or stale costs, grammar,
-host stops, host-fed pending tokens or committed cursors, history inputs, and
-phase transitions also require completion feedback. Dependency checks apply to the actual selected
-program. A finishing prefill exposes its decoder and checkpoint operation only
-after completion.
+copy-only proposals, host-fed pending tokens or committed cursors, history
+inputs, and phase transitions also require completion feedback. Dependency
+checks apply to the actual selected program. A finishing prefill exposes its
+decoder and checkpoint operation only after completion.
 
 Checkpoint retention uses the exact token endpoints supplied by the native
 frontend. Zero snapshot capacity disables all checkpoint cuts. Otherwise, the last

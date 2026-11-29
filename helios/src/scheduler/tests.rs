@@ -225,7 +225,6 @@ pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
         conditioning: vec![],
         max_new_tokens: max_new,
         grammar_constrained: false,
-        host_stops: false,
         prompt_logprobs: false,
         growable_output: false,
     }
@@ -1924,7 +1923,7 @@ fn speculative_bad_vector_is_transactional_and_cancel_waits_for_round_fence() {
     assert_eq!(next.generation, h.generation + 1);
 }
 #[test]
-fn fixed_graph_masks_grammar_and_host_stops_to_one_token() {
+fn fixed_graph_masks_grammar_to_one_token_and_keeps_feedback_barrier() {
     for grammar in [false, true] {
         let (mut s, h) = speculative_scheduler(65, 32);
         let mut graphs = duration_graphs(1);
@@ -1932,13 +1931,12 @@ fn fixed_graph_masks_grammar_and_host_stops_to_one_token() {
         s.costs = measured_costs(&graphs);
         s.speculative_fixed_width = Some(8);
         s.request_mut(h).unwrap().grammar_constrained = grammar;
-        s.request_mut(h).unwrap().host_stops = !grammar;
         let step = s.plan().unwrap();
         assert_eq!(step.token_capacity, 8);
-        assert_eq!(step.lanes[0].tokens, 1);
-        assert!(step.requires_feedback);
+        assert_eq!(step.lanes[0].tokens, if grammar { 1 } else { 8 });
+        assert_eq!(step.requires_feedback, grammar);
         s.commit(&step, Fence(4)).unwrap();
-        assert!(s.plan().is_none());
+        assert_eq!(s.plan().is_some(), !grammar);
         s.complete(
             Fence(4),
             &bounded_vector_records(h, 4, 66, 2, &[10], 8, 1, step.lanes[0].tokens),
@@ -2507,16 +2505,14 @@ fn copy_source_rounds_leave_the_mtp_population_alone() {
 }
 
 #[test]
-fn copy_source_uses_no_draft_page_and_fixed_graph_masks_host_stops() {
+fn copy_source_uses_no_draft_page() {
     let mut s = scheduler(1, 2, 2);
     s.limits.max_sequence_tokens = 128;
     s.enable_speculation(&(1..=16).collect::<Vec<_>>()).unwrap();
     s.proposal_source(speculation::ProposalSource::Copy)
         .unwrap();
     s.fixed_speculative_width(Some(8)).unwrap();
-    let mut request = spec(64, 64);
-    request.host_stops = true;
-    let h = s.admit(request).unwrap();
+    let h = s.admit(spec(64, 64)).unwrap();
     init(&mut s, 1);
     let prefill = s.plan().unwrap();
     s.commit(&prefill, Fence(2)).unwrap();
@@ -2524,10 +2520,10 @@ fn copy_source_uses_no_draft_page_and_fixed_graph_masks_host_stops() {
         .unwrap();
     retain_prompt(&mut s, 3);
     assert_eq!(s.request(h).unwrap().pages().count(), 1);
-    assert!(s.set_copy_proposal(h, copied(64, 1, false)).is_err());
-    s.set_copy_proposal(h, copied(64, 0, false)).unwrap();
-    assert_eq!(s.plan().unwrap().token_capacity, 8);
-    assert_eq!(s.plan().unwrap().lanes[0].tokens, 1);
+    s.set_copy_proposal(h, copied(64, 2, false)).unwrap();
+    let step = s.plan().unwrap();
+    assert_eq!(step.token_capacity, 8);
+    assert_eq!(step.lanes[0].tokens, 3);
     s.cancel(h).unwrap();
     assert_eq!(s.free_page_count(), 1);
     // MTP requires a private draft page in addition to these two target pages.
@@ -2572,7 +2568,6 @@ fn declared_model_capabilities_drive_state_slots_vision_buckets_and_copy_validat
             conditioning: vec![],
             max_new_tokens: 8,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })

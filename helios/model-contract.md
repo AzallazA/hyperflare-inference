@@ -433,9 +433,9 @@ determine the status code.
 `/metrics` exposes native Prometheus counters and gauges for request lifecycle,
 graph launches, prefix reuse, snapshot publication and eviction, and resource
 capacity. Metric labels contain no request identifiers, prompt contents, or token IDs.
-`flare_mixed_grammar_decode_steps_total` counts successful decode submissions
-whose actual request lanes include both constrained and unconstrained requests.
-`flare_constrained_max_inflight` records the maximum outstanding executor
-frames immediately after a successful constrained submission. It is zero before
-any constrained submission and must remain one afterward. Both measurements
-cover the lifetime of the native model worker.
+`flare_mixed_grammar_decode_steps_total` counts successful decode and speculative
+submissions whose actual request lanes include both constrained and unconstrained
+requests. `flare_constrained_max_inflight` records the maximum outstanding
+executor frames immediately after a successful constrained submission. It is zero
+before any constrained submission and must remain one afterward. Both
+measurements cover the lifetime of the native model worker.

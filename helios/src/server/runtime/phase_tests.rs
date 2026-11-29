@@ -4134,7 +4134,6 @@ fn exercise_text_preemption(
                 message_boundaries: vec![],
                 conditioning: vec![],
                 grammar_constrained: false,
-                host_stops: false,
                 prompt_logprobs: false,
             })
             .unwrap();
@@ -5661,7 +5660,6 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
                     conditioning: vec![],
                     max_new_tokens: 1,
                     grammar_constrained: false,
-                    host_stops: false,
                     prompt_logprobs: false,
                     growable_output: true,
                 })
@@ -6401,7 +6399,6 @@ fn unpinned_checkpoint(
         conditioning: vec![],
         max_new_tokens: 1,
         grammar_constrained: false,
-        host_stops: false,
         prompt_logprobs: false,
         growable_output: true,
     };
@@ -6563,7 +6560,6 @@ fn publication_copy_pins_survive_ancestor_compaction() {
         conditioning: vec![],
         max_new_tokens: 4,
         grammar_constrained: false,
-        host_stops: false,
         prompt_logprobs: false,
         growable_output: true,
     };
@@ -6737,7 +6733,6 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: true,
         };
@@ -7000,7 +6995,6 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         conditioning: vec![],
         max_new_tokens: 1,
         grammar_constrained: false,
-        host_stops: false,
         prompt_logprobs: false,
         growable_output: true,
     };
@@ -7152,4 +7146,230 @@ fn worker_park_clears_stale_pool_plan_and_lookup() {
         1,
         "stale pre-park lookup ticket must be dropped on park"
     );
+}
+
+#[test]
+fn speculative_host_stop_truncates_burst_and_reports_observed_token_count() {
+    for (stop_string, output_limit) in [(false, 16), (true, 16), (false, 5), (true, 5)] {
+        let mut fixture = Fixture::new();
+        fixture.config.speculative_widths = vec![1, 8];
+        fixture.config.speculative_fixed_width = Some(8);
+        let (sender, receiver) = mpsc::channel();
+        // Fixture vocabulary: 0="a", 1="b", 2="c", 3="d", 4="x", 5="<eos>".
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, 1, 2, 3], output_limit);
+        if stop_string {
+            incoming.prompt.stop_strings = vec!["ab".to_owned()];
+        } else {
+            incoming.prompt.stop_sequences = vec![vec![1]];
+        }
+        sender.send(vec![incoming]).unwrap();
+        let mut worker = fixture.worker(receiver);
+        worker.scheduler.enable_speculation(&[1, 8]).unwrap();
+        worker.scheduler.fixed_speculative_width(Some(8)).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(2));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+        let step = planned(&mut worker, GraphKind::Speculative, 4);
+        assert_eq!(step.token_capacity, 8);
+        assert_eq!(step.lanes[0].tokens, if output_limit == 5 { 4 } else { 8 });
+        assert!(!step.requires_feedback);
+
+        let live = worker.scheduler.request(step.lanes[0].request).unwrap();
+        let mut frame = completion(&worker, &step, 4, Some(3));
+        let record = &mut frame.records[live.handle.slot as usize];
+        record.consumed_tokens = live.consumed_tokens as i64 + 4;
+        record.generated_tokens = live.generated_tokens as i64 + 4;
+        record.status = if output_limit == 5 { 2 } else { 1 };
+        let mut burst = vec![-1; 16];
+        burst[..4].copy_from_slice(&[0, 1, 2, 3]);
+        record.vector = Some(crate::execution::TokenVector {
+            verification_width: step.token_capacity as i64,
+            offered_drafts: step.lanes[0].tokens as i64 - 1,
+            emitted_count: 4,
+            accepted_drafts: 3,
+            draft_cache_consumed: record.consumed_tokens - 1,
+            tokens: burst,
+            ..Default::default()
+        });
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+
+        let mut observed = Vec::new();
+        let mut emitted_tokens = Vec::new();
+        let mut emitted_pieces = Vec::new();
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::ObservedToken { token, .. } => observed.push(token),
+                GenerationEvent::Token(token) => emitted_tokens.push(token),
+                GenerationEvent::Protocol(pieces) => emitted_pieces.extend(pieces),
+                GenerationEvent::Finished {
+                    generated_tokens,
+                    reason,
+                    termination,
+                    stop_sequence,
+                    ..
+                } => {
+                    assert!(finished.is_none(), "duplicate Finished event");
+                    finished = Some((generated_tokens, reason, termination, stop_sequence));
+                }
+                other => panic!("unexpected generation event: {other:?}"),
+            }
+        }
+        assert_eq!(observed, vec![2, 0, 1]);
+        if stop_string {
+            assert_eq!(
+                emitted_pieces,
+                vec![
+                    crate::output::Piece::Token(2),
+                    crate::output::Piece::Text("c".to_owned()),
+                ]
+            );
+            assert!(emitted_tokens.is_empty());
+        } else {
+            assert_eq!(emitted_tokens, vec![2, 0]);
+            assert!(emitted_pieces.is_empty());
+        }
+        assert_eq!(
+            finished,
+            Some((
+                3,
+                "stop",
+                crate::output::Termination::UserStop,
+                if stop_string {
+                    Some("ab".to_owned())
+                } else {
+                    None
+                },
+            ))
+        );
+        assert!(worker.active.iter().all(Option::is_none));
+        assert_eq!(worker.scheduler.stats().active_requests, 0);
+        assert!(worker.plan(0).unwrap().0.is_none());
+    }
+}
+
+#[test]
+fn pipelined_speculative_host_stop_retires_in_flight_frame_without_leaking_output_or_snapshot() {
+    for stop_string in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.config.speculative_widths = vec![1, 8];
+        fixture.config.speculative_fixed_width = Some(8);
+        let (sender, receiver) = mpsc::channel();
+        // Fixture vocabulary: 0="a", 1="b", 2="c", 3="d", 4="x", 5="<eos>".
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, 1, 2, 3], 32);
+        if stop_string {
+            incoming.prompt.stop_strings = vec!["ab".to_owned()];
+        } else {
+            incoming.prompt.stop_sequences = vec![vec![1]];
+        }
+        sender.send(vec![incoming]).unwrap();
+        let mut worker = fixture.worker(receiver);
+        let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
+        for graph in &mut graphs {
+            graph.estimated_duration_ns = 10_000_000_000;
+        }
+        worker.scheduler.measured_graph_durations(&graphs).unwrap();
+        worker.scheduler.enable_speculation(&[1, 8]).unwrap();
+        worker.scheduler.fixed_speculative_width(Some(8)).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(2));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+        // Two speculative frames pipeline concurrently for a host-stop request.
+        let first = planned(&mut worker, GraphKind::Speculative, 4);
+        assert_eq!(first.token_capacity, 8);
+        assert_eq!(first.lanes[0].tokens, 8);
+        assert!(!first.requires_feedback);
+
+        let second = planned(&mut worker, GraphKind::Speculative, 5);
+        assert_eq!(second.token_capacity, 8);
+        assert_eq!(second.lanes[0].tokens, 8);
+        assert!(!second.requires_feedback);
+        let free_while_active = worker.scheduler.free_page_count();
+
+        let live = worker.scheduler.request(first.lanes[0].request).unwrap();
+        let slot = live.handle.slot as usize;
+        let consumed_before = live.consumed_tokens as i64;
+        let generated_before = live.generated_tokens as i64;
+
+        // Frame 1 hits the host stop mid-burst (at token 2 of 4) while Frame 2 is in flight.
+        let mut frame1 = completion(&worker, &first, 4, Some(3));
+        let record1 = &mut frame1.records[slot];
+        record1.consumed_tokens = consumed_before + 4;
+        record1.generated_tokens = generated_before + 4;
+        record1.status = 1;
+        let mut burst1 = vec![-1; 16];
+        burst1[..4].copy_from_slice(&[0, 1, 2, 3]);
+        record1.vector = Some(crate::execution::TokenVector {
+            verification_width: first.token_capacity as i64,
+            offered_drafts: first.lanes[0].tokens as i64 - 1,
+            emitted_count: 4,
+            accepted_drafts: 3,
+            draft_cache_consumed: record1.consumed_tokens - 1,
+            tokens: burst1,
+            ..Default::default()
+        });
+        let mut frame2 = completion(&worker, &second, 5, Some(3));
+        let record2 = &mut frame2.records[slot];
+        record2.consumed_tokens = consumed_before + 6;
+        record2.generated_tokens = generated_before + 6;
+        record2.status = 1;
+        let mut burst2 = vec![-1; 16];
+        burst2[..2].copy_from_slice(&[2, 3]);
+        record2.vector = Some(crate::execution::TokenVector {
+            verification_width: second.token_capacity as i64,
+            offered_drafts: second.lanes[0].tokens as i64 - 1,
+            emitted_count: 2,
+            accepted_drafts: 1,
+            draft_cache_consumed: record2.consumed_tokens - 1,
+            tokens: burst2,
+            ..Default::default()
+        });
+
+        worker.complete(GraphKind::Speculative, frame1).unwrap();
+        assert!(worker.active.iter().all(Option::is_none));
+        assert_eq!(worker.scheduler.stats().active_requests, 0);
+        // Pages remain retained while Frame 2 still references the retired slot.
+        assert_eq!(worker.scheduler.free_page_count(), free_while_active);
+
+        let mut observed = Vec::new();
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::ObservedToken { token, .. } => observed.push(token),
+                GenerationEvent::Finished {
+                    generated_tokens,
+                    reason,
+                    termination,
+                    stop_sequence,
+                    ..
+                } => finished = Some((generated_tokens, reason, termination, stop_sequence)),
+                GenerationEvent::Token(_) | GenerationEvent::Protocol(_) => {}
+                other => panic!("unexpected generation event: {other:?}"),
+            }
+        }
+        assert_eq!(observed, vec![2, 0, 1]);
+        assert_eq!(
+            finished,
+            Some((
+                3,
+                "stop",
+                crate::output::Termination::UserStop,
+                if stop_string {
+                    Some("ab".to_owned())
+                } else {
+                    None
+                },
+            ))
+        );
+
+        // Frame 2 completes cleanly: no extra events, no snapshot, pages reclaimed.
+        worker.complete(GraphKind::Speculative, frame2).unwrap();
+        assert!(generation.events.try_recv().is_err());
+        assert!(worker.plan(0).unwrap().0.is_none());
+        assert!(worker.scheduler.free_page_count() > free_while_active);
+    }
 }

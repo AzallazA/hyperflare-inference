@@ -992,7 +992,6 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })

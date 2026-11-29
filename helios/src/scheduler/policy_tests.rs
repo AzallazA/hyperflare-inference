@@ -142,7 +142,6 @@ fn add(s: &mut RequestScheduler, id: u32, prompt: usize, output: u32) -> Request
         conditioning: vec![],
         max_new_tokens: output,
         grammar_constrained: false,
-        host_stops: false,
         prompt_logprobs: false,
         growable_output: false,
     })
@@ -1218,7 +1217,6 @@ fn long_conversations_use_work_budget_and_cross_unselected_messages() {
             conditioning: vec![],
             max_new_tokens: 2,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         }).unwrap());
@@ -1717,7 +1715,6 @@ fn prerequisite_cohort_accounts_for_ready_batch_mates() {
             conditioning: vec![],
             max_new_tokens: 128,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -2348,7 +2345,6 @@ fn mixed_cancellation_keeps_other_rows_live_and_retires_pages_only_after_complet
             conditioning: vec![],
             max_new_tokens: 128,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -3052,7 +3048,7 @@ fn terminal_snapshot_publishes_exact_partial_page_for_shared_cache_geometries() 
         s.commit(&plan, fence).unwrap();
         let spec = RequestSpec { prompt: vec![1; page_tokens + 1], message_boundaries: vec![],
             conditioning: vec![], max_new_tokens: 1, grammar_constrained: false,
-            host_stops: false, prompt_logprobs: false, growable_output: false };
+            prompt_logprobs: false, growable_output: false };
         assert_eq!(s.plan_admission(&spec).unwrap().resident_tokens(), 0);
         assert_eq!(s.stats().snapshot_publications, publications);
         complete_timed(&mut s, &plan, fence, 0, true, gpu_time(MS / 10));
@@ -3145,7 +3141,6 @@ fn feedback_prefill_tails_progress_before_existing_generations_finish() {
                         conditioning: vec![],
                         max_new_tokens: 256,
                         grammar_constrained: false,
-                        host_stops: false,
                         prompt_logprobs: false,
                         growable_output: true,
                     })
@@ -3407,7 +3402,6 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -4604,7 +4598,6 @@ fn terminal_prefill_runs_at_checkpoint_boundary_cut() {
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -4774,7 +4767,6 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -4920,7 +4912,6 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: true,
             growable_output: false,
         })
@@ -5912,7 +5903,6 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: true,
             growable_output: false,
         })
@@ -5940,7 +5930,6 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })
@@ -6030,7 +6019,6 @@ fn run_turn_to_completion(
             conditioning: vec![],
             max_new_tokens,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         })

@@ -151,7 +151,6 @@ pub struct RequestSpec {
     pub conditioning: Vec<ConditioningEvent>,
     pub max_new_tokens: u32,
     pub grammar_constrained: bool,
-    pub host_stops: bool,
     pub prompt_logprobs: bool,
     /// Reserve pages for the prompt and one page of output, then grow them while the
     /// request decodes. When pages run out the scheduler may preempt such a request:
@@ -228,7 +227,6 @@ pub struct LiveRequest {
     pub prompt_tokens: usize,
     pub grammar_constrained: bool,
     pub error_code: Option<i64>,
-    host_stops: bool,
     prompt_logprobs: bool,
     execution_limit: u64,
     history: PrefixHistory,
@@ -373,10 +371,7 @@ impl LiveRequest {
         &self.tokens
     }
     pub fn copy_allowed(&self) -> bool {
-        !self.grammar_constrained && !self.host_stops
-    }
-    pub fn host_stops(&self) -> bool {
-        self.host_stops
+        !self.grammar_constrained
     }
     pub fn copy_proposal(&self) -> Option<&speculation::CopyProposal> {
         self.copy_proposal
@@ -1088,7 +1083,6 @@ impl RequestScheduler {
                 .grammar_masks
                 .chunks(words)
                 .any(|mask| mask.iter().all(|word| *word == 0))
-            || (request.host_stops && proposal.count != 0)
         {
             return Err("invalid copy proposal for committed request state".into());
         }
@@ -1187,7 +1181,7 @@ impl RequestScheduler {
         plan.requires_feedback || !matches!(plan.kind, GraphKind::Decode | GraphKind::Speculative)
             || self.capabilities.completion_inputs.iter().any(|(key, inputs)| *key == geometry && !inputs.is_empty())
             || plan.lanes.iter().any(|lane| self.request(lane.request).is_ok_and(|request|
-                request.grammar_constrained || request.host_stops
+                request.grammar_constrained
                     || self.proposal_source == speculation::ProposalSource::Copy
                     || self.decoded_history.is_some()))
             || !self.costs.is_fresh(cost::Key::from_step(plan))
@@ -1811,7 +1805,6 @@ impl RequestScheduler {
             generated_tokens: 0,
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
-            host_stops: spec.host_stops,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
             error_code: None,
@@ -2360,9 +2353,8 @@ impl RequestScheduler {
         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
-        let proposal = if request.host_stops
-            || (request.grammar_constrained
-                && self.proposal_source == speculation::ProposalSource::Mtp)
+        let proposal = if request.grammar_constrained
+            && self.proposal_source == speculation::ProposalSource::Mtp
         {
             1
         } else if self.proposal_source == speculation::ProposalSource::Copy {
