@@ -2120,6 +2120,11 @@ impl<'a> Worker<'a> {
         incoming.prompt.tokens = tokens;
         incoming.prompt.max_new_tokens = remaining;
         incoming.readmitted = true;
+        incoming.blocked = None;
+        incoming.pool_lookup = None;
+        incoming.pool_lookup_started = None;
+        incoming.pool_plan = None;
+        incoming.restore_wait = RestoreWait::default();
         self.begin_pool_lookups(std::slice::from_mut(&mut incoming));
         let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
         let generated_tokens = active.carried.generated_tokens + generated;

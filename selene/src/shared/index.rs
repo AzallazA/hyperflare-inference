@@ -501,11 +501,11 @@ impl<L> Index<L> {
         self.swept = Some(Instant::now());
         let now = SystemTime::now();
         self.ordered()
-            .take_while(|node| {
-                node.children() > 0
-                    || now.duration_since(node.last_used).unwrap_or_default() >= self.max_age
+            .filter(|node| {
+                node.children() == 0
+                    && now.duration_since(node.last_used).unwrap_or_default() >= self.max_age
+                    && eligible(node)
             })
-            .filter(|node| node.children() == 0 && eligible(node))
             .take(64)
             .map(|node| node.key)
             .collect()
@@ -1388,5 +1388,26 @@ mod tests {
             tree.nodes()
                 .all(|node| node.last_used == SystemTime::UNIX_EPOCH)
         );
+    }
+
+    #[test]
+    fn expired_sweep_skips_leaf_refreshed_without_new_tick() {
+        let mut tree = Index::new(64);
+        tree.max_age = Duration::from_secs(7200);
+        let h = history(192);
+        insert(&mut tree, &h, 64, None);
+        let front = h.key_at(64).unwrap();
+        let back = test_key(256);
+        tree.insert(back, None, [0; 16], 4, true, true, ()).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10800);
+        tree.node_mut(&front).unwrap().last_used = old;
+        tree.node_mut(&back).unwrap().last_used = old;
+        let front_tick = tree[&front].accessed();
+        tree.touch_ancestors(&front);
+        assert_eq!(tree[&front].accessed(), front_tick);
+        assert!(tree[&front].accessed() < tree[&back].accessed());
+        tree.swept = None;
+        let swept = tree.expired(|node| !node.pinned());
+        assert_eq!(swept, [back]);
     }
 }

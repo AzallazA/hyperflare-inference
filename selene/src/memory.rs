@@ -2344,11 +2344,8 @@ impl MemoryStore {
                 });
             }
             let key = rec.key;
-            let refill = rec.refill;
             self.apply_compressed(rec, events);
-            if !refill {
-                self.core.start_deferred(&key, events);
-            }
+            self.core.start_deferred(&key, events);
         }
         if let Some(compressor) = self.compressor.as_mut() {
             compressor.pump_spawns();
@@ -6257,6 +6254,87 @@ mod tests {
             assert_eq!(&gpu.pages.lock().unwrap()[&(200 + p as u32)], expected);
         }
         assert_eq!(gpu.rows.lock().unwrap()[&12], expected_row);
+        store.close().unwrap();
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn async_cpu_codec_refill_wakes_deferred_child() {
+        use crate::shared::codec::Plan;
+        use crate::testing::{CodecCopier, GpuMemory};
+
+        let geometry = vec![geometry(PT, &[("kv", PAGE)], PAGE)];
+        let layout = Layout::new(&geometry).unwrap();
+        let gpu = GpuMemory::default();
+        let plan = Arc::new(Plan::new(PAGE as usize, &[]).unwrap());
+        let copier = CodecCopier::new(layout.clone(), [12; 32], plan.clone(), plan, gpu.clone())
+            .with_async_host_codec(true)
+            .shared();
+        let pool = SlabPool::new(layout.page_record_bytes, 32, 0).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+
+        let h = history(4 * PT + 2, 1);
+        for p in 0..4u32 {
+            let data: Vec<u8> = (0..PAGE as usize)
+                .map(|j| ((j / 16 + p as usize) % 4) as u8)
+                .collect();
+            gpu.pages.lock().unwrap().insert(p, data);
+        }
+        let row_bytes: Vec<u8> = (0..PAGE as usize).map(|j| ((j / 32) % 3) as u8).collect();
+        gpu.rows.lock().unwrap().insert(1, row_bytes.clone());
+        gpu.rows.lock().unwrap().insert(2, row_bytes);
+
+        // Store packed parent c1 and drop its row so a recapture triggers row refill.
+        let mut parent = published(&h, 2 * PT + 1, None, 0, 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(store.store(&parent).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == parent.key)
+        });
+        assert!(store.record(&parent.key).unwrap().packed.is_some());
+        store.core.drop_row(&parent.key);
+        assert!(!store.core.index[&parent.key].row);
+
+        // Start async CPU-codec row refill on parent, then queue child while parent is unready.
+        parent.capture_role = crate::CaptureRole::Message;
+        store.core.index[&parent.key].location.capture_role = parent.capture_role;
+        assert_eq!(store.store(&parent).unwrap(), StoreOutcome::Queued);
+        assert!(!store.core.index[&parent.key].ready);
+
+        let child = published(&h, 4 * PT + 2, Some(2 * PT + 1), 0, 2);
+        assert_eq!(store.store(&child).unwrap(), StoreOutcome::Queued);
+        assert_eq!(
+            store.core.deferred.len(),
+            1,
+            "child must defer while parent's row refill is in progress"
+        );
+
+        let mut events = Vec::new();
+        let mut parent_done = false;
+        let mut child_done = false;
+        while !(parent_done && child_done) {
+            assert!(
+                Instant::now() < deadline,
+                "deferred child must wake after async CPU-codec row refill (deferred={})",
+                store.core.deferred.len()
+            );
+            store.poll(&mut events).unwrap();
+            for event in events.drain(..) {
+                if let StoreEvent::Stored { key, result, .. } = event {
+                    result.unwrap();
+                    if key == parent.key {
+                        parent_done = true;
+                    } else if key == child.key {
+                        child_done = true;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(store.core.deferred.is_empty());
+        assert!(store.core.index[&parent.key].row);
+        assert!(store.record(&child.key).is_some());
+        assert_clean_slots(&store.core);
         store.close().unwrap();
     }
 }

@@ -424,6 +424,7 @@ impl Core {
             store: store.map(|commands| StoreHandle {
                 commands,
                 next_connection: 1 << 40,
+                next_transfer: 0,
             }),
             self_tx: events.clone(),
             puts: HashMap::new(),

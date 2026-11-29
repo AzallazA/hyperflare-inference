@@ -110,6 +110,11 @@ pub fn entry_from(entry: &v2::IndexEntry) -> Checked<Entry> {
     if key.consumed_tokens == 0 {
         return Err(Violation::new("zero consumed_tokens"));
     }
+    if let Some(parent_key) = parent
+        && (parent_key.consumed_tokens == 0 || parent_key.consumed_tokens >= key.consumed_tokens)
+    {
+        return Err(Violation::new("parent consumed_tokens must precede entry"));
+    }
     if entry.required_profiles.len() > 64
         || entry.required_profiles.iter().any(|p| p.len() != 32)
         || (!entry.packed && !entry.required_profiles.is_empty())
@@ -254,4 +259,40 @@ pub fn validate_scope(scope: Option<&v2::Scope>, pool_name: &str) -> Option<Vali
         slices,
         descriptor,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wire_entry(tokens: u64, tag: u8, parent: Option<(u64, u8)>) -> v2::IndexEntry {
+        v2::IndexEntry {
+            key: Some(v2::PrefixKey {
+                consumed_tokens: tokens,
+                digest: vec![tag; 16],
+            }),
+            has_parent: parent.is_some(),
+            parent: parent.map(|(t, d)| v2::PrefixKey {
+                consumed_tokens: t,
+                digest: vec![d; 16],
+            }),
+            bucket: vec![9; 16],
+            tail_pages: 0,
+            row: true,
+            tier: v2::Tier::Dram as i32,
+            bytes: 4096,
+            packed: false,
+            required_profiles: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn entry_from_rejects_self_parent_and_non_monotonic_parent() {
+        assert!(entry_from(&wire_entry(128, 1, Some((128, 1)))).is_err());
+        assert!(entry_from(&wire_entry(128, 1, Some((128, 2)))).is_err());
+        assert!(entry_from(&wire_entry(128, 1, Some((256, 2)))).is_err());
+        assert!(entry_from(&wire_entry(128, 1, Some((0, 2)))).is_err());
+        assert!(entry_from(&wire_entry(128, 1, Some((64, 2)))).is_ok());
+        assert!(entry_from(&wire_entry(128, 1, None)).is_ok());
+    }
 }

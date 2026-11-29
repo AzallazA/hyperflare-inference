@@ -665,12 +665,11 @@ from their last put or restore; this is acceptable for a cold-tier copy because
 an instance that keeps the prefix hot re-cascades it on eviction.
 
 At most once a minute, the model-thread poll walks from the oldest entry,
-skipping interior nodes and records that cannot be dropped, and stopping at
-the first fresh leaf or 64 expired leaves. Expired leaves are dropped outright;
+skipping interior nodes, fresh leaves, and records that cannot be dropped, and
+stopping after 64 expired leaves. Expired leaves are dropped outright;
 they are never sent down the cascade. Page-only ancestors are removed with their
 last child; in-flight copies and exports retain their storage. LRU positions change only for the accessed key.
-A fresh former interior node left as a leaf by pressure eviction can delay a
-sweep by up to one max age. The manager sweeps every namespace on its store
+The manager sweeps every namespace on its store
 tick, using each index's own once-a-minute limit. Expiry does not apply to the
 GPU tier.
 

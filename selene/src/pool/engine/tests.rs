@@ -2118,3 +2118,50 @@ fn put_accept_below_homogeneous_suffix_boundary_cancels_as_permanent_refusal() {
         "forced mixed root must surface as permanent Refused(Invalid), got {events:?}"
     );
 }
+
+#[test]
+fn withdraw_queued_waits_for_peer_dma_before_releasing_window() {
+    let mut rig = Rig::new();
+    rig.open();
+    let fetch = single_part();
+    let _ = rig.command(Command::Fetch(fetch.clone()));
+    let _ = rig.send(granted(1, &fetch));
+
+    // Submit window 0 so the copier has work in flight, then mark the copier queue full so
+    // window 1's copy job stays queued in `self.pending`.
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(0, 0, 0, 1, false, 0),
+        1,
+    )));
+    rig.copier.lock().unwrap().reject = true;
+    let out = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(1, 0, 1, 1, false, PAGE),
+        2,
+    )));
+    assert!(pick!(out, WindowReleased).is_empty());
+    // Attach a shared peer rank 1 still DMAing window 1 alongside rank 0's queued job.
+    rig.engine.attach_shared_peer_for_test(1, 1, 1);
+    assert!(
+        !rig.engine.pending.is_empty(),
+        "rank 0 job for window 1 must be queued so withdraw_queued exercises its release path"
+    );
+
+    // Expire the restore deadline so fail_restore -> withdraw_queued runs while peer rank 1
+    // still holds window 1 in `peers_left`.
+    let out = rig.tick(Duration::from_secs(600));
+    assert!(
+        pick!(out, WindowReleased).is_empty(),
+        "withdraw_queued must not emit WindowReleased while a peer rank is still DMAing"
+    );
+
+    // Once peer rank 1 finishes draining, window 1 is released.
+    rig.engine.on_peer_done(1, 1, Ok(()), false);
+    let out = rig.engine.take_out();
+    let released = pick!(out, WindowReleased);
+    assert_eq!(released.len(), 1);
+    assert_eq!((released[0].claim_id, released[0].index), (1, 1));
+}

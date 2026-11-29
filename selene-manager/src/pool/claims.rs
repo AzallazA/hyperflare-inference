@@ -223,6 +223,8 @@ pub struct Channel {
 
 /// What a claim on the manager's store tracks beyond the common state.
 pub struct ManagerGet {
+    /// Manager-allocated transfer ID in the store's per-connection namespace.
+    pub transfer: u64,
     /// Persisted page and row checksums by record, from the store's metadata.
     pub checks: std::collections::HashMap<u32, (Vec<u64>, u64)>,
     pub remaining: usize,
@@ -276,6 +278,16 @@ impl Claim {
             legs: Vec::new(),
             mp,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        key: ClaimKey,
+        sid: u64,
+        mp: MpState,
+        limits: &flare_selene::shared::Limits,
+    ) -> Self {
+        Self::new(key, sid, &v2::Claim::default(), mp, limits, 0)
     }
 
     pub(super) fn channel(&self) -> Option<&Channel> {
@@ -865,6 +877,7 @@ impl Core {
         claim.total_pages = walk.pages;
         claim.row = m.want_row;
         claim.manager = Some(ManagerGet {
+            transfer: 0,
             checks: Default::default(),
             remaining: 0,
             pending: 0,
@@ -1497,6 +1510,10 @@ impl Core {
         let Some(claim) = self.claims.get_mut(&key) else {
             return Ok(());
         };
+        if claim.channel().is_some() {
+            // A data-channel requester's windows are released when its handler reports them sent.
+            return Ok(());
+        }
         let Some(window) = claim.windows.get_mut(m.index as usize) else {
             return Err(Violation::new(
                 "WindowReleased names a window that was never issued",
@@ -2184,9 +2201,10 @@ impl Core {
                 rec.refused = true;
                 rec.pending_windows = 0;
                 let connection = rec.link.connection;
+                let transfer = rec.transfer;
                 self.store_send(crate::store::StoreCommand::Cancel {
                     connection,
-                    transfer: key.2,
+                    transfer,
                 });
             }
             self.puts_settle(key);
@@ -2388,6 +2406,7 @@ mod tests {
             },
         ];
         claim.manager = Some(ManagerGet {
+            transfer: 0,
             checks: Default::default(),
             remaining: 0,
             pending: 0,
@@ -2473,6 +2492,7 @@ mod tests {
             PutRec {
                 phase: PutPhase::Open,
                 link,
+                transfer: 2,
                 pending_windows: 0,
                 remaining: 0,
                 windows: [(0, std::sync::Arc::new(core.staging.allocate(4096).unwrap()))].into(),
@@ -2504,6 +2524,7 @@ mod tests {
         core.store = Some(StoreHandle {
             commands,
             next_connection: 7,
+            next_transfer: 0,
         });
         core.tick();
         assert!(!core.procs[&process].exited);
@@ -2997,5 +3018,51 @@ mod tests {
         let key = ending_source(&mut core, true);
         core.export_end(1, complete_export()).unwrap();
         assert_eq!(core.claims[&key].reason, v2::ClaimReason::CopyError);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn window_released_from_channel_requester_does_not_drop_extent() {
+        let (mut core, _out) = core();
+        let key = delivered(&mut core);
+        let extent = std::sync::Arc::new(core.staging.allocate(4096).unwrap());
+        {
+            let claim = core.claims.get_mut(&key).unwrap();
+            claim.legs = vec![Leg {
+                rank: 0,
+                source: false,
+                ch: Channel {
+                    transfer: 77,
+                    token: [0; flare_selene::shared::frame::TOKEN_BYTES],
+                },
+            }];
+            claim.windows[0].phase = Phase::RequesterRead;
+            claim.windows[0].readers = 1;
+            claim.windows[0].extent = Some(extent);
+        }
+        core.channels.insert(77, ChanOwner::Claim(key));
+
+        core.window_released(
+            1,
+            v2::WindowReleased {
+                claim_id: key.2,
+                index: 0,
+            },
+        )
+        .unwrap();
+
+        let window = &core.claims[&key].windows[0];
+        assert_eq!(window.phase, Phase::RequesterRead);
+        assert_eq!(window.readers, 1);
+        assert!(window.extent.is_some());
+        assert_eq!(core.staging.used(), 4096);
+
+        core.channel_event(channel::Event::Sent {
+            transfer: 77,
+            index: 0,
+        });
+        let window = &core.claims[&key].windows[0];
+        assert_eq!(window.phase, Phase::Free);
+        assert!(window.extent.is_none());
+        assert_eq!(core.staging.used(), 0);
     }
 }

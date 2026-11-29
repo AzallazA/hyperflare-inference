@@ -6879,3 +6879,82 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         .unwrap();
     assert_eq!(upload.bytes, 0.75f32.to_le_bytes());
 }
+
+#[test]
+fn worker_park_clears_stale_pool_plan_and_lookup() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pending_tickets = true;
+    let withdrawn = store.withdrawn.clone();
+    worker.attach_store(Some(Box::new(store)));
+
+    let (mut incoming, _generation) = fixture.incoming(vec![1, 2], 1);
+    incoming.prompt.reasoning_cut = Some(budget_cut(4, 2));
+    worker.enqueue(vec![incoming]);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].pool_plan.is_some());
+    assert!(worker.pending[0].pool_lookup.is_some());
+    assert_eq!(
+        worker.pending[0]
+            .pool_plan
+            .as_ref()
+            .unwrap()
+            .history()
+            .token_count(),
+        2
+    );
+
+    // Expire the lookup grace window so the request admits while its pending ticket stays attached.
+    worker.pending[0].pool_lookup_started =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let slot = worker
+        .active
+        .iter()
+        .position(Option::is_some)
+        .expect("request admitted");
+    assert!(
+        worker.active[slot]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .pool_plan
+            .is_some(),
+        "precondition: pending pool plan survives admission"
+    );
+    assert!(
+        worker.active[slot]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .pool_lookup
+            .is_some(),
+        "precondition: pending pool lookup survives admission"
+    );
+
+    // Drive the single-token reasoning pass so publish() triggers a forced reasoning cut and
+    // calls Worker::park while the pre-admission pending pool_plan/pool_lookup are still attached.
+    let mut sequence = 0;
+    budget_pass(&mut worker, &mut sequence, &[3]);
+    assert_eq!(worker.parked.len(), 1);
+    let parked_incoming = &worker.parked[0].0;
+    assert_eq!(parked_incoming.prompt.tokens, vec![1, 2, 3, 4]);
+    assert_eq!(
+        parked_incoming
+            .pool_plan
+            .as_ref()
+            .expect("fresh pool plan for extended prompt")
+            .history()
+            .token_count(),
+        4,
+        "parked request must not retain the pre-park 2-token PrefixHistory"
+    );
+    assert_eq!(
+        withdrawn.load(Ordering::Relaxed),
+        1,
+        "stale pre-park lookup ticket must be dropped on park"
+    );
+}

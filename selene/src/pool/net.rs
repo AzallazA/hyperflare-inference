@@ -159,7 +159,10 @@ impl Staging {
     /// Give a slot back. The caller guarantees nothing reads or writes it.
     pub(crate) fn release(&self, slot: u32) {
         debug_assert!(slot < self.slots);
-        self.free.lock().unwrap().push(slot);
+        let mut free = self.free.lock().unwrap();
+        debug_assert!(!free.contains(&slot), "staging slot {slot} released twice");
+        free.push(slot);
+        drop(free);
         self.permits.add_permits(1);
     }
 
