@@ -183,6 +183,10 @@ pub struct CacheDownloads {
 
 #[derive(Debug, Args)]
 pub struct CacheGc {
+    /// Remove non-latest model versions per build before collecting unused storage.
+    #[arg(long)]
+    pub prune: bool,
+
     /// Print the cleanup results as JSON.
     #[arg(long)]
     pub json: bool,
@@ -2499,6 +2503,7 @@ mod cache_cli_tests {
             "flare",
             "models",
             "gc",
+            "--prune",
             "--json",
             "--downloads",
             "--cache-dir",
@@ -2506,12 +2511,22 @@ mod cache_cli_tests {
         ]);
         match gc.command {
             CacheCommand::Gc(CacheGc {
+                prune: true,
                 json: true,
                 downloads: true,
                 cache_dir: Some(cache_dir),
             }) => assert_eq!(cache_dir, PathBuf::from("/downloads")),
             other => panic!("unexpected gc command: {other:?}"),
         }
+        assert!(matches!(
+            parse(&["flare", "models", "gc"]).command,
+            CacheCommand::Gc(CacheGc {
+                prune: false,
+                json: false,
+                downloads: false,
+                cache_dir: None,
+            })
+        ));
         assert!(
             Cli::try_parse_from(["flare", "models", "gc", "--cache-dir", "/downloads"]).is_err(),
             "download cache selection requires --downloads"

@@ -1753,16 +1753,8 @@ fn local_model_name(entry: &crate::application::LibraryEntry) -> String {
 }
 
 fn version_order(version: &str) -> Option<(&str, (&str, u32))> {
-    let (prefix, tail) = version.rsplit_once('-')?;
-    let (build, timestamp, ordinal) = if tail.len() == 12 {
-        (prefix, tail, 1)
-    } else {
-        let ordinal = tail.parse::<u32>().ok().filter(|ordinal| *ordinal >= 2)?;
-        let (build, timestamp) = prefix.rsplit_once('-')?;
-        (build, timestamp, ordinal)
-    };
-    (build.contains("-tp") && timestamp.len() == 12 && timestamp.bytes().all(|byte| byte.is_ascii_digit()))
-        .then_some((build, (timestamp, ordinal)))
+    flare_helios::core::naming::parse_version(version)
+        .map(|parsed| (parsed.build, parsed.order()))
 }
 
 fn home_versions(entries: &[crate::application::LibraryEntry]) -> HashMap<&str, &str> {

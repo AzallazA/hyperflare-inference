@@ -240,6 +240,79 @@ pub fn collision(base: &str, ordinal: u32) -> Option<String> {
     (ordinal >= 2).then(|| format!("{base}-{ordinal}"))
 }
 
+/// Parsed components of a timestamped cache entry name.
+///
+/// Matches names produced by [`candidate`], [`deployment_candidate`],
+/// [`unknown_device_candidate`], and [`collision`]:
+/// `<platform>-tp<N>[+tp<M>...]-<YYYYMMDDHHMM>[-<ordinal>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedVersion<'a> {
+    /// Platform and tensor-parallel build label (for example `gb202-tp1`,
+    /// `gb202-tp1+tp2`, or `unknown-device-tp1`).
+    pub build: &'a str,
+    /// UTC minute-resolution timestamp (`YYYYMMDDHHMM`).
+    pub timestamp: &'a str,
+    /// Collision ordinal within the same minute: `1` for bare timestamps,
+    /// `2` and above for `-2`, `-3`, ... suffixes.
+    pub ordinal: u32,
+}
+
+impl<'a> ParsedVersion<'a> {
+    /// Comparable chronological key within one build.
+    pub fn order(&self) -> (&'a str, u32) {
+        (self.timestamp, self.ordinal)
+    }
+}
+
+/// Parse a timestamped cache entry name into its build label and chronological order.
+///
+/// Custom or unrecognized names return `None`.
+pub fn parse_version(version: &str) -> Option<ParsedVersion<'_>> {
+    let (prefix, tail) = version.rsplit_once('-')?;
+    let (build, timestamp, ordinal) = if tail.len() == 12 {
+        (prefix, tail, 1)
+    } else {
+        if tail.is_empty()
+            || tail.starts_with('0')
+            || !tail.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let ordinal = tail.parse::<u32>().ok().filter(|ordinal| *ordinal >= 2)?;
+        let (build, timestamp) = prefix.rsplit_once('-')?;
+        (build, timestamp, ordinal)
+    };
+    if timestamp.len() != 12 || !timestamp.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if !is_valid_build(build) {
+        return None;
+    }
+    Some(ParsedVersion {
+        build,
+        timestamp,
+        ordinal,
+    })
+}
+
+fn is_valid_build(build: &str) -> bool {
+    let Some((platform, deployments)) = build.rsplit_once('-') else {
+        return false;
+    };
+    if platform.is_empty() || deployments.is_empty() {
+        return false;
+    }
+    deployments.split('+').all(|segment| {
+        let Some(size) = segment.strip_prefix("tp") else {
+            return false;
+        };
+        !size.is_empty()
+            && !size.starts_with('0')
+            && size.bytes().all(|byte| byte.is_ascii_digit())
+            && size.parse::<u32>().is_ok_and(|value| value > 0)
+    })
+}
+
 /// Howard Hinnant's civil-from-days algorithm, for UTC fields only.
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -384,5 +457,61 @@ mod tests {
         assert!(collision(&base, 1).is_none());
         assert_eq!(collision(&base, 2).unwrap(), format!("{base}-2"));
         assert_eq!(collision(&base, 3).unwrap(), format!("{base}-3"));
+    }
+
+    #[test]
+    fn parse_version_recovers_build_timestamp_and_numeric_collision_order() {
+        let first = parse_version("gb10-tp1-202611282212").unwrap();
+        let second = parse_version("gb10-tp1-202611282212-2").unwrap();
+        let tenth = parse_version("gb10-tp1-202611282212-10").unwrap();
+        let next_minute = parse_version("gb10-tp1-202611282213").unwrap();
+        assert_eq!(
+            first,
+            ParsedVersion {
+                build: "gb10-tp1",
+                timestamp: "202611282212",
+                ordinal: 1,
+            }
+        );
+        assert_eq!(second.build, "gb10-tp1");
+        assert_eq!(tenth.build, "gb10-tp1");
+        assert!(first.order() < second.order());
+        assert!(second.order() < tenth.order());
+        assert!(tenth.order() < next_minute.order());
+
+        let union = parse_version("gb202-tp1+tp2-202610170923-3").unwrap();
+        assert_eq!(
+            union,
+            ParsedVersion {
+                build: "gb202-tp1+tp2",
+                timestamp: "202610170923",
+                ordinal: 3,
+            }
+        );
+        let unknown = parse_version("unknown-device-tp1+tp4-202610170923").unwrap();
+        assert_eq!(unknown.build, "unknown-device-tp1+tp4");
+        assert_eq!(unknown.ordinal, 1);
+
+        for invalid in [
+            "custom-core",
+            "version-one",
+            "gb10-tp1-build",
+            "gb10-tp0-202611282212",
+            "gb10-tp01-202611282212",
+            "gb10-tp1+-202611282212",
+            "-tp1-202611282212",
+            "my-tp-experiment-202611282212",
+            "gb10-tp1-202611282212-1",
+            "gb10-tp1-202611282212-02",
+            "gb10-tp1-202611282212-+2",
+            "gb10-tp1-20261128221",
+            "gb10-tp1-2026112822123",
+            "abcdef0123456789-legacy",
+        ] {
+            assert!(
+                parse_version(invalid).is_none(),
+                "unexpectedly parsed {invalid:?}"
+            );
+        }
     }
 }

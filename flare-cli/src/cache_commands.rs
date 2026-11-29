@@ -480,7 +480,66 @@ fn remove_entry(
     Ok(())
 }
 
+fn pruned_entry_json(entry: &cache::PrunedVersion) -> Value {
+    let identity = cache::model_identity(&entry.model_key)
+        .unwrap_or_else(|_| entry.model_key.clone());
+    serde_json::json!({
+        "model": identity,
+        "model_key": entry.model_key,
+        "version": entry.version,
+    })
+}
+
+fn pruned_entry_label(entry: &cache::PrunedVersion) -> String {
+    let identity = cache::model_identity(&entry.model_key)
+        .unwrap_or_else(|_| entry.model_key.clone());
+    text(&Value::String(format!("{identity}@{}", entry.version)))
+}
+
+fn render_pruned(pruned: &cache::Pruned, output: &mut Canvas) {
+    output.heading("Pruned model versions");
+    output.row(
+        "Removed versions",
+        &thousands(pruned.removed.len() as u64),
+    );
+    for entry in &pruned.removed {
+        output.row("Removed", &pruned_entry_label(entry));
+    }
+    if !pruned.preserved_default.is_empty() {
+        output.row(
+            "Preserved defaults",
+            &thousands(pruned.preserved_default.len() as u64),
+        );
+        for entry in &pruned.preserved_default {
+            output.row("Default", &pruned_entry_label(entry));
+        }
+    }
+    if !pruned.preserved_leased.is_empty() {
+        output.row(
+            "Preserved in use",
+            &thousands(pruned.preserved_leased.len() as u64),
+        );
+        for entry in &pruned.preserved_leased {
+            output.row("In use", &pruned_entry_label(entry));
+        }
+    }
+    if !pruned.preserved_unrecognized.is_empty() {
+        output.row(
+            "Preserved unrecognized",
+            &thousands(pruned.preserved_unrecognized.len() as u64),
+        );
+        for entry in &pruned.preserved_unrecognized {
+            output.row("Unrecognized", &pruned_entry_label(entry));
+        }
+    }
+}
+
 fn collect(root: &Root, gc: CacheGc, plain: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let pruned = if gc.prune {
+        Some(root.prune_versions()?)
+    } else {
+        None
+    };
     let collected = root.collect()?;
     let parent = gc.cache_dir.as_deref().unwrap_or(root.path());
     let reclaimed = if gc.downloads {
@@ -495,12 +554,23 @@ fn collect(root: &Root, gc: CacheGc, plain: bool) -> Result<(), Box<dyn std::err
             "legacy_containers": collected.legacy,
             "preserved_transport_trees": collected.preserved_transport,
         });
+        if let Some(pruned) = &pruned {
+            document["pruned"] = serde_json::json!({
+                "removed": pruned.removed.iter().map(pruned_entry_json).collect::<Vec<_>>(),
+                "preserved_default": pruned.preserved_default.iter().map(pruned_entry_json).collect::<Vec<_>>(),
+                "preserved_leased": pruned.preserved_leased.iter().map(pruned_entry_json).collect::<Vec<_>>(),
+                "preserved_unrecognized": pruned.preserved_unrecognized.iter().map(pruned_entry_json).collect::<Vec<_>>(),
+            });
+        }
         if let Some(reclaimed) = &reclaimed {
             document["downloads"] = serde_json::to_value(reclaimed)?;
         }
         println!("{document}");
     } else {
         let mut output = Canvas::terminal(plain);
+        if let Some(pruned) = &pruned {
+            render_pruned(pruned, &mut output);
+        }
         output.heading("Unused model storage freed");
         output.row(
             "Temporary directories",
@@ -528,6 +598,7 @@ fn collect(root: &Root, gc: CacheGc, plain: bool) -> Result<(), Box<dyn std::err
         if collected.staging == 0
             && collected.objects == 0
             && collected.legacy == 0
+            && pruned.as_ref().is_none_or(|pruned| pruned.removed.is_empty())
             && reclaimed.as_ref().is_none_or(|reclaimed| {
                 reclaimed.complete_files == 0
                     && reclaimed.partial_files == 0

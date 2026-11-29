@@ -1895,7 +1895,7 @@ flare models download REPOSITORY [download flags]
 flare models select MODEL@VERSION
 flare models remove MODEL@VERSION [--clear-default]
 flare models downloads [--cache-dir PATH] [--json]
-flare models gc [--json] [--downloads [--cache-dir PATH]]
+flare models gc [--prune] [--json] [--downloads [--cache-dir PATH]]
 ```
 
 `flare models download` is an alias for `flare download`, with identical flags,
@@ -1907,11 +1907,23 @@ refuses an entry that any process leases and refuses the selected default unless
 `--clear-default` is given; it never replaces the default with another entry
 silently. `gc` runs the cache's collection pass: it removes abandoned staging
 trees, unreferenced payload objects, and unreferenced logical-resource
-containers under `blobs/legacy/`. It does
-not evict published entries, selected refs, or leased objects. A failed export
-leaves only an abandoned staging tree, which `gc` reclaims; an entry
-published under `models/` is removed only by `models remove`. There is no
+containers under `blobs/legacy/`. Without `--prune`, `gc` does not evict
+published entries, selected refs, or leased objects. A failed export leaves only
+an abandoned staging tree, which `gc` reclaims; an entry published under
+`models/` is removed only by `models remove` or `models gc --prune`. There is no
 automatic reclamation of published entries.
+
+`gc --prune` removes superseded model versions before the collection pass so
+that `gc` reclaims payload objects and legacy containers no longer referenced by
+any remaining entry. Entries whose names follow the timestamped build scheme
+(`<platform>-tp<N>[+tp<M>...]-<YYYYMMDDHHMM>[-<ordinal>]`) are grouped by model
+and build (`<platform>-tp<N>[+tp<M>...]`) and ordered by timestamp and numeric
+collision ordinal (`-2`, `-3`, ...). Within each `(model, build)` group, the
+newest readable entry is retained and strictly older entries are removed.
+Entries selected as a model's default ref, leased by another process, or named
+outside the timestamped build scheme are preserved, and an unreadable entry
+never displaces a readable entry as the retained anchor. `--prune` never changes
+or clears a model's default ref.
 
 An unlocked staging tree that holds recognizable Hugging Face transport data is
 a resumable download partial, not abandoned export work. `gc` preserves it and
@@ -2027,14 +2039,17 @@ skipped and reported as active. Reclamation:
   per-file lock check; safe inactivity cannot be established. They are reported
   as unverified legacy staging.
 
-`gc --json` adds `preserved_transport_trees` to the ordinary result and, with
-`--downloads`, a `downloads` object containing `present`, `marker`,
-`acquisition_active`, `repository_refs`, `snapshot_files`, `complete_files`, `complete_bytes`,
-`partial_files`, `partial_bytes`, `active_files`, `active_bytes`,
-`quarantined_files`, `quarantined_bytes`, `adopted_files`, `adopted_bytes`,
-`retained`, `legacy_trees`,
-`legacy_bytes`, `legacy_active`, `legacy_unknown_trees`, `legacy_unverified`,
-and `retained_bytes`. Each `retained` entry reports `scope`, `retained_bytes`,
+`gc --json` reports `staging_trees`, `payload_objects`, `legacy_containers`, and
+`preserved_transport_trees`. With `--prune`, it adds a `pruned` object
+containing `removed`, `preserved_default`, `preserved_leased`, and
+`preserved_unrecognized`, each an array of `{model, model_key, version}`
+objects. With `--downloads`, it adds a `downloads` object containing `present`,
+`marker`, `acquisition_active`, `repository_refs`, `snapshot_files`,
+`complete_files`, `complete_bytes`, `partial_files`, `partial_bytes`,
+`active_files`, `active_bytes`, `quarantined_files`, `quarantined_bytes`,
+`adopted_files`, `adopted_bytes`, `retained`, `legacy_trees`, `legacy_bytes`,
+`legacy_active`, `legacy_unknown_trees`, `legacy_unverified`, and
+`retained_bytes`. Each `retained` entry reports `scope`, `retained_bytes`,
 `active_files`, and `active_bytes`.
 
 Inspection is a read-only snapshot: a transfer that starts after a missing lock

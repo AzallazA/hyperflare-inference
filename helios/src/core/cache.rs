@@ -2846,6 +2846,108 @@ impl Root {
         Ok(())
     }
 
+    /// Remove published entries that are strictly older than a readable entry of
+    /// the same `(model, build)`, preserving each model's selected default,
+    /// leased entries, and entries whose names do not follow the timestamped
+    /// build naming scheme.
+    pub fn prune_versions(&self) -> Result<Pruned> {
+        let mut pruned = Pruned::default();
+        for model in self.models()? {
+            let _publication = Lock::shared(self.publication_lock())?;
+            let _coordination = Lock::exclusive(self.lock_path("models", &model))?;
+            let selected = self.ref_entry(&model)?;
+            let versions = self.versions(&model)?;
+            let mut by_build: BTreeMap<&str, Vec<(&str, (&str, u32))>> = BTreeMap::new();
+            for version in &versions {
+                let directory = self.root.join("models").join(&model).join(version);
+                if !directory.is_dir() {
+                    continue;
+                }
+                match super::naming::parse_version(version) {
+                    Some(parsed) => {
+                        by_build
+                            .entry(parsed.build)
+                            .or_default()
+                            .push((version.as_str(), parsed.order()));
+                    }
+                    None => {
+                        pruned.preserved_unrecognized.push(PrunedVersion {
+                            model_key: model.clone(),
+                            version: version.clone(),
+                        });
+                    }
+                }
+            }
+            let mut removed_any = false;
+            for entries in by_build.values_mut() {
+                if entries.len() < 2 {
+                    continue;
+                }
+                // Check newest candidates first so an unreadable newer entry cannot
+                // displace the newest readable version of this build.
+                entries.sort_by(|left, right| right.1.cmp(&left.1));
+                let mut anchor = None;
+                for (index, (version, _)) in entries[..entries.len() - 1].iter().enumerate() {
+                    if self.is_readable_entry(&model, version)? {
+                        anchor = Some(index);
+                        break;
+                    }
+                }
+                let Some(anchor) = anchor else {
+                    continue;
+                };
+                for &(version, _) in &entries[anchor + 1..] {
+                    if selected.as_deref() == Some(version) {
+                        pruned.preserved_default.push(PrunedVersion {
+                            model_key: model.clone(),
+                            version: version.to_owned(),
+                        });
+                        continue;
+                    }
+                    let Some(_lease) = Lock::try_exclusive(self.entry_lock(&model, version))?
+                    else {
+                        pruned.preserved_leased.push(PrunedVersion {
+                            model_key: model.clone(),
+                            version: version.to_owned(),
+                        });
+                        continue;
+                    };
+                    let directory = self.root.join("models").join(&model).join(version);
+                    if !directory.is_dir() {
+                        continue;
+                    }
+                    remove_tree(&directory)?;
+                    self.remove_origin(&model, version)?;
+                    removed_any = true;
+                    pruned.removed.push(PrunedVersion {
+                        model_key: model.clone(),
+                        version: version.to_owned(),
+                    });
+                }
+            }
+            if removed_any {
+                syncdir(&self.root.join("models").join(&model))?;
+            }
+        }
+        pruned.sort();
+        Ok(pruned)
+    }
+
+    fn is_readable_entry(&self, model: &str, entry: &str) -> Result<bool> {
+        let directory = self.root.join("models").join(model).join(entry);
+        if !directory.is_dir() {
+            return Ok(false);
+        }
+        let lease = Lock::shared(self.entry_lock(model, entry))?;
+        let leased = Entry {
+            model: model.to_owned(),
+            id: entry.to_owned(),
+            directory,
+            _lease: lease,
+        };
+        Ok(self.summarize_entry(&leased).is_ok())
+    }
+
     /// Reclaim abandoned staging work and objects no published entry or live
     /// staging tree references, under exclusive publication coordination.
     pub fn collect(&self) -> Result<Collected> {
@@ -3825,6 +3927,35 @@ pub struct Collected {
     pub legacy: usize,
     /// Unlocked staging trees holding a resumable Hugging Face transport cache.
     pub preserved_transport: usize,
+}
+
+/// One cache entry reported by [`Root::prune_versions`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PrunedVersion {
+    pub model_key: String,
+    pub version: String,
+}
+
+/// Results for one [`Root::prune_versions`] pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// Superseded versions removed from the cache.
+    pub removed: Vec<PrunedVersion>,
+    /// Superseded versions kept because they are selected as a model's default.
+    pub preserved_default: Vec<PrunedVersion>,
+    /// Superseded versions kept because another process holds a lease on them.
+    pub preserved_leased: Vec<PrunedVersion>,
+    /// Versions kept because their names do not match the timestamped build scheme.
+    pub preserved_unrecognized: Vec<PrunedVersion>,
+}
+
+impl Pruned {
+    fn sort(&mut self) {
+        self.removed.sort();
+        self.preserved_default.sort();
+        self.preserved_leased.sort();
+        self.preserved_unrecognized.sort();
+    }
 }
 
 /// Process-owned file lock; dropping the descriptor releases it.
@@ -8129,6 +8260,300 @@ mod tests {
         drop(entry);
     }
 
+    fn install_version(
+        root: &Root,
+        scratch: &Path,
+        model: &str,
+        version: &str,
+        payload: &[u8],
+        select: bool,
+    ) -> PayloadId {
+        let id = PayloadId::of(payload);
+        let dir = scratch.join(format!("src-{model}-{version}"));
+        let publisher = publish_fixture(&dir, &[("weights", payload)], &[(id, 0)]);
+        let source = core_source(&dir, &publisher);
+        if select {
+            root.install_core(source, model, version).unwrap();
+        } else {
+            root.install_core_staged(source, model, version).unwrap();
+        }
+        id
+    }
+
+    #[test]
+    fn prune_versions_keeps_latest_per_build_and_reclaims_only_unshared_objects() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let model = model_key("owner/example").unwrap();
+
+        let shared = b"shared-weight-payload-bytes";
+        let old_tp1_a = b"old-tp1-a-unique-payload";
+        let old_tp1_b = b"old-tp1-b-unique-payload";
+        let old_tp4 = b"old-tp4-unique-payload";
+        let custom_payload = b"custom-unique-payload";
+
+        let id_old_tp1_a = install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000",
+            old_tp1_a,
+            false,
+        );
+        let id_old_tp1_b = install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000-2",
+            old_tp1_b,
+            false,
+        );
+        let id_shared = install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000-10",
+            shared,
+            true,
+        );
+        let id_old_tp4 = install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp4-202611271000",
+            old_tp4,
+            false,
+        );
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp4-202611280900",
+            shared,
+            false,
+        );
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb10-tp1-202611200000",
+            shared,
+            false,
+        );
+        let id_custom = install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "custom-version",
+            custom_payload,
+            false,
+        );
+
+        let old_entry = root.entry(&model, "gb202-tp1-202611281000").unwrap();
+        let kept_entry = root.entry(&model, "gb202-tp1-202611281000-10").unwrap();
+        root.publish_entry_source("sel-old", "commit-old", &old_entry, [1u8; 32])
+            .unwrap();
+        root.publish_entry_source("sel-kept", "commit-kept", &kept_entry, [2u8; 32])
+            .unwrap();
+        let old_origin = root.origin_path(&model, "gb202-tp1-202611281000");
+        assert!(old_origin.is_file());
+        drop(old_entry);
+        drop(kept_entry);
+
+        let pruned = root.prune_versions().unwrap();
+        assert_eq!(
+            pruned.removed,
+            vec![
+                PrunedVersion {
+                    model_key: model.clone(),
+                    version: "gb202-tp1-202611281000".into(),
+                },
+                PrunedVersion {
+                    model_key: model.clone(),
+                    version: "gb202-tp1-202611281000-2".into(),
+                },
+                PrunedVersion {
+                    model_key: model.clone(),
+                    version: "gb202-tp4-202611271000".into(),
+                },
+            ]
+        );
+        assert!(pruned.preserved_default.is_empty());
+        assert!(pruned.preserved_leased.is_empty());
+        assert_eq!(
+            pruned.preserved_unrecognized,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "custom-version".into(),
+            }]
+        );
+        assert!(!old_origin.exists(), "pruned entry origin must be removed");
+        let kept_entry = root.entry(&model, "gb202-tp1-202611281000-10").unwrap();
+        assert!(root.entry_source(&kept_entry).unwrap().is_some());
+        drop(kept_entry);
+
+        assert_eq!(
+            root.versions(&model).unwrap(),
+            vec![
+                "custom-version".to_string(),
+                "gb10-tp1-202611200000".to_string(),
+                "gb202-tp1-202611281000-10".to_string(),
+                "gb202-tp4-202611280900".to_string(),
+            ]
+        );
+
+        let collected = root.collect().unwrap();
+        assert_eq!(collected.objects, 3);
+        assert!(root.payload(id_old_tp1_a).unwrap().is_none());
+        assert!(root.payload(id_old_tp1_b).unwrap().is_none());
+        assert!(root.payload(id_old_tp4).unwrap().is_none());
+        assert!(root.payload(id_shared).unwrap().is_some());
+        assert!(root.payload(id_custom).unwrap().is_some());
+    }
+
+    #[test]
+    fn prune_versions_preserves_selected_default_and_leased_entries() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let model = model_key("owner/pinned").unwrap();
+
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611270900",
+            b"oldest-bytes",
+            false,
+        );
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000",
+            b"selected-default-bytes",
+            true,
+        );
+        let id_leased = install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000-2",
+            b"leased-bytes",
+            false,
+        );
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000-10",
+            b"newest-bytes",
+            false,
+        );
+
+        let lease = root.entry(&model, "gb202-tp1-202611281000-2").unwrap();
+        let first = root.prune_versions().unwrap();
+        assert_eq!(
+            first.removed,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "gb202-tp1-202611270900".into(),
+            }]
+        );
+        assert_eq!(
+            first.preserved_default,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "gb202-tp1-202611281000".into(),
+            }]
+        );
+        assert_eq!(
+            first.preserved_leased,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "gb202-tp1-202611281000-2".into(),
+            }]
+        );
+        assert_eq!(
+            root.ref_entry(&model).unwrap().as_deref(),
+            Some("gb202-tp1-202611281000")
+        );
+
+        drop(lease);
+        let second = root.prune_versions().unwrap();
+        assert_eq!(
+            second.removed,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "gb202-tp1-202611281000-2".into(),
+            }]
+        );
+        assert_eq!(
+            second.preserved_default,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "gb202-tp1-202611281000".into(),
+            }]
+        );
+        assert!(second.preserved_leased.is_empty());
+        assert_eq!(root.collect().unwrap().objects, 2);
+        assert!(root.payload(id_leased).unwrap().is_none());
+    }
+
+    #[test]
+    fn prune_versions_never_lets_unreadable_entries_displace_a_readable_anchor() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let model = model_key("owner/corrupt").unwrap();
+
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611271000",
+            b"old-readable",
+            false,
+        );
+        install_version(
+            &root,
+            &temporary.0,
+            &model,
+            "gb202-tp1-202611281000",
+            b"newest-readable",
+            false,
+        );
+        for broken in [
+            "gb202-tp1-202611291000",
+            "gb10-tp1-202611271000",
+            "gb10-tp1-202611281000",
+        ] {
+            let mut staging = root.stage(&model, broken).unwrap();
+            staging.write("model.safetensors", b"not a valid core").unwrap();
+            drop(staging.commit().unwrap());
+        }
+
+        let pruned = root.prune_versions().unwrap();
+        assert_eq!(
+            pruned.removed,
+            vec![PrunedVersion {
+                model_key: model.clone(),
+                version: "gb202-tp1-202611271000".into(),
+            }]
+        );
+        assert_eq!(
+            root.versions(&model).unwrap(),
+            vec![
+                "gb10-tp1-202611271000".to_string(),
+                "gb10-tp1-202611281000".to_string(),
+                "gb202-tp1-202611281000".to_string(),
+                "gb202-tp1-202611291000".to_string(),
+            ]
+        );
+        assert_eq!(
+            root.ref_entry(&model).unwrap(),
+            None,
+            "pruning without a default ref must not create one"
+        );
+    }
 }
 
 #[cfg(test)]
