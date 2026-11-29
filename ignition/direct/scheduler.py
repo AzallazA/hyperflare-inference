@@ -446,6 +446,18 @@ class Request:
     def core_parameters(self):
         return self._core_parameters
 
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+
+        copied = object.__new__(type(self))
+        memo[id(self)] = copied
+        for key, value in self.__dict__.items():
+            if isinstance(value, MappingProxyType):
+                setattr(copied, key, MappingProxyType(deepcopy(dict(value), memo)))
+            else:
+                setattr(copied, key, deepcopy(value, memo))
+        return copied
+
     @property
     def pending_token(self):
         return (self.prompt + self.generated)[self.consumed]
