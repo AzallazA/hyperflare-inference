@@ -2,15 +2,19 @@
 """Check bounded Helios ownership, accounting, and rank protocols against Rust."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 
 
 MODEL = Path(__file__).resolve().parent
 ROOT = MODEL.parent.parent
+PRINT_LOCK = threading.Lock()
 TEST = "scheduler::lifecycle_tests::scheduler_matches_lifecycle_model"
 RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model"
 DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
@@ -31,14 +35,51 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
-def run(command, *, cwd=ROOT):
+def emit(lines):
+    if not lines:
+        return
+    with PRINT_LOCK:
+        for line in lines:
+            print(line, flush=True)
+
+
+def run(command, *, cwd=ROOT, quiet=False):
     result = subprocess.run(command, cwd=cwd, text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, timeout=300)
-    for line in result.stdout.splitlines():
-        if not any(line.startswith(check[2]) for check in CHECKS):
-            print(line, flush=True)
+    if not quiet or result.returncode != 0:
+        lines = [line for line in result.stdout.splitlines()
+                 if not any(line.startswith(check[2]) for check in CHECKS)]
+        emit(lines)
     result.check_returncode()
     return result.stdout
+
+
+def link_or_copy(src: Path, dst: Path):
+    try:
+        os.symlink(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
+def build_test_binary(cargo):
+    result = subprocess.run(cargo + ["--no-run", "--message-format=json"], cwd=ROOT,
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+    if result.stderr:
+        emit(result.stderr.splitlines())
+    result.check_returncode()
+    executable = None
+    for line in result.stdout.splitlines():
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (message.get("reason") == "compiler-artifact"
+                and message.get("profile", {}).get("test")
+                and message.get("executable")):
+            executable = Path(message["executable"])
+    if executable is None:
+        raise RuntimeError("cargo test --no-run produced no helios test executable")
+    return executable
 
 
 def tla(value):
@@ -49,7 +90,7 @@ def tla(value):
     return str(value)
 
 
-def check_observations(output, directory, java, jar, module, prefix, width):
+def parse_observations(output, module, prefix, width):
     edges = [json.loads(line.removeprefix(prefix))
              for line in output.splitlines() if line.startswith(prefix)]
     if not edges:
@@ -57,16 +98,15 @@ def check_observations(output, directory, java, jar, module, prefix, width):
     for before, action, after in edges:
         if len(before) != width or len(action) != 3 or len(after) != width:
             raise ValueError(f"invalid {module} projection geometry")
-    cfg = (MODEL / f"{module}.cfg").read_text()
-    if "SPECIFICATION Spec" not in cfg:
-        raise RuntimeError(f"unexpected SPECIFICATION line in {module}.cfg")
-    observed_cfg = (
-        cfg.replace("SPECIFICATION Spec", "SPECIFICATION ObservedSpec", 1).rstrip()
-        + "\nINVARIANT Corresponds\n"
-    )
-    for offset in range(0, len(edges), 2000):
-        cases = ",\n".join(tla(edge) for edge in edges[offset:offset + 2000])
-        (directory / "Observed.tla").write_text(
+    return edges
+
+
+def run_observed_batch(batch_dir, module_tla, observed_cfg, chunk, java, jar, module, *, quiet=True):
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        link_or_copy(module_tla, batch_dir / f"{module}.tla")
+        cases = ",\n".join(tla(edge) for edge in chunk)
+        (batch_dir / "Observed.tla").write_text(
             "---------------- MODULE Observed ----------------\n"
             f"EXTENDS {module}\nVARIABLE edgeIndex, observed, side\n"
             f"Edges == <<\n{cases}\n>>\n"
@@ -89,15 +129,116 @@ def check_observations(output, directory, java, jar, module, prefix, width):
             "ObservedSpec == ObservedInit /\\ [][ObservedNext]_<<state, edgeIndex, observed, side>>\n"
             "=================================================\n"
         )
-        (directory / "Observed.cfg").write_text(observed_cfg)
-        run(tlc(java, jar, directory, "Observed"), cwd=directory)
-    print(f"Checked {len(edges)} observed Rust transitions against {module}.tla", flush=True)
+        (batch_dir / "Observed.cfg").write_text(observed_cfg)
+        run(tlc(java, jar, batch_dir, "Observed", xmx="512m"), cwd=batch_dir, quiet=quiet)
+    finally:
+        shutil.rmtree(batch_dir, ignore_errors=True)
 
 
-def tlc(java, jar, directory, module, config=None):
+def check_observations(output, directory, java, jar, module, prefix, width, *, jobs=1):
+    edges = parse_observations(output, module, prefix, width)
+    cfg = (MODEL / f"{module}.cfg").read_text()
+    if "SPECIFICATION Spec" not in cfg:
+        raise RuntimeError(f"unexpected SPECIFICATION line in {module}.cfg")
+    observed_cfg = (
+        cfg.replace("SPECIFICATION Spec", "SPECIFICATION ObservedSpec", 1).rstrip()
+        + "\nINVARIANT Corresponds\n"
+    )
+    module_tla = directory / f"{module}.tla"
+    chunks = [edges[offset:offset + 2000] for offset in range(0, len(edges), 2000)]
+    if jobs <= 1 or len(chunks) == 1:
+        for batch_index, chunk in enumerate(chunks):
+            run_observed_batch(
+                directory / f"obs-{module}-{batch_index}",
+                module_tla,
+                observed_cfg,
+                chunk,
+                java,
+                jar,
+                module,
+            )
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = [
+                pool.submit(
+                    run_observed_batch,
+                    directory / f"obs-{module}-{batch_index}",
+                    module_tla,
+                    observed_cfg,
+                    chunk,
+                    java,
+                    jar,
+                    module,
+                )
+                for batch_index, chunk in enumerate(chunks)
+            ]
+            for future in as_completed(futures):
+                future.result()
+    emit([f"Checked {len(edges)} observed Rust transitions against {module}.tla"])
+
+
+def run_observed_checks(test_bin, directory, java, jar, jobs):
+    def run_rust(check):
+        module, test, prefix, width = check
+        exact = ["--exact"] if test == TEST else []
+        output = run([str(test_bin), test] + exact + ["--nocapture"])
+        return module, parse_observations(output, module, prefix, width)
+
+    collected = []
+    with ThreadPoolExecutor(max_workers=min(jobs, len(CHECKS))) as pool:
+        futures = [pool.submit(run_rust, check) for check in CHECKS]
+        for future in futures:
+            collected.append(future.result())
+
+    batch_tasks = []
+    edge_counts = {}
+    for module, edges in collected:
+        edge_counts[module] = len(edges)
+        cfg = (MODEL / f"{module}.cfg").read_text()
+        if "SPECIFICATION Spec" not in cfg:
+            raise RuntimeError(f"unexpected SPECIFICATION line in {module}.cfg")
+        observed_cfg = (
+            cfg.replace("SPECIFICATION Spec", "SPECIFICATION ObservedSpec", 1).rstrip()
+            + "\nINVARIANT Corresponds\n"
+        )
+        module_tla = directory / f"{module}.tla"
+        for batch_index, offset in enumerate(range(0, len(edges), 2000)):
+            batch_tasks.append((
+                directory / f"obs-{module}-{batch_index}",
+                module_tla,
+                observed_cfg,
+                edges[offset:offset + 2000],
+                module,
+            ))
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = [
+            pool.submit(
+                run_observed_batch,
+                batch_dir,
+                module_tla,
+                observed_cfg,
+                chunk,
+                java,
+                jar,
+                module,
+            )
+            for batch_dir, module_tla, observed_cfg, chunk, module in batch_tasks
+        ]
+        for future in as_completed(futures):
+            future.result()
+    for module, count in edge_counts.items():
+        emit([f"Checked {count} observed Rust transitions against {module}.tla"])
+
+
+def tlc(java, jar, directory, module, config=None, *, xmx="1g"):
     config = config or f"{module}.cfg"
-    return [java, "-XX:+UseParallelGC", "-Xmx1g", "-cp", str(jar), "tlc2.TLC",
-            "-workers", "1", "-metadir", str(directory / f"states-{Path(config).stem}"),
+    stem = Path(config).stem
+    tmp_dir = directory / f"tmp-{stem}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    return [java, "-XX:+UseParallelGC", f"-Xmx{xmx}", f"-Djava.io.tmpdir={tmp_dir}",
+            "-cp", str(jar), "tlc2.TLC",
+            "-workers", "1", "-metadir", str(directory / f"states-{stem}"),
             "-config", config, f"{module}.tla"]
 
 
@@ -113,7 +254,7 @@ def check_mutations(cargo, source, test, mutations):
             except subprocess.CalledProcessError as failure:
                 if expected not in failure.output:
                     raise RuntimeError(f"{name} failed for an unexpected reason") from failure
-                print(f"Detected Rust mutation: {name}", flush=True)
+                emit([f"Detected Rust mutation: {name}"])
             else:
                 raise RuntimeError(f"lifecycle verification missed the {name} mutation")
             finally:
@@ -122,34 +263,42 @@ def check_mutations(cargo, source, test, mutations):
         source.write_text(original)
 
 
-def check_model_mutation(directory, java, jar, module, needle, replacement, invariant):
-    source = directory / f"{module}.tla"
-    original = source.read_text()
-    if original.count(needle) != 1:
-        raise RuntimeError(f"update the {invariant} mutation for {module}")
-    source.write_text(original.replace(needle, replacement, 1))
+def check_model_mutation(directory, java, jar, module, needle, replacement, invariant, index):
+    mut_dir = directory / f"mut-{index}-{module}"
+    mut_dir.mkdir(parents=True, exist_ok=True)
     try:
-        run(tlc(java, jar, directory, module), cwd=directory)
-    except subprocess.CalledProcessError as failure:
-        if f"Invariant {invariant} is violated" not in failure.output:
-            raise RuntimeError("model mutation failed for an unexpected reason") from failure
-        print(f"Detected TLA+ mutation: {invariant}", flush=True)
-    else:
-        raise RuntimeError(f"model missed {invariant} mutation")
+        original = (directory / f"{module}.tla").read_text()
+        if original.count(needle) != 1:
+            raise RuntimeError(f"update the {invariant} mutation for {module}")
+        (mut_dir / f"{module}.tla").write_text(original.replace(needle, replacement, 1))
+        link_or_copy(directory / f"{module}.cfg", mut_dir / f"{module}.cfg")
+        try:
+            run(tlc(java, jar, mut_dir, module), cwd=mut_dir, quiet=True)
+        except subprocess.CalledProcessError as failure:
+            if f"Invariant {invariant} is violated" not in failure.output:
+                raise RuntimeError("model mutation failed for an unexpected reason") from failure
+            emit([f"Detected TLA+ mutation: {invariant}"])
+        else:
+            raise RuntimeError(f"model missed {invariant} mutation")
     finally:
-        source.write_text(original)
+        shutil.rmtree(mut_dir, ignore_errors=True)
 
 
 def main():
+    default_jobs = min(os.cpu_count() or 1, 32)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--java", default="java", help="Java 11 or later executable")
     parser.add_argument("--tlc-jar", required=True, type=Path,
                         help="path to the TLA+ tools 1.7.4 tla2tools.jar")
     parser.add_argument("--target-dir", type=Path,
                         help="Cargo build directory, isolated from other worktrees")
+    parser.add_argument("--jobs", "-j", type=int, default=default_jobs,
+                        help=f"parallel TLC and Rust test workers (default: {default_jobs})")
     parser.add_argument("--mutations", action="store_true",
                         help="temporarily break covered Rust guards and require detection; use an idle worktree")
     args = parser.parse_args()
+    if args.jobs < 1:
+        raise ValueError("--jobs must be at least 1")
     jar = args.tlc_jar.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="helios-lifecycle-") as scratch:
         directory = Path(scratch)
@@ -157,34 +306,44 @@ def main():
                          for suffix in ["tla", "cfg"]]:
             shutil.copyfile(MODEL / filename, directory / filename)
         shutil.copyfile(MODEL / "Speculation16.cfg", directory / "Speculation16.cfg")
-        for module in MODELS:
-            run(tlc(args.java, jar, directory, module), cwd=directory)
-        run(tlc(args.java, jar, directory, "Speculation", "Speculation16.cfg"), cwd=directory)
+        model_runs = [(module, None) for module in MODELS] + [("Speculation", "Speculation16.cfg")]
+        with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_runs))) as pool:
+            futures = [
+                pool.submit(run, tlc(args.java, jar, directory, module, config), cwd=directory)
+                for module, config in model_runs
+            ]
+            for future in as_completed(futures):
+                future.result()
         cargo = ["cargo", "test", "--locked", "--manifest-path", "helios/Cargo.toml", "--lib",
                  "--features", "server"]
         if args.target_dir:
             cargo.extend(["--target-dir", str(args.target_dir.resolve())])
-        for module, test, prefix, width in CHECKS:
-            exact = ["--exact"] if test == TEST else []
-            output = run(cargo + [test, "--"] + exact + ["--nocapture"])
-            check_observations(output, directory, args.java, jar, module, prefix, width)
-        for test in ["cache::lifecycle_tests::reclaimable_projection_matches_eviction_with_pins",
-                     "scheduler::speculative_lifecycle_tests::packed_two_lane_completions_validate_atomically_for_bounded_geometry",
-                     "scheduler::speculative_lifecycle_tests::terminal_noop_and_cancel_preserve_queued_speculative_storage",
-                     "scheduler::cache_memory::tests::all_two_snapshot_alias_layouts_preserve_page_ownership_and_reservation_budget",
-                     "scheduler::cache_memory::tests::retain_snapshot_preserves_in_flight_and_protected_checkpoints_on_early_finish_and_preempt",
-                     "scheduler::cache_memory::tests::retain_snapshot_skips_in_flight_older_victim_and_evicts_only_reclaimable_row",
-                     "scheduler::cache_memory::tests::retain_snapshot_preserves_checkpoints_when_aliased_pages_are_held_by_live_kv",
-                     "execution::threaded::tests::poll_peer_acks_reports_peer_exit_even_when_all_acks_reached_target",
-                     "execution::threaded::tests::coordinate_step_aborts_before_commit_when_peer_exits_after_acks_or_during_local_validate",
-                     "server::runtime::phase_tests::unread_responses_finish_and_release_model_resources_but_retain_admission_capacity",
-                     "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
-                     "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement"]:
-            output = run(cargo + [test, "--", "--exact"])
+        test_bin = build_test_binary(cargo)
+        run_observed_checks(test_bin, directory, args.java, jar, args.jobs)
+        aux_tests = [
+            "cache::lifecycle_tests::reclaimable_projection_matches_eviction_with_pins",
+            "scheduler::speculative_lifecycle_tests::packed_two_lane_completions_validate_atomically_for_bounded_geometry",
+            "scheduler::speculative_lifecycle_tests::terminal_noop_and_cancel_preserve_queued_speculative_storage",
+            "scheduler::cache_memory::tests::all_two_snapshot_alias_layouts_preserve_page_ownership_and_reservation_budget",
+            "scheduler::cache_memory::tests::retain_snapshot_preserves_in_flight_and_protected_checkpoints_on_early_finish_and_preempt",
+            "scheduler::cache_memory::tests::retain_snapshot_skips_in_flight_older_victim_and_evicts_only_reclaimable_row",
+            "scheduler::cache_memory::tests::retain_snapshot_preserves_checkpoints_when_aliased_pages_are_held_by_live_kv",
+            "execution::threaded::tests::poll_peer_acks_reports_peer_exit_even_when_all_acks_reached_target",
+            "execution::threaded::tests::coordinate_step_aborts_before_commit_when_peer_exits_after_acks_or_during_local_validate",
+            "server::runtime::phase_tests::unread_responses_finish_and_release_model_resources_but_retain_admission_capacity",
+            "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
+            "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement",
+        ]
+        def run_aux(test):
+            output = run([str(test_bin), test, "--exact"])
             if "1 passed; 0 failed" not in output:
                 raise RuntimeError(f"{test} did not execute successfully")
+        with ThreadPoolExecutor(max_workers=min(args.jobs, len(aux_tests))) as pool:
+            futures = [pool.submit(run_aux, test) for test in aux_tests]
+            for future in as_completed(futures):
+                future.result()
         if args.mutations:
-            for module, needle, replacement, invariant in [
+            model_mutations = [
                 ("Lifecycle", "!.phase[slot] = IF waiting THEN Retiring ELSE Free",
                  "!.phase[slot] = Free", "QueuedReferencesRetainOwnership"),
                 ("RankProtocol", "before.queue[i].ready = Peers",
@@ -237,8 +396,24 @@ def main():
                  "       ELSE /\\ request \\notin before.deferred",
                  "    /\\ IF row = 0 THEN after = before\n"
                  "       ELSE /\\ TRUE", "DeferredHasNoReadyCapture"),
-            ]:
-                check_model_mutation(directory, args.java, jar, module, needle, replacement, invariant)
+            ]
+            with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
+                futures = [
+                    pool.submit(
+                        check_model_mutation,
+                        directory,
+                        args.java,
+                        jar,
+                        module,
+                        needle,
+                        replacement,
+                        invariant,
+                        index,
+                    )
+                    for index, (module, needle, replacement, invariant) in enumerate(model_mutations)
+                ]
+                for future in as_completed(futures):
+                    future.result()
             check_mutations(cargo, ROOT / "helios/src/scheduler.rs", TEST, [
                 ("premature retirement", "through: request.last_use,", "through: self.completed,",
                  "cancel released a slot referenced by queued work"),
@@ -478,10 +653,8 @@ def main():
                  "let pages = self.pages_through(request, lane.start_position + step.lane_advance_ceiling(lane) as u64);",
                  "queued lane must retain full target and draft page reservation"),
             ])
-            for module, test, prefix, width in CHECKS:
-                exact = ["--exact"] if test == TEST else []
-                output = run(cargo + [test, "--"] + exact + ["--nocapture"])
-                check_observations(output, directory, args.java, jar, module, prefix, width)
+            restored_bin = build_test_binary(cargo)
+            run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 
 
 if __name__ == "__main__":

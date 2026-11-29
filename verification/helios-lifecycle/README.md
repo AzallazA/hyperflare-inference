@@ -26,8 +26,10 @@ python3 verification/helios-lifecycle/check.py --tlc-jar /path/to/tla2tools.jar
 
 Use `--java /path/to/java` when Java is outside `PATH`. Use
 `--target-dir /path/to/build-directory` to isolate Cargo outputs from another
-worktree. Tool failure, a timeout, a Rust assertion, or a TLC violation fails the
-command. Temporary TLA modules and test inputs are removed on exit.
+worktree. Use `--jobs N` (`-j N`) to bound parallel TLC and Rust test workers
+(defaults to `min(os.cpu_count(), 32)`). Tool failure, a timeout, a Rust
+assertion, or a TLC violation fails the command. Temporary TLA modules and test
+inputs are removed on exit.
 
 In an idle worktree, add `--mutations` to check deliberate Rust faults in
 retirement fencing, generation validation, unconfirmed drain, rank readiness,
