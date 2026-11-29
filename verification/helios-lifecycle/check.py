@@ -653,6 +653,12 @@ def main():
                  "let pages = self.pages_through(request, lane.start_position + step.lane_advance_ceiling(lane) as u64);",
                  "queued lane must retain full target and draft page reservation"),
             ])
+            check_mutations(cargo, ROOT / "helios/src/scheduler/checkpoints.rs", CHECKS[7][1], [
+                ("dropped multi-chunk zero-budget fallback",
+                 "accounting.zero_budget_anchor = Some((raw_anchor, request.prompt_tokens, chosen));",
+                 "accounting.zero_budget_anchor = None;",
+                 "multi-chunk prefill must retain zero-budget prompt-end anchor fallback"),
+            ])
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 
