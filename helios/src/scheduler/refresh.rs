@@ -86,13 +86,9 @@ impl RefreshState {
         }
     }
 
-    pub fn idle(&mut self) {
-        self.credit_ns = self.credit_ns.min(0.0);
-        self.acceptance_credit_ns = self.acceptance_credit_ns.min(0.0);
-    }
-
     pub fn abort(&mut self) {
         self.active = false;
-        self.idle();
+        self.credit_ns = self.credit_ns.min(0.0);
+        self.acceptance_credit_ns = self.acceptance_credit_ns.min(0.0);
     }
 }

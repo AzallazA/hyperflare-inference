@@ -432,10 +432,11 @@ duration and returns zero only when every matching shape is unmeasured.
 Ordinary valid execution earns refresh credit at `0.002 / 0.998` times its
 measured duration, capped at 5 ms. Full credit permits a stale alternative to
 displace the ordinary winner, ordered by the later of its last valid observation
-and last attempted dispatch.
-Refresh pays for one complete physical program, including its proposal and
-verification work. Another refresh waits for full credit. Idle discards positive credit and preserves debt.
-This bounds aggregate refresh expense, not individual stalls; see
+and last attempted dispatch. Refresh pays for one complete physical program,
+including its proposal and verification work. Another refresh waits for full
+credit. Idle retains bounded earned credit (`<= 5 ms`) and negative debt; abort
+discards positive credit and preserves debt. This bounds aggregate refresh
+expense, not individual stalls; see
 [funded timing refresh](../docs/scheduling-runtime-design.md#funded-timing-refresh).
 
 Speculative width selection combines this cost with expected prefix survival,

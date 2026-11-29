@@ -436,8 +436,7 @@ because a saved plan can outlive the estimate's freshness interval.
 Ordinary valid completions earn `0.002 / 0.998` times their measured execution
 duration, capped at 5 ms. For queued executions, credited time is the maximum
 positive device interval; for isolated executions it is the larger of that
-interval and wall time. Initial discovery earns no credit. Idle discards
-positive credit and preserves debt.
+interval and wall time. Initial discovery earns no credit.
 
 Full credit permits one stale alternative to displace the ordinary measured
 winner. Feasible alternatives are ordered by the later of their last valid
@@ -461,8 +460,11 @@ P <= 0.002 / 0.998 * O + D.
 
 The allowance bounds aggregate expense with one nonpreemptible episode overrun;
 it does not cap individual decode stalls. Funding the first refresh requires
-2,495 ms of credited ordinary execution. Repeated shorter busy periods separated
-by idle can leave unused graph estimates stale indefinitely.
+2,495 ms of cumulative credited ordinary execution, accumulated across
+idle-separated requests because idle intervals add neither credit nor ordinary
+duration. When full credit carries across an idle gap longer than the freshness
+lifetime, the first waking request can execute one refresh episode before
+negative debt suppresses further probes.
 
 ## Funded acceptance learning
 
@@ -480,11 +482,13 @@ An acceptance episode pays one complete graph interval, including readiness
 stalls. Forecast observations stop at each lane's frozen `min(D + 1, W)`
 ceiling. Timing and acceptance ledgers never charge the same execution. An
 already-started episode can incur debt; another episode waits for full credit.
-Idle clears positive credit and preserves debt. For ordinary duration `O`,
-acceptance-probe duration `P`, and one episode's actual duration `D`, the bound is
-`P <= 0.01 / 0.99 * O + D`. Initial cost discovery is accounted separately.
-Cost-model estimates are median replay durations corrected for measured
-readiness stalls; exploration budgets use raw physical time.
+For ordinary duration `O`, acceptance-probe duration `P`, and one episode's
+actual duration `D`, the bound is `P <= 0.01 / 0.99 * O + D`. Initial cost
+discovery is accounted separately. Both timing-refresh and acceptance-learning
+ledgers retain bounded earned credit (`<= 5 ms`) and negative debt across idle,
+while abort discards positive credit and preserves debt. Cost-model estimates
+are median replay durations corrected for measured readiness stalls; exploration
+budgets use raw physical time.
 `flare_scheduler_execution_nanoseconds_total` and
 `flare_scheduler_executions_total` expose ordinary, discovery, timing-refresh,
 and acceptance-learning execution separately.
