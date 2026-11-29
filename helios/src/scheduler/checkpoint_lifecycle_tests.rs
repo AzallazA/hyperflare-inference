@@ -13,13 +13,16 @@ struct Observation {
 }
 
 impl Observation {
-    fn project(&mut self, scheduler: &RequestScheduler) -> [u64; 15] {
-        let mut result = [0; 15];
+    fn project(&mut self, scheduler: &RequestScheduler) -> [u64; 16] {
+        let mut result = [0; 16];
         result[0] = scheduler.submitted.0 - self.origin;
         result[1] = scheduler.completed.0 - self.origin;
         for slot in &scheduler.slots {
             if let Some(request) = &slot.request {
                 result[2] |= 1 << request.handle.slot;
+                if request.deferred_prefill {
+                    result[3] |= 1 << request.handle.slot;
+                }
                 if let Some(prefix) = request.prefix {
                     for id in scheduler.cache.chain(prefix).unwrap() {
                         if !self.published.iter().any(|(known, _)| *known == id) {
@@ -48,7 +51,7 @@ impl Observation {
                     if phase != 1 {
                         self.uses[row] = self.uses[row].max(fence);
                     }
-                    result[3 + row * 4..7 + row * 4].copy_from_slice(&[
+                    result[4 + row * 4..8 + row * 4].copy_from_slice(&[
                         phase,
                         self.owners[row],
                         fence,
@@ -60,7 +63,7 @@ impl Observation {
         for (id, owner) in &self.published {
             if let Ok(checkpoint) = scheduler.cache.checkpoint(*id) {
                 let row = checkpoint.snapshot().0 as usize;
-                result[3 + row * 4..7 + row * 4].copy_from_slice(&[
+                result[4 + row * 4..8 + row * 4].copy_from_slice(&[
                     4,
                     *owner,
                     self.uses[row],
@@ -71,7 +74,7 @@ impl Observation {
         for retirement in &scheduler.retired {
             for snapshot in retirement.snapshots.into_iter().flatten() {
                 let row = snapshot.0 as usize;
-                result[3 + row * 4..7 + row * 4].copy_from_slice(&[
+                result[4 + row * 4..8 + row * 4].copy_from_slice(&[
                     5,
                     self.owners[row],
                     retirement.through.0 - self.origin,
@@ -81,7 +84,7 @@ impl Observation {
         }
         for retirement in scheduler.cache.pending_retirement() {
             let row = retirement.snapshot.0 as usize;
-            result[3 + row * 4..7 + row * 4].copy_from_slice(&[
+            result[4 + row * 4..8 + row * 4].copy_from_slice(&[
                 5,
                 self.owners[row],
                 retirement.retire_after.0 - self.origin,
@@ -89,13 +92,24 @@ impl Observation {
             ]);
         }
         for row in 0..3 {
-            result[6 + row * 4] = self.uses[row];
+            result[7 + row * 4] = self.uses[row];
             if self.uses[row] > result[1] {
                 assert!(
-                    matches!(result[3 + row * 4], 2 | 3 | 5),
+                    matches!(result[4 + row * 4], 2 | 3 | 5),
                     "outstanding checkpoint use lost destination ownership"
                 );
                 assert!(!scheduler.free_snapshots.contains(&SnapshotId(row as u32)));
+            }
+            let owner = result[5 + row * 4];
+            if owner != 0 && (result[3] & (1 << (owner - 1))) != 0 {
+                let phase = result[4 + row * 4];
+                assert_ne!(phase, 3, "deferred prefill must not start checkpoint copy");
+                if phase == 2 {
+                    assert!(
+                        result[6 + row * 4] > result[1],
+                        "deferred prefill must not retain a completed or unsubmitted capture"
+                    );
+                }
             }
         }
         result
@@ -128,7 +142,7 @@ fn complete_records(
     records
 }
 
-fn edge(before: [u64; 15], action: [u64; 3], after: [u64; 15]) {
+fn edge(before: [u64; 16], action: [u64; 3], after: [u64; 16]) {
     println!(
         "CHECKPOINT_RESERVATION_EDGE {}",
         format_args!("[{before:?},{action:?},{after:?}]")
@@ -489,7 +503,7 @@ fn terminal_reservations_match_lifecycle_model() {
         let after = observation.project(&s);
         if let Some(id) = row {
             assert!(!s.free_snapshots.contains(&id));
-            let start = 3 + 4 * id.0 as usize;
+            let start = 4 + 4 * id.0 as usize;
             assert_eq!(after[start], 2, "reserved row must project as Armed");
             assert_eq!(after[start + 1], h.slot as u64 + 1);
         }
@@ -503,4 +517,160 @@ fn terminal_reservations_match_lifecycle_model() {
             after,
         );
     }
+}
+
+#[test]
+fn deferred_prefill_reservations_match_lifecycle_model() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let mut s = tests::scheduler(2, 64, 3);
+    s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+    s.terminal_prefill_graphs(&[512]).unwrap();
+    let mut graphs = tests::duration_graphs(2);
+    graphs.retain(|g| g.kind != GraphKind::Prefill);
+    for &capacity in &[64usize, 128, 256, 512] {
+        graphs.push(GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("prefill-{capacity}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 100 + capacity,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: (capacity as u64 / 64 + 1) * 1_000_000,
+            input_bindings: vec![],
+        });
+    }
+    graphs.push(GraphDescriptor {
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        name: "terminal-prefill-512".into(),
+        kind: GraphKind::TerminalPrefill,
+        sampling_mode: SamplingMode::General,
+        draft_tokens: 0,
+        handle: 612,
+        batch_capacity: 1,
+        token_capacity: 512,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        estimated_duration_ns: 12_000_000,
+        input_bindings: vec![],
+    });
+    for g in &mut graphs {
+        if g.kind == GraphKind::Snapshot {
+            g.estimated_duration_ns = 10_000_000;
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.costs = tests::measured_costs(&graphs);
+
+    let handle = s
+        .admit(RequestSpec {
+            prompt: vec![3; 1024],
+            message_boundaries: vec![768, 1024],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            host_stops: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    s.commit(&init, Fence(1)).unwrap();
+    let records = complete_records(&s, &init, Fence(1));
+    s.complete(Fence(1), &records, Default::default()).unwrap();
+
+    let mut observation = Observation {
+        origin: 1,
+        owners: [0; 3],
+        uses: [0; 3],
+        published: vec![],
+    };
+    let req_id = handle.slot as u64 + 1;
+    let mut before = observation.project(&s);
+
+    // Chunk 0: non-terminal Prefill(512) sets deferred_prefill without arming any capture.
+    let first = s.plan().unwrap();
+    assert_eq!(
+        (first.kind, first.token_capacity, first.lanes[0].tokens),
+        (GraphKind::Prefill, 512, 512)
+    );
+    s.commit(&first, Fence(2)).unwrap();
+    assert!(s.request(handle).unwrap().deferred_prefill);
+    assert!(s.request(handle).unwrap().checkpoint_capture.is_none());
+    let mut after = observation.project(&s);
+    edge(before, [20, req_id, 0], after);
+    before = after;
+
+    let records = complete_records(&s, &first, Fence(2));
+    s.complete(Fence(2), &records, Default::default()).unwrap();
+    assert!(s.request(handle).unwrap().deferred_prefill);
+    after = observation.project(&s);
+    edge(before, [5, 0, 0], after);
+    before = after;
+
+    // Make Snapshot cheap so both terminal capture and the 768 boundary cut fit the work budget.
+    for g in &mut graphs {
+        if g.kind == GraphKind::Snapshot {
+            g.estimated_duration_ns = 100_000;
+        }
+    }
+    s.costs = tests::measured_costs(&graphs);
+
+    // Terminal capture allocation while deferred_prefill is set must still be refused even when
+    // Snapshot is cheap and spare snapshot rows are free.
+    assert!(
+        s.allocate_terminal_capture(handle).unwrap().is_none(),
+        "deferred prefill must refuse terminal capture"
+    );
+    after = observation.project(&s);
+    edge(before, [18, req_id, 0], after);
+    before = after;
+
+    // Because deferred_prefill is set, the 256-token cut at 768 must run TerminalPrefill(512),
+    // arming the boundary capture and clearing deferred_prefill upon completion before Snapshot.
+    let second = s.plan().unwrap();
+    assert_eq!(
+        (second.kind, second.token_capacity, second.lanes[0].tokens),
+        (GraphKind::TerminalPrefill, 512, 256),
+        "deferred prefill must schedule TerminalPrefill before capturing a boundary checkpoint"
+    );
+    s.commit(&second, Fence(3)).unwrap();
+    let snapshot = s
+        .request(handle)
+        .unwrap()
+        .checkpoint_capture
+        .unwrap()
+        .snapshot;
+    let row = snapshot.0 as u64 + 1;
+    after = observation.project(&s);
+    edge(before, [21, req_id, row], after);
+    before = after;
+
+    let records = complete_records(&s, &second, Fence(3));
+    s.complete(Fence(3), &records, Default::default()).unwrap();
+    assert!(!s.request(handle).unwrap().deferred_prefill);
+    assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Snapshot);
+    after = observation.project(&s);
+    edge(before, [22, req_id, 0], after);
+    before = after;
+
+    let copy = s.plan().unwrap();
+    assert_eq!(copy.kind, GraphKind::Snapshot);
+    s.commit(&copy, Fence(4)).unwrap();
+    after = observation.project(&s);
+    edge(before, [4, req_id, row], after);
+    before = after;
+
+    let records = complete_records(&s, &copy, Fence(4));
+    s.complete(Fence(4), &records, Default::default()).unwrap();
+    after = observation.project(&s);
+    edge(before, [14, req_id, row], after);
+    assert!(s.cache.checkpoint(observation.published[0].0).is_ok());
 }

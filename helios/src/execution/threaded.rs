@@ -974,9 +974,9 @@ impl ThreadedExecutor {
         let mut root = frame.completions[0].take().unwrap();
         for index in 0..self.peers.len() {
             let completion = frame.completions[index + 1].take().unwrap();
-            let agreement = if self.local.manifest().graphs[root.graph_index].kind
-                == super::GraphKind::Speculative
-            {
+            let agreement = if super::parallel::uses_speculative_agreement(
+                &self.local.manifest().graphs[root.graph_index],
+            ) {
                 super::parallel::agree_speculative
             } else {
                 super::parallel::agree

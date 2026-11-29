@@ -558,12 +558,13 @@ impl RequestScheduler {
             let anchor = request.checkpoint_anchor();
             let (accounting, unknown, budget) = self.checkpoint_selection(request);
             let end = lane.start_position as usize + lane.tokens;
+            let deferred_after = (request.deferred_prefill
+                || self.is_non_terminal_prefill(kind, step.token_capacity))
+                && kind != GraphKind::TerminalPrefill;
             let cut = accounting
                 .cuts
                 .iter()
-                .find(|cut| {
-                    cut.endpoint == end && !self.is_non_terminal_prefill(kind, step.token_capacity)
-                })
+                .find(|cut| cut.endpoint == end && !deferred_after)
                 .copied();
             let reserve_guard = cut.is_some_and(|cut| cut.endpoint < anchor)
                 && request.anchor_guard.is_none()
@@ -782,6 +783,9 @@ impl RequestScheduler {
         handle: RequestHandle,
     ) -> Result<Option<SnapshotId>> {
         let request = self.request(handle)?;
+        if request.deferred_prefill {
+            return Ok(None);
+        }
         let (mut accounting, _, _) = self.checkpoint_selection(request);
         accounting.cuts.clear();
         accounting.reserved_ns = 0;

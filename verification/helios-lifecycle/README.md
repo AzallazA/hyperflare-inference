@@ -247,13 +247,17 @@ budgets. It does not exercise physical CUDA memory aliasing.
 ## Checkpoint destination reservations
 
 `CheckpointReservation.tla` checks two requests, three snapshot rows, and submission
-fences zero through two. Each row is free, an unused anchor guard, an armed capture
+fences zero through three. Each row is free, an unused anchor guard, an armed capture
 destination, an in-flight copy, a published checkpoint, a retired destination, or
-mandatory execution storage. A request may hold one guard while an earlier extra
-capture owns another row. Mandatory allocation can revoke a guard; it cannot
-reclaim an armed or copying destination before completion. Cancellation immediately
-releases unused guards and retains outstanding destinations through their final
-fence. Publication requires copy completion. Submitted and completed fences do
+mandatory execution storage. Each live request also tracks whether a non-terminal
+prefill chunk left trailing continuation state deferred (`deferred`). A request may
+hold one guard while an earlier extra capture owns another row. Mandatory allocation
+can revoke a guard; it cannot reclaim an armed or copying destination before
+completion. Cancellation immediately releases unused guards, clears deferred status,
+and retains outstanding destinations through their final fence. Publication requires
+copy completion, and deferred requests cannot hold a completed armed capture, start
+a checkpoint copy, or reserve a terminal snapshot until a terminal prefill completes
+and clears `deferred` (`DeferredHasNoReadyCapture`). Submitted and completed fences do
 not wrap, and rows can be reused within those bounds.
 
 `scheduler::checkpoint_lifecycle_tests` calls the production scheduler's planning,
@@ -271,18 +275,23 @@ non-root endpoint replacement) alongside early finish and preemption (including
 protected-anchor refusal) against `TerminalDestination` in
 `CheckpointReservation.tla`, projecting `request.terminal_snapshot` and
 `cache.pending_retirement()` directly without overwriting observed states.
+`deferred_prefill_reservations_match_lifecycle_model` checks non-terminal prefill
+deferral, refused terminal capture while deferred, forced `TerminalPrefill` at a
+small boundary cut, deferred clearing on completion, and subsequent boundary
+publication.
 `check.py --mutations` verifies that removing the protected-token budget check
-in `helios/src/cache.rs` or replacing `retain_snapshot`'s atomic `immediate = true`
-quote with an `immediate = false` eviction loop fails this suite.
+in `helios/src/cache.rs`, replacing `retain_snapshot`'s atomic `immediate = true`
+quote with an `immediate = false` eviction loop, or bypassing the `deferred_prefill`
+guard fails this suite.
 
-A 15-integer projection contains submitted/completed fences, the live-request
-mask, and each row's phase, request owner, retention fence, and observed GPU-use
-fence. TLC checks the observed edges with the same transition relations used by
-`Next`. Scheduler commit and completion are atomic compositions of reservation,
-arming, submission, publication, and reclamation actions. These traces cover
-selected cancellation boundaries, not exhaustive Rust-state exploration. Optional
-work arithmetic, victim ranking, physical CUDA aliases, and executor fence truth
-remain outside this model.
+A 16-integer projection contains submitted/completed fences, the live-request
+mask, the deferred-prefill request mask, and each row's phase, request owner,
+retention fence, and observed GPU-use fence. TLC checks the observed edges with
+the same transition relations used by `Next`. Scheduler commit and completion are
+atomic compositions of reservation, arming, submission, publication, and reclamation
+actions. These traces cover selected cancellation and deferral boundaries, not
+exhaustive Rust-state exploration. Optional work arithmetic, victim ranking,
+physical CUDA aliases, and executor fence truth remain outside this model.
 
 ## Speculative accounting
 

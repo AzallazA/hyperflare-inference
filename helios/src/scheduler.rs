@@ -881,16 +881,22 @@ impl RequestScheduler {
         if request.prompt_logprobs {
             return GraphKind::ScoredPrefill;
         }
-        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
-            return GraphKind::Prefill;
-        }
         let next_stop = cut
             .unwrap_or(request.prompt_tokens)
             .min(request.prefill_limit())
             .min(request.prompt_tokens);
         let end = (request.consumed_tokens as usize).saturating_add(work);
         let window = self.terminal_prefill_window();
-        if end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window) {
+        let needs_terminal =
+            end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
+        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
+            return if request.deferred_prefill && needs_terminal {
+                GraphKind::TerminalPrefill
+            } else {
+                GraphKind::Prefill
+            };
+        }
+        if needs_terminal {
             GraphKind::TerminalPrefill
         } else {
             GraphKind::Prefill
@@ -912,6 +918,12 @@ impl RequestScheduler {
         let remaining = next_stop.saturating_sub(request.consumed_tokens as usize);
         if remaining == 0 {
             return false;
+        }
+        if request.deferred_prefill {
+            let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {
+                return false;
+            };
+            return self.prefill_work_through(request, max_terminal, cut) >= remaining;
         }
         let Some(&max_capacity) = self.prefill_catalog.last() else {
             return false;
@@ -1419,7 +1431,9 @@ impl RequestScheduler {
             if self.fits_next_rounds(request) {
                 continue;
             }
-            let held = request.private_pages.len() + request.reserved_pages.len();
+            let held = request.shared_pages.len()
+                + request.private_pages.len()
+                + request.reserved_pages.len();
             let missing = self
                 .pages_through(request, request.scheduled_consumed + self.decode_horizon())
                 - request.reserved_pages.len();
@@ -2858,11 +2872,12 @@ impl RequestScheduler {
                 if !finished && request.consumed_tokens < request.prompt_tokens as u64 {
                     request.phase = request.prompt_phase();
                 }
-                if let Some(capture) = request.checkpoint_capture {
-                    if capture.endpoint == endpoint {
-                        let kind = if endpoint == request.prompt_tokens as u64 { BoundaryKind::Prompt } else { BoundaryKind::Message };
-                        captures.push((lane.request, Some(kind), endpoint, request.phase));
-                    }
+                if !request.deferred_prefill
+                    && let Some(capture) = request.checkpoint_capture
+                    && capture.endpoint == endpoint
+                {
+                    let kind = if endpoint == request.prompt_tokens as u64 { BoundaryKind::Prompt } else { BoundaryKind::Message };
+                    captures.push((lane.request, Some(kind), endpoint, request.phase));
                 }
             }
             if request.phase == RequestPhase::Snapshot

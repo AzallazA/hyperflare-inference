@@ -378,7 +378,7 @@ impl TensorParallelExecutor {
         let mut root = frame.completions[0].take().unwrap();
         for (index, completion) in frame.completions.into_iter().skip(1).enumerate() {
             let completion = completion.unwrap();
-            let agreement = if self.local.manifest().graphs[root.graph_index].kind == super::GraphKind::Speculative {
+            let agreement = if uses_speculative_agreement(&self.local.manifest().graphs[root.graph_index]) {
                 agree_speculative
             } else { agree };
             agreement(&root, &completion).map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
@@ -497,6 +497,11 @@ pub(super) fn agree(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()
         }
     }
     Ok(())
+}
+
+pub(super) fn uses_speculative_agreement(graph: &super::GraphDescriptor) -> bool {
+    graph.kind == super::GraphKind::Speculative
+        || (graph.kind == super::GraphKind::Mixed && graph.token_capacity > 1)
 }
 
 pub(super) fn agree_speculative(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()> {

@@ -15,7 +15,8 @@ Retired == 5
 Mandatory == 6
 Empty == [phase |-> Free, owner |-> 0, fence |-> 0]
 Initial == [rows |-> [row \in Rows |-> Empty],
-            live |-> Requests, submitted |-> 0, completed |-> 0,
+            live |-> Requests, deferred |-> {},
+            submitted |-> 0, completed |-> 0,
             uses |-> [row \in Rows |-> 0]]
 Init == state = Initial
 
@@ -32,27 +33,30 @@ ReserveGuard(before, after, request, row) ==
 
 ArmGuard(before, after, row) ==
     /\ before.rows[row].phase = Guard
+    /\ before.rows[row].owner \notin before.deferred
     /\ Captures(before, before.rows[row].owner) = {}
     /\ after = [before EXCEPT !.rows[row].phase = Armed]
 
 ReserveExtra(before, after, request, row) ==
     /\ request \in before.live
+    /\ request \notin before.deferred
     /\ Captures(before, request) = {}
     /\ before.rows[row].phase = Free
     /\ after = [before EXCEPT !.rows[row] = [phase |-> Armed, owner |-> request, fence |-> 0]]
 
 \* Terminal allocation after GPU work drains, including early finish and marginal-value
-\* eviction gating. The eviction branch reclaims one eligible published row whose GPU use
-\* has completed.
+\* eviction gating. Deferred requests must refuse terminal capture (row = 0). The eviction
+\* branch reclaims one eligible published row whose GPU use has completed.
 TerminalDestination(before, after, request, row, canEvict) ==
     /\ request \in before.live
     /\ Captures(before, request) = {}
     /\ IF row = 0 THEN after = before
-       ELSE \/ ReserveExtra(before, after, request, row)
-            \/ /\ canEvict
-               /\ before.rows[row].phase = Published
-               /\ before.uses[row] <= before.completed
-               /\ after = [before EXCEPT !.rows[row] = [phase |-> Armed, owner |-> request, fence |-> 0]]
+       ELSE /\ request \notin before.deferred
+            /\ (\/ ReserveExtra(before, after, request, row)
+                \/ /\ canEvict
+                   /\ before.rows[row].phase = Published
+                   /\ before.uses[row] <= before.completed
+                   /\ after = [before EXCEPT !.rows[row] = [phase |-> Armed, owner |-> request, fence |-> 0]])
 
 Produce(before, after, row) ==
     /\ before.rows[row].phase = Armed
@@ -64,6 +68,7 @@ Produce(before, after, row) ==
 
 StartCopy(before, after, row) ==
     /\ before.rows[row].phase = Armed
+    /\ before.rows[row].owner \notin before.deferred
     /\ before.rows[row].fence > 0
     /\ before.rows[row].fence <= before.completed
     /\ before.submitted < MaxFence
@@ -74,7 +79,43 @@ StartCopy(before, after, row) ==
 
 Complete(before, after) ==
     /\ before.completed < before.submitted
+    /\ \A row \in Rows :
+        (before.rows[row].owner \in before.deferred /\ before.rows[row].phase = Armed)
+            => before.rows[row].fence > before.completed + 1
     /\ after = [before EXCEPT !.completed = @ + 1]
+
+DeferPrefill(before, after, request) ==
+    /\ request \in before.live
+    /\ Captures(before, request) = {}
+    /\ before.submitted < MaxFence
+    /\ after = [before EXCEPT !.submitted = @ + 1,
+                              !.deferred = @ \cup {request}]
+
+OptionalGuard(before, after, request) ==
+    before = after \/ (\E row \in Rows : ReserveGuard(before, after, request, row))
+
+ArmAndProduceTerminal(before, after, request, row) ==
+    /\ request \in before.live
+    /\ request \in before.deferred
+    /\ Captures(before, request) = {}
+    /\ before.submitted < MaxFence
+    /\ \E guarded \in {before} \cup
+        {[before EXCEPT !.rows[guard] = [phase |-> Guard, owner |-> request, fence |-> 0]] : guard \in Rows} :
+        /\ OptionalGuard(before, guarded, request)
+        /\ (guarded.rows[row].phase = Free
+            \/ (guarded.rows[row].phase = Guard /\ guarded.rows[row].owner = request))
+        /\ after = [guarded EXCEPT !.submitted = @ + 1,
+                                   !.rows[row] = [phase |-> Armed, owner |-> request, fence |-> before.submitted + 1],
+                                   !.uses[row] = before.submitted + 1]
+
+CompleteTerminal(before, after, request) ==
+    /\ before.completed < before.submitted
+    /\ request \in before.deferred
+    /\ \A row \in Rows :
+        (before.rows[row].owner \in before.deferred \ {request} /\ before.rows[row].phase = Armed)
+            => before.rows[row].fence > before.completed + 1
+    /\ after = [before EXCEPT !.completed = @ + 1,
+                              !.deferred = @ \ {request}]
 
 Publish(before, after, row) ==
     /\ before.rows[row].phase = Copying
@@ -84,6 +125,7 @@ Publish(before, after, row) ==
 Cancel(before, after, request) ==
     /\ request \in before.live
     /\ after = [before EXCEPT !.live = @ \ {request},
+        !.deferred = @ \ {request},
         !.rows = [row \in Rows |->
             IF row \in Owned(before, request)
             THEN IF before.rows[row].phase = Guard THEN Empty
@@ -111,9 +153,6 @@ Reclaim(before, after, row) ==
     /\ before.rows[row].fence <= before.completed
     /\ after = [before EXCEPT !.rows[row] = Empty]
 
-OptionalGuard(before, after, request) ==
-    before = after \/ (\E row \in Rows : ReserveGuard(before, after, request, row))
-
 ArmAndProduce(before, after, request, row) ==
     \E guarded \in {before} \cup
         {[before EXCEPT !.rows[guard] = [phase |-> Guard, owner |-> request, fence |-> 0]] : guard \in Rows} :
@@ -128,6 +167,7 @@ CompleteAndPublish(before, after, row) ==
 
 CancelAndReclaim(before, after, request) ==
     LET cancelled == [before EXCEPT !.live = @ \ {request},
+        !.deferred = @ \ {request},
         !.rows = [row \in Rows |->
             IF row \in Owned(before, request)
             THEN IF before.rows[row].phase = Guard THEN Empty
@@ -151,6 +191,9 @@ Next == (\E request \in Requests, row \in Rows : ReserveGuard(state, state', req
      \/ (\E row \in Rows : Produce(state, state', row))
      \/ (\E row \in Rows : StartCopy(state, state', row))
      \/ Complete(state, state')
+     \/ (\E request \in Requests : DeferPrefill(state, state', request))
+     \/ (\E request \in Requests, row \in Rows : ArmAndProduceTerminal(state, state', request, row))
+     \/ (\E request \in Requests : CompleteTerminal(state, state', request))
      \/ (\E row \in Rows : Publish(state, state', row))
      \/ (\E request \in Requests : Cancel(state, state', request))
      \/ (\E row \in Rows : MandatoryAllocation(state, state', row))
@@ -168,6 +211,7 @@ Next == (\E request \in Requests, row \in Rows : ReserveGuard(state, state', req
 
 WellTyped(st) ==
     /\ st.live \subseteq Requests
+    /\ st.deferred \subseteq st.live
     /\ st.completed \in 0..st.submitted
     /\ st.submitted \in 0..MaxFence
     /\ \A row \in Rows :
@@ -183,6 +227,10 @@ OneGuardAndCapturePerRequestAt(st) == \A request \in Requests :
     Cardinality(Guards(st, request)) <= 1 /\ Cardinality(Captures(st, request)) <= 1
 CancelledRequestsHaveNoReservationAt(st) == \A request \in Requests \ st.live : Owned(st, request) = {}
 GuardsHaveNoGPUUseAt(st) == \A row \in Rows : st.rows[row].phase = Guard => st.rows[row].fence = 0
+DeferredHasNoReadyCaptureAt(st) == \A row \in Rows :
+    st.rows[row].owner \in st.deferred =>
+        /\ st.rows[row].phase # Copying
+        /\ (st.rows[row].phase = Armed => st.rows[row].fence > st.completed)
 
 ObservedSafe(st) ==
     /\ WellTyped(st)
@@ -191,6 +239,7 @@ ObservedSafe(st) ==
     /\ OneGuardAndCapturePerRequestAt(st)
     /\ CancelledRequestsHaveNoReservationAt(st)
     /\ GuardsHaveNoGPUUseAt(st)
+    /\ DeferredHasNoReadyCaptureAt(st)
 
 TypeOK == WellTyped(state)
 OutstandingUseRetainsRow == OutstandingUseRetainsRowAt(state)
@@ -198,6 +247,7 @@ PublicationWaitsForCopy == PublicationWaitsForCopyAt(state)
 OneGuardAndCapturePerRequest == OneGuardAndCapturePerRequestAt(state)
 CancelledRequestsHaveNoReservation == CancelledRequestsHaveNoReservationAt(state)
 GuardsHaveNoGPUUse == GuardsHaveNoGPUUseAt(state)
+DeferredHasNoReadyCapture == DeferredHasNoReadyCaptureAt(state)
 
 RECURSIVE LiveMaskUpTo(_, _)
 LiveMaskUpTo(live, r) ==
@@ -210,15 +260,18 @@ RowsProjection(st, row) ==
     IF row > RowCount THEN <<>>
     ELSE RowProjection(st, row) \o RowsProjection(st, row + 1)
 
-Projection(st) == <<st.submitted, st.completed, LiveMaskUpTo(st.live, RequestCount)>> \o RowsProjection(st, 1)
+Projection(st) ==
+    <<st.submitted, st.completed, LiveMaskUpTo(st.live, RequestCount),
+      LiveMaskUpTo(st.deferred, RequestCount)>> \o RowsProjection(st, 1)
 
 FromProjection(p) ==
     [submitted |-> p[1], completed |-> p[2],
      live |-> {request \in Requests : (p[3] \div (2 ^ (request - 1))) % 2 = 1},
-     rows |-> [row \in Rows |-> [phase |-> p[4 + (row - 1) * 4],
-                                   owner |-> p[5 + (row - 1) * 4],
-                                   fence |-> p[6 + (row - 1) * 4]]],
-     uses |-> [row \in Rows |-> p[7 + (row - 1) * 4]]]
+     deferred |-> {request \in Requests : (p[4] \div (2 ^ (request - 1))) % 2 = 1},
+     rows |-> [row \in Rows |-> [phase |-> p[5 + (row - 1) * 4],
+                                   owner |-> p[6 + (row - 1) * 4],
+                                   fence |-> p[7 + (row - 1) * 4]]],
+     uses |-> [row \in Rows |-> p[8 + (row - 1) * 4]]]
 
 ObservedState(p) == FromProjection(p)
 
@@ -249,6 +302,9 @@ AllowedEdge(edge) ==
             [] action[1] = 17 -> ReleaseGuard(before, after, action[3])
             [] action[1] = 18 -> TerminalDestination(before, after, action[2], action[3], FALSE)
             [] action[1] = 19 -> TerminalDestination(before, after, action[2], action[3], TRUE)
+            [] action[1] = 20 -> DeferPrefill(before, after, action[2])
+            [] action[1] = 21 -> ArmAndProduceTerminal(before, after, action[2], action[3])
+            [] action[1] = 22 -> CompleteTerminal(before, after, action[2])
             [] OTHER -> FALSE
 
 Spec == Init /\ [][Next]_state

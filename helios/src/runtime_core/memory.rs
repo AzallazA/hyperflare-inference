@@ -1002,7 +1002,7 @@ impl NativeModel {
                     identity: super::model::offload_identity(&self.server_config)?,
                     geometry: &geometry,
                     gpu_uuids: uuids,
-                    registration_context: self.ranks[0].context as usize,
+                    registration_context: self.ranks[0].execution_context() as usize,
                     budget,
                     peers,
                     disk: options.prefix_cache.disk.is_some()

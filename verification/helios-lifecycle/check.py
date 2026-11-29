@@ -27,7 +27,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
           ("ResponseLifecycle", "server::runtime::phase_tests::response_lifecycle_tests::native_responses_match_lifecycle_model",
            "RESPONSE_EDGE ", 28),
           ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
-           "CHECKPOINT_RESERVATION_EDGE ", 15)]
+           "CHECKPOINT_RESERVATION_EDGE ", 16)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
@@ -233,6 +233,10 @@ def main():
                 ("CheckpointReservation", "before.rows[row].phase = Copying\n"
                  "    /\\ before.rows[row].fence <= before.completed",
                  "before.rows[row].phase = Copying", "OutstandingUseRetainsRow"),
+                ("CheckpointReservation", "    /\\ IF row = 0 THEN after = before\n"
+                 "       ELSE /\\ request \\notin before.deferred",
+                 "    /\\ IF row = 0 THEN after = before\n"
+                 "       ELSE /\\ TRUE", "DeferredHasNoReadyCapture"),
             ]:
                 check_model_mutation(directory, args.java, jar, module, needle, replacement, invariant)
             check_mutations(cargo, ROOT / "helios/src/scheduler.rs", TEST, [
@@ -338,6 +342,76 @@ def main():
                  "let tokens = self.protected_eviction_tokens(node, rank);",
                  "let tokens = 0;",
                  "short terminal endpoint must not evict a larger protected anchor leaf"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/scheduler/checkpoints.rs", CHECKS[7][1], [
+                ("deferred prefill terminal capture bypass",
+                 "        if request.deferred_prefill {\n            return Ok(None);\n        }",
+                 "        if false {\n            return Ok(None);\n        }",
+                 "deferred prefill must refuse terminal capture"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[7][1], [
+                ("deferred prefill small cut bypass",
+                 "        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {\n"
+                 "            return if request.deferred_prefill && needs_terminal {\n"
+                 "                GraphKind::TerminalPrefill\n"
+                 "            } else {\n"
+                 "                GraphKind::Prefill\n"
+                 "            };\n"
+                 "        }\n"
+                 "        if needs_terminal {\n"
+                 "            GraphKind::TerminalPrefill\n"
+                 "        } else {\n"
+                 "            GraphKind::Prefill\n"
+                 "        }\n"
+                 "    }\n\n"
+                 "    pub(super) fn prefill_requires_terminal_completion(\n"
+                 "        &self,\n"
+                 "        request: &LiveRequest,\n"
+                 "        cut: Option<usize>,\n"
+                 "    ) -> bool {\n"
+                 "        if request.prompt_logprobs || self.terminal_prefill_catalog.is_empty() {\n"
+                 "            return false;\n"
+                 "        }\n"
+                 "        let next_stop = cut\n"
+                 "            .unwrap_or(request.prompt_tokens)\n"
+                 "            .min(request.prefill_limit())\n"
+                 "            .min(request.prompt_tokens);\n"
+                 "        let remaining = next_stop.saturating_sub(request.consumed_tokens as usize);\n"
+                 "        if remaining == 0 {\n"
+                 "            return false;\n"
+                 "        }\n"
+                 "        if request.deferred_prefill {\n"
+                 "            let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {\n"
+                 "                return false;\n"
+                 "            };\n"
+                 "            return self.prefill_work_through(request, max_terminal, cut) >= remaining;\n"
+                 "        }",
+                 "        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {\n"
+                 "            return GraphKind::Prefill;\n"
+                 "        }\n"
+                 "        if needs_terminal {\n"
+                 "            GraphKind::TerminalPrefill\n"
+                 "        } else {\n"
+                 "            GraphKind::Prefill\n"
+                 "        }\n"
+                 "    }\n\n"
+                 "    pub(super) fn prefill_requires_terminal_completion(\n"
+                 "        &self,\n"
+                 "        request: &LiveRequest,\n"
+                 "        cut: Option<usize>,\n"
+                 "    ) -> bool {\n"
+                 "        if request.prompt_logprobs || self.terminal_prefill_catalog.is_empty() {\n"
+                 "            return false;\n"
+                 "        }\n"
+                 "        let next_stop = cut\n"
+                 "            .unwrap_or(request.prompt_tokens)\n"
+                 "            .min(request.prefill_limit())\n"
+                 "            .min(request.prompt_tokens);\n"
+                 "        let remaining = next_stop.saturating_sub(request.consumed_tokens as usize);\n"
+                 "        if remaining == 0 {\n"
+                 "            return false;\n"
+                 "        }",
+                 "deferred prefill must schedule TerminalPrefill before capturing a boundary checkpoint"),
             ])
             check_mutations(
                 cargo,

@@ -945,7 +945,7 @@ impl NativeModel {
         let contexts: Vec<_> = self
             .ranks
             .iter()
-            .map(|rank| rank.context_handle())
+            .map(|rank| (rank.execution_context() as usize, rank.device))
             .collect();
         let contract: crate::model::PreparedContract =
             serde_json::from_value(self.server_config["model_contract"].clone())
@@ -1078,22 +1078,29 @@ impl NativeModel {
 
 impl Drop for NativeModel {
     fn drop(&mut self) {
-        self.offload.reset();
-        self.engram.clear();
-        // Phase 1: destroy graphs, modules, and peer-accessible mappings across every rank
-        // before any rank releases shared VA reservations or destroys its CUDA context.
+        // Phase 1: stop persistent workers, drain contexts, and destroy graphs, modules,
+        // and peer-accessible mappings across every rank before releasing host offload/Engram
+        // buffers, shared VA reservations, or CUDA contexts.
         let mut all_drained = true;
         for rank in self.ranks.iter_mut().rev() {
             all_drained &= rank.release_execution_resources();
         }
-        // Phase 2: release shared VA reservations and destroy CUDA contexts (rank zero last).
-        // If any rank failed context drain, retain remaining contexts until process exit.
+        // Phase 2: once every rank drained, tear down host offload and Engram resources while
+        // primary and green contexts remain live, then destroy green contexts, release shared
+        // VA reservations, and destroy CUDA contexts (rank zero last). If any rank failed drain,
+        // retain offload, Engram, and remaining contexts until process exit.
         if all_drained {
+            self.offload.reset();
+            self.engram.clear();
             while let Some(mut rank) = self.ranks.pop() {
                 rank.release_reservations_and_context();
             }
         } else {
+            let retained_offload = std::mem::take(&mut self.offload);
+            let retained_engram = std::mem::take(&mut self.engram);
             let retained = std::mem::take(&mut self.ranks);
+            std::mem::forget(retained_offload);
+            std::mem::forget(retained_engram);
             std::mem::forget(retained);
         }
     }
