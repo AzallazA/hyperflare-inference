@@ -29,12 +29,14 @@ impl Observation {
                 }
                 let armed = request.checkpoint_capture.map(|capture| capture.snapshot);
                 let copying = request.boundary_capture.map(|capture| capture.snapshot);
+                let terminal = request.terminal_snapshot;
                 for (snapshot, phase) in request
                     .anchor_guard
                     .map(|id| (id, 1))
                     .into_iter()
                     .chain(armed.map(|id| (id, 2)))
                     .chain(copying.map(|id| (id, if request.pending > 0 { 3 } else { 2 })))
+                    .chain(terminal.map(|id| (id, if request.pending > 0 { 3 } else { 2 })))
                 {
                     let row = snapshot.0 as usize;
                     self.owners[row] = request.handle.slot as u64 + 1;
@@ -76,6 +78,15 @@ impl Observation {
                     self.uses[row],
                 ]);
             }
+        }
+        for retirement in scheduler.cache.pending_retirement() {
+            let row = retirement.snapshot.0 as usize;
+            result[3 + row * 4..7 + row * 4].copy_from_slice(&[
+                5,
+                self.owners[row],
+                retirement.retire_after.0 - self.origin,
+                self.uses[row],
+            ]);
         }
         for row in 0..3 {
             result[6 + row * 4] = self.uses[row];
@@ -284,7 +295,9 @@ fn terminal_reservations_match_lifecycle_model() {
         LargeGainEvictsAnchor,
         NonRootEndpointEvicted,
         EarlyFinish,
+        EarlyFinishProtectedAnchorRefused,
         Preempt,
+        PreemptProtectedAnchorRefused,
     }
 
     for case in [
@@ -294,7 +307,9 @@ fn terminal_reservations_match_lifecycle_model() {
         Case::LargeGainEvictsAnchor,
         Case::NonRootEndpointEvicted,
         Case::EarlyFinish,
+        Case::EarlyFinishProtectedAnchorRefused,
         Case::Preempt,
+        Case::PreemptProtectedAnchorRefused,
     ] {
         let mut s = tests::scheduler(2, 64, 3);
         s.enable_evictions();
@@ -382,7 +397,9 @@ fn terminal_reservations_match_lifecycle_model() {
             | Case::AgedAnchorReaped
             | Case::LargeGainEvictsAnchor
             | Case::EarlyFinish
-            | Case::Preempt => {
+            | Case::EarlyFinishProtectedAnchorRefused
+            | Case::Preempt
+            | Case::PreemptProtectedAnchorRefused => {
                 publish_row(&mut s, &mut observation, None, 100, 128, RetentionRole::Anchor);
                 publish_row(&mut s, &mut observation, None, 150, 128, RetentionRole::Anchor);
                 publish_row(&mut s, &mut observation, None, 200, 128, RetentionRole::Anchor)
@@ -398,7 +415,13 @@ fn terminal_reservations_match_lifecycle_model() {
         let mut spec = tests::spec(128, 128);
         spec.prompt.fill(200);
         spec.message_boundaries = vec![128];
-        spec.growable_output = matches!(case, Case::EarlyFinish | Case::Preempt);
+        spec.growable_output = matches!(
+            case,
+            Case::EarlyFinish
+                | Case::EarlyFinishProtectedAnchorRefused
+                | Case::Preempt
+                | Case::PreemptProtectedAnchorRefused
+        );
         let h = s.admit(spec).unwrap();
         assert_eq!(s.request(h).unwrap().prefix, Some(active_anchor));
         s.request_mut(h).unwrap().checkpoints.productive_decode_ns = 500_000;
@@ -411,20 +434,35 @@ fn terminal_reservations_match_lifecycle_model() {
                 // Row 0 is 128 tokens: at age 3, cost = 128/4 = 32 > 16 (refused);
                 // after aging 8 epochs (age 11), cost = 128/12 = 10 <= 16 (reaped).
                 s.request_mut(h).unwrap().consumed_tokens = 128 + 16;
-                s.allocate_terminal_capture(h).unwrap()
+                let row = s.allocate_terminal_capture(h).unwrap();
+                s.request_mut(h).unwrap().terminal_snapshot = row;
+                row
             }
             Case::LargeGainEvictsAnchor => {
                 s.request_mut(h).unwrap().consumed_tokens = 128 + 64;
-                s.allocate_terminal_capture(h).unwrap()
+                let row = s.allocate_terminal_capture(h).unwrap();
+                s.request_mut(h).unwrap().terminal_snapshot = row;
+                row
             }
-            Case::EarlyFinish | Case::Preempt => {
+            Case::EarlyFinish
+            | Case::EarlyFinishProtectedAnchorRefused
+            | Case::Preempt
+            | Case::PreemptProtectedAnchorRefused => {
+                let gain = if matches!(
+                    case,
+                    Case::EarlyFinishProtectedAnchorRefused | Case::PreemptProtectedAnchorRefused
+                ) {
+                    16
+                } else {
+                    32
+                };
                 let req = s.request_mut(h).unwrap();
                 req.phase = RequestPhase::Decode;
-                req.consumed_tokens = 128 + 32;
-                req.scheduled_consumed = 128 + 32;
+                req.consumed_tokens = 128 + gain;
+                req.scheduled_consumed = 128 + gain;
                 let prompt_page = req.reserved_pages.pop().unwrap();
                 req.private_pages.push(prompt_page);
-                if matches!(case, Case::Preempt) {
+                if matches!(case, Case::Preempt | Case::PreemptProtectedAnchorRefused) {
                     s.preempt_newest().unwrap();
                 } else {
                     s.finish_early(h, false).unwrap();
@@ -433,8 +471,13 @@ fn terminal_reservations_match_lifecycle_model() {
             }
         };
 
-        let expect_skip = matches!(case, Case::ProtectedAnchorRefused);
-        let expect_evict = !matches!(case, Case::SpareFreeRow | Case::ProtectedAnchorRefused);
+        let expect_skip = matches!(
+            case,
+            Case::ProtectedAnchorRefused
+                | Case::EarlyFinishProtectedAnchorRefused
+                | Case::PreemptProtectedAnchorRefused
+        );
+        let expect_evict = !matches!(case, Case::SpareFreeRow) && !expect_skip;
         assert_eq!(
             row.is_none(),
             expect_skip,
@@ -443,12 +486,12 @@ fn terminal_reservations_match_lifecycle_model() {
         assert_eq!(s.stats().checkpoint_skip_storage, u64::from(expect_skip));
         assert_eq!(s.take_evictions().len(), usize::from(expect_evict));
 
-        let mut after = observation.project(&s);
+        let after = observation.project(&s);
         if let Some(id) = row {
             assert!(!s.free_snapshots.contains(&id));
             let start = 3 + 4 * id.0 as usize;
-            assert_eq!(after[start], 0, "reserved row still has a previous owner");
-            after[start..start + 4].copy_from_slice(&[2, h.slot as u64 + 1, 0, 0]);
+            assert_eq!(after[start], 2, "reserved row must project as Armed");
+            assert_eq!(after[start + 1], h.slot as u64 + 1);
         }
         edge(
             before,

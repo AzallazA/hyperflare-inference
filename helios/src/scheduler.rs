@@ -1476,13 +1476,21 @@ impl RequestScheduler {
         {
             return Ok(());
         }
+        let rank = RetentionRank {
+            use_epoch: request.checkpoints.demand_epoch,
+            role: RetentionRole::Endpoint,
+            consumed_tokens: request.consumed_tokens,
+        };
+        let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
         let unused = std::mem::take(&mut request.reserved_pages);
         self.free_pages.extend(unused);
-        if let Some(snapshot) = self.retain_snapshot()? {
+        if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_tokens))? {
             let request = self.request_mut(handle)?;
             request.terminal_snapshot = Some(snapshot);
             request.phase = RequestPhase::Snapshot;
             request.accounting.terminal_since_ns.get_or_insert(now_ns);
+        } else {
+            self.stats.checkpoint_skip_storage += 1;
         }
         Ok(())
     }

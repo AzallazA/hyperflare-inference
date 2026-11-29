@@ -298,7 +298,13 @@ impl DispatchRing {
     }
 
     fn poll_peer_acks(&self, peer_count: usize, target: u64) -> Option<std::result::Result<(), WaitPeersError>> {
+        if self.peer_exited() {
+            return Some(Err(WaitPeersError::PeerExited));
+        }
         if (0..peer_count).all(|index| self.peer_ack[index].0.load(Ordering::Acquire) >= target) {
+            if self.peer_exited() {
+                return Some(Err(WaitPeersError::PeerExited));
+            }
             return Some(Ok(()));
         }
         if self.peer_exited() {
@@ -361,7 +367,7 @@ impl DispatchRing {
     }
 
     fn peer_exited(&self) -> bool {
-        self.peer_exited.0.load(Ordering::Acquire)
+        self.peer_exited.0.load(Ordering::SeqCst)
     }
 
     fn has_step(&self, next_epoch: u64) -> bool {
@@ -456,6 +462,10 @@ where
     }
     match local_validate(local) {
         Ok(Some(local_fence)) if local_fence == fence => {
+            if ring.peer_exited() {
+                ring.request_drain();
+                return Err(on_peer_exit());
+            }
             // Publish Commit before local CUDA launch so peer rank threads launch
             // multi-GPU collectives concurrently with rank zero; calling local_submit()
             // first deadlocks if cuGraphLaunch blocks on a collective while peers wait.
@@ -474,6 +484,10 @@ where
             }
         }
         Ok(None) => {
+            if ring.peer_exited() {
+                ring.request_drain();
+                return Err(on_peer_exit());
+            }
             ring.cancel(epoch);
             match ring.wait_peer_acks(peer_count, (epoch << 1) | 1, timeout) {
                 Ok(()) => {
@@ -3232,7 +3246,7 @@ mod tests {
             match state.coord_phase {
                 ModelCoordPhase::WaitingReady => {
                     let ack_status = ring_ro.poll_peer_acks(2, state.coord_epoch << 1);
-                    if matches!(ack_status, Some(Ok(()))) && !state.peer_exited {
+                    if matches!(ack_status, Some(Ok(()))) {
                         // 5. CoordCommit (publishes Commit to peers before local CUDA launch)
                         let mut after = state.clone();
                         let ring = after.hydrate_ring();
@@ -3290,7 +3304,7 @@ mod tests {
                 }
                 ModelCoordPhase::WaitingCancel => {
                     let cancel_status = ring_ro.poll_peer_acks(2, (state.coord_epoch << 1) | 1);
-                    if matches!(cancel_status, Some(Ok(()))) && !state.peer_exited {
+                    if matches!(cancel_status, Some(Ok(()))) {
                         // 7. CoordCancelComplete
                         let mut after = state.clone();
                         let epoch = after.coord_epoch;
@@ -3480,6 +3494,116 @@ mod tests {
         );
         for (before, action, after) in edges {
             println!("DISPATCH_RING_EDGE [{before:?}, {action:?}, {after:?}]");
+        }
+    }
+
+    #[test]
+    fn poll_peer_acks_reports_peer_exit_even_when_all_acks_reached_target() {
+        let ring = DispatchRing::new(16, 2);
+        ring.mark_peer_ready(0, 1);
+        ring.mark_peer_ready(1, 1);
+        assert_eq!(ring.poll_peer_acks(2, 1 << 1), Some(Ok(())));
+        ring.mark_peer_exited();
+        assert_eq!(
+            ring.poll_peer_acks(2, 1 << 1),
+            Some(Err(WaitPeersError::PeerExited)),
+            "peer exit must fail readiness polling even when all peers already acked"
+        );
+    }
+
+    #[test]
+    fn coordinate_step_aborts_before_commit_when_peer_exits_after_acks_or_during_local_validate() {
+        // Case 1: both peers ack epoch 1, then a peer exits before wait_peer_acks runs.
+        {
+            let ring = DispatchRing::new(16, 2);
+            ring.mark_peer_ready(0, 1);
+            ring.mark_peer_ready(1, 1);
+            ring.mark_peer_exited();
+            let mut next_epoch = 1u64;
+            let mut local = 0usize;
+            let mut launched = false;
+            let result = unsafe {
+                coordinate_step(
+                    &ring,
+                    2,
+                    &mut next_epoch,
+                    Fence(1),
+                    0,
+                    false,
+                    &[],
+                    Duration::from_secs(1),
+                    || invalid("peer exited after readiness"),
+                    &mut local,
+                    |_| Ok(Some(Fence(1))),
+                    |_| {
+                        launched = true;
+                        Ok(Some(Fence(1)))
+                    },
+                )
+            };
+            assert!(
+                result.is_err(),
+                "coordinate_step must abort when a peer exited after readiness"
+            );
+            assert!(
+                !launched,
+                "local collective must not launch when a peer has exited"
+            );
+            assert_eq!(
+                ring.decision.0.load(Ordering::SeqCst),
+                0,
+                "Commit must not be published after peer exit"
+            );
+            assert!(ring.drain.0.load(Ordering::SeqCst));
+            assert_eq!(next_epoch, 1);
+        }
+
+        // Case 2: both peers ack epoch 1, wait_peer_acks succeeds, then a peer exits
+        // during local_validate before ring.commit(epoch).
+        {
+            let ring = DispatchRing::new(16, 2);
+            ring.mark_peer_ready(0, 1);
+            ring.mark_peer_ready(1, 1);
+            let mut next_epoch = 1u64;
+            let mut local = 0usize;
+            let mut launched = false;
+            let result = unsafe {
+                coordinate_step(
+                    &ring,
+                    2,
+                    &mut next_epoch,
+                    Fence(1),
+                    0,
+                    false,
+                    &[],
+                    Duration::from_secs(1),
+                    || invalid("peer exited during local validation"),
+                    &mut local,
+                    |_| {
+                        ring.mark_peer_exited();
+                        Ok(Some(Fence(1)))
+                    },
+                    |_| {
+                        launched = true;
+                        Ok(Some(Fence(1)))
+                    },
+                )
+            };
+            assert!(
+                result.is_err(),
+                "coordinate_step must re-check peer_exited before publishing Commit"
+            );
+            assert!(
+                !launched,
+                "local collective must not launch after peer exits during local_validate"
+            );
+            assert_eq!(
+                ring.decision.0.load(Ordering::SeqCst),
+                0,
+                "Commit must not be published when peer exited during local_validate"
+            );
+            assert!(ring.drain.0.load(Ordering::SeqCst));
+            assert_eq!(next_epoch, 1);
         }
     }
 }

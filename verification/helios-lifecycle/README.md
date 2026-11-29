@@ -74,9 +74,13 @@ selected request, submission, retirement, resource, and statistics fields.
 This is bounded conformance testing, not exhaustive Rust-state exploration.
 
 Each operation emits its before state, action, and after state. The runner writes
-these observed edges into a temporary TLA module. TLC checks every edge with
-`AllowedEdge`, which uses the same transition definitions as `Next` in the
-exhaustive model. Model and Rust state are connected through a 14-integer
+these observed edges into a temporary `Observed.tla` module whose `Observed.cfg`
+retains every `INVARIANT` from `<module>.cfg` alongside `INVARIANT Corresponds`.
+TLC steps `state` across each observed `before` and `after` projection and checks
+every edge with `AllowedEdge`, which checks exact projection round-trip,
+`ObservedSafe` (type and safety invariants) on both endpoints, and the same
+transition definitions as `Next` in the exhaustive model. Model and Rust state
+are connected through a 14-integer
 projection containing submitted/completed fences, slot phases, generations,
 last-use fences, queue fences, participant masks, and feedback barriers.
 Queued generations are checked directly against the real submission lanes in
@@ -171,11 +175,12 @@ multi-thread runs of the production `coordinate_step` orchestrator (including a
 blocking cross-rank collective barrier across all 18 model actions) and the
 complete reachable state graph of the `DispatchRing` atomics and
 `drain_outstanding_frames` helper across two peers and three epochs, emitting an
-18-integer projection checked against `DispatchRing.AllowedEdge`. Both TLA+
-model mutations and Rust source mutations in `check.py --mutations` verify that
-checking `drain` before `decision`, abandoning in-flight work on drain, accepting
-partial peer readiness, or calling rank-zero local submission before publishing
-peer `Commit` is caught immediately.
+18-integer projection checked against `DispatchRing.AllowedEdge`. Both TLA+ model mutations, a synthetic observed-edge
+`SlotReuseSafe` violation check, and Rust source mutations in `check.py --mutations`
+verify that checking `drain` before `decision`, abandoning in-flight work on drain,
+accepting partial peer readiness, checking peer acks before `peer_exited`, committing
+without re-checking `peer_exited`, or calling rank-zero local submission before
+publishing peer `Commit` is caught immediately.
 
 The commitment transition represents the marker set after successful peer
 dispatch and local submission. CPU exploration checks its eligibility predicate;
@@ -262,10 +267,13 @@ live requests; it does not exercise optional-cut selection.
 `terminal_reservations_match_lifecycle_model` additionally checks ordinary
 terminal allocation (`allocate_terminal_capture` across spare-row reservation,
 protected-anchor refusal, aged-anchor reaping, large-gain anchor eviction, and
-non-root endpoint replacement) alongside early finish and preemption against
-`TerminalDestination` in `CheckpointReservation.tla`. `check.py --mutations`
-verifies that removing the protected-token budget check in `helios/src/cache.rs`
-fails this suite.
+non-root endpoint replacement) alongside early finish and preemption (including
+protected-anchor refusal) against `TerminalDestination` in
+`CheckpointReservation.tla`, projecting `request.terminal_snapshot` and
+`cache.pending_retirement()` directly without overwriting observed states.
+`check.py --mutations` verifies that removing the protected-token budget check
+in `helios/src/cache.rs` or replacing `retain_snapshot`'s atomic `immediate = true`
+quote with an `immediate = false` eviction loop fails this suite.
 
 A 15-integer projection contains submitted/completed fences, the live-request
 mask, and each row's phase, request owner, retention fence, and observed GPU-use
