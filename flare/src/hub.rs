@@ -513,8 +513,8 @@ fn download_for_model_at(
             if let Some(expected) = expected_model.filter(|_| !legacy) {
                 use flare_helios::core::{cache, protection, reader};
                 let metadata = reader::Metadata::open(&primary)?;
-                let catalog = protection::verify(
-                    &metadata.envelope,
+                let catalog = protection::verify_metadata(
+                    &metadata,
                     &publishers,
                     protection::Selection::Catalog,
                 )?;
@@ -1141,20 +1141,23 @@ fn fetch_tree_identities(
             if entry.kind != "file" || entry.path.is_empty() {
                 continue;
             }
-            let (etag, size) = match (entry.lfs, entry.size) {
+            let (etag, size, sha256) = match (entry.lfs, entry.size) {
                 (Some(lfs), _) => {
                     let oid = lfs.oid.trim().trim_matches('"').to_owned();
                     if oid.is_empty() {
                         continue;
                     }
-                    (oid, lfs.size)
+                    // Git-LFS object IDs are authoritative SHA-256 digests of the
+                    // stored file bytes, carried bare without a `sha256:` prefix.
+                    let sha256 = parse_sha256_hex(oid.strip_prefix("sha256:").unwrap_or(&oid));
+                    (oid, lfs.size, sha256)
                 }
                 (None, Some(size)) => {
                     let oid = entry.oid.trim().trim_matches('"').to_owned();
                     if oid.is_empty() {
                         continue;
                     }
-                    (oid, size)
+                    (oid, size, None)
                 }
                 _ => continue,
             };
@@ -1167,6 +1170,7 @@ fn fetch_tree_identities(
                     commit: commit.to_owned(),
                     etag,
                     size,
+                    sha256,
                 },
             );
         }
@@ -1305,7 +1309,7 @@ fn pending_network_from_identities(
         if std::fs::symlink_metadata(transport.blob(&folder, &key))
             .is_ok_and(|info| info.is_file() && info.len() == size)
         {
-            if content_digest(identity.etag()).is_some() {
+            if identity.sha256().is_some() {
                 settled = false;
                 saved = 0;
             } else {
@@ -1317,7 +1321,7 @@ fn pending_network_from_identities(
             saved = info.len().min(size);
         }
         if saved < size
-            && cached_identity(identity.etag()).is_some()
+            && (identity.sha256().is_some() || cached_identity(identity.etag()).is_some())
             && transport.hub_cache.as_ref().is_some_and(|hub_cache| {
                 std::fs::metadata(
                     hub_cache
@@ -1564,6 +1568,12 @@ impl Transport {
             return 0;
         };
         let destination = self.blob(folder, key);
+        // Serialize with any concurrent transfer or adoption of the same content
+        // so an existing complete blob is never overwritten and crash orphans stay
+        // reclaimable under `<key>.lock`.
+        let Ok(Some(_destination_lock)) = try_lock_exclusive(&self.lock(folder, key)) else {
+            return 0;
+        };
         if destination.exists() {
             return 0;
         }
@@ -1573,7 +1583,7 @@ impl Transport {
         if std::fs::create_dir_all(parent).is_err() {
             return 0;
         }
-        if publish_copy(source, &destination).is_err() {
+        if publish_copy(source, &destination, key, false).is_err() {
             return 0;
         }
         let _ = sync_directory(parent);
@@ -1607,7 +1617,7 @@ impl Transport {
         if std::fs::create_dir_all(parent).is_err() {
             return 0;
         }
-        if publish_copy(source, &destination).is_err() {
+        if publish_copy(source, &destination, key, true).is_err() {
             return 0;
         }
         let _ = sync_directory(parent);
@@ -1615,23 +1625,20 @@ impl Transport {
     }
 }
 
-/// Copy `source` into a uniquely named temporary file and publish it at
-/// `destination` without ever replacing existing content there. The legacy
-/// source is only read.
-fn publish_copy(source: &Path, destination: &Path) -> Result<()> {
+/// Copy `source` into a uniquely named temporary file (`<parent>/.<key>.adopt-<pid>-<n>`)
+/// and publish it at `destination`. When `replace` is false, an existing destination
+/// is never overwritten; when `replace` is true, an existing resumable partial is
+/// replaced atomically under `<key>.lock`. The legacy source is only read.
+fn publish_copy(source: &Path, destination: &Path, key: &str, replace: bool) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let Some(parent) = destination.parent() else {
         return Err("published file has no parent directory".into());
     };
-    let name = destination
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let mut temporary = None;
     for _ in 0..64 {
         let candidate = parent.join(format!(
-            ".adopt-{}-{}-{name}",
+            ".{key}.adopt-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1641,8 +1648,16 @@ fn publish_copy(source: &Path, destination: &Path) -> Result<()> {
             .open(&candidate)
         {
             Ok(mut file) => {
-                std::io::copy(&mut std::fs::File::open(source)?, &mut file)?;
-                file.sync_all()?;
+                let copied = (|| -> Result<()> {
+                    std::io::copy(&mut std::fs::File::open(source)?, &mut file)?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(error) = copied {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error);
+                }
                 temporary = Some(candidate);
                 break;
             }
@@ -1653,11 +1668,12 @@ fn publish_copy(source: &Path, destination: &Path) -> Result<()> {
     let Some(temporary) = temporary else {
         return Err("cannot allocate an adoption temporary file".into());
     };
-    // Hardlinking publishes only when no destination exists. When a shorter
-    // destination is already resumable, replace it atomically under its lock.
+    // Hardlinking publishes only when no destination exists. When `replace` is true
+    // (replacing a shorter resumable partial under `<key>.lock`), fall back to
+    // atomic rename; otherwise reject without overwriting existing content.
     match std::fs::hard_link(&temporary, destination) {
         Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && replace => {
             if let Err(error) = std::fs::rename(&temporary, destination) {
                 let _ = std::fs::remove_file(&temporary);
                 return Err(error.into());
@@ -1734,12 +1750,8 @@ fn blob_key(etag: &str) -> Result<String> {
     Ok(key)
 }
 
-/// SHA-256 the Hub publishes for a file, when its ETag states one explicitly.
-///
-/// A bare 64-hex ETag is opaque: without the `sha256:` prefix it is not an
-/// authoritative content identity, so no digest is assumed.
-fn content_digest(etag: &str) -> Option<[u8; 32]> {
-    let hex = etag.strip_prefix("sha256:")?;
+/// Parse a bare 64-character lowercase/uppercase hex SHA-256 digest.
+fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
@@ -1749,6 +1761,15 @@ fn content_digest(etag: &str) -> Option<[u8; 32]> {
         digest[index] = u8::from_str_radix(text, 16).ok()?;
     }
     Some(digest)
+}
+
+/// SHA-256 the Hub publishes for a file, when its ETag states one explicitly.
+///
+/// A bare 64-hex ETag is opaque: without the `sha256:` prefix it is not an
+/// authoritative content identity, so no digest is assumed.
+fn content_digest(etag: &str) -> Option<[u8; 32]> {
+    let hex = etag.strip_prefix("sha256:")?;
+    parse_sha256_hex(hex)
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
@@ -3029,7 +3050,12 @@ fn plan_payload_acquisition<'a>(
 
         let candidate = acquisition_candidate(platform.as_deref(), &signed_sizes)?;
         let staging = store.stage_named(&model_key, &candidate)?;
-        let plan = store.plan_acquisition_with(source, &derivation::Limits::default(), progress)?;
+        let plan = store.plan_acquisition_for_model(
+            source,
+            &derivation::Limits::default(),
+            Some(&model_key),
+            progress,
+        )?;
         Ok(PayloadAcquisition::Planned { plan, staging })
     })();
     if let Some(tree) = cleanup {
@@ -3801,7 +3827,7 @@ fn fetch_file_with_identity_and_streams(
             // A stated SHA-256 identity is checked before the bytes are reused,
             // so a size-correct but corrupt transport file cannot poison an
             // install. Opaque identities are checked by signed validation.
-            if let Some(digest) = content_digest(metadata.etag())
+            if let Some(digest) = metadata.sha256()
                 && !blob_matches(&blob, metadata.size(), digest, progress)?
             {
                 quarantine(&blob)?;
@@ -3826,7 +3852,13 @@ fn fetch_file_with_identity_and_streams(
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let adopted = match (cached_identity(metadata.etag()), &transport.hub_cache) {
+            let adopted = match (
+                metadata
+                    .sha256()
+                    .map(CachedIdentity::Sha256)
+                    .or_else(|| cached_identity(metadata.etag())),
+                &transport.hub_cache,
+            ) {
                 (Some(identity), Some(hub_cache)) => adopt_hub_file(
                     hub_cache,
                     &folder,
@@ -5237,6 +5269,9 @@ struct FileIdentity {
     commit: String,
     etag: String,
     size: u64,
+    /// Authoritative SHA-256 of the file bytes when stated explicitly by the
+    /// Hub (Git-LFS `lfs.oid` from the tree API or a `sha256:`-prefixed ETag).
+    sha256: Option<[u8; 32]>,
 }
 
 impl FileIdentity {
@@ -5250,6 +5285,10 @@ impl FileIdentity {
 
     fn size(&self) -> u64 {
         self.size
+    }
+
+    fn sha256(&self) -> Option<[u8; 32]> {
+        self.sha256
     }
 }
 
@@ -5362,6 +5401,7 @@ fn file_identity_with_agent(
             {
                 return Ok(FileIdentity {
                     commit: commit.clone(),
+                    sha256: content_digest(etag),
                     etag: etag.clone(),
                     size,
                 });
@@ -5389,7 +5429,13 @@ fn file_identity_with_agent(
                 "Hugging Face returned an incomplete file identity",
             ));
         };
-        return Ok(FileIdentity { commit, etag, size });
+        let sha256 = content_digest(&etag);
+        return Ok(FileIdentity {
+            commit,
+            etag,
+            size,
+            sha256,
+        });
     }
     unreachable!("the bounded redirect loop returns or errors")
 }
@@ -5581,7 +5627,7 @@ fn transfer_blob_with_streams(
     abort: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     let size = metadata.size();
-    let expected = content_digest(metadata.etag());
+    let expected = metadata.sha256();
     if std::fs::symlink_metadata(part).is_ok_and(|info| info.len() > size) {
         let quarantined = quarantine(part)?;
         log::info!(
@@ -12970,6 +13016,7 @@ pub(crate) mod tests {
         progress.request_cancel();
         let metadata = FileIdentity {
             commit: COMMIT.into(),
+            sha256: content_digest(&etag),
             etag,
             size: bytes.len() as u64,
         };
@@ -13086,14 +13133,213 @@ pub(crate) mod tests {
         let a = planned.identities[0].as_ref().unwrap();
         assert_eq!(a.etag(), lfs_oid);
         assert_eq!(a.size(), lfs_body.len() as u64);
+        assert_eq!(a.sha256(), parse_sha256_hex(&lfs_oid));
         let b = planned.identities[1].as_ref().unwrap();
         assert_eq!(b.etag(), git_oid);
         assert_eq!(b.size(), git_body.len() as u64);
+        assert_eq!(b.sha256(), None);
         let c = planned.identities[2].as_ref().unwrap();
         assert_eq!(c.etag(), fallback_etag);
         assert_eq!(c.size(), fallback_body.len() as u64);
+        assert_eq!(c.sha256(), None);
         let expected_total = (lfs_body.len() + git_body.len() + fallback_body.len()) as u64;
         assert_eq!(planned.pending.unwrap().total, Some(expected_total));
+    }
+
+    #[test]
+    fn tree_api_lfs_verifies_downloaded_and_cached_blobs_by_sha256() {
+        let (_temp, transport) = transport_fixture();
+        let pinned = Repo::with_revision("owner/model".into(), RepoType::Model, COMMIT.into());
+        let folder = pinned.folder_name();
+        let primary = transport
+            .snapshot_dir(&folder, COMMIT)
+            .join("model.safetensors");
+        let good_body = vec![0x5Au8; 4096];
+        let mut corrupt_body = good_body.clone();
+        corrupt_body[123] ^= 0xff;
+        let lfs_oid = sha256_hex(&good_body);
+        let key = blob_key(&lfs_oid).unwrap();
+
+        let tree_json = serde_json::json!([
+            {
+                "type": "file",
+                "path": "weights/layer-000.safetensors",
+                "oid": "1111111111111111111111111111111111111111",
+                "size": good_body.len(),
+                "lfs": {
+                    "oid": lfs_oid,
+                    "size": good_body.len()
+                }
+            }
+        ])
+        .to_string();
+        let tree_path = format!("/api/models/owner/model/tree/{COMMIT}?recursive=true&limit=1000");
+        let tree_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tree_json}",
+            tree_json.len()
+        )
+        .into_bytes();
+
+        // Seed a size-correct but corrupt transport blob; tree-API LFS SHA-256
+        // must detect the mismatch, quarantine it, and re-download good bytes.
+        let blob_path = transport.blob(&folder, &key);
+        std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        std::fs::write(&blob_path, &corrupt_body).unwrap();
+
+        let routes = HubRoutes::default()
+            .document(tree_path.clone(), tree_response.clone())
+            .file(
+                format!("/owner/model/resolve/{COMMIT}/weights/layer-000.safetensors"),
+                MockFile::new(&lfs_oid, good_body.clone()),
+            );
+        let (endpoint, worker, _log) = mock_hub_counted(routes);
+        let api = transport_api(endpoint);
+        let names = vec!["weights/layer-000.safetensors".to_owned()];
+        let planned = plan_dependency_download(
+            &api,
+            &transport,
+            &pinned,
+            &primary,
+            &names,
+            None,
+            None,
+        )
+        .unwrap();
+        // Because the LFS blob has an authoritative SHA-256, planning must not
+        // treat the unverified local blob as settled zero network bytes.
+        assert_eq!(planned.pending.as_ref().unwrap().total, None);
+        assert_eq!(planned.pending.as_ref().unwrap().bound, good_body.len() as u64);
+
+        fetch_dependencies_parallel(
+            &api,
+            &transport,
+            &pinned,
+            &primary,
+            &names,
+            &planned.identities,
+            None,
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(std::fs::read(&blob_path).unwrap(), good_body);
+        assert_eq!(
+            std::fs::read(
+                transport
+                    .snapshot_dir(&folder, COMMIT)
+                    .join("weights/layer-000.safetensors")
+            )
+            .unwrap(),
+            good_body
+        );
+
+        // A freshly downloaded stream whose bytes disagree with the tree-API
+        // LFS SHA-256 must be rejected and quarantined rather than installed.
+        let (_temp2, transport2) = transport_fixture();
+        let primary2 = transport2
+            .snapshot_dir(&folder, COMMIT)
+            .join("model.safetensors");
+        let bad_routes = HubRoutes::default()
+            .document(tree_path, tree_response)
+            .file(
+                format!("/owner/model/resolve/{COMMIT}/weights/layer-000.safetensors"),
+                MockFile::new(&lfs_oid, corrupt_body),
+            );
+        let (bad_endpoint, bad_worker, _bad_log) = mock_hub_counted(bad_routes);
+        let bad_api = transport_api(bad_endpoint);
+        let bad_planned = plan_dependency_download(
+            &bad_api,
+            &transport2,
+            &pinned,
+            &primary2,
+            &names,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = fetch_dependencies_parallel(
+            &bad_api,
+            &transport2,
+            &pinned,
+            &primary2,
+            &names,
+            &bad_planned.identities,
+            None,
+            None,
+        )
+        .unwrap_err();
+        bad_worker.join().unwrap();
+        assert!(
+            err.to_string().contains("does not match"),
+            "expected SHA-256 mismatch error, got: {err}"
+        );
+        assert!(!transport2.blob(&folder, &key).exists());
+    }
+
+    #[test]
+    fn adopt_complete_locks_preserves_existing_blob_and_uses_collectible_temp_name() {
+        let (_temp, transport) = transport_fixture();
+        let folder = retry_folder();
+        let key = "abc123";
+        let source_dir = _temp.path().join("legacy");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source_a = source_dir.join("a");
+        let source_b = source_dir.join("b");
+        std::fs::write(&source_a, b"first-complete-blob").unwrap();
+        std::fs::write(&source_b, b"replacement-must-not-overwrite").unwrap();
+
+        // While the content lock is held exclusively, adopt_complete skips safely.
+        let held_lock = content_lock(&transport.lock(&folder, key)).unwrap();
+        assert_eq!(transport.adopt_complete(&folder, key, &source_a), 0);
+        assert!(!transport.blob(&folder, key).exists());
+        drop(held_lock);
+
+        // Once unlocked, adopt_complete publishes the blob.
+        assert_eq!(
+            transport.adopt_complete(&folder, key, &source_a),
+            b"first-complete-blob".len() as u64
+        );
+        let destination = transport.blob(&folder, key);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first-complete-blob");
+
+        // publish_copy with replace=false refuses to overwrite an existing destination
+        // and leaves no temporary file behind.
+        assert!(publish_copy(&source_b, &destination, key, false).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first-complete-blob");
+        let entries: Vec<String> = std::fs::read_dir(destination.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.contains(".adopt-")),
+            "unexpected leftover adoption temp file: {entries:?}"
+        );
+
+        // publish_copy with replace=true replaces a shorter partial cleanly.
+        let part = transport.part(&folder, key);
+        std::fs::write(&part, b"short").unwrap();
+        publish_copy(&source_b, &part, key, true).unwrap();
+        assert_eq!(
+            std::fs::read(&part).unwrap(),
+            b"replacement-must-not-overwrite"
+        );
+
+        // A crash orphan matching publish_copy's naming scheme `.<key>.adopt-<pid>-<n>`
+        // is recognized and reclaimed by download_cache.rs.
+        let orphan = destination
+            .parent()
+            .unwrap()
+            .join(format!(".{key}.adopt-{}-99", std::process::id()));
+        std::fs::write(&orphan, b"crash-orphan").unwrap();
+        drop(transport);
+        let reclaimed = crate::download_cache::reclaim(_temp.path(), _temp.path()).unwrap();
+        assert!(
+            !orphan.exists(),
+            "crash orphan matching publish_copy format must be collected"
+        );
+        assert_eq!(reclaimed.adopted_files, 1);
+        assert_eq!(reclaimed.adopted_bytes, b"crash-orphan".len() as u64);
     }
 
     #[test]
@@ -13613,21 +13859,25 @@ pub(crate) mod tests {
         let identities = vec![
             Some(FileIdentity {
                 commit: COMMIT.into(),
+                sha256: content_digest(&shared_etag),
                 etag: shared_etag.clone(),
                 size: shared_body.len() as u64,
             }),
             Some(FileIdentity {
                 commit: COMMIT.into(),
+                sha256: content_digest(&shared_etag),
                 etag: shared_etag.clone(),
                 size: shared_body.len() as u64,
             }),
             Some(FileIdentity {
                 commit: COMMIT.into(),
+                sha256: content_digest(&other_a_etag),
                 etag: other_a_etag.clone(),
                 size: other_a.len() as u64,
             }),
             Some(FileIdentity {
                 commit: COMMIT.into(),
+                sha256: content_digest(&other_b_etag),
                 etag: other_b_etag.clone(),
                 size: other_b.len() as u64,
             }),
@@ -13676,6 +13926,7 @@ pub(crate) mod tests {
             fail_names.push(name);
             fail_ids.push(Some(FileIdentity {
                 commit: COMMIT.into(),
+                sha256: content_digest(&etag),
                 etag,
                 size: 100,
             }));
@@ -13694,12 +13945,14 @@ pub(crate) mod tests {
             commit: COMMIT.into(),
             etag: "missing-etag".into(),
             size: 50,
+            sha256: None,
         }));
         fail_names.push("weights/queued.safetensors".to_owned());
         fail_ids.push(Some(FileIdentity {
             commit: COMMIT.into(),
             etag: "queued-etag".into(),
             size: 10,
+            sha256: None,
         }));
         let (fail_endpoint, fail_worker, fail_log) = mock_hub_counted(fail_routes);
         let fail_api = transport_api(fail_endpoint);
@@ -13862,6 +14115,338 @@ pub(crate) mod tests {
             progress.snapshot().network_bytes,
             payload.len() as u64,
             "migrating mid-chunk must not lose or double-count delivered bytes"
+        );
+    }
+
+    #[test]
+    fn download_synthesizes_shifted_weight_layer_locally_without_fetching_it() {
+        use flare_helios::core::{PayloadId, cache, container, export, schema::wire};
+        use flare_helios::runtime_core::Publisher;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest, Sha256};
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().join("cache");
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Synth Test".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+
+        let make_view = |name: &str, offset: u64, nbytes: u64, tensor: &str| {
+            wire::PreparedWeightView {
+                name: name.into(),
+                group: "layer-000".into(),
+                dtype: "bfloat16".into(),
+                element_bytes: 2,
+                shape: vec![nbytes / 2],
+                stride: vec![1],
+                layout_type: "dense".into(),
+                allocation: 0,
+                offset,
+                nbytes,
+                packing: None,
+                sources: vec![wire::WeightSource {
+                    tensor: tensor.into(),
+                    ranges: vec![wire::TensorRange {
+                        begin: 0,
+                        end: nbytes / 2,
+                    }],
+                    concatenation_axis: 0,
+                    pieces: vec![],
+                    piece_encoding: String::new(),
+                }],
+                padding: vec![],
+                statistics_domain: String::new(),
+            }
+        };
+
+        let build_core = |name: &str,
+                          core_seed: u8,
+                          graph_tag: &[u8],
+                          weights: &[u8],
+                          views: Vec<wire::PreparedWeightView>| {
+            let root = temp.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            let raw = temp.path().join(format!("{name}-weights.bin"));
+            std::fs::write(&raw, weights).unwrap();
+            let graph = temp.path().join(format!("{name}-graph.bin"));
+            std::fs::write(&graph, graph_tag).unwrap();
+            let id = PayloadId::of(weights);
+            let contract = flare_helios::runtime_core::wire::ServingContract {
+                model_id: "synth-model".into(),
+                identity: "synth-model-sm120".into(),
+                max_sequence_tokens: 8,
+                prefill_chunk_size: 1,
+                pages: 1,
+                state_rows: 1,
+                page_tokens: 1,
+                model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+                    vocabulary: 8,
+                    graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                        graph: "decode".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let rank = wire::RankBody {
+                rank: 0,
+                deployment_id: "gb10-tp1".into(),
+                context: Some(Default::default()),
+                allocations: vec![wire::Allocation {
+                    name: "device-0".into(),
+                    nbytes: weights.len() as u64,
+                    alignment: 4096,
+                    ..Default::default()
+                }],
+                initializers: vec![wire::Initializer {
+                    allocation: "device-0".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: weights.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 0,
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                prepared_weights: Some(wire::PreparedWeightCatalog {
+                    version: 1,
+                    views,
+                    unavailable: vec![],
+                }),
+                ..Default::default()
+            };
+            let request = export::PublishRequest {
+                core: wire::CoreBody {
+                    model_identity: "owner/synth-model".into(),
+                    hardware_identity: "sm120".into(),
+                    frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+                    sampling_defaults: Some(
+                        flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+                    ),
+                    publisher: Some(wire::PublisherMetadata {
+                        namespace: "local-development".into(),
+                        official_source: "local-development".into(),
+                        development: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                payloads: vec![],
+                deployments: vec![export::PublishDeployment {
+                    payloads: vec![],
+                    body: wire::DeploymentBody {
+                        deployment_id: "gb10-tp1".into(),
+                        architecture: vec![12, 0],
+                        tensor_parallel: 1,
+                        contract: Some(contract),
+                        preparation: Some(flare_helios::runtime_core::wire::PreparationManifest {
+                            checkpoint_revision: "rev-1".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ranks: vec![export::PublishRank {
+                        body: rank,
+                        payloads: vec![export::PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/layer-000.safetensors".into(),
+                            tensor: Some(container::COMPANION_TENSOR.into()),
+                            source: container::Slice::new(
+                                std::sync::Arc::new(std::fs::File::open(&raw).unwrap()),
+                                0,
+                                weights.len() as u64,
+                            )
+                            .unwrap(),
+                            id,
+                        }],
+                        resources: vec![export::PublishResource {
+                            kind: wire::ExecutableKind::Graph,
+                            path: graph,
+                            nbytes: graph_tag.len() as u64,
+                        }],
+                    }],
+                }],
+                core_id: [core_seed; 32],
+                public_key,
+                accepted: "local-development".into(),
+                no_weights: false,
+            };
+            export::publish(&request, &key, export::Destination::Directory(&root)).unwrap();
+            (root, id)
+        };
+
+        let routes_at = |root: &Path, repo: &str, rev: &str, commit: &str| {
+            let files = core_files(root);
+            let names: Vec<&str> = files.iter().map(String::as_str).collect();
+            let mut routes = HubRoutes::default().document(
+                format!("/api/models/{repo}/revision/{rev}"),
+                revision_response_with(commit, &names),
+            );
+            for file in files {
+                let body = std::fs::read(root.join(&file)).unwrap();
+                let etag = format!("{:x}", Sha256::digest(&body));
+                routes = routes.file(
+                    format!("/{repo}/resolve/{commit}/{file}"),
+                    MockFile::new(&etag, body).at_commit(commit),
+                );
+            }
+            routes
+        };
+
+        let a: Vec<u8> = (0..4096).map(|i| ((i * 5 + 1) & 0xff) as u8).collect();
+        let removed: Vec<u8> = vec![0xcd; 2048];
+        let b: Vec<u8> = (0..4096).map(|i| ((i * 11 + 7) & 0xff) as u8).collect();
+
+        // v1: [A | REMOVED | B]
+        let mut v1_weights = Vec::new();
+        v1_weights.extend_from_slice(&a);
+        v1_weights.extend_from_slice(&removed);
+        v1_weights.extend_from_slice(&b);
+        let (v1_dir, _) = build_core(
+            "v1",
+            1,
+            b"graph-v1",
+            &v1_weights,
+            vec![
+                make_view("layer.0.a", 0, 4096, "model.layers.0.a"),
+                make_view("layer.0.removed", 4096, 2048, "model.layers.0.removed"),
+                make_view("layer.0.b", 6144, 4096, "model.layers.0.b"),
+            ],
+        );
+
+        let options = HubOptions {
+            core_cache: Some(cache_dir.clone()),
+            cache_dir: Some(temp.path().join("downloads")),
+            ..Default::default()
+        };
+        let commit_v1 = "1111111111111111111111111111111111111111";
+        let (endpoint, worker, log_v1) =
+            mock_hub_counted(routes_at(&v1_dir, "owner/synth-model", "main", commit_v1));
+        download_with_token_at(
+            &endpoint,
+            "owner/synth-model@main",
+            &options,
+            1,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        assert!(
+            log_v1
+                .lock()
+                .unwrap()
+                .files
+                .keys()
+                .any(|path| path.ends_with("/weights/layer-000.safetensors")),
+            "cold download must fetch layer-000 over HTTP"
+        );
+
+        // v2: [A | B] (middle tensor removed; different PayloadId, same checkpoint_revision)
+        let mut v2_weights = Vec::new();
+        v2_weights.extend_from_slice(&a);
+        v2_weights.extend_from_slice(&b);
+        let (v2_dir, v2_id) = build_core(
+            "v2",
+            2,
+            b"graph-v2",
+            &v2_weights,
+            vec![
+                make_view("layer.0.a", 0, 4096, "model.layers.0.a"),
+                make_view("layer.0.b", 4096, 4096, "model.layers.0.b"),
+            ],
+        );
+        let commit_v2 = "2222222222222222222222222222222222222222";
+        let (endpoint, worker, log_v2) =
+            mock_hub_counted(routes_at(&v2_dir, "owner/synth-model", "main", commit_v2));
+        download_with_token_at(
+            &endpoint,
+            "owner/synth-model@main",
+            &options,
+            1,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        let fetched_v2 = log_v2.lock().unwrap().files.clone();
+        assert!(
+            !fetched_v2
+                .keys()
+                .any(|path| path.ends_with("/weights/layer-000.safetensors")),
+            "shifted weight layer must be synthesized locally without HTTP fetch, got {fetched_v2:?}"
+        );
+        let store = cache::Root::open(&cache_dir).unwrap();
+        let blob = store
+            .verified_payload(v2_id, v2_weights.len() as u64)
+            .unwrap()
+            .expect("synthesized layer blob must exist and verify in cache");
+        let mut stored = vec![0u8; v2_weights.len()];
+        blob.slice().read_at(0, &mut stored).unwrap();
+        assert_eq!(stored, v2_weights);
+
+        // v3: weight bytes mutated -> synthesis SHA-256 mismatch -> falls back to HTTP download!
+        let mut v3_weights = v2_weights.clone();
+        v3_weights[123] ^= 0xff;
+        let (v3_dir, v3_id) = build_core(
+            "v3",
+            3,
+            b"graph-v3",
+            &v3_weights,
+            vec![
+                make_view("layer.0.a", 0, 4096, "model.layers.0.a"),
+                make_view("layer.0.b", 4096, 4096, "model.layers.0.b"),
+            ],
+        );
+        let commit_v3 = "3333333333333333333333333333333333333333";
+        let (endpoint, worker, log_v3) =
+            mock_hub_counted(routes_at(&v3_dir, "owner/synth-model", "main", commit_v3));
+        download_with_token_at(
+            &endpoint,
+            "owner/synth-model@main",
+            &options,
+            1,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        let fetched_v3 = log_v3.lock().unwrap().files.clone();
+        assert!(
+            fetched_v3
+                .keys()
+                .any(|path| path.ends_with("/weights/layer-000.safetensors")),
+            "modified weight bytes must fall back to HTTP fetch, got {fetched_v3:?}"
+        );
+        assert!(
+            store
+                .verified_payload(v3_id, v3_weights.len() as u64)
+                .unwrap()
+                .is_some()
         );
     }
 }

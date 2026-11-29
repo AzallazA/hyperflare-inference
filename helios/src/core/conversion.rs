@@ -537,6 +537,7 @@ impl Verified {
                 }
             }
         }
+        let body_store = metadata.body_store();
         let mut scope = Catalog::new();
         scope.insert_all(&core.payloads)?;
         let mut deployments: BTreeMap<u32, wire::DeploymentBody> = BTreeMap::new();
@@ -545,12 +546,13 @@ impl Verified {
                 .deployments
                 .get(signed.index as usize)
                 .ok_or_else(|| invalid("deployment body index is out of range"))?;
-            let body = wire::DeploymentBody::decode(signed.body.as_slice())
+            let raw = protection::read_deployment_body(signed, Some(body_store.as_ref()))?;
+            let body = wire::DeploymentBody::decode(raw.as_ref())
                 .map_err(|e| invalid(format!("invalid deployment body: {e}")))?;
             if body.deployment_id != commitment.deployment_id {
                 return Err(invalid("deployment body disagrees with its commitment"));
             }
-            if protection::sha256(&signed.body).as_slice() != commitment.body_digest {
+            if protection::sha256(&raw).as_slice() != commitment.body_digest {
                 return Err(invalid("deployment body differs from its commitment"));
             }
             schema::validate_deployment(&body, &mut catalog)?;
@@ -569,6 +571,7 @@ impl Verified {
         // full execution validation belongs to the native loader.
         let mut covered: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         let mut selected_ranks: Vec<wire::RankBody> = Vec::new();
+        let mut selected_rank_nbytes = 0u64;
         let mut consumers: BTreeSet<Vec<u8>> = BTreeSet::new();
         for asset in &core.assets {
             if let Some(use_) = &asset.payload
@@ -590,7 +593,8 @@ impl Verified {
             let deployment = deployments
                 .get(&signed.deployment)
                 .ok_or_else(|| invalid("rank body names an absent deployment"))?;
-            let body = wire::RankBody::decode(signed.body.as_slice())
+            let raw = protection::read_rank_body(signed, Some(body_store.as_ref()))?;
+            let body = wire::RankBody::decode(raw.as_ref())
                 .map_err(|e| invalid(format!("invalid rank body: {e}")))?;
             if body.deployment_id != deployment.deployment_id || body.rank != signed.rank {
                 return Err(invalid(
@@ -610,7 +614,7 @@ impl Verified {
                 .iter()
                 .find(|commitment| commitment.rank == signed.rank)
                 .ok_or_else(|| invalid("rank body has no signed commitment"))?;
-            if protection::sha256(&signed.body).as_slice() != commitment.body_digest {
+            if protection::sha256(&raw).as_slice() != commitment.body_digest {
                 return Err(invalid("rank body differs from its commitment"));
             }
             if !covered
@@ -622,6 +626,14 @@ impl Verified {
             }
             catalog.insert_all(&body.payloads)?;
             if wanted(signed.deployment as usize) {
+                let rank_nbytes =
+                    super::prepared_weights::reconstructed_rank_nbytes(&body, raw.len())?;
+                selected_rank_nbytes = selected_rank_nbytes
+                    .checked_add(rank_nbytes)
+                    .ok_or_else(|| invalid("selected rank metadata length overflow"))?;
+                if selected_rank_nbytes > schema::MAX_SELECTED_RANK_METADATA {
+                    return Err(invalid("selected reconstructed rank metadata exceeds its limit"));
+                }
                 selected_ranks.push(body.clone());
                 scope.insert_all(&body.payloads)?;
                 rank_consumers(&body, &mut consumers);
@@ -2907,8 +2919,8 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
         let mut core: Option<wire::CoreBody> = None;
         let mut catalog = Catalog::new();
         for deployment in 0..envelope.deployments.len() {
-            let verified = protection::verify(
-                &metadata.envelope,
+            let verified = protection::verify_metadata(
+                &metadata,
                 request.publishers,
                 protection::Selection::Deployment {
                     deployment,

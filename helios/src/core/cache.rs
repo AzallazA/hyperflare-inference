@@ -657,6 +657,18 @@ impl Root {
         limits: &derivation::Limits,
         progress: Option<&progress::AcquisitionProgress>,
     ) -> Result<AcquisitionPlan<'a>> {
+        self.plan_acquisition_for_model(source, limits, None, progress)
+    }
+
+    /// Resolve acquisition work with an optional caller-chosen cache model key
+    /// so local slice synthesis can discover donor cores installed under that key.
+    pub fn plan_acquisition_for_model<'a>(
+        &self,
+        source: CoreSource<'a>,
+        limits: &derivation::Limits,
+        caller_model_key: Option<&str>,
+        progress: Option<&progress::AcquisitionProgress>,
+    ) -> Result<AcquisitionPlan<'a>> {
         let progress = progress.cloned();
         let placed: BTreeMap<Vec<u8>, (String, String)> = source
             .metadata
@@ -738,8 +750,8 @@ impl Root {
                     if selected_indices.contains(&index) {
                         continue;
                     }
-                    let Ok(alternative) = protection::verify(
-                        &source.metadata.envelope,
+                    let Ok(alternative) = protection::verify_metadata(
+                        &source.metadata,
                         std::slice::from_ref(&publisher),
                         protection::Selection::Deployment { deployment: index, rank: None },
                     ) else {
@@ -1058,7 +1070,7 @@ impl Root {
             }
         }
         let mut available = BTreeMap::new();
-        let pins = if needed_available.is_empty() {
+        let mut pins = if needed_available.is_empty() {
             None
         } else {
             let pins = PlanPins::new(self)?;
@@ -1069,6 +1081,29 @@ impl Root {
             Some(pins)
         };
         drop(publication);
+        let synthesized = super::synthesis::synthesize_remote_payloads(
+            self,
+            &source,
+            caller_model_key,
+            &remote,
+            &required,
+            progress.as_ref(),
+        )?;
+        if !synthesized.is_empty() {
+            let pin_set = match pins.as_ref() {
+                Some(existing) => existing,
+                None => {
+                    pins = Some(PlanPins::new(self)?);
+                    pins.as_ref().unwrap()
+                }
+            };
+            for object in synthesized {
+                let identity = object.id();
+                let pinned = pin_set.pin(identity, object.path())?;
+                available.insert(identity, pinned);
+                remote.remove(identity.as_bytes().as_slice());
+            }
+        }
         Ok(AcquisitionPlan {
             source,
             required,
@@ -1578,7 +1613,11 @@ impl Root {
     /// Inspect a cached blob's container framing and payload length without holding
     /// its data descriptor or per-blob lock open. Callers must hold `publication`
     /// shared so collection cannot remove the blob before it is pinned.
-    fn cached_blob_path(&self, id: PayloadId, expected_length: u64) -> Result<Option<PathBuf>> {
+    pub(crate) fn cached_blob_path(
+        &self,
+        id: PayloadId,
+        expected_length: u64,
+    ) -> Result<Option<PathBuf>> {
         #[cfg(test)]
         PAYLOAD_OPENS.with(|count| count.set(count.get() + 1));
         let path = self.root.join("blobs").join(id.file_name());
@@ -1639,6 +1678,106 @@ impl Root {
             slice: Slice::new(file, 0, length)?,
             _guard: Arc::new(guard),
         }))
+    }
+
+    /// Return an installed payload object after verifying its length and SHA-256
+    /// digest on disk, without re-reading or re-hashing a caller-provided stream.
+    /// Used when the caller already computed `declared` and `length` in a prior
+    /// pass (such as `--no-weights` export) and wants to validate the cached blob
+    /// without transferring the source bytes a second time.
+    pub fn verified_payload(
+        &self,
+        declared: PayloadId,
+        length: u64,
+    ) -> Result<Option<PayloadObject>> {
+        let Some(object) = self.payload(declared)? else {
+            return Ok(None);
+        };
+        validate_hit(&object, declared, length, None)?;
+        Ok(Some(object))
+    }
+
+    /// Stream an unknown-length payload directly into its deterministic companion
+    /// wrapper in a single pass, computing its SHA-256 and byte length as bytes
+    /// arrive.
+    ///
+    /// Returns `Ok(None)` when the closure writes zero bytes. On a cache hit, the
+    /// temporary file is discarded and the installed blob is verified and returned.
+    /// On a cache miss, the exact 4,096-byte safetensors companion header is
+    /// written at offset 0 and the already-hashed, synced wrapper is hardlinked
+    /// directly into `blobs/` without re-reading the source or re-hashing the file.
+    pub fn capture_streaming_payload<F>(
+        &self,
+        write_body: F,
+    ) -> Result<Option<(PayloadObject, u64)>>
+    where
+        F: FnOnce(&mut StreamingPayloadWriter) -> Result<()>,
+    {
+        use std::io::{Seek, SeekFrom, Write as _};
+
+        let transaction = Transaction::begin(self)?;
+        let staged = transaction.staging_file("wrapped")?;
+        let staged_result = (|| -> Result<Option<(Option<PayloadObject>, PayloadId, u64)>> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staged)
+                .map_err(failure)?;
+            let placeholder = [0u8; crate::core::container::ALIGNMENT as usize];
+            file.write_all(&placeholder).map_err(failure)?;
+            let mut writer = StreamingPayloadWriter {
+                output: io::BufWriter::with_capacity(crate::core::container::IO_CHUNK, file),
+                digest: DigestContext::new(&SHA256),
+                length: 0,
+            };
+            write_body(&mut writer)?;
+            writer.output.flush().map_err(failure)?;
+            let mut file = writer
+                .output
+                .into_inner()
+                .map_err(|error| failure(error.into_error()))?;
+            let length = writer.length;
+            if length == 0 {
+                drop(file);
+                let _ = fs::remove_file(&staged);
+                return Ok(None);
+            }
+            let id = PayloadId::from_digest(writer.digest.finish());
+            if let Some(existing) = self.payload(id)? {
+                drop(file);
+                let _ = fs::remove_file(&staged);
+                validate_hit(&existing, id, length, None)?;
+                return Ok(Some((Some(existing), id, length)));
+            }
+            let prefix = crate::core::container::companion_prefix(length)?;
+            if prefix.len() as u64 != crate::core::container::ALIGNMENT {
+                return Err(format!(
+                    "companion prefix length {} differs from alignment {}",
+                    prefix.len(),
+                    crate::core::container::ALIGNMENT
+                )
+                .into());
+            }
+            file.seek(SeekFrom::Start(0)).map_err(failure)?;
+            file.write_all(&prefix).map_err(failure)?;
+            file.sync_all().map_err(failure)?;
+            drop(file);
+            Ok(Some((None, id, length)))
+        })();
+        let Some((existing, id, length)) = (match staged_result {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = fs::remove_file(&staged);
+                return Err(error);
+            }
+        }) else {
+            return Ok(None);
+        };
+        if let Some(object) = existing {
+            return Ok(Some((object, length)));
+        }
+        let object = self.publish_verified_payload(&transaction, &staged, id, length)?;
+        Ok(Some((object, length)))
     }
 
     /// Ensure one payload object exists under a declared identity.
@@ -2116,6 +2255,21 @@ impl Root {
             }
             &opened
         };
+        let envelope = protection::envelope(&installed.envelope)?;
+        for (sha256, stored_nbytes) in protection::external_body_refs(&envelope)? {
+            let tensor_name = reader::external_body_tensor(&sha256);
+            let slice = installed.primary().tensor(&tensor_name)?;
+            if slice.len() != stored_nbytes {
+                return Err(format!(
+                    "cached entry external body {tensor_name} has {} bytes, expected {stored_nbytes}",
+                    slice.len()
+                )
+                .into());
+            }
+            if verify {
+                verify_slice(&slice, PayloadId::from_bytes(sha256), progress)?;
+            }
+        }
         let mut required: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
         for verified in &source.verified {
             for id in reader::required_payloads(verified)? {
@@ -2274,6 +2428,25 @@ impl Root {
         let entry = self.entry(model, &entry)?;
         drop(coordination);
         Ok(Some(entry))
+    }
+
+    /// Lease one published entry without blocking on exclusive locks.
+    pub(crate) fn try_entry(&self, model: &str, entry: &str) -> Result<Option<Entry>> {
+        validate_name(model, "model key")?;
+        validate_name(entry, "entry id")?;
+        let Some(lease) = Lock::try_shared(self.entry_lock(model, entry))? else {
+            return Ok(None);
+        };
+        let directory = self.root.join("models").join(model).join(entry);
+        if !directory.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(Entry {
+            model: model.to_owned(),
+            id: entry.to_owned(),
+            directory,
+            _lease: lease,
+        }))
     }
 
     /// Lease one published entry without consulting the ref.
@@ -2560,8 +2733,10 @@ impl Root {
             .map(String::as_str)
             .collect();
         let mut deployments = Vec::new();
+        let body_store = metadata.body_store();
         for signed in &envelope.deployments {
-            let body = crate::core::schema::wire::DeploymentBody::decode(signed.body.as_slice())
+            let raw = protection::read_deployment_body(signed, Some(body_store.as_ref()))?;
+            let body = crate::core::schema::wire::DeploymentBody::decode(raw.as_ref())
                 .map_err(|error| {
                     crate::error::Error::from(format!("invalid deployment body: {error}"))
                 })?;
@@ -2570,8 +2745,10 @@ impl Root {
             }
             for rank in &envelope.ranks {
                 if rank.deployment == signed.index {
-                    if let Ok(rank_body) =
-                        crate::core::schema::wire::RankBody::decode(rank.body.as_slice())
+                    if let Ok(raw_rank) =
+                        protection::read_rank_body(rank, Some(body_store.as_ref()))
+                        && let Ok(rank_body) =
+                            crate::core::schema::wire::RankBody::decode(raw_rank.as_ref())
                     {
                         // Rank payloads carry exported weights, graphs, and state.
                         for payload in &rank_body.payloads {
@@ -3100,7 +3277,7 @@ impl Root {
     /// hashed during staging, so re-reading the entire blob is skipped. A race
     /// against an existing blob still verifies the existing object inside
     /// `install_payload`.
-    fn publish_verified_payload(
+    pub(crate) fn publish_verified_payload(
         &self,
         transaction: &Transaction,
         staged: &Path,
@@ -3266,14 +3443,14 @@ impl Root {
 }
 
 /// One transaction's stable lock and working-file namespace.
-struct Transaction {
+pub(crate) struct Transaction {
     root: PathBuf,
     token: String,
     _lease: Lock,
 }
 
 impl Transaction {
-    fn begin(root: &Root) -> Result<Self> {
+    pub(crate) fn begin(root: &Root) -> Result<Self> {
         let token = token();
         let lease = Lock::exclusive(root.lock_path("staging", &token))?;
         Ok(Self {
@@ -3283,7 +3460,7 @@ impl Transaction {
         })
     }
 
-    fn staging_file(&self, directory: &str) -> Result<PathBuf> {
+    pub(crate) fn staging_file(&self, directory: &str) -> Result<PathBuf> {
         let path = self.root.join("staging").join(directory).join(&self.token);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(failure)?;
@@ -3306,6 +3483,32 @@ impl<R: Read> Read for ProgressReader<R> {
             progress.record_verification_bytes(count as u64);
         }
         Ok(count)
+    }
+}
+
+/// Incremental writer passed to [`Root::capture_streaming_payload`].
+pub struct StreamingPayloadWriter {
+    output: io::BufWriter<File>,
+    digest: DigestContext,
+    length: u64,
+}
+
+impl StreamingPayloadWriter {
+    pub fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        use std::io::Write as _;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.length = self
+            .length
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| "streaming payload length overflow".to_string())?;
+        self.digest.update(bytes);
+        self.output.write_all(bytes).map_err(failure)
+    }
+
+    pub fn length(&self) -> u64 {
+        self.length
     }
 }
 
@@ -3388,7 +3591,7 @@ impl<'a> CoreSource<'a> {
         selection: protection::Selection,
     ) -> Result<Self> {
         let metadata = reader::Metadata::open(path)?;
-        let verified = protection::verify(&metadata.envelope, publishers, selection)?;
+        let verified = protection::verify_metadata(&metadata, publishers, selection)?;
         if !verified.is_executable() {
             return Err("installation requires a selected prepared deployment".into());
         }
@@ -3505,7 +3708,7 @@ impl<'a> CoreSource<'a> {
             };
             let verified = match reused {
                 Some(verified) => verified,
-                None => protection::verify(&self.metadata.envelope, publishers, *selection)?,
+                None => protection::verify_metadata(&self.metadata, publishers, *selection)?,
             };
             let deployment = verified
                 .deployment()
@@ -3556,6 +3759,26 @@ fn write_primary(
     let mut writer = Writer::new(&mut file, crate::core::container::PAYLOAD_FORMAT)?;
     let manifest = metadata.primary().tensor(reader::MANIFEST)?;
     writer.add(reader::MANIFEST, manifest.len(), Source::Slice(manifest))?;
+    let envelope = protection::envelope(&metadata.envelope)?;
+    for (sha256, stored_nbytes) in protection::external_body_refs(&envelope)? {
+        let name = reader::external_body_tensor(&sha256);
+        let tensor = metadata.primary().tensor(&name)?;
+        if tensor.len() != stored_nbytes {
+            return Err(format!(
+                "external metadata body {name} has {} bytes, expected {stored_nbytes}",
+                tensor.len()
+            )
+            .into());
+        }
+        let declared = PayloadId::from_bytes(sha256);
+        if tensor.digest_with(progress)? != declared {
+            return Err(format!(
+                "external metadata body {name} bytes differ from their SHA-256 digest"
+            )
+            .into());
+        }
+        writer.add(&name, stored_nbytes, Source::Slice(tensor))?;
+    }
     let encoded = wire::LocationSet {
         version: metadata.locations.version,
         locations,
@@ -3983,6 +4206,15 @@ impl Lock {
         #[cfg(windows)]
         unlock(&self.0).map_err(failure)?;
         Ok(self)
+    }
+
+    fn try_shared(path: impl AsRef<Path>) -> Result<Option<Self>> {
+        let file = open_lock(path.as_ref())?;
+        match lock(&file, false, false) {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(failure(error)),
+        }
     }
 
     fn try_exclusive(path: impl AsRef<Path>) -> Result<Option<Self>> {
@@ -9166,6 +9398,106 @@ mod selection_tests {
         // A second signed container makes discovery ambiguous rather than picking one.
         fs::write(entry.directory().join("other.safetensors"), &bytes).unwrap();
         assert!(root.primary(&entry).is_err(), "ambiguous primaries must be rejected");
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn capture_streaming_payload_handles_miss_hit_empty_corruption_and_error() {
+        let (path, root) = scratch();
+
+        // Zero-length stream produces no blob and leaves no staging files.
+        let empty = root.capture_streaming_payload(|_| Ok(())).unwrap();
+        assert!(empty.is_none());
+
+        // Cold miss writes once, computes SHA-256, backfills the 4,096-byte header, and publishes.
+        let body: Vec<u8> = (0usize..(131_072 + 17))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let expected_id = PayloadId::of(&body);
+        let (first, first_len) = root
+            .capture_streaming_payload(|writer| {
+                for chunk in body.chunks(4096) {
+                    writer.write_all(chunk)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .expect("non-empty payload must publish");
+        assert_eq!(first.id(), expected_id);
+        assert_eq!(first_len, body.len() as u64);
+        assert_eq!(first.length(), body.len() as u64);
+        let mut stored = vec![0u8; body.len()];
+        first.slice().read_at(0, &mut stored).unwrap();
+        assert_eq!(stored, body);
+        #[cfg(unix)]
+        let first_inode = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(first.path()).unwrap().ino()
+        };
+
+        // verified_payload returns the installed object on exact match, None on miss, and errors on mismatch.
+        assert!(root
+            .verified_payload(PayloadId::of(b"absent"), 6)
+            .unwrap()
+            .is_none());
+        let verified = root
+            .verified_payload(expected_id, body.len() as u64)
+            .unwrap()
+            .expect("installed blob must verify");
+        assert_eq!(verified.id(), expected_id);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(verified.path()).unwrap().ino(), first_inode);
+        }
+        assert!(root
+            .verified_payload(expected_id, body.len() as u64 - 1)
+            .is_err());
+
+        // Warm hit returns the existing immutable inode without replacing it.
+        let (second, second_len) = root
+            .capture_streaming_payload(|writer| writer.write_all(&body))
+            .unwrap()
+            .expect("hit must return existing object");
+        assert_eq!(second.id(), expected_id);
+        assert_eq!(second_len, body.len() as u64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(second.path()).unwrap().ino(), first_inode);
+        }
+
+        // Callback error cleans up the temporary file and does not publish.
+        let err = match root.capture_streaming_payload(|writer| {
+            writer.write_all(b"partial")?;
+            Err("simulated capture failure".into())
+        }) {
+            Err(error) => error,
+            Ok(_) => panic!("expected callback failure"),
+        };
+        assert!(err.to_string().contains("simulated capture failure"));
+        assert!(root
+            .payload(PayloadId::of(b"partial"))
+            .unwrap()
+            .is_none());
+
+        // Corrupted installed blob is rejected by both verified_payload and capture_streaming_payload.
+        let blob_path = first.path().to_path_buf();
+        drop((first, verified, second));
+        let mut perms = fs::metadata(&blob_path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&blob_path, perms).unwrap();
+        let mut raw = fs::read(&blob_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        fs::write(&blob_path, &raw).unwrap();
+        assert!(root
+            .verified_payload(expected_id, body.len() as u64)
+            .is_err());
+        assert!(root
+            .capture_streaming_payload(|writer| writer.write_all(&body))
+            .is_err());
         let _ = fs::remove_dir_all(path);
     }
 }

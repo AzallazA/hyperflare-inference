@@ -1768,11 +1768,12 @@ fn rank_plan(
             if total == 0 || group.spans.is_empty() {
                 continue;
             }
+            let storage_class = if tuned { "tuned" } else { "stable" };
             let (id, nbytes, path) = materialize_payload_spans(
                 &rank.payload,
                 &group.spans,
                 staging,
-                &format!("rank-{rank_index}-{base}.payload"),
+                &format!("rank-{rank_index}-{storage_class}-{base}.payload"),
             )?;
             if nbytes == 0 {
                 let _ = fs::remove_file(&path);
@@ -2038,7 +2039,10 @@ fn materialize_payload_spans(
 ) -> Result<Materialized> {
     use sha2::{Digest, Sha256};
     let path = staging.join(name);
-    let mut file = File::create(&path)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     for span in spans {
@@ -5083,6 +5087,93 @@ mod payload_export_tests {
                 "materialize_span leaked staged path after flush ENOSPC"
             );
         }
+    }
+
+    #[test]
+    fn uncached_mixed_stable_and_tuned_groups_do_not_overwrite_each_other() {
+        let base = tempfile::tempdir().unwrap();
+        let sources = base.path().join("sources");
+        let destination = base.path().join("out");
+        fs::create_dir_all(&sources).unwrap();
+
+        let mut rank = staged_rank(&sources);
+        let stable_bytes = vec![0xaa; 32];
+        let tuned_bytes = vec![0xbb; 32];
+        let mut combined = Vec::with_capacity(64);
+        combined.extend_from_slice(&stable_bytes);
+        combined.extend_from_slice(&tuned_bytes);
+        fs::write(sources.join("storage-0.bin"), &combined).unwrap();
+        let weight_offset = rank.index.ranks[0].resources["storage-0.bin"].offset;
+        rank.weight_payload = Some(WeightPayloadSources {
+            groups: vec![
+                super::super::WeightPayloadGroup {
+                    name: "layer-000".into(),
+                    storage: "stable".into(),
+                    spans: vec![super::super::WeightPayloadSourceSpan {
+                        allocation: "device-0".into(),
+                        destination_offset: 0,
+                        source_offset: weight_offset,
+                        nbytes: 32,
+                    }],
+                    payload_id: Vec::new(),
+                    nbytes: 0,
+                },
+                super::super::WeightPayloadGroup {
+                    name: "layer-000:tuned".into(),
+                    storage: "tuned".into(),
+                    spans: vec![super::super::WeightPayloadSourceSpan {
+                        allocation: "device-0".into(),
+                        destination_offset: 32,
+                        source_offset: weight_offset + 32,
+                        nbytes: 32,
+                    }],
+                    payload_id: Vec::new(),
+                    nbytes: 0,
+                },
+            ],
+            initial_state: super::super::WeightPayloadGroup {
+                name: "initial-state".into(),
+                storage: "initial-state".into(),
+                ..Default::default()
+            },
+            views: Vec::new(),
+            cached: Vec::new(),
+            engram: None,
+        });
+
+        publish_payload(
+            &destination,
+            &[rank],
+            vec![],
+            None,
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .unwrap();
+
+        let stable_container = helios_core::core::container::Container::open(
+            &destination.join("weights/layer-000.safetensors"),
+        )
+        .unwrap();
+        let stable_slice = stable_container
+            .tensor(helios_core::core::container::COMPANION_TENSOR)
+            .unwrap();
+        let mut actual_stable = vec![0u8; 32];
+        stable_slice.read_at(0, &mut actual_stable).unwrap();
+        assert_eq!(actual_stable, stable_bytes);
+
+        let tuned_container = helios_core::core::container::Container::open(
+            &destination.join("weights/tuned/gb202-tp1/rank-0/layer-000.safetensors"),
+        )
+        .unwrap();
+        let tuned_slice = tuned_container
+            .tensor(helios_core::core::container::COMPANION_TENSOR)
+            .unwrap();
+        let mut actual_tuned = vec![0u8; 32];
+        tuned_slice.read_at(0, &mut actual_tuned).unwrap();
+        assert_eq!(actual_tuned, tuned_bytes);
     }
 }
 

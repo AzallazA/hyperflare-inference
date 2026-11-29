@@ -2283,74 +2283,32 @@ fn resolve_weight_payload(
     )> = Vec::with_capacity(payloads.len());
     for (is_weight, name, storage, spans) in payloads.drain(..) {
         if let Some(root) = &root {
-            let (payload_id, length, blocks) = {
-                let mut download = device_reader.as_deref_mut()
-                    .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
-                    .transpose()?;
-                let mut cache_reader = RetainedReader::new(&retained, &parts);
-                scan_group_blocks(&mut |allocation, destination, buffer| {
-                    match download.as_mut() {
-                        Some(download) => download.read_into(allocation, destination, buffer),
-                        None => cache_reader.read_into(allocation, destination, buffer),
-                    }
-                }, spans)?
-            };
-            if length == 0 {
-                // A group with no stored bytes produces no payload object and no
-                // catalog entry; `no_weights` must not look for an empty object.
+            let mut download = device_reader
+                .as_deref_mut()
+                .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
+                .transpose()?;
+            let mut cache_reader = RetainedReader::new(&retained, &parts);
+            let Some((object, mapped, length)) = capture_group_into_cache(
+                root,
+                request.options.no_weights,
+                is_weight,
+                &name,
+                spans,
+                &mut |allocation, destination, buffer| match download.as_mut() {
+                    Some(download) => download.read_into(allocation, destination, buffer),
+                    None => cache_reader.read_into(allocation, destination, buffer),
+                },
+            )?
+            else {
                 continue;
-            }
-            // `--no-weights` requires cached stable/tuned weight payloads. An
-            // initial-state group is not a weight: graph or capacity changes may
-            // legitimately produce new state bytes, which are written here.
-            let existing = if request.options.no_weights && is_weight {
-                let existing = root.payload(payload_id)?.ok_or_else(|| {
-                    invalid(format!(
-                        "no-weights export is missing cached payload {payload_id} (group {name})"
-                    ))
-                })?;
-                if existing.length() != length {
-                    return Err(invalid(format!(
-                        "cached payload {payload_id} length differs from the captured group {name}"
-                    )));
-                }
-                // Held across the insert below so collection cannot remove the
-                // object between validation and the validating hit.
-                Some(existing)
-            } else {
-                None
             };
-            let object = {
-                let mut download = device_reader.as_deref_mut()
-                    .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
-                    .transpose()?;
-                let mut insert_reader = RetainedReader::new(&retained, &parts);
-                root.insert_payload(payload_id, length, ElidedBlocks::new(
-                    |allocation: &str, destination: u64, buffer: &mut [u8]| {
-                        match download.as_mut() {
-                            Some(download) => download.read_into(allocation, destination, buffer),
-                            None => insert_reader.read_into(allocation, destination, buffer),
-                        }
-                    }, spans,
-                ))?
-            };
-            drop(existing);
+            let payload_id = object.id();
             output.payload_leases.0.push(object);
             resolved.push((
                 is_weight,
                 name,
                 storage,
-                blocks
-                    .into_iter()
-                    .map(|(allocation, destination_offset, source_offset, nbytes)| {
-                        WeightPayloadSourceSpan {
-                            allocation,
-                            destination_offset,
-                            source_offset,
-                            nbytes,
-                        }
-                    })
-                    .collect(),
+                mapped,
                 payload_id.as_bytes().to_vec(),
                 length,
             ));
@@ -2558,7 +2516,104 @@ where
     Ok(())
 }
 
-/// Sequential reader over the same blocks, for `Root::insert_payload`.
+/// Capture one weight or state group directly into the core cache in a single
+/// source read pass.
+///
+/// For `--no-weights` weight groups, hashes the source stream once and verifies
+/// the installed cached blob on disk without writing a staging file. For all
+/// other groups, streams non-zero blocks once into the cache's deterministic
+/// companion wrapper, discarding the temporary file on a cache hit and publishing
+/// it directly on a miss.
+#[allow(clippy::type_complexity)]
+fn capture_group_into_cache<R>(
+    root: &helios_core::core::cache::Root,
+    no_weights: bool,
+    is_weight: bool,
+    name: &str,
+    spans: &[weight_payload::PayloadSpan],
+    read_into: &mut R,
+) -> ExportResult<
+    Option<(
+        helios_core::core::cache::PayloadObject,
+        Vec<WeightPayloadSourceSpan>,
+        u64,
+    )>,
+>
+where
+    R: FnMut(&str, u64, &mut [u8]) -> ExportResult<()>,
+{
+    // `--no-weights` requires cached stable/tuned weight payloads. An
+    // initial-state group is not a weight: graph or capacity changes may
+    // legitimately produce new state bytes, which are written below.
+    if no_weights && is_weight {
+        let (payload_id, length, blocks) = scan_group_blocks(read_into, spans)?;
+        if length == 0 {
+            // A group with no stored bytes produces no payload object and no
+            // catalog entry; `no_weights` must not look for an empty object.
+            return Ok(None);
+        }
+        let object = root.verified_payload(payload_id, length)?.ok_or_else(|| {
+            invalid(format!(
+                "no-weights export is missing cached payload {payload_id} (group {name})"
+            ))
+        })?;
+        let mapped = blocks
+            .into_iter()
+            .map(|(allocation, destination_offset, source_offset, nbytes)| {
+                WeightPayloadSourceSpan {
+                    allocation,
+                    destination_offset,
+                    source_offset,
+                    nbytes,
+                }
+            })
+            .collect();
+        return Ok(Some((object, mapped, length)));
+    }
+
+    let mut mapped = Vec::new();
+    let mut total = 0u64;
+    let mut callback_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+    let captured = root.capture_streaming_payload(|writer| {
+        if let Err(error) =
+            for_each_group_block(read_into, spans, |allocation, destination, block| {
+                writer
+                    .write_all(block)
+                    .map_err(|err| invalid(err.to_string()))?;
+                mapped.push(WeightPayloadSourceSpan {
+                    allocation: allocation.to_string(),
+                    destination_offset: destination,
+                    source_offset: total,
+                    nbytes: block.len() as u64,
+                });
+                total = total
+                    .checked_add(block.len() as u64)
+                    .ok_or_else(|| invalid("group payload length overflow"))?;
+                Ok(())
+            })
+        {
+            let message = error.to_string();
+            callback_error = Some(error);
+            return Err(message.into());
+        }
+        Ok(())
+    });
+    if let Some(error) = callback_error {
+        return Err(error);
+    }
+    let Some((object, length)) = captured? else {
+        return Ok(None);
+    };
+    if length != total {
+        return Err(invalid(format!(
+            "streamed payload length {length} differs from recorded span total {total} (group {name})"
+        )));
+    }
+    Ok(Some((object, mapped, length)))
+}
+
+/// Sequential reader over the same blocks, used by tests to cross-check block streams.
+#[cfg(test)]
 struct ElidedBlocks<'a, R> {
     read_into: R,
     spans: &'a [weight_payload::PayloadSpan],
@@ -2569,6 +2624,7 @@ struct ElidedBlocks<'a, R> {
     length: usize,
 }
 
+#[cfg(test)]
 impl<'a, R> ElidedBlocks<'a, R>
 where
     R: FnMut(&str, u64, &mut [u8]) -> ExportResult<()>,
@@ -2611,6 +2667,7 @@ where
     }
 }
 
+#[cfg(test)]
 impl<R> std::io::Read for ElidedBlocks<'_, R>
 where
     R: FnMut(&str, u64, &mut [u8]) -> ExportResult<()>,
@@ -5110,5 +5167,147 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn capture_group_into_cache_reads_source_once_for_miss_hit_and_no_weights() -> ExportResult<()> {
+        let temp = tempfile::tempdir()?;
+        let root = helios_core::core::cache::Root::open(temp.path())?;
+        let block = weight_payload::ELIDE_BLOCK as usize;
+        // Three blocks: non-zero, all-zero (elided), non-zero.
+        let mut backing = vec![0u8; 3 * block];
+        backing[0] = 0x42;
+        backing[2 * block + 13] = 0x7f;
+        let spans = vec![weight_payload::PayloadSpan {
+            allocation: "device-0".into(),
+            destination_offset: 0x1000,
+            payload_offset: 0,
+            nbytes: backing.len() as u64,
+        }];
+        let mut expected_payload = Vec::with_capacity(2 * block);
+        expected_payload.extend_from_slice(&backing[..block]);
+        expected_payload.extend_from_slice(&backing[2 * block..]);
+        let expected_id = helios_core::core::PayloadId::of(&expected_payload);
+
+        fn read_from<'a>(
+            source: &'a [u8],
+            reads: &'a std::cell::Cell<usize>,
+        ) -> impl FnMut(&str, u64, &mut [u8]) -> ExportResult<()> + 'a {
+            move |_allocation, destination, out| {
+                reads.set(reads.get() + 1);
+                let offset = (destination - 0x1000) as usize;
+                out.copy_from_slice(&source[offset..offset + out.len()]);
+                Ok(())
+            }
+        }
+
+        // 1. Cold miss: reads each of the 3 blocks exactly once (3 reads, not 6).
+        let miss_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&backing, &miss_reads);
+        let (object, mapped, length) = capture_group_into_cache(
+            &root,
+            false,
+            true,
+            "layer-000",
+            &spans,
+            &mut reader,
+        )?
+        .expect("non-empty weight group must publish");
+        assert_eq!(miss_reads.get(), 3, "cold miss must read source in one pass");
+        assert_eq!(object.id(), expected_id);
+        assert_eq!(length, (2 * block) as u64);
+        assert_eq!(mapped.len(), 2);
+        assert_eq!(mapped[0].destination_offset, 0x1000);
+        assert_eq!(mapped[0].source_offset, 0);
+        assert_eq!(mapped[1].destination_offset, 0x1000 + (2 * block) as u64);
+        assert_eq!(mapped[1].source_offset, block as u64);
+
+        // 2. Warm hit: reads each block once and returns the verified cached object.
+        let hit_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&backing, &hit_reads);
+        let (hit_object, hit_mapped, hit_length) = capture_group_into_cache(
+            &root,
+            false,
+            true,
+            "layer-000",
+            &spans,
+            &mut reader,
+        )?
+        .expect("warm hit must return cached object");
+        assert_eq!(hit_reads.get(), 3, "warm hit must read source in one pass");
+        assert_eq!(hit_object.id(), expected_id);
+        assert_eq!(hit_length, length);
+        assert_eq!(hit_mapped.len(), 2);
+
+        // 3. `--no-weights` hit: reads once and verifies on disk without staging writes.
+        let locks_before = fs::read_dir(root.path().join("locks/staging"))?.count();
+        let no_weights_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&backing, &no_weights_reads);
+        let (nw_object, nw_mapped, nw_length) = capture_group_into_cache(
+            &root,
+            true,
+            true,
+            "layer-000",
+            &spans,
+            &mut reader,
+        )?
+        .expect("no-weights hit must return verified cached object");
+        assert_eq!(
+            no_weights_reads.get(),
+            3,
+            "no-weights hit must read source in one pass"
+        );
+        assert_eq!(nw_object.id(), expected_id);
+        assert_eq!(nw_length, length);
+        assert_eq!(nw_mapped.len(), 2);
+        assert_eq!(
+            fs::read_dir(root.path().join("locks/staging"))?.count(),
+            locks_before,
+            "no-weights hit must not create a staging transaction"
+        );
+        assert_eq!(
+            fs::read_dir(root.path().join("staging/wrapped"))?.count(),
+            0,
+            "no-weights hit must leave staging/wrapped empty"
+        );
+
+        // 4. `--no-weights` miss for weights fails after a single scan pass.
+        let mut missing_backing = backing.clone();
+        missing_backing[0] = 0x99;
+        let missing_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&missing_backing, &missing_reads);
+        let err = match capture_group_into_cache(
+            &root,
+            true,
+            true,
+            "layer-000",
+            &spans,
+            &mut reader,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("expected missing cached payload error"),
+        };
+        assert_eq!(missing_reads.get(), 3);
+        assert!(
+            err.to_string()
+                .contains("no-weights export is missing cached payload"),
+            "unexpected error: {err}"
+        );
+
+        // 5. `--no-weights` for initial-state (`is_weight == false`) publishes in one pass.
+        let state_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&missing_backing, &state_reads);
+        let (state_object, _, _) = capture_group_into_cache(
+            &root,
+            true,
+            false,
+            "initial-state",
+            &spans,
+            &mut reader,
+        )?
+        .expect("state group under no-weights must publish");
+        assert_eq!(state_reads.get(), 3);
+        assert_ne!(state_object.id(), expected_id);
+        Ok(())
     }
 }
