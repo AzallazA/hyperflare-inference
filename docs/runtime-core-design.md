@@ -395,12 +395,12 @@ rules:
   and `expert_scale_compression`) that must agree for both core combination and
   cached-weight reuse.
 - `PREPARATION_PARAMETER_SCOPE_DRAFT_WEIGHT`: draft-model weight semantics
-  (`speculation.has_draft`, resolved `speculation.draft_body_quantization`,
-  `speculation.draft_head_quantization`, and
-  `speculation.markov_head_quantization`) that must agree for core combination
-  and for cached-weight reuse when the export prepares a draft model. With
-  `--reuse-weights --no-mtp`, the export omits draft-weight parameters and
-  reuses target views independently of cached draft settings.
+  (`speculation.has_draft`, `speculation.method`, resolved
+  `speculation.draft_body_quantization`, `speculation.draft_head_quantization`,
+  and `speculation.markov_head_quantization`) that must agree for core
+  combination and for cached-weight reuse when the export prepares a draft
+  model. With `--reuse-weights --no-mtp`, the export omits draft-weight
+  parameters and reuses target views independently of cached draft settings.
 
 Ignition resolves effective defaults and inheritance before export—including
 explicitly recording `online_mxfp8_scope` (`all` when omitted) and DFlash2's
