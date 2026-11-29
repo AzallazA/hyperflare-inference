@@ -203,7 +203,7 @@ pub struct CacheGc {
 
 #[derive(Debug, Args, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HubOptions {
-    /// Hub revision; uses the model origin when cached, otherwise detects ga102, gb10, gb202, gb206, or gb300.
+    /// Hub revision; uses the model origin when cached, otherwise detects the GPU's platform.
     #[arg(long, value_name = "REVISION", help_heading = "Download options")]
     pub revision: Option<String>,
 
