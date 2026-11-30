@@ -146,6 +146,7 @@ fn scheduler_with_geometry(active: usize, pages: u32, snapshots: u32, page_token
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -582,6 +583,7 @@ fn configured_prefill_chunks_and_tails_preserve_alignment_and_live_page_extents(
                 completion_inputs: vec![],
             speculative_allocations: vec![],
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         )
         .unwrap();
@@ -662,6 +664,7 @@ fn invalid_prefill_limits_reject_before_request_resources_are_created() {
                 completion_inputs: vec![],
             speculative_allocations: vec![],
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         );
         assert!(matches!(
@@ -2367,6 +2370,7 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
         completion_inputs: vec![],
             speculative_allocations: vec![],
         state_rows_per_request: None,
+        core_parameters: vec![],
     };
     let limits = SchedulerLimits {
         request_slots: 1,
@@ -2427,6 +2431,21 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            ..capabilities.clone()
+        },
+        SchedulerCapabilities {
+            core_parameters: vec![
+                crate::model::contract::CoreParameter {
+                    name: "gain".into(),
+                    default_value: 0.5,
+                    range: None,
+                },
+                crate::model::contract::CoreParameter {
+                    name: "gain".into(),
+                    default_value: 0.5,
+                    range: None,
+                },
+            ],
             ..capabilities
         },
     ] {

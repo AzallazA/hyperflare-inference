@@ -120,6 +120,7 @@ fn engine_with_geometry(
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -1171,6 +1172,7 @@ fn interactive_engine(active: usize, speculative: bool) -> RequestScheduler {
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -3134,6 +3136,7 @@ fn feedback_window_engine(rows: Option<usize>, policy: PolicyConfig) -> RequestS
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: rows,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -4501,6 +4504,7 @@ fn prefill_catalog_engine(
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -6011,6 +6015,7 @@ fn retention_engine(pages: u32, snapshots: u32) -> RequestScheduler {
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -6587,6 +6592,7 @@ fn tp3_engine(active: usize, cost: fn(GraphKind, u64, u64) -> u64) -> RequestSch
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();

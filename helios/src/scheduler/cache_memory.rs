@@ -1563,6 +1563,7 @@ mod tests {
                 completion_inputs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         )
         .unwrap();
