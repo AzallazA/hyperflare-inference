@@ -227,6 +227,8 @@ pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: false,
+        tools: false,
+        reasoning_prompt: false,
     }
 }
 fn records(
@@ -2386,6 +2388,8 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
+            reasoning_prompt: false,
         })
         .unwrap();
     assert_eq!(s.request(handle).unwrap().state_slot, StateSlotId(1));
@@ -3805,9 +3809,9 @@ fn core_capacity_bounds_catalog_and_request_profiles() {
         let handle = scheduler.admit(spec(1, 32)).unwrap();
         let request = scheduler.request(handle).unwrap();
         assert_eq!(request.acceptance.curve(0, false).len(), capacity - 1);
-        let powered = scheduler.powered_curve(request, false);
+        let powered = scheduler.powered_curve(request, 1, false);
         assert_eq!(powered.len(), capacity - 1);
-        assert_eq!(scheduler.expected_speculative_tokens(request, capacity),
+        assert_eq!(scheduler.expected_speculative_tokens(request, 1, capacity),
             1.0 + powered.iter().sum::<f64>());
     }
 }

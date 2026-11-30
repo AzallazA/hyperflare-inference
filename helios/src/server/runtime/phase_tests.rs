@@ -139,6 +139,7 @@ impl Fixture {
                 eos_token_ids: vec![eos],
                 sampling_ranges: Default::default(),
                 sampling_defaults: SamplingParameters::default(),
+                steering_sidecar_sha256: None,
                 max_new_tokens: 16,
                 speculative_widths: vec![],
                 speculative_fixed_width: None,
@@ -147,7 +148,9 @@ impl Fixture {
             },
             frontend,
             stop: AtomicBool::new(false),
-            metrics: Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16)),
+            metrics: Arc::new(
+                super::super::metrics::Metrics::new(0, 0, 0, 16).with_request_slots(4),
+            ),
         }
     }
 
@@ -200,6 +203,8 @@ impl Fixture {
         Prompt {
             tokens,
             message_boundaries: vec![],
+            tools: false,
+            reasoning_prompt: false,
             data,
             conditioned_inputs: vec![],
             conditioning: vec![],
@@ -3980,6 +3985,8 @@ fn exercise_text_preemption(
                 conditioning: vec![],
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                tools: false,
+                reasoning_prompt: false,
             })
             .unwrap();
         worker.scheduler.cancel(pressure).unwrap();
@@ -4262,6 +4269,7 @@ fn http_state_for(
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key,
+        steering_access: crate::server::steering_access::SteeringAccess::new::<&str>(&[]),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -5506,6 +5514,8 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
                     grammar_constrained: false,
                     prompt_logprobs: false,
                     growable_output: true,
+                    tools: false,
+                    reasoning_prompt: false,
                 })
                 .unwrap();
             worker.scheduler.set_vision_images(occupied, &[64]).unwrap();
@@ -6245,6 +6255,8 @@ fn unpinned_checkpoint(
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: true,
+        tools: false,
+        reasoning_prompt: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(end as u64).unwrap();
@@ -6406,6 +6418,8 @@ fn publication_copy_pins_survive_ancestor_compaction() {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: true,
+        tools: false,
+        reasoning_prompt: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(64).unwrap();
@@ -6579,6 +6593,8 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: true,
+            tools: false,
+            reasoning_prompt: false,
         };
         worker.scheduler.admit(spec).unwrap();
         worker.service_store().unwrap();
@@ -6841,6 +6857,8 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: true,
+        tools: false,
+        reasoning_prompt: false,
     };
     let running = worker
         .active

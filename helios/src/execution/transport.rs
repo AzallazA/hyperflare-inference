@@ -8,7 +8,7 @@ use std::{marker::PhantomData, rc::Rc, time::Instant};
 
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
-    cache::Fence,
+    cache::{Fence, PageId},
     cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
 };
 
@@ -25,15 +25,15 @@ use super::{ExecutionManifest, GraphKind, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQ
 /// switching to a low-latency landing wait right before predicted completion (hardware WFE on
 /// aarch64 `EVTSTRM` SoCs, or spin-yield otherwise). The event query in [`GraphExecutor::poll`]
 /// stays the only completion signal; the wake word can only end a wait early, best effort.
-#[cfg_attr(not(all(target_arch = "aarch64", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")), allow(dead_code))]
 struct CompletionWake {
     word: PinnedHost,
     device: usize,
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-mod host_wait {
-    use std::sync::OnceLock;
+pub(crate) mod host_wait {
+    use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
 
     const HWCAP_EVTSTRM: libc::c_ulong = 1 << 11;
     const HWCAP2_WFXT: libc::c_ulong = 1 << 31;
@@ -110,6 +110,456 @@ mod host_wait {
             );
         }
     }
+    /// Wait up to `limit_us` microseconds for an `AtomicU64` to differ from `old`.
+    pub(crate) fn wait_u64_change(word: &AtomicU64, old: u64, limit_us: u64) -> bool {
+        if !wfxt_available() {
+            std::hint::spin_loop();
+            return word.load(Ordering::Acquire) != old;
+        }
+        let deadline = ticks() + frequency() * limit_us / 1_000_000;
+        let ptr = word.as_ptr() as *const u64;
+        // SAFETY: `word` is a live, 8-byte aligned AtomicU64 in coherent host memory and WFxT is available.
+        unsafe {
+            std::arch::asm!(
+                "sevl",
+                "wfe",
+                "ldxr {tmp}, [{word}]",
+                "eor {tmp}, {tmp}, {old}",
+                "cbnz {tmp}, 2f",
+                ".inst 0xd5031009", // wfet x9
+                "2:",
+                word = in(reg) ptr,
+                old = in(reg) old,
+                tmp = out(reg) _,
+                in("x9") deadline,
+                options(nostack),
+            );
+        }
+        word.load(Ordering::Acquire) != old
+    }
+
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod host_wait {
+    use std::{
+        sync::{
+            OnceLock,
+            atomic::{AtomicU32, AtomicU64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    const WAITPKG_ECX_BIT: u32 = 1 << 5;
+    /// AMD CPUID extended leaf `0x80000001` ECX bit 29: `MONITORX`/`MWAITX` support.
+    const MWAITX_EXT_ECX_BIT: u32 = 1 << 29;
+    /// C0.1 state for UMWAIT: shallow power-saving state with sub-microsecond store wakeup.
+    const UMWAIT_C01: u32 = 1;
+    /// C0 hint for AMD MWAITX (`EAX[7:4] = 0xF`): disables deeper C-states for sub-microsecond
+    /// wakeup on a coherent cacheline write while eliminating memory-bus/IF spin traffic.
+    const MWAITX_HINT_C0: u32 = 0xf0;
+    /// AMD MWAITX ECX extension bit 1: enable bounded timer using `EBX` TSC cycles (bit 0 MUST
+    /// remain 0 in ring 3 to avoid `#GP`).
+    const MWAITX_TIMER_ENABLE: u32 = 1 << 1;
+    /// Iterations between monotonic clock checks inside the PAUSE spin loop.
+    const CLOCK_CHECK_STRIDE: u32 = 32;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum WaitMode {
+        Waitpkg,
+        Mwaitx,
+        Pause,
+    }
+
+    pub(super) fn available() -> bool {
+        true
+    }
+
+    pub(super) fn waitpkg_available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            // SAFETY: CPUID is always available on x86_64.
+            #[allow(unused_unsafe)]
+            let max_leaf = unsafe { core::arch::x86_64::__cpuid(0) }.eax;
+            if max_leaf < 7 {
+                return false;
+            }
+            // SAFETY: Leaf 7 is supported (`max_leaf >= 7`).
+            #[allow(unused_unsafe)]
+            let leaf7 = unsafe { core::arch::x86_64::__cpuid_count(7, 0) };
+            (leaf7.ecx & WAITPKG_ECX_BIT) != 0
+        })
+    }
+
+    pub(super) fn is_amd_or_hygon_vendor(vendor: &[u8; 12]) -> bool {
+        vendor == b"AuthenticAMD" || vendor == b"HygonGenuine"
+    }
+
+    fn cpuid_vendor() -> [u8; 12] {
+        // SAFETY: CPUID leaf 0 is always available on x86_64.
+        #[allow(unused_unsafe)]
+        let leaf0 = unsafe { core::arch::x86_64::__cpuid(0) };
+        let mut vendor = [0u8; 12];
+        vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+        vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+        vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+        vendor
+    }
+
+    pub(crate) fn mwaitx_available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            if !is_amd_or_hygon_vendor(&cpuid_vendor()) {
+                return false;
+            }
+            // SAFETY: CPUID is always available on x86_64.
+            #[allow(unused_unsafe)]
+            let max_ext = unsafe { core::arch::x86_64::__cpuid(0x8000_0000) }.eax;
+            if max_ext < 0x8000_0001 {
+                return false;
+            }
+            // SAFETY: Extended leaf 0x8000_0001 is supported (`max_ext >= 0x8000_0001`).
+            #[allow(unused_unsafe)]
+            let ext1 = unsafe { core::arch::x86_64::__cpuid(0x8000_0001) };
+            (ext1.ecx & MWAITX_EXT_ECX_BIT) != 0
+        })
+    }
+
+    pub(super) fn parse_wait_mode(
+        override_val: Option<&str>,
+        has_waitpkg: bool,
+        has_mwaitx: bool,
+    ) -> WaitMode {
+        match override_val
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("pause") => WaitMode::Pause,
+            Some("mwaitx") if has_mwaitx => WaitMode::Mwaitx,
+            Some("waitpkg") if has_waitpkg => WaitMode::Waitpkg,
+            Some("mwaitx") | Some("waitpkg") => WaitMode::Pause,
+            _ => {
+                if has_waitpkg {
+                    WaitMode::Waitpkg
+                } else if has_mwaitx {
+                    WaitMode::Mwaitx
+                } else {
+                    WaitMode::Pause
+                }
+            }
+        }
+    }
+
+    pub(super) fn active_mode() -> WaitMode {
+        static MODE: OnceLock<WaitMode> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let env_val = std::env::var("FLARE_HOST_WAIT").ok();
+            parse_wait_mode(env_val.as_deref(), waitpkg_available(), mwaitx_available())
+        })
+    }
+
+    pub(super) fn mode_label() -> &'static str {
+        match active_mode() {
+            WaitMode::Waitpkg => "UMONITOR/UMWAIT",
+            WaitMode::Mwaitx => "MWAITX",
+            WaitMode::Pause => "PAUSE spin",
+        }
+    }
+
+    const MIN_TSC_TICKS_PER_US: u64 = 100;
+    const MAX_TSC_TICKS_PER_US: u64 = 10_000;
+    const MAX_SAMPLE_OVERHEAD_NS: u64 = 50_000;
+    const MAX_SAMPLE_ELAPSED_NS: u64 = 2_000_000;
+
+    #[inline]
+    fn rdtsc_serialized() -> u64 {
+        // SAFETY: LFENCE and RDTSC are baseline x86_64 instructions.
+        unsafe {
+            core::arch::x86_64::_mm_lfence();
+            let tsc = core::arch::x86_64::_rdtsc();
+            core::arch::x86_64::_mm_lfence();
+            tsc
+        }
+    }
+
+    fn cpuid_tsc_ticks_per_us() -> Option<u64> {
+        // SAFETY: CPUID leaf 0 is always available on x86_64.
+        #[allow(unused_unsafe)]
+        let max_leaf = unsafe { core::arch::x86_64::__cpuid(0) }.eax;
+        if max_leaf >= 0x15 {
+            // SAFETY: Leaf 0x15 is supported (`max_leaf >= 0x15`).
+            #[allow(unused_unsafe)]
+            let leaf15 = unsafe { core::arch::x86_64::__cpuid(0x15) };
+            if leaf15.eax != 0 && leaf15.ebx != 0 && leaf15.ecx != 0 {
+                let hz = (leaf15.ecx as u128 * leaf15.ebx as u128) / leaf15.eax as u128;
+                let ticks_per_us = (hz / 1_000_000) as u64;
+                if (MIN_TSC_TICKS_PER_US..=MAX_TSC_TICKS_PER_US).contains(&ticks_per_us) {
+                    return Some(ticks_per_us);
+                }
+            }
+        }
+        if max_leaf >= 0x16 {
+            // SAFETY: Leaf 0x16 is supported (`max_leaf >= 0x16`).
+            #[allow(unused_unsafe)]
+            let leaf16 = unsafe { core::arch::x86_64::__cpuid(0x16) };
+            let mhz = (leaf16.eax & 0xffff) as u64;
+            if (MIN_TSC_TICKS_PER_US..=MAX_TSC_TICKS_PER_US).contains(&mhz) {
+                return Some(mhz);
+            }
+        }
+        None
+    }
+
+    /// Compute calibrated TSC ticks/us from `(delta_tsc, elapsed_ns, bracket_overhead_ns)` samples,
+    /// keeping clean (non-preempted, low-overhead) samples and clamping the median to a sane range.
+    pub(super) fn calibrate_tsc_samples(samples: &[(u64, u64, u64)]) -> u64 {
+        let rate = |&(delta, elapsed_ns, _): &(u64, u64, u64)| -> u64 {
+            ((delta as u128 * 1_000) / elapsed_ns.max(1) as u128) as u64
+        };
+        let mut clean: Vec<u64> = samples
+            .iter()
+            .filter(|&&(delta, elapsed_ns, overhead_ns)| {
+                delta > 0
+                    && elapsed_ns > 0
+                    && elapsed_ns <= MAX_SAMPLE_ELAPSED_NS
+                    && overhead_ns <= MAX_SAMPLE_OVERHEAD_NS
+            })
+            .map(rate)
+            .collect();
+        if clean.is_empty() {
+            clean = samples.iter().map(rate).collect();
+        }
+        if clean.is_empty() {
+            return 2_000;
+        }
+        clean.sort_unstable();
+        clean[clean.len() / 2].clamp(MIN_TSC_TICKS_PER_US, MAX_TSC_TICKS_PER_US)
+    }
+
+    pub(super) fn tsc_ticks_per_us() -> u64 {
+        static TICKS_PER_US: OnceLock<u64> = OnceLock::new();
+        *TICKS_PER_US.get_or_init(|| {
+            if let Some(cpuid_rate) = cpuid_tsc_ticks_per_us() {
+                return cpuid_rate;
+            }
+            let target = Duration::from_micros(200);
+            let mut samples = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let start_tsc = rdtsc_serialized();
+                let t1 = Instant::now();
+                while t1.elapsed() < target {
+                    core::hint::spin_loop();
+                }
+                let t2 = Instant::now();
+                let end_tsc = rdtsc_serialized();
+                let t3 = Instant::now();
+                let overhead_ns = (t1.duration_since(t0) + t3.duration_since(t2))
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                // Midpoint elapsed time between the two bracketed serialized RDTSC reads.
+                let elapsed_ns = ((t2.duration_since(t0).as_nanos()
+                    + t3.duration_since(t1).as_nanos())
+                    / 2)
+                .clamp(1, u64::MAX as u128) as u64;
+                let delta = end_tsc.saturating_sub(start_tsc);
+                samples.push((delta, elapsed_ns, overhead_ns));
+            }
+            calibrate_tsc_samples(&samples)
+        })
+    }
+
+    fn mwaitx_cycles(limit_us: u64) -> u32 {
+        tsc_ticks_per_us()
+            .saturating_mul(limit_us)
+            .clamp(1, u32::MAX as u64) as u32
+    }
+
+    macro_rules! define_umwait {
+        ($name:ident, $ty:ty, $mov:literal, $cmp:literal) => {
+            /// Arm UMONITOR on `word`, re-check its value against `old`, and execute UMWAIT
+            /// in C0.1 until a store touches the cache line or TSC reaches `deadline`.
+            ///
+            /// # Safety
+            /// `word` must point to a live, naturally aligned value and WAITPKG must be available.
+            unsafe fn $name(word: *const $ty, old: $ty, deadline: u64) {
+                let lo = deadline as u32;
+                let hi = (deadline >> 32) as u32;
+                unsafe {
+                    std::arch::asm!(
+                        ".byte 0xf3, 0x0f, 0xae, 0xf0", // umonitor rax
+                        $mov,
+                        $cmp,
+                        "jne 2f",
+                        "mov eax, {lo:e}",
+                        ".byte 0xf2, 0x0f, 0xae, 0xf1", // umwait ecx
+                        "2:",
+                        inout("rax") word => _,
+                        in("ecx") UMWAIT_C01,
+                        in("edx") hi,
+                        lo = in(reg) lo,
+                        old = in(reg) old,
+                        tmp = out(reg) _,
+                        options(nostack),
+                    );
+                }
+            }
+        };
+    }
+
+    macro_rules! define_mwaitx {
+        ($name:ident, $ty:ty, $mov:literal, $cmp:literal) => {
+            /// Arm AMD MONITORX on `word`, re-check its value against `old`, and execute ring-3
+            /// MWAITX in C0 with its hardware timer (`ebx` cycles, `ecx = 2`) until a store
+            /// invalidates the cache line or the timer expires.
+            ///
+            /// # Safety
+            /// `word` must point to a live, naturally aligned value and `mwaitx_available()` must
+            /// be true.
+            pub(super) unsafe fn $name(word: *const $ty, old: $ty, cycles: u32) {
+                let cycles = cycles.max(1);
+                unsafe {
+                    std::arch::asm!(
+                        "xor ecx, ecx",
+                        "xor edx, edx",
+                        ".byte 0x0f, 0x01, 0xfa", // monitorx (rax=addr, ecx=0, edx=0)
+                        $mov,
+                        $cmp,
+                        "jne 2f",
+                        "mov {saved}, rbx",
+                        "mov ebx, {cycles:e}",
+                        "mov eax, {hint}",
+                        "mov ecx, {ext}",
+                        ".byte 0x0f, 0x01, 0xfb", // mwaitx (eax=hint, ebx=cycles, ecx=timer)
+                        "mov rbx, {saved}",
+                        "2:",
+                        inout("rax") word => _,
+                        out("rcx") _,
+                        out("rdx") _,
+                        old = in(reg) old,
+                        cycles = in(reg) cycles,
+                        hint = const MWAITX_HINT_C0,
+                        ext = const MWAITX_TIMER_ENABLE,
+                        tmp = out(reg) _,
+                        saved = out(reg) _,
+                        options(nostack),
+                    );
+                }
+            }
+        };
+    }
+
+    define_umwait!(umwait_u32, u32, "mov {tmp:e}, dword ptr [rax]", "cmp {tmp:e}, {old:e}");
+    define_umwait!(umwait_u64, u64, "mov {tmp}, qword ptr [rax]", "cmp {tmp}, {old}");
+    define_mwaitx!(mwaitx_u32, u32, "mov {tmp:e}, dword ptr [rax]", "cmp {tmp:e}, {old:e}");
+    define_mwaitx!(mwaitx_u64, u64, "mov {tmp}, qword ptr [rax]", "cmp {tmp}, {old}");
+
+    fn wait_change<T: Copy + Eq>(
+        load: impl Fn() -> T,
+        old: T,
+        limit_us: u64,
+        umwait: impl FnOnce(u64),
+        mwaitx: impl FnOnce(u32),
+    ) -> bool {
+        if load() != old {
+            return true;
+        }
+        match active_mode() {
+            WaitMode::Waitpkg => {
+                // SAFETY: RDTSC is always available on x86_64; WAITPKG checked via active_mode.
+                let deadline = unsafe { core::arch::x86_64::_rdtsc() }
+                    .wrapping_add(tsc_ticks_per_us().saturating_mul(limit_us));
+                umwait(deadline);
+                return load() != old;
+            }
+            WaitMode::Mwaitx => {
+                mwaitx(mwaitx_cycles(limit_us));
+                return load() != old;
+            }
+            WaitMode::Pause => {}
+        }
+        let budget = Duration::from_micros(limit_us);
+        let started = Instant::now();
+        let mut iter = 0u32;
+        loop {
+            if load() != old {
+                return true;
+            }
+            core::hint::spin_loop();
+            iter = iter.wrapping_add(1);
+            if iter % CLOCK_CHECK_STRIDE == 0 && started.elapsed() >= budget {
+                return load() != old;
+            }
+        }
+    }
+
+    /// Wait up to `limit_us` microseconds for `word` to differ from `old`.
+    /// Returns `true` if `word` changed, `false` on timeout.
+    ///
+    /// # Safety
+    /// `word` must point to a live, 4-byte aligned u32 in coherent memory.
+    pub(super) unsafe fn wait_u32_change(word: *const u32, old: u32, limit_us: u64) -> bool {
+        // SAFETY: Caller guarantees `word` is live, 4-byte aligned, and valid for atomic reads.
+        let atomic = unsafe { AtomicU32::from_ptr(word as *mut u32) };
+        wait_change(
+            || atomic.load(Ordering::Acquire),
+            old,
+            limit_us,
+            |deadline| unsafe { umwait_u32(word, old, deadline) },
+            |cycles| unsafe { mwaitx_u32(word, old, cycles) },
+        )
+    }
+
+    /// Wait up to `limit_us` microseconds for `word` to differ from `old`.
+    /// Returns `true` if `word` changed, `false` on timeout.
+    pub(crate) fn wait_u64_change(word: &AtomicU64, old: u64, limit_us: u64) -> bool {
+        wait_change(
+            || word.load(Ordering::Acquire),
+            old,
+            limit_us,
+            |deadline| unsafe { umwait_u64(word.as_ptr() as *const u64, old, deadline) },
+            |cycles| unsafe { mwaitx_u64(word.as_ptr() as *const u64, old, cycles) },
+        )
+    }
+
+    /// Direct AMD `MONITORX`/`MWAITX` wait on an `AtomicU64` with a bounded timer (`limit_us`).
+    /// Independent of `FLARE_HOST_WAIT` so callers with their own opt-in flag (e.g. Engram) can
+    /// gate MWAITX separately. Returns `true` if `word` changed.
+    pub(crate) fn wait_u64_mwaitx(word: &AtomicU64, old: u64, limit_us: u64) -> bool {
+        if word.load(Ordering::Acquire) != old {
+            return true;
+        }
+        if !mwaitx_available() {
+            return false;
+        }
+        // SAFETY: `word` is a live, 8-byte aligned AtomicU64 and `mwaitx_available()` was checked.
+        unsafe { mwaitx_u64(word.as_ptr() as *const u64, old, mwaitx_cycles(limit_us)) };
+        word.load(Ordering::Acquire) != old
+    }
+}
+
+/// Longest intentional wait per park on x86_64 for `UMONITOR`/`UMWAIT` (WAITPKG) and the bounded
+/// `PAUSE` spin fallback.
+#[cfg(target_arch = "x86_64")]
+const PARK_LIMIT_US: u64 = 25;
+
+/// Longest intentional wait per park on x86_64 when AMD `MONITORX`/`MWAITX` is active.
+/// MWAITX wakes coherently in < 1 us on the GPU PCIe wake-word write, so a 250 us timer
+/// eliminates hundreds of `sched_yield` syscalls per decode step without adding wake latency.
+#[cfg(target_arch = "x86_64")]
+const MWAITX_PARK_LIMIT_US: u64 = 250;
+
+#[cfg(target_arch = "x86_64")]
+fn park_limit_us_for_mode(mode: host_wait::WaitMode) -> u64 {
+    match mode {
+        host_wait::WaitMode::Mwaitx => MWAITX_PARK_LIMIT_US,
+        host_wait::WaitMode::Waitpkg | host_wait::WaitMode::Pause => PARK_LIMIT_US,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn park_limit_us() -> u64 {
+    park_limit_us_for_mode(host_wait::active_mode())
 }
 
 /// Longest intentional wait per park in WFET on FEAT_WFxT cores (DGX Spark / GB10).
@@ -189,6 +639,8 @@ enum ParkMode {
     Spin,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     Wfet(CompletionWake),
+    #[cfg(target_arch = "x86_64")]
+    X86Wait(CompletionWake),
     #[cfg(target_os = "linux")]
     Predictive {
         #[cfg(target_arch = "aarch64")]
@@ -202,6 +654,8 @@ impl ParkMode {
             Self::Spin => None,
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
             Self::Wfet(wake) => Some(wake),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Wait(wake) => Some(wake),
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
             Self::Predictive { wfe_wake } => wfe_wake.as_ref(),
             #[cfg(all(not(target_arch = "aarch64"), target_os = "linux"))]
@@ -684,7 +1138,8 @@ impl GraphExecutor {
                     } else {
                         None
                     };
-                    ParkMode::Predictive { wfe_wake }
+                    #[cfg(target_os = "linux")]
+                ParkMode::Predictive { wfe_wake }
                 }
             }
             #[cfg(not(target_arch = "aarch64"))]
@@ -692,10 +1147,38 @@ impl GraphExecutor {
                 ParkMode::Predictive {}
             }
         } else {
-            ParkMode::Spin
+            #[cfg(target_arch = "x86_64")]
+            {
+                if host_wait::available() {
+                    let word = copy.mapped_host_buffer(64)?;
+                    let device = copy.mapped_address(&word)?;
+                    ParkMode::X86Wait(CompletionWake { word, device })
+                } else {
+                    ParkMode::Spin
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                ParkMode::Spin
+            }
         };
         #[cfg(not(target_os = "linux"))]
-        let park_mode = ParkMode::Spin;
+        let park_mode = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if host_wait::available() {
+                    let word = copy.mapped_host_buffer(64)?;
+                    let device = copy.mapped_address(&word)?;
+                    ParkMode::X86Wait(CompletionWake { word, device })
+                } else {
+                    ParkMode::Spin
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                ParkMode::Spin
+            }
+        };
         #[cfg(target_os = "linux")]
         let graph_duration_ns = if matches!(park_mode, ParkMode::Predictive { .. }) {
             vec![0; graph_count]
@@ -851,6 +1334,7 @@ impl GraphExecutor {
         };
         self.startup_ready && self.poison.is_none()
             && resources.frames[self.next_sequence as usize % 2].pending.is_none()
+            && (!super::single_submission() || resources.frames.iter().all(|frame| frame.pending.is_none()))
             && !resources
                 .frames
                 .iter()
@@ -863,7 +1347,7 @@ impl GraphExecutor {
     /// burn shared SoC power in a `sched_yield` spin loop. Discrete GPUs and non-Linux hosts
     /// return `false` immediately to preserve minimum-latency spin-yield polling.
     pub fn park(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_arch = "x86_64"))]
         {
             let Some(resources) = self.resources.as_ref() else { return false };
             if matches!(resources.park_mode, ParkMode::Spin) {
@@ -879,7 +1363,19 @@ impl GraphExecutor {
             };
             match &resources.park_mode {
                 ParkMode::Spin => false,
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(target_arch = "x86_64")]
+                ParkMode::X86Wait(wake) => {
+                    let word = wake.word.address() as *const u32;
+                    // SAFETY: The mapped word is live, aligned and written only by the copy stream.
+                    let seen = unsafe { std::sync::atomic::AtomicU32::from_ptr(word as *mut u32) }
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if (seen.wrapping_sub(pending.fence.0 as u32) as i32) >= 0 {
+                        return true;
+                    }
+                    // SAFETY: `X86Wait` is constructed only when `host_wait::available()` is true.
+                    unsafe { host_wait::wait_u32_change(word, seen, park_limit_us()) }
+                }
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
                 ParkMode::Wfet(wake) => {
                     let word = wake.word.address() as *const u32;
                     // SAFETY: The mapped word is live, aligned and written only by the copy stream.
@@ -960,10 +1456,12 @@ impl GraphExecutor {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
         validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
+        validate_cleared_pages(&self.manifest, cleared_pages)?;
         if !self.can_submit(grammar || !matches!(self.manifest.graphs[graph].kind,
             GraphKind::Decode | GraphKind::Speculative)) {
             return Ok(None);
@@ -990,11 +1488,37 @@ impl GraphExecutor {
     }
 
     /// Returns None on frame or grammar backpressure without changing CUDA state.
+    /// Pages in `cleared_pages` are zeroed in every cache plane before the graph reads them.
     pub fn submit(
         &mut self,
         graph_index: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar_constrained: bool,
+    ) -> Result<Option<Fence>> {
+        self.submit_inner(graph_index, uploads, cleared_pages, grammar_constrained, true)
+    }
+
+    /// Submit a step that was already validated by [`Self::validate_submission`] on the same
+    /// sequence, skipping duplicate `engram.validate()` lock acquisition while keeping all other
+    /// executor checks and `engram.enqueue()` invariants intact.
+    pub(super) fn submit_prepared(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
+        grammar_constrained: bool,
+    ) -> Result<Option<Fence>> {
+        self.submit_inner(graph_index, uploads, cleared_pages, grammar_constrained, false)
+    }
+
+    fn submit_inner(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
+        grammar_constrained: bool,
+        validate_engram: bool,
     ) -> Result<Option<Fence>> {
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
@@ -1025,6 +1549,7 @@ impl GraphExecutor {
             uploads,
             &mut self.resolved_uploads,
         )?;
+        validate_cleared_pages(&self.manifest, cleared_pages)?;
         if (resources.frames.iter().any(|frame| frame.pending.is_some()) && grammar_constrained)
             || resources
                 .frames
@@ -1044,7 +1569,7 @@ impl GraphExecutor {
                 "submission sequence exhausted",
             ));
         }
-        if crate::engram::consumes(graph.kind) {
+        if validate_engram && crate::engram::consumes(graph.kind) {
             if let Some(engram) = &resources.engram {
                 engram.validate(self.next_sequence, graph.packed_tokens(), uploads)?;
             }
@@ -1091,6 +1616,12 @@ impl GraphExecutor {
                 // Descriptor slices are consumed synchronously by the driver.
                 unsafe { resources.model.copy_batch(dst, src, sizes) }
             })?;
+            if let Some(cache) = &self.manifest.cache {
+                // SAFETY: Validated pages lie inside every plane. The scheduler
+                // clears a page only when it enters a request at this fence, so no
+                // queued work or other stream references its bytes.
+                unsafe { clear_pages(&resources.model, cache, cleared_pages)? };
+            }
             resources.model.record(&frame.started)?;
             if crate::engram::consumes(graph.kind) {
                 if let Some(engram) = &resources.engram {
@@ -1437,6 +1968,49 @@ impl ResolvedUploads<'_, '_, '_> {
             .copied()
             .chain([self.frame_index, self.submission_sequence])
     }
+}
+
+fn validate_cleared_pages(manifest: &ExecutionManifest, pages: &[PageId]) -> Result<()> {
+    if pages.is_empty() {
+        return Ok(());
+    }
+    let capacity = manifest.cache.as_ref().map_or(0, |cache| cache.page_capacity);
+    if pages.iter().any(|page| u64::from(page.0) >= capacity) {
+        return Err(Error::execution(
+            ExecutionError::Upload,
+            "cleared page id is outside the cache page capacity",
+        ));
+    }
+    Ok(())
+}
+
+/// Zeroes every plane of each page, coalescing consecutive ids into one fill per plane.
+///
+/// # Safety
+/// Every page lies inside `cache`, and no queued or concurrent work may access
+/// those pages until `stream` passes the fills.
+pub(crate) unsafe fn clear_pages(
+    stream: &Stream,
+    cache: &flare_selene::CacheGeometry,
+    pages: &[PageId],
+) -> Result<()> {
+    let mut pages = pages.iter().map(|page| u64::from(page.0)).peekable();
+    while let Some(first) = pages.next() {
+        let mut end = first + 1;
+        while pages.next_if_eq(&end).is_some() {
+            end += 1;
+        }
+        for plane in &cache.planes {
+            // SAFETY: The caller keeps these pages inside every plane and unshared until the fill.
+            unsafe {
+                stream.zero(
+                    plane.unit_address(first),
+                    ((end - first) * plane.unit_bytes) as usize,
+                )?
+            };
+        }
+    }
+    Ok(())
 }
 
 /// Resolve one command against an already validated, immutable manifest.
@@ -1875,6 +2449,192 @@ mod input_copy_tests {
             Ok(())
         }).unwrap();
         batches.submit(8192, std::iter::empty(), |_, _, _| panic!("empty input must not enqueue")).unwrap();
+    }
+
+    #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
+    #[test]
+    fn host_wait_observes_immediate_cross_thread_and_bounded_timeout_transitions() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, AtomicU64, Ordering},
+        };
+        use std::time::Duration;
+
+        let word32 = Arc::new(AtomicU32::new(7));
+        // Already changed: returns immediately.
+        assert!(unsafe { host_wait::wait_u32_change(word32.as_ptr() as *const u32, 6, 50) });
+        // Unchanged: times out cleanly within a bounded window.
+        let started = Instant::now();
+        assert!(!unsafe { host_wait::wait_u32_change(word32.as_ptr() as *const u32, 7, 25) });
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        // Cross-thread wake on u64 epoch word.
+        let word64 = Arc::new(AtomicU64::new(1));
+        assert!(host_wait::wait_u64_change(&word64, 0, 50));
+        assert!(!host_wait::wait_u64_change(&word64, 1, 10));
+        let producer = word64.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(200));
+            producer.store(2, Ordering::Release);
+        });
+        let wait_start = Instant::now();
+        while !host_wait::wait_u64_change(&word64, 1, 50) {
+            assert!(wait_start.elapsed() < Duration::from_secs(1), "u64 wake timed out");
+        }
+        assert_eq!(word64.load(Ordering::Acquire), 2);
+        writer.join().unwrap();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn host_wait_mode_resolution_respects_env_overrides() {
+        use host_wait::{WaitMode, parse_wait_mode};
+        assert_eq!(parse_wait_mode(None, true, true), WaitMode::Waitpkg);
+        assert_eq!(parse_wait_mode(None, false, true), WaitMode::Mwaitx);
+        assert_eq!(parse_wait_mode(None, false, false), WaitMode::Pause);
+        assert_eq!(parse_wait_mode(Some("auto"), false, true), WaitMode::Mwaitx);
+        assert_eq!(parse_wait_mode(Some("pause"), true, true), WaitMode::Pause);
+        assert_eq!(parse_wait_mode(Some("mwaitx"), true, true), WaitMode::Mwaitx);
+        assert_eq!(parse_wait_mode(Some("mwaitx"), false, false), WaitMode::Pause);
+        assert_eq!(parse_wait_mode(Some("waitpkg"), false, true), WaitMode::Pause);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mwaitx_vendor_check_and_tsc_calibration_reject_outliers_and_clamp() {
+        assert!(host_wait::is_amd_or_hygon_vendor(b"AuthenticAMD"));
+        assert!(host_wait::is_amd_or_hygon_vendor(b"HygonGenuine"));
+        assert!(!host_wait::is_amd_or_hygon_vendor(b"GenuineIntel"));
+        assert!(!host_wait::is_amd_or_hygon_vendor(b"CentaurHauls"));
+
+        // Preempted / high-overhead outliers are discarded before taking median.
+        let samples = [
+            (700_000, 200_000, 200),          // 3500 ticks/us (clean)
+            (720_000, 200_000, 300),          // 3600 ticks/us (clean)
+            (710_000, 200_000, 250),          // 3550 ticks/us (clean)
+            (50_000, 5_000_000, 200),         // preempted (> 2 ms elapsed)
+            (9_000_000, 200_000, 100_000),    // high bracket overhead (> 50 us)
+        ];
+        assert_eq!(host_wait::calibrate_tsc_samples(&samples), 3550);
+        // Extreme rates clamp to 100..=10_000.
+        assert_eq!(host_wait::calibrate_tsc_samples(&[(1, 200_000, 100)]), 100);
+        assert_eq!(host_wait::calibrate_tsc_samples(&[(50_000_000, 200_000, 100)]), 10_000);
+        // Live calibration is within sane bounds.
+        let live = host_wait::tsc_ticks_per_us();
+        assert!((100..=10_000).contains(&live), "unexpected live tsc_ticks_per_us={live}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mwaitx_hardware_immediate_wake_and_bounded_timer_timeout() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicU32, AtomicU64, Ordering},
+        };
+        use std::time::Duration;
+
+        if !host_wait::mwaitx_available() {
+            return;
+        }
+        if !host_wait::waitpkg_available() && std::env::var_os("FLARE_HOST_WAIT").is_none() {
+            assert_eq!(host_wait::mode_label(), "MWAITX");
+        }
+
+        // (a) Bounded timer timeout wakeup on unchanged u64 & u32 cachelines (no SIGILL, no hang).
+        #[repr(align(64))]
+        struct AlignedU64(AtomicU64);
+        #[repr(align(64))]
+        struct AlignedU32(AtomicU32);
+
+        let idle64 = AlignedU64(AtomicU64::new(42));
+        let mut timer_samples_u64 = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let start = Instant::now();
+            assert!(!host_wait::wait_u64_mwaitx(&idle64.0, 42, 400));
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "MWAITX u64 timer exceeded bound: {elapsed:?}"
+            );
+            timer_samples_u64.push(elapsed);
+        }
+        let max_timer_u64 = *timer_samples_u64.iter().max().unwrap();
+        assert!(
+            max_timer_u64 >= Duration::from_micros(50),
+            "MWAITX u64 timer did not actually park in hardware: {timer_samples_u64:?}"
+        );
+
+        let idle32 = AlignedU32(AtomicU32::new(99));
+        let start32 = Instant::now();
+        unsafe { host_wait::mwaitx_u32(idle32.0.as_ptr() as *const u32, 99, 2_000_000) };
+        let elapsed_u32 = start32.elapsed();
+        assert!(
+            elapsed_u32 < Duration::from_millis(50),
+            "MWAITX u32 timer exceeded bound: {elapsed_u32:?}"
+        );
+        assert_eq!(idle32.0.load(Ordering::Acquire), 99);
+
+        // (b) Immediate cross-thread cacheline-write wakeup well before a 20 ms MWAITX timer.
+        let word64 = Arc::new(AlignedU64(AtomicU64::new(0)));
+        let mut wake_latencies_ns = Vec::with_capacity(8);
+        for trial in 1u64..=8 {
+            let prev = trial - 1;
+            let barrier = Arc::new(Barrier::new(2));
+            let w = word64.clone();
+            let b = barrier.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                b.wait();
+                std::thread::sleep(Duration::from_micros(300));
+                let written_at = Instant::now();
+                w.0.store(trial, Ordering::Release);
+                tx.send(written_at).unwrap();
+            });
+            barrier.wait();
+            let mut changed = false;
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !changed {
+                changed = host_wait::wait_u64_mwaitx(&word64.0, prev, 20_000);
+                assert!(Instant::now() < deadline, "MWAITX u64 wake timed out on trial {trial}");
+            }
+            let woke_at = Instant::now();
+            let written_at = rx.recv().unwrap();
+            writer.join().unwrap();
+            assert_eq!(word64.0.load(Ordering::Acquire), trial);
+            let latency = woke_at.saturating_duration_since(written_at);
+            assert!(
+                latency < Duration::from_millis(5),
+                "MWAITX u64 wake latency too slow (did timer expire instead?): {latency:?}"
+            );
+            wake_latencies_ns.push(latency.as_nanos());
+        }
+        wake_latencies_ns.sort_unstable();
+        let median_ns = wake_latencies_ns[wake_latencies_ns.len() / 2];
+        eprintln!(
+            "[mwaitx_test] u64 wake latencies ns={wake_latencies_ns:?} median={median_ns}ns timer_u64_max={max_timer_u64:?} timer_u32={elapsed_u32:?}"
+        );
+
+        // Cross-thread u32 wake via wait_u32_change (which uses MWAITX on Zen 4).
+        let word32 = Arc::new(AlignedU32(AtomicU32::new(10)));
+        let w32 = word32.clone();
+        let writer32 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(300));
+            w32.0.store(11, Ordering::Release);
+        });
+        let start = Instant::now();
+        while !unsafe { host_wait::wait_u32_change(word32.0.as_ptr() as *const u32, 10, 20_000) } {
+            assert!(start.elapsed() < Duration::from_secs(1), "MWAITX u32 wake timed out");
+        }
+        assert_eq!(word32.0.load(Ordering::Acquire), 11);
+        writer32.join().unwrap();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn park_limit_us_uses_250_only_for_mwaitx() {
+        assert_eq!(park_limit_us_for_mode(host_wait::WaitMode::Mwaitx), 250);
+        assert_eq!(park_limit_us_for_mode(host_wait::WaitMode::Waitpkg), 25);
+        assert_eq!(park_limit_us_for_mode(host_wait::WaitMode::Pause), 25);
     }
 }
 

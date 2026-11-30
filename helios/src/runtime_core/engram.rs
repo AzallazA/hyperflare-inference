@@ -10,10 +10,10 @@ use super::{
 };
 use crate::{
     Result,
-    engram::{Index, Plane, Table},
+    engram::{Index, Plane, RowHash, Table},
     execution::GraphKind,
 };
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 /// Payload ownership follows the table layout; absent partitions retain shared storage.
 pub(super) fn spans(
@@ -111,6 +111,13 @@ pub(super) fn decode<F: super::payload::Files>(
     let mut buffers = HashSet::new();
     let mut events = HashSet::new();
     let mut tables = Vec::new();
+    // TP3 fork (perf/engram-readahead): one copy of the token map for every table's row hash,
+    // made only when read-ahead is requested.
+    let token_map: Arc<[u32]> = if crate::engram::read_ahead_requested() {
+        value.token_map.clone().into()
+    } else {
+        Arc::from([])
+    };
     for table in value.tables {
         validate_shards(&table, world)?;
         let gpu = !table.request_buffer.is_empty();
@@ -118,6 +125,10 @@ pub(super) fn decode<F: super::payload::Files>(
             .map_err(|_| invalid("unknown n-gram encoding"))?;
         let (width, block, row_bytes, scale_bytes) = match encoding {
             wire::engram_table::Encoding::Fp8E4m3E8m0 => (256, 32, 256, 8),
+            // TP3: DeepSeek Engram tables as packed MXFP4 (E2M1 pairs) with E8M0 scales per 32 columns.
+            wire::engram_table::Encoding::Mxfp4E2m1E8m0 => (256, 32, 128, 8),
+            // exp/ds41-exl3: diffbot int4 rows (nibble pairs, q + 8) with eight FP16 scales per row (16 bytes).
+            wire::engram_table::Encoding::Int4Fp16Block32 => (256, 32, 128, 16),
             wire::engram_table::Encoding::Nvfp4E4m3Global
                 if table.global_scale.is_finite() && table.global_scale > 0.0 =>
             {
@@ -183,6 +194,23 @@ pub(super) fn decode<F: super::payload::Files>(
         {
             return Err(invalid("invalid Engram hash geometry"));
         }
+        // TP3 fork (perf/engram-readahead): unpartitioned XOR_MODULO tables (the DS41 TP3/TP2
+        // shared tables) can have their prefill rows predicted on the host; others never read ahead.
+        let hash = (crate::engram::read_ahead_requested()
+            && table.shards.is_empty()
+            && order == 4
+            && !token_map.is_empty())
+        .then(|| {
+            Arc::new(RowHash {
+                orders: geometry.orders.clone(),
+                multipliers: geometry.multipliers.clone(),
+                primes: geometry.primes.clone(),
+                offsets: geometry.offsets.clone(),
+                rows: table.rows,
+                token_map: token_map.clone(),
+                pad_token_id: value.pad_token_id,
+            })
+        });
         let (stored_rows, weights, scales) = if table.shards.is_empty() {
             (table.rows, table.weights.clone(), table.scales.clone())
         } else {
@@ -206,9 +234,11 @@ pub(super) fn decode<F: super::payload::Files>(
             })
         };
         let planes = [plane(weights, row_bytes)?, plane(scales, scale_bytes)?];
-        let compact_heads = (gpu && !table.shards.is_empty() && world > 1 && heads % world == 0)
+        // Compact rank-local head staging works for both partitioned and shared host tables
+        // whenever the GPU writes per-rank row IDs to its own mapped mailbox.
+        let compact_heads = (gpu && world > 1 && heads % world == 0)
             .then_some(heads / world);
-        let mut table_heads = heads;
+        let mut staged_heads: Option<usize> = None;
         let mut prefetch_max_rows = 0usize;
         for core in cores {
             if !core.events.contains(&table.ready_event) {
@@ -238,7 +268,12 @@ pub(super) fn decode<F: super::payload::Files>(
             if core_heads != heads && compact_heads != Some(core_heads) {
                 return Err(invalid("invalid Engram staged head width"));
             }
-            table_heads = core_heads;
+            if staged_heads
+                .replace(core_heads)
+                .is_some_and(|previous| previous != core_heads)
+            {
+                return Err(invalid("invalid Engram staged head width"));
+            }
             let max_staged_rows = tokens
                 .checked_mul(core_heads as u64)
                 .ok_or_else(|| invalid("Engram staging row count overflow"))?;
@@ -346,14 +381,17 @@ pub(super) fn decode<F: super::payload::Files>(
                 }
             }
         }
+        let staged_heads = staged_heads.unwrap_or(heads);
         tables.push(Table {
             planes,
-            heads: table_heads,
+            heads: staged_heads,
+            per_rank: staged_heads < heads,
             weights: table.weight_buffer,
             scales: table.scale_buffer,
             hashes: table.hash_buffer,
             event: table.ready_event,
             request: gpu.then_some(table.request_buffer),
+            hash,
             prefetch: has_prefetch.then_some((table.prefetch_buffer, prefetch_max_rows)),
         });
     }
@@ -386,6 +424,16 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn int4_encoding_is_wire_value_16() {
+        // exp/ds41-exl3: Python publishes the encoding by name; the number is part of the package format.
+        assert_eq!(wire::engram_table::Encoding::Int4Fp16Block32 as i32, 16);
+        assert_eq!(
+            wire::engram_table::Encoding::from_str_name("INT4_FP16_BLOCK32"),
+            Some(wire::engram_table::Encoding::Int4Fp16Block32)
+        );
     }
 
     #[test]
@@ -637,17 +685,19 @@ mod tests {
         let (legacy_catalog, legacy_core) = decode_fixture(4, 24, true, true);
         let legacy = decode(legacy_catalog, &archive, &[legacy_core], 0, 4).unwrap();
         assert_eq!(legacy.tables[0].heads, 24);
-        let legacy_staging = crate::engram::staging_bytes(&legacy, 16384).unwrap();
+        assert!(!legacy.tables[0].per_rank);
+        let legacy_staging = crate::engram::staging_bytes(&legacy, 16384, 1).unwrap();
 
         let (compact_catalog, compact_core) = decode_fixture(4, 6, true, true);
         let compact = decode(compact_catalog, &archive, &[compact_core], 0, 4).unwrap();
         assert_eq!(compact.tables[0].heads, 6);
-        let compact_staging = crate::engram::staging_bytes(&compact, 16384).unwrap();
+        assert!(compact.tables[0].per_rank);
+        let compact_staging = crate::engram::staging_bytes(&compact, 16384, 1).unwrap();
         // 4x fewer staged payload bytes per frame (99.0 MiB -> 24.75 MiB at 16,384 tokens).
         assert_eq!(legacy_staging, 2 * (103_809_024 + 4));
         assert_eq!(compact_staging, 2 * (25_952_256 + 4));
 
-        for bad_heads in [0, 12] {
+        for bad_heads in [0, 3, 5, 12, 23, 25] {
             let (bad_catalog, bad_core) = decode_fixture(4, bad_heads, true, true);
             assert!(
                 decode(bad_catalog, &archive, &[bad_core], 0, 4).is_err(),
@@ -655,11 +705,57 @@ mod tests {
             );
         }
 
-        // Unpartitioned and host-hashed tables still require all 24 canonical heads.
-        let (unpart_catalog, unpart_core) = decode_fixture(4, 6, false, true);
-        assert!(decode(unpart_catalog, &archive, &[unpart_core], 0, 4).is_err());
+        // Host-hashed tables still require all 24 canonical heads.
         let (host_catalog, host_core) = decode_fixture(4, 6, false, false);
         assert!(decode(host_catalog, &archive, &[host_core], 0, 1).is_err());
+        let (host_tp3_catalog, host_tp3_core) = decode_fixture(3, 8, false, false);
+        assert!(decode(host_tp3_catalog, &archive, &[host_tp3_core], 0, 3).is_err());
+
+        // Sibling ranks passed together cannot disagree on staged head width.
+        let (mixed_catalog, compact_rank) = decode_fixture(4, 6, true, true);
+        let (_, legacy_rank) = decode_fixture(4, 24, true, true);
+        assert!(decode(mixed_catalog, &archive, &[compact_rank, legacy_rank], 0, 4).is_err());
+    }
+
+    #[test]
+    fn shared_gpu_tp3_tables_accept_both_legacy_24_and_compact_8_head_staging() {
+        let archive = StubFiles::new();
+        // Backward compatibility: Wave 9D / Wave 10 shared TP3 packages keep 24 heads & per_rank=false.
+        let (legacy_catalog, legacy_core) = decode_fixture(3, 24, false, true);
+        let legacy = decode(legacy_catalog, &archive, &[legacy_core], 0, 3).unwrap();
+        assert_eq!(legacy.tables[0].heads, 24);
+        assert!(!legacy.tables[0].per_rank);
+
+        // Wave 11A compact shared TP3 package: 8 heads per rank & per_rank=true, sharing one host table.
+        let (compact_catalog, compact_core) = decode_fixture(3, 8, false, true);
+        let mut decoded = Vec::new();
+        for rank in 0..3 {
+            let index = decode(compact_catalog.clone(), &archive, std::slice::from_ref(&compact_core), rank, 3).unwrap();
+            assert_eq!(index.tables[0].heads, 8);
+            assert!(index.tables[0].per_rank);
+            decoded.push(index);
+        }
+        // All 3 ranks produce equal Index values so model.rs keeps 1x shared backing table in host RAM.
+        assert_eq!(decoded[0], decoded[1]);
+        assert_eq!(decoded[1], decoded[2]);
+
+        let legacy_staging = crate::engram::staging_bytes(&legacy, 16384, 3).unwrap();
+        let compact_staging = crate::engram::staging_bytes(&decoded[0], 16384, 3).unwrap();
+        // Total pinned staging across 3 per-rank lanes matches 1x legacy 24-head payload (only 2 extra u32 flags/frame).
+        assert_eq!(compact_staging - 3 * 2 * 4, legacy_staging - 2 * 4);
+
+        for bad_heads in [0, 4, 6, 9, 12, 23, 25] {
+            let (bad_catalog, bad_core) = decode_fixture(3, bad_heads, false, true);
+            assert!(
+                decode(bad_catalog, &archive, &[bad_core], 0, 3).is_err(),
+                "expected rejection for TP3 shared bad_heads={bad_heads}"
+            );
+        }
+
+        // Sibling ranks on a shared table cannot disagree on compact vs legacy head width.
+        let (mixed_catalog, compact_rank) = decode_fixture(3, 8, false, true);
+        let (_, legacy_rank) = decode_fixture(3, 24, false, true);
+        assert!(decode(mixed_catalog, &archive, &[compact_rank, legacy_rank], 0, 3).is_err());
     }
 
     #[test]

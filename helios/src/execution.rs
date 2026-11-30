@@ -20,6 +20,8 @@ mod threaded;
 pub use rank_stream::RankStream;
 pub use ranks::RankPeers;
 mod transport;
+#[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
+pub(crate) use transport::host_wait;
 pub(crate) use transport::validate_speculative_survival;
 mod worker;
 pub use parallel::{TensorParallelExecutor, serve_rank};
@@ -42,3 +44,12 @@ pub use manifest::{
     MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS, PROMPT_FIELDS, REQUEST_LANES, SamplingMode,
     WorkerState,
 };
+
+/// Debug A/B (DeepSeek decode-corruption hunt, flare#193): `FLARE_SINGLE_SUBMISSION=1` keeps at most one
+/// generation submission in flight, disabling the two-frame CPU/GPU overlap introduced in bce032c.
+pub(crate) fn single_submission() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("FLARE_SINGLE_SUBMISSION").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}

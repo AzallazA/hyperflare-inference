@@ -994,6 +994,8 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
+            reasoning_prompt: false,
         })
         .unwrap();
     let init = s.plan().unwrap();

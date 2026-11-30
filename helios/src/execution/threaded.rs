@@ -7,7 +7,10 @@
 //! Coordinated CUDA ranks sharing one process address space.
 
 use super::{ExecutionManifest, FrameCompletion, GraphExecutor, Upload};
-use crate::{Error, ExecutionError, Result, Shutdown, cache::Fence};
+use crate::{
+    Error, ExecutionError, Result, Shutdown,
+    cache::{Fence, PageId},
+};
 use std::{
     cell::UnsafeCell,
     collections::VecDeque,
@@ -31,60 +34,25 @@ mod protocol_tests;
 
 // Startup and drain replies are brief. Poll that interval before parking a rank,
 // while retaining blocking waits for idle or slow tuning graphs.
-fn receive<T>(
-    receiver: &mpsc::Receiver<T>,
-    timeout: Option<Duration>,
-) -> std::result::Result<T, mpsc::RecvTimeoutError> {
+fn receive<T>(receiver: &mpsc::Receiver<T>, timeout: Option<Duration>) -> std::result::Result<T, mpsc::RecvTimeoutError> {
     let started = Instant::now();
     let poll = timeout.map_or(HANDOFF_POLL, |limit| limit.min(HANDOFF_POLL));
     loop {
         match receiver.try_recv() {
             Ok(value) => return Ok(value),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                return Err(mpsc::RecvTimeoutError::Disconnected);
-            }
+            Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvTimeoutError::Disconnected),
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        if started.elapsed() >= poll {
-            break;
-        }
+        if started.elapsed() >= poll { break; }
         std::hint::spin_loop();
     }
     match timeout {
         Some(limit) => receiver.recv_timeout(limit.saturating_sub(started.elapsed())),
-        None => receiver
-            .recv()
-            .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        None => receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
     }
 }
-
 fn invalid(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Worker, message)
-}
-
-fn spin_wait_until<T>(timeout: Duration, mut poll: impl FnMut() -> Option<T>) -> Option<T> {
-    // Fast spin before reading the monotonic clock so back-to-back handoffs incur zero vDSO reads.
-    for _ in 0..32 {
-        if let Some(value) = poll() {
-            return Some(value);
-        }
-        std::hint::spin_loop();
-    }
-    let started = Instant::now();
-    loop {
-        if let Some(value) = poll() {
-            return Some(value);
-        }
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            return None;
-        }
-        if elapsed < HANDOFF_POLL {
-            std::hint::spin_loop();
-        } else {
-            thread::yield_now();
-        }
-    }
 }
 
 #[repr(align(64))]
@@ -107,6 +75,7 @@ struct StepSlot {
     names: String,
     payload: Vec<u8>,
     uploads: Vec<SlotUpload>,
+    cleared_pages: Vec<PageId>,
 }
 
 impl StepSlot {
@@ -118,16 +87,26 @@ impl StepSlot {
             names: String::with_capacity(upload_count.saturating_mul(24)),
             payload: Vec::with_capacity(payload_bytes),
             uploads: Vec::with_capacity(upload_count),
+            cleared_pages: Vec::with_capacity(64),
         }
     }
 
-    fn write(&mut self, fence: Fence, graph: usize, grammar: bool, uploads: &[Upload<'_>]) {
+    fn write(
+        &mut self,
+        fence: Fence,
+        graph: usize,
+        grammar: bool,
+        uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
+    ) {
         self.fence = fence;
         self.graph = graph;
         self.grammar = grammar;
         self.names.clear();
         self.payload.clear();
         self.uploads.clear();
+        self.cleared_pages.clear();
+        self.cleared_pages.extend_from_slice(cleared_pages);
         for upload in uploads {
             let name_start = self.names.len();
             self.names.push_str(upload.buffer);
@@ -162,8 +141,7 @@ impl StepSlot {
                 dst.write(self.upload(src));
             }
             // SAFETY: The first `len` elements were initialized in the loop above.
-            let slice =
-                unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<Upload<'_>>(), len) };
+            let slice = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<Upload<'_>>(), len) };
             f(slice)
         } else {
             let uploads: Vec<Upload<'_>> = self.uploads.iter().map(|src| self.upload(src)).collect();
@@ -196,9 +174,9 @@ enum WaitPeersError {
 /// Each coordinated step runs an inline Prepare -> Ready -> Commit/Cancel barrier over
 /// cache-aligned atomics without per-step heap allocations or control-channel traffic:
 /// 1. Rank zero writes `slots[epoch & 1]` and publishes `prepare_epoch = epoch`.
-/// 2. Every peer thread validates its local upload layout, frame capacity, and rank-local
-///    Engram staging state without launching CUDA work, drops its `&StepSlot` borrow, and
-///    stores `epoch << 1` in its `peer_ack` slot.
+/// 2. Every peer thread validates its local upload layout, cleared pages, frame capacity, and
+///    rank-local Engram staging state without launching CUDA work, drops its `&StepSlot` borrow,
+///    and stores `epoch << 1` in its `peer_ack` slot.
 /// 3. Only after every peer acknowledges readiness and rank zero re-validates locally does rank
 ///    zero publish `decision = (epoch << 1) | 1` (`Commit`) BEFORE calling `local.submit()`, so
 ///    every rank launches multi-GPU collectives concurrently without rank zero blocking inside
@@ -234,14 +212,8 @@ impl DispatchRing {
     fn new(payload_bytes: usize, upload_count: usize) -> Self {
         Self {
             slots: [
-                CacheAligned(UnsafeCell::new(StepSlot::with_capacity(
-                    payload_bytes,
-                    upload_count,
-                ))),
-                CacheAligned(UnsafeCell::new(StepSlot::with_capacity(
-                    payload_bytes,
-                    upload_count,
-                ))),
+                CacheAligned(UnsafeCell::new(StepSlot::with_capacity(payload_bytes, upload_count))),
+                CacheAligned(UnsafeCell::new(StepSlot::with_capacity(payload_bytes, upload_count))),
             ],
             prepare_epoch: CacheAligned(AtomicU64::new(0)),
             peer_ack: std::array::from_fn(|_| CacheAligned(AtomicU64::new(0))),
@@ -257,8 +229,7 @@ impl DispatchRing {
     /// Stage one step into its parity slot and publish `prepare_epoch` for peer validation.
     ///
     /// # Safety
-    /// Caller must be the sole producer and guarantee no peer still holds `&StepSlot` for
-    /// `slots[epoch & 1]` (satisfied for `epoch <= 2` or after `wait_peer_acks((epoch - 1) << 1)`).
+    /// Caller must be the sole producer and guarantee no peer is still reading `slots[epoch & 1]`.
     unsafe fn prepare(
         &self,
         epoch: u64,
@@ -266,10 +237,11 @@ impl DispatchRing {
         graph: usize,
         grammar: bool,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
     ) {
         let slot = (epoch as usize) & 1;
         // SAFETY: Exclusive write access to this parity slot is guaranteed by the caller.
-        unsafe { (*self.slots[slot].0.get()).write(fence, graph, grammar, uploads) };
+        unsafe { (*self.slots[slot].0.get()).write(fence, graph, grammar, uploads, cleared_pages) };
         self.prepare_epoch.0.store(epoch, Ordering::SeqCst);
         if self.parked.0.load(Ordering::SeqCst) != 0 {
             let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -278,15 +250,11 @@ impl DispatchRing {
     }
 
     fn mark_peer_ready(&self, peer_index: usize, epoch: u64) {
-        self.peer_ack[peer_index]
-            .0
-            .store(epoch << 1, Ordering::Release);
+        self.peer_ack[peer_index].0.store(epoch << 1, Ordering::Release);
     }
 
     fn mark_peer_cancelled(&self, peer_index: usize, epoch: u64) {
-        self.peer_ack[peer_index]
-            .0
-            .store((epoch << 1) | 1, Ordering::Release);
+        self.peer_ack[peer_index].0.store((epoch << 1) | 1, Ordering::Release);
     }
 
     fn commit(&self, epoch: u64) {
@@ -297,7 +265,11 @@ impl DispatchRing {
         self.decision.0.store(epoch << 1, Ordering::SeqCst);
     }
 
-    fn poll_peer_acks(&self, peer_count: usize, target: u64) -> Option<std::result::Result<(), WaitPeersError>> {
+    fn poll_peer_acks(
+        &self,
+        peer_count: usize,
+        target: u64,
+    ) -> Option<std::result::Result<(), WaitPeersError>> {
         if self.peer_exited() {
             return Some(Err(WaitPeersError::PeerExited));
         }
@@ -319,8 +291,43 @@ impl DispatchRing {
         target: u64,
         timeout: Duration,
     ) -> std::result::Result<(), WaitPeersError> {
-        spin_wait_until(timeout, || self.poll_peer_acks(peer_count, target))
-            .unwrap_or(Err(WaitPeersError::Timeout))
+        let first_pending = || {
+            (0..peer_count)
+                .find(|&index| self.peer_ack[index].0.load(Ordering::Acquire) < target)
+        };
+        for _ in 0..32 {
+            if let Some(status) = self.poll_peer_acks(peer_count, target) {
+                return status;
+            }
+            std::hint::spin_loop();
+        }
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self.poll_peer_acks(peer_count, target) {
+                return status;
+            }
+            if started.elapsed() > timeout {
+                return Err(WaitPeersError::Timeout);
+            }
+            #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
+            {
+                if let Some(pending_peer) = first_pending() {
+                    let seen = self.peer_ack[pending_peer].0.load(Ordering::Acquire);
+                    if seen < target && !self.peer_exited() {
+                        let _ = super::transport::host_wait::wait_u64_change(
+                            &self.peer_ack[pending_peer].0,
+                            seen,
+                            25,
+                        );
+                    }
+                }
+            }
+            #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
+            {
+                let _ = first_pending;
+                std::hint::spin_loop();
+            }
+        }
     }
 
     fn poll_decision(&self, epoch: u64) -> Option<DecisionEvent> {
@@ -352,8 +359,32 @@ impl DispatchRing {
     }
 
     fn wait_decision(&self, epoch: u64, timeout: Duration) -> Result<DecisionEvent> {
-        spin_wait_until(timeout, || self.poll_decision(epoch))
-            .ok_or_else(|| invalid("rank step decision deadline expired"))
+        for _ in 0..32 {
+            if let Some(event) = self.poll_decision(epoch) {
+                return Ok(event);
+            }
+            std::hint::spin_loop();
+        }
+        let started = Instant::now();
+        loop {
+            if let Some(event) = self.poll_decision(epoch) {
+                return Ok(event);
+            }
+            if started.elapsed() > timeout {
+                return Err(invalid("rank step decision deadline expired"));
+            }
+            #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
+            {
+                let seen = self.decision.0.load(Ordering::Acquire);
+                if (seen >> 1) < epoch && !self.drain.0.load(Ordering::Acquire) {
+                    let _ = super::transport::host_wait::wait_u64_change(&self.decision.0, seen, 25);
+                }
+            }
+            #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
+            {
+                std::hint::spin_loop();
+            }
+        }
     }
 
     fn request_drain(&self) {
@@ -387,8 +418,32 @@ impl DispatchRing {
     }
 
     fn wait_next(&self, next_epoch: u64) -> DispatchEvent {
-        if let Some(event) = spin_wait_until(HANDOFF_POLL, || self.poll_next(next_epoch)) {
-            return event;
+        // Fast spin before touching the monotonic clock so back-to-back handoffs incur zero vDSO reads.
+        for _ in 0..32 {
+            if let Some(event) = self.poll_next(next_epoch) {
+                return event;
+            }
+            std::hint::spin_loop();
+        }
+        let started = Instant::now();
+        let expected_prev = next_epoch - 1;
+        while started.elapsed() < HANDOFF_POLL {
+            if let Some(event) = self.poll_next(next_epoch) {
+                return event;
+            }
+            #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
+            {
+                let _ = super::transport::host_wait::wait_u64_change(
+                    &self.prepare_epoch.0,
+                    expected_prev,
+                    25,
+                );
+            }
+            #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
+            {
+                let _ = expected_prev;
+                std::hint::spin_loop();
+            }
         }
         let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.parked.0.fetch_add(1, Ordering::SeqCst);
@@ -401,10 +456,7 @@ impl DispatchRing {
                 self.parked.0.fetch_sub(1, Ordering::Release);
                 return DispatchEvent::Step;
             }
-            guard = self
-                .idle_wake
-                .wait(guard)
-                .unwrap_or_else(|e| e.into_inner());
+            guard = self.idle_wake.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -412,8 +464,7 @@ impl DispatchRing {
     ///
     /// # Safety
     /// Caller must have observed `prepare_epoch >= step_epoch` and must drop the returned
-    /// reference before calling `mark_peer_ready(peer, step_epoch + 1)` (i.e. before
-    /// advancing past `step_epoch`).
+    /// reference before advancing to `step_epoch + 1` or acknowledging cancel.
     unsafe fn slot(&self, step_epoch: u64) -> &StepSlot {
         let index = (step_epoch as usize) & 1;
         // SAFETY: Acquire/SeqCst load of `prepare_epoch >= step_epoch` synchronizes with `prepare`.
@@ -434,6 +485,7 @@ unsafe fn coordinate_step<L, V, S>(
     graph: usize,
     grammar: bool,
     uploads: &[Upload<'_>],
+    cleared_pages: &[PageId],
     timeout: Duration,
     on_peer_exit: impl FnOnce() -> Error,
     local: &mut L,
@@ -447,7 +499,7 @@ where
     let epoch = *next_epoch;
     // SAFETY: Caller guarantees exclusive write access to `slots[epoch & 1]`.
     unsafe {
-        ring.prepare(epoch, fence, graph, grammar, uploads);
+        ring.prepare(epoch, fence, graph, grammar, uploads, cleared_pages);
     }
     match ring.wait_peer_acks(peer_count, epoch << 1, timeout) {
         Ok(()) => {}
@@ -557,6 +609,29 @@ enum Reply {
     Complete(FrameCompletion),
     Drained,
 }
+/// Wait until a startup-phase peer confirms drain or exits cleanly after reporting a startup error.
+/// Returns `Err` only on timeout or an unexpected protocol reply.
+fn drain_startup_peer(
+    receiver: &mpsc::Receiver<Result<Reply>>,
+    deadline: Instant,
+) -> Result<()> {
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(invalid("startup rank cleanup timed out"));
+        };
+        match receive(receiver, Some(remaining)) {
+            Ok(Ok(Reply::Drained))
+            | Ok(Err(_))
+            | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(Ok(Reply::Started)) => continue,
+            Ok(Ok(_)) => return Err(invalid("unexpected reply during startup rank cleanup")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(invalid("startup rank cleanup timed out"));
+            }
+        }
+    }
+}
+
 struct Peer {
     sender: mpsc::Sender<Command>,
     receiver: mpsc::Receiver<Result<Reply>>,
@@ -680,6 +755,8 @@ impl ThreadedExecutor {
                         }
                     };
                     executor.copy_logprobs = false;
+                    // Pin after GraphExecutor creation so lazily spawned CUDA driver threads do not inherit affinity.
+                    crate::os::pin_current_thread(2 + index);
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         rank_loop(index, &mut executor, commands, &replies, &peer_ring)
                     }))
@@ -688,6 +765,7 @@ impl ThreadedExecutor {
                         Ok(()) => executor.close(),
                         Err(error) => {
                             let _ = replies.send(Err(error.clone()));
+                            peer_ring.mark_peer_exited();
                             executor.abandon(error)
                         }
                     }
@@ -705,9 +783,7 @@ impl ThreadedExecutor {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     // A thread inside CUDA may still use resources supplied by the caller.
-                    eprintln!(
-                        "rank initialization deadline expired; terminating the CUDA process"
-                    );
+                    eprintln!("rank initialization deadline expired; terminating the CUDA process");
                     std::process::abort();
                 }
             };
@@ -716,9 +792,7 @@ impl ThreadedExecutor {
                 match peer.thread.take().unwrap().join() {
                     Ok(shutdown) if shutdown.drained => {}
                     _ => {
-                        eprintln!(
-                            "rank initialization thread did not confirm drain; terminating the CUDA process"
-                        );
+                        eprintln!("rank initialization thread did not confirm drain; terminating the CUDA process");
                         std::process::abort();
                     }
                 }
@@ -733,9 +807,7 @@ impl ThreadedExecutor {
                 for (sent, peer) in result.peers.iter().enumerate() {
                     if let Err(error) = peer.send(Command::Tune(index)) {
                         if sent != 0 {
-                            eprintln!(
-                                "startup rank dispatch failed with unconfirmed CUDA work: {error}; terminating the CUDA process"
-                            );
+                            eprintln!("startup rank dispatch failed with unconfirmed CUDA work: {error}; terminating the CUDA process");
                             std::process::abort();
                         }
                         return Err(error);
@@ -745,29 +817,18 @@ impl ThreadedExecutor {
                 for peer in &result.peers {
                     match peer.receive() {
                         Ok(Reply::Tuned(value, status)) if value == index => {
-                            if let Err(error) = status {
-                                failure.get_or_insert(error);
-                            }
+                            if let Err(error) = status { failure.get_or_insert(error); }
                         }
                         reply => {
-                            let message = reply.err().map_or_else(
-                                || "rank tuning completion identity differs".to_string(),
-                                |error| error.to_string(),
-                            );
-                            eprintln!(
-                                "startup rank completion is unconfirmed: {message}; terminating the CUDA process"
-                            );
+                            let message = reply.err().map_or_else(|| "rank tuning completion identity differs".to_string(), |error| error.to_string());
+                            eprintln!("startup rank completion is unconfirmed: {message}; terminating the CUDA process");
                             std::process::abort();
                         }
                     }
                 }
-                if let Some(error) = failure {
-                    return Err(error);
-                }
+                if let Some(error) = failure { return Err(error); }
             }
-            for peer in &result.peers {
-                peer.send(Command::FinishStartup)?;
-            }
+            for peer in &result.peers { peer.send(Command::FinishStartup)?; }
             result.local.finish_startup()?;
             for peer in &result.peers {
                 if !matches!(peer.receive()?, Reply::Started) {
@@ -779,34 +840,22 @@ impl ThreadedExecutor {
         if let Err(error) = startup {
             // Every issued tuning command has a completed acknowledgement here.
             result.ring.request_drain();
-            let sent: Vec<_> = result
-                .peers
-                .iter()
-                .map(|peer| peer.send(Command::Drain).is_ok())
-                .collect();
+            let sent: Vec<_> = result.peers.iter().map(|peer| peer.send(Command::Drain).is_ok()).collect();
+            let deadline = Instant::now() + TIMEOUT;
             for (peer, sent) in result.peers.iter_mut().zip(sent) {
                 if sent {
-                    loop {
-                        match peer.receive() {
-                            Ok(Reply::Drained) => break,
-                            Ok(Reply::Started) => continue,
-                            reply => {
-                                eprintln!(
-                                    "startup rank cleanup was not confirmed: {:?}; terminating the CUDA process",
-                                    reply.err()
-                                );
-                                std::process::abort();
-                            }
-                        }
+                    if let Err(cleanup_err) = drain_startup_peer(&peer.receiver, deadline) {
+                        eprintln!(
+                            "startup rank cleanup was not confirmed: {cleanup_err}; terminating the CUDA process"
+                        );
+                        std::process::abort();
                     }
                 }
                 if let Some(thread) = peer.thread.take() {
                     match thread.join() {
                         Ok(shutdown) if shutdown.drained => {}
                         _ => {
-                            eprintln!(
-                                "startup rank thread did not confirm drain; terminating the CUDA process"
-                            );
+                            eprintln!("startup rank thread did not confirm drain; terminating the CUDA process");
                             std::process::abort();
                         }
                     }
@@ -814,9 +863,7 @@ impl ThreadedExecutor {
             }
             let shutdown = result.local.close();
             if !shutdown.drained {
-                eprintln!(
-                    "startup coordinator cleanup did not drain; terminating the CUDA process"
-                );
+                eprintln!("startup coordinator cleanup did not drain; terminating the CUDA process");
                 std::process::abort();
             }
             result.shutdown = Some(shutdown);
@@ -832,9 +879,13 @@ impl ThreadedExecutor {
     pub fn outstanding(&self) -> usize {
         self.pending.len()
     }
+    pub fn park(&self) -> bool {
+        self.local.park()
+    }
     pub fn can_submit(&self, grammar: bool) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()
+            && (!super::single_submission() || self.pending.is_empty())
             && protocol::can_submit_pending(&self.pending, grammar, self.local.manifest())
             && self.local.can_submit(grammar)
     }
@@ -861,6 +912,7 @@ impl ThreadedExecutor {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
         self.next_fence()?;
@@ -869,15 +921,10 @@ impl ThreadedExecutor {
             self.poison = Some(error.clone());
             return Err(error);
         }
-        let barrier = grammar
-            || !matches!(
-                self.local.manifest().graphs.get(graph).map(|g| g.kind),
-                Some(super::GraphKind::Decode | super::GraphKind::Speculative)
-            );
-        if !self.can_submit(barrier) {
-            return Ok(None);
-        }
-        let Some(fence) = self.local.validate_submission(graph, uploads, grammar)? else {
+        let barrier = grammar || !matches!(self.local.manifest().graphs.get(graph).map(|g| g.kind),
+            Some(super::GraphKind::Decode | super::GraphKind::Speculative));
+        if !self.can_submit(barrier) { return Ok(None); }
+        let Some(fence) = self.local.validate_submission(graph, uploads, cleared_pages, grammar)? else {
             return Ok(None);
         };
         let queued = !self.pending.is_empty();
@@ -898,11 +945,12 @@ impl ThreadedExecutor {
                 graph,
                 grammar,
                 uploads,
+                cleared_pages,
                 TIMEOUT,
                 || Self::surface_peer_error(peers),
                 local,
-                |exec| exec.validate_submission(graph, uploads, grammar),
-                |exec| exec.submit(graph, uploads, grammar),
+                |exec| exec.validate_submission(graph, uploads, cleared_pages, grammar),
+                |exec| exec.submit_prepared(graph, uploads, cleared_pages, grammar),
             )
         };
         match coordinated {
@@ -968,9 +1016,7 @@ impl ThreadedExecutor {
                 }
             }
         }
-        let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
-            return Ok(None);
-        };
+        let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else { return Ok(None); };
         let mut root = frame.completions[0].take().unwrap();
         for index in 0..self.peers.len() {
             let completion = frame.completions[index + 1].take().unwrap();
@@ -981,8 +1027,7 @@ impl ThreadedExecutor {
             } else {
                 super::parallel::agree
             };
-            agreement(&root, &completion)
-                .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+            agreement(&root, &completion).map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
             root.timing.merge_rank(index + 1, completion.timing)?;
         }
         root.timing.queued = frame.queued;
@@ -1034,8 +1079,12 @@ fn close_peers(
             peer.send(Command::Drain)?;
         }
     }
+    let deadline = Instant::now() + timeout;
     for peer in peers.iter_mut() {
-        let reply = receive(&peer.receiver, Some(timeout))
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(invalid("rank thread response deadline expired"));
+        };
+        let reply = receive(&peer.receiver, Some(remaining))
             .map_err(|_| invalid("rank thread response deadline expired"))??;
         if !matches!(reply, Reply::Drained) {
             return Err(invalid("rank thread did not drain"));
@@ -1070,11 +1119,11 @@ fn best_effort_drain_peers(
             }
         }
     }
+    let deadline = Instant::now() + timeout;
     for peer in peers.iter_mut() {
         if peer.thread.is_none() {
             continue;
         }
-        let deadline = Instant::now() + timeout;
         let mut exited = false;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             match receive(&peer.receiver, Some(remaining)) {
@@ -1203,7 +1252,7 @@ fn rank_loop(
                     let graph = slot.graph;
                     let grammar = slot.grammar;
                     let validated = slot.with_uploads(|uploads| {
-                        executor.validate_submission(graph, uploads, grammar)
+                        executor.validate_submission(graph, uploads, &slot.cleared_pages, grammar)
                     });
                     (fence, graph, grammar, validated)
                 };
@@ -1237,7 +1286,9 @@ fn rank_loop(
                         // which happens strictly after this block drops `&StepSlot`.
                         let submitted = {
                             let slot = unsafe { ring.slot(next_epoch) };
-                            slot.with_uploads(|uploads| executor.submit(graph, uploads, grammar))?
+                            slot.with_uploads(|uploads| {
+                                executor.submit_prepared(graph, uploads, &slot.cleared_pages, grammar)
+                            })?
                         };
                         if submitted != Some(fence) {
                             return Err(invalid("rank submission fence differs"));
@@ -1267,7 +1318,10 @@ fn rank_loop(
             return Err(invalid("rank graph completion deadline expired"));
         }
         if executor.outstanding() != 0 && !ring.has_step(next_epoch) {
-            thread::yield_now();
+            if !executor.park() {
+                std::hint::spin_loop();
+                thread::yield_now();
+            }
         }
     }
 }
@@ -1308,9 +1362,8 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
         && a.input_frame_bytes == b.input_frame_bytes
         && a.buffers.len() == b.buffers.len()
         && a.tuning_graphs.len() == b.tuning_graphs.len()
-        && a.tuning_graphs.iter().zip(&b.tuning_graphs).all(|(a, b)| {
-            a.name == b.name && a.outputs == b.outputs && a.status_buffer == b.status_buffer
-        })
+        && a.tuning_graphs.iter().zip(&b.tuning_graphs).all(|(a, b)|
+            a.name == b.name && a.outputs == b.outputs && a.status_buffer == b.status_buffer)
         && a.graphs.len() == b.graphs.len()
         && a.buffers.iter().zip(&b.buffers).all(|(a, b)| {
             a.name == b.name
@@ -1365,19 +1418,13 @@ mod tests {
         drop(sender);
         assert_eq!(receive(&receiver, Some(Duration::ZERO)), Ok(7));
         assert_eq!(receive(&receiver, None), Ok(9));
-        assert_eq!(
-            receive(&receiver, None),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        );
+        assert_eq!(receive(&receiver, None), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 
     #[test]
     fn handoff_receive_parks_for_late_messages_and_respects_deadlines() {
         let (sender, receiver) = mpsc::channel();
-        assert_eq!(
-            receive(&receiver, Some(Duration::ZERO)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        );
+        assert_eq!(receive(&receiver, Some(Duration::ZERO)), Err(mpsc::RecvTimeoutError::Timeout));
         let worker = thread::spawn(move || {
             thread::sleep(HANDOFF_POLL * 4);
             sender.send(17).unwrap();
@@ -1385,7 +1432,6 @@ mod tests {
         assert_eq!(receive(&receiver, Some(Duration::from_secs(1))), Ok(17));
         worker.join().unwrap();
     }
-
     #[test]
     fn startup_tuning_layout_compares_producers_and_consumers() {
         let root = super::super::tests::tuning_manifest();
@@ -1459,11 +1505,13 @@ mod tests {
                                     row_bytes,
                                 }),
                                 heads: 24,
+                                per_rank: false,
                                 weights: "weights".into(),
                                 scales: "scales".into(),
                                 hashes: "hashes".into(),
                                 event: "ready".into(),
                                 request: Some("requests".into()),
+                                hash: None,
                                 prefetch: None,
                             }],
                         },
@@ -1519,29 +1567,17 @@ mod tests {
                 super::super::tests::manifest()
             };
             root.abi_version = super::super::ABI_VERSION;
-            let records = root
-                .buffers
-                .iter_mut()
-                .find(|b| b.name == "completion_records")
-                .unwrap();
+            let records = root.buffers.iter_mut().find(|b| b.name == "completion_records").unwrap();
             records.nbytes = 2 * 4 * 32 * 8;
             records.shape = vec![2, 4, 32];
             records.strides = vec![4 * 32, 32, 1];
             root.buffers.push(BufferDescriptor {
-                name: "proposal_confidence".into(),
-                address: 0x30000,
-                nbytes: 2 * 4 * 15 * 4,
-                dtype: Dtype::Float32,
-                shape: vec![2, 4, 15],
-                strides: vec![60, 15, 1],
+                name: "proposal_confidence".into(), address: 0x30000, nbytes: 2 * 4 * 15 * 4,
+                dtype: Dtype::Float32, shape: vec![2, 4, 15], strides: vec![60, 15, 1],
             });
             root.buffers.push(BufferDescriptor {
-                name: "prefill_row".into(),
-                address: 0x40000,
-                nbytes: 4,
-                dtype: Dtype::Int32,
-                shape: vec![1],
-                strides: vec![1],
+                name: "prefill_row".into(), address: 0x40000, nbytes: 4,
+                dtype: Dtype::Int32, shape: vec![1], strides: vec![1],
             });
             let template = root.graphs[0].clone();
             root.graphs = [
@@ -1550,10 +1586,7 @@ mod tests {
                 ("resume", GraphKind::Resume, 4, 1, 0, 0),
                 ("speculative", GraphKind::Speculative, 4, 6, 0, 12),
                 ("mixed", GraphKind::Mixed, 4, 6, 4096, 0),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, kind, batch, width, prefill, packed))| {
+            ].into_iter().enumerate().map(|(index, (name, kind, batch, width, prefill, packed))| {
                 let mut graph = template.clone();
                 graph.name = name.into();
                 graph.kind = kind;
@@ -1562,71 +1595,43 @@ mod tests {
                 graph.token_capacity = width;
                 graph.prefill_capacity = prefill;
                 graph.packed_token_capacity = packed;
-                if kind == GraphKind::Speculative {
-                    graph.draft_tokens = 5;
-                    graph.confidence_width = 5;
-                }
+                if kind == GraphKind::Speculative { graph.draft_tokens = 5; graph.confidence_width = 5; }
                 if kind == GraphKind::Mixed {
                     graph.input_bindings.push(InputBinding {
-                        buffer_name: "prefill_row".into(),
-                        host_offset: root.input_frame_bytes,
-                        nbytes: 4,
+                        buffer_name: "prefill_row".into(), host_offset: root.input_frame_bytes, nbytes: 4,
                     });
                 }
                 graph
-            })
-            .collect();
+            }).collect();
             root.input_frame_bytes += 8;
             root.validate().unwrap();
 
             for partitioned in [false, true] {
-                let groups: Vec<_> = (0..if partitioned { 4 } else { 1 })
-                    .map(|rank| {
-                        Shared::layout_fixture(
-                            Index {
-                                tables: vec![Table {
-                                    planes: [256, 8].map(|row_bytes| Plane {
-                                        file: rank,
-                                        offset: rank as u64 * 4096,
-                                        nbytes: (100 + rank) * row_bytes,
-                                        row_bytes,
-                                    }),
-                                    heads: 24,
-                                    weights: "weights".into(),
-                                    scales: "scales".into(),
-                                    hashes: "hashes".into(),
-                                    event: "ready".into(),
-                                    request: Some("requests".into()),
-                                    prefetch: None,
-                                }],
-                            },
-                            if partitioned { 1 } else { 4 },
-                        )
-                    })
-                    .collect();
-                let ranks: Vec<_> = (0..4)
-                    .map(|rank| {
-                        let mut manifest = root.clone();
-                        manifest.context += rank;
-                        manifest.device = rank as i32;
-                        for buffer in &mut manifest.buffers {
-                            buffer.address += rank * 0x100000;
-                        }
-                        for graph in &mut manifest.graphs {
-                            graph.handle += rank * 0x100000;
-                        }
-                        manifest.engram = Some(Binding {
-                            shared: groups[if partitioned { rank } else { 0 }].clone(),
-                            rank: if partitioned { 0 } else { rank },
-                            events: vec![rank + 1],
-                        });
-                        manifest.validate().unwrap();
-                        manifest
-                    })
-                    .collect();
-                for peer in &ranks[1..] {
-                    assert!(same_layout(&ranks[0], peer));
-                }
+                let groups: Vec<_> = (0..if partitioned { 4 } else { 1 }).map(|rank| {
+                    Shared::layout_fixture(Index { tables: vec![Table {
+                        planes: [256, 8].map(|row_bytes| Plane {
+                            file: rank, offset: rank as u64 * 4096,
+                            nbytes: (100 + rank) * row_bytes, row_bytes,
+                        }),
+                        heads: 24, per_rank: false, weights: "weights".into(), scales: "scales".into(),
+                        hashes: "hashes".into(), event: "ready".into(), request: Some("requests".into()), hash: None,
+                        prefetch: None,
+                    }] }, if partitioned { 1 } else { 4 })
+                }).collect();
+                let ranks: Vec<_> = (0..4).map(|rank| {
+                    let mut manifest = root.clone();
+                    manifest.context += rank;
+                    manifest.device = rank as i32;
+                    for buffer in &mut manifest.buffers { buffer.address += rank * 0x100000; }
+                    for graph in &mut manifest.graphs { graph.handle += rank * 0x100000; }
+                    manifest.engram = Some(Binding {
+                        shared: groups[if partitioned { rank } else { 0 }].clone(),
+                        rank: if partitioned { 0 } else { rank }, events: vec![rank + 1],
+                    });
+                    manifest.validate().unwrap();
+                    manifest
+                }).collect();
+                for peer in &ranks[1..] { assert!(same_layout(&ranks[0], peer)); }
                 // A repeated member of one delivery group would corrupt its completion accounting.
                 assert!(!same_layout(&ranks[0], &ranks[0]));
                 let mut bad = ranks[1].clone();
@@ -1660,12 +1665,10 @@ mod tests {
                                 (slot.fence, slot.graph)
                             };
                             peer_ring.mark_peer_ready(peer_id, next_epoch);
-                            match peer_ring
-                                .wait_decision(next_epoch, Duration::from_secs(10))
-                                .unwrap()
-                            {
+                            match peer_ring.wait_decision(next_epoch, Duration::from_secs(10)).unwrap() {
                                 DecisionEvent::Commit => {
                                     let slot = unsafe { peer_ring.slot(next_epoch) };
+                                    assert_eq!(slot.cleared_pages, &[PageId((fence.0 % 1024) as u32)]);
                                     let checksum = slot.with_uploads(|uploads| {
                                         assert_eq!(uploads.len(), 3);
                                         assert_eq!(uploads[0].buffer, "slot_ids");
@@ -1674,9 +1677,7 @@ mod tests {
                                         let mut acc = 0u64;
                                         for u in uploads {
                                             for chunk in u.bytes.chunks_exact(8) {
-                                                acc = acc.wrapping_add(u64::from_le_bytes(
-                                                    chunk.try_into().unwrap(),
-                                                ));
+                                                acc = acc.wrapping_add(u64::from_le_bytes(chunk.try_into().unwrap()));
                                             }
                                         }
                                         acc ^ (peer_id as u64)
@@ -1719,36 +1720,18 @@ mod tests {
             let v0 = step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let v1 = step.wrapping_mul(0xBF58_476D_1CE4_E5B9);
             let v2 = step.wrapping_mul(0x94D0_49BB_1331_11EB);
-            for chunk in buf0.chunks_exact_mut(8) {
-                chunk.copy_from_slice(&v0.to_le_bytes());
-            }
-            for chunk in buf1.chunks_exact_mut(8) {
-                chunk.copy_from_slice(&v1.to_le_bytes());
-            }
-            for chunk in buf2.chunks_exact_mut(8) {
-                chunk.copy_from_slice(&v2.to_le_bytes());
-            }
-            let expected_sum = v0
-                .wrapping_mul(8)
+            for chunk in buf0.chunks_exact_mut(8) { chunk.copy_from_slice(&v0.to_le_bytes()); }
+            for chunk in buf1.chunks_exact_mut(8) { chunk.copy_from_slice(&v1.to_le_bytes()); }
+            for chunk in buf2.chunks_exact_mut(8) { chunk.copy_from_slice(&v2.to_le_bytes()); }
+            let expected_sum = v0.wrapping_mul(8)
                 .wrapping_add(v1.wrapping_mul(8))
                 .wrapping_add(v2.wrapping_mul(8));
             let uploads = [
-                Upload {
-                    buffer: "slot_ids",
-                    offset: 0,
-                    bytes: &buf0,
-                },
-                Upload {
-                    buffer: "positions",
-                    offset: 64,
-                    bytes: &buf1,
-                },
-                Upload {
-                    buffer: "tokens",
-                    offset: 128,
-                    bytes: &buf2,
-                },
+                Upload { buffer: "slot_ids", offset: 0, bytes: &buf0 },
+                Upload { buffer: "positions", offset: 64, bytes: &buf1 },
+                Upload { buffer: "tokens", offset: 128, bytes: &buf2 },
             ];
+            let cleared = [PageId((step % 1024) as u32)];
             let graph = (step as usize) % 7;
             let submitted = unsafe {
                 coordinate_step(
@@ -1759,6 +1742,7 @@ mod tests {
                     graph,
                     false,
                     &uploads,
+                    &cleared,
                     Duration::from_secs(10),
                     || invalid("unexpected peer exit"),
                     &mut (),
@@ -1787,6 +1771,7 @@ mod tests {
             let slot = unsafe { &*ring.slots[index].0.get() };
             assert!(slot.payload.capacity() <= 4096);
             assert!(slot.uploads.capacity() <= 16);
+            assert!(slot.cleared_pages.capacity() <= 64);
         }
     }
 
@@ -1815,11 +1800,7 @@ mod tests {
         }
         assert!(!ring.peer_exited());
         let data = 42u64.to_le_bytes();
-        let uploads = [Upload {
-            buffer: "tokens",
-            offset: 0,
-            bytes: &data,
-        }];
+        let uploads = [Upload { buffer: "tokens", offset: 0, bytes: &data }];
         let mut next_epoch = 1u64;
         let fence = unsafe {
             coordinate_step(
@@ -1830,6 +1811,7 @@ mod tests {
                 3,
                 false,
                 &uploads,
+                &[],
                 Duration::from_secs(2),
                 || invalid("unexpected peer exit"),
                 &mut (),
@@ -1839,10 +1821,7 @@ mod tests {
             .unwrap()
         };
         assert_eq!(fence, Some(Fence(1)));
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            (Fence(1), 3)
-        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), (Fence(1), 3));
         ring.request_drain();
         worker.join().unwrap();
         assert!(ring.peer_exited());
@@ -1873,10 +1852,7 @@ mod tests {
                                 return;
                             }
                             peer_ring.mark_peer_ready(peer_id, next_epoch);
-                            match peer_ring
-                                .wait_decision(next_epoch, Duration::from_secs(5))
-                                .unwrap()
-                            {
+                            match peer_ring.wait_decision(next_epoch, Duration::from_secs(5)).unwrap() {
                                 DecisionEvent::Commit => {
                                     launches.fetch_add(1, Ordering::SeqCst);
                                     next_epoch += 1;
@@ -1894,11 +1870,7 @@ mod tests {
             }));
         }
         let data = 9u64.to_le_bytes();
-        let uploads = [Upload {
-            buffer: "tokens",
-            offset: 0,
-            bytes: &data,
-        }];
+        let uploads = [Upload { buffer: "tokens", offset: 0, bytes: &data }];
         let mut next_epoch = 1u64;
         let mut local_launches = 0usize;
 
@@ -1912,6 +1884,7 @@ mod tests {
                 0,
                 false,
                 &uploads,
+                &[],
                 Duration::from_secs(5),
                 || invalid("unexpected peer exit"),
                 &mut (),
@@ -1937,6 +1910,7 @@ mod tests {
                 0,
                 false,
                 &uploads,
+                &[],
                 Duration::from_secs(5),
                 || {
                     err_rx
@@ -1952,10 +1926,7 @@ mod tests {
             )
         };
         assert_eq!(step2.unwrap_err().to_string(), "rank-1 engram staging error");
-        assert_eq!(
-            local_launches, 1,
-            "rank zero must not launch when peer validation fails"
-        );
+        assert_eq!(local_launches, 1, "rank zero must not launch when peer validation fails");
         for worker in workers {
             worker.join().unwrap();
         }
@@ -1986,10 +1957,7 @@ mod tests {
                                 (slot.fence, slot.graph)
                             };
                             peer_ring.mark_peer_ready(peer_id, next_epoch);
-                            match peer_ring
-                                .wait_decision(next_epoch, Duration::from_secs(5))
-                                .unwrap()
-                            {
+                            match peer_ring.wait_decision(next_epoch, Duration::from_secs(5)).unwrap() {
                                 DecisionEvent::Commit => {
                                     tx.send((fence, graph)).unwrap();
                                     next_epoch += 1;
@@ -2010,11 +1978,7 @@ mod tests {
             receivers.push(rx);
         }
         let data = 11u64.to_le_bytes();
-        let uploads = [Upload {
-            buffer: "tokens",
-            offset: 0,
-            bytes: &data,
-        }];
+        let uploads = [Upload { buffer: "tokens", offset: 0, bytes: &data }];
         let mut next_epoch = 1u64;
 
         // Step 1 commits normally.
@@ -2028,6 +1992,7 @@ mod tests {
                     2,
                     false,
                     &uploads,
+                    &[],
                     Duration::from_secs(5),
                     || invalid("unexpected peer exit"),
                     &mut (),
@@ -2039,10 +2004,7 @@ mod tests {
             Some(Fence(1))
         );
         for rx in &receivers {
-            assert_eq!(
-                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                (Fence(1), 2)
-            );
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (Fence(1), 2));
         }
 
         // Next attempt hits documented Ok(None) backpressure from pre-commit validation: must
@@ -2057,6 +2019,7 @@ mod tests {
                     4,
                     false,
                     &uploads,
+                    &[],
                     Duration::from_secs(5),
                     || invalid("unexpected peer exit"),
                     &mut (),
@@ -2082,6 +2045,7 @@ mod tests {
                     5,
                     false,
                     &uploads,
+                    &[],
                     Duration::from_secs(5),
                     || invalid("unexpected peer exit"),
                     &mut (),
@@ -2093,10 +2057,7 @@ mod tests {
             Some(Fence(2))
         );
         for rx in &receivers {
-            assert_eq!(
-                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                (Fence(2), 5)
-            );
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (Fence(2), 5));
         }
 
         ring.request_drain();
@@ -2122,7 +2083,7 @@ mod tests {
         let mut next_epoch = 1u64;
 
         // Step 1: prepare, both peers validate, rank zero commits.
-        unsafe { ring.prepare(1, Fence(1), 0, false, &uploads) };
+        unsafe { ring.prepare(1, Fence(1), 0, false, &uploads, &[]) };
         assert_eq!(ring.poll_next(1), Some(DispatchEvent::Step));
         ring.mark_peer_ready(0, 1);
         ring.mark_peer_ready(1, 1);
@@ -2139,7 +2100,7 @@ mod tests {
             offset: 0,
             bytes: &data2,
         }];
-        unsafe { ring.prepare(next_epoch, Fence(2), 1, false, &uploads2) };
+        unsafe { ring.prepare(next_epoch, Fence(2), 1, false, &uploads2, &[]) };
         assert_eq!(ring.poll_next(2), Some(DispatchEvent::Step));
 
         // Peer 0 fails validation on step 2 -> peer_exited + coordinator requests drain.
@@ -2269,7 +2230,7 @@ mod tests {
         assert_eq!(
             unsafe {
                 coordinate_step(
-                    &ring, PEERS, &mut next_epoch, Fence(1), 0, false, &u1,
+                    &ring, PEERS, &mut next_epoch, Fence(1), 0, false, &u1, &[],
                     Duration::from_secs(5), || invalid("exit"), &mut (), |_| Ok(Some(Fence(1))), |_| Ok(Some(Fence(1))),
                 )
                 .unwrap()
@@ -2282,7 +2243,7 @@ mod tests {
         assert_eq!(
             unsafe {
                 coordinate_step(
-                    &ring, PEERS, &mut next_epoch, Fence(2), 1, false, &u2,
+                    &ring, PEERS, &mut next_epoch, Fence(2), 1, false, &u2, &[],
                     Duration::from_secs(5), || invalid("exit"), &mut (), |_| Ok(None),
                     |_| unreachable!("backpressure must cancel before local_submit"),
                 )
@@ -2296,7 +2257,7 @@ mod tests {
         assert_eq!(
             unsafe {
                 coordinate_step(
-                    &ring, PEERS, &mut next_epoch, Fence(2), 2, false, &u3,
+                    &ring, PEERS, &mut next_epoch, Fence(2), 2, false, &u3, &[],
                     Duration::from_secs(5), || invalid("exit"), &mut (), |_| Ok(Some(Fence(2))), |_| Ok(Some(Fence(2))),
                 )
                 .unwrap()
@@ -2359,6 +2320,7 @@ mod tests {
                 0,
                 false,
                 &uploads,
+                &[],
                 Duration::from_secs(5),
                 || invalid("unexpected peer exit"),
                 &mut (),
@@ -2756,6 +2718,7 @@ mod tests {
                     0,
                     false,
                     &uploads,
+                    &[],
                     Duration::from_secs(5),
                     || invalid("unexpected peer exit"),
                     &mut (),
@@ -2806,6 +2769,7 @@ mod tests {
                     1,
                     false,
                     &uploads,
+                    &[],
                     Duration::from_secs(5),
                     || invalid("unexpected peer exit"),
                     &mut (),
@@ -2841,6 +2805,7 @@ mod tests {
                     2,
                     false,
                     &uploads,
+                    &[],
                     Duration::from_secs(5),
                     || invalid("unexpected peer exit"),
                     &mut (),
@@ -2960,6 +2925,7 @@ mod tests {
                     0,
                     false,
                     &uploads,
+                    &[],
                     Duration::from_secs(5),
                     || invalid("peer validation failed"),
                     &mut (),
@@ -3239,7 +3205,7 @@ mod tests {
                 if epoch == 3 && (state.pending & 1) != 0 && (state.committed & 2) == 0 {
                     observed_cancel_slot_reuse = true;
                 }
-                unsafe { ring.prepare(epoch, Fence(epoch), 0, false, &[]) };
+                unsafe { ring.prepare(epoch, Fence(epoch), 0, false, &[], &[]) };
                 after.sync_from_ring(&ring);
                 after.coord_phase = ModelCoordPhase::WaitingReady;
                 emit(after, [1, epoch as usize, 0]);
@@ -3502,6 +3468,35 @@ mod tests {
     }
 
     #[test]
+    fn startup_peer_cleanup_accepts_startup_error_and_disconnect_without_aborting() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        // Peer reported a FinishStartup failure and exited cleanly.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err(invalid("peer finish_startup failed"))).unwrap();
+        assert!(drain_startup_peer(&rx, deadline).is_ok());
+
+        // Peer already dropped its reply channel after exiting cleanly.
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        assert!(drain_startup_peer(&rx, deadline).is_ok());
+
+        // Peer sent Started then drained cleanly.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Reply::Started)).unwrap();
+        tx.send(Ok(Reply::Drained)).unwrap();
+        assert!(drain_startup_peer(&rx, deadline).is_ok());
+
+        // Unexpected reply or timeout still fails cleanup.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Reply::Initialized)).unwrap();
+        assert!(drain_startup_peer(&rx, deadline).is_err());
+
+        let (_tx, rx) = mpsc::channel();
+        assert!(drain_startup_peer(&rx, Instant::now()).is_err());
+    }
+
+    #[test]
     fn poll_peer_acks_reports_peer_exit_even_when_all_acks_reached_target() {
         let ring = DispatchRing::new(16, 2);
         ring.mark_peer_ready(0, 1);
@@ -3534,6 +3529,7 @@ mod tests {
                     Fence(1),
                     0,
                     false,
+                    &[],
                     &[],
                     Duration::from_secs(1),
                     || invalid("peer exited after readiness"),
@@ -3579,6 +3575,7 @@ mod tests {
                     Fence(1),
                     0,
                     false,
+                    &[],
                     &[],
                     Duration::from_secs(1),
                     || invalid("peer exited during local validation"),

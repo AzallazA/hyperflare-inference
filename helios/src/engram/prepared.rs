@@ -118,11 +118,13 @@ impl PreparedTables {
             tables.push(Table {
                 planes: [planes[0], planes[1]],
                 heads: source.heads,
+                per_rank: false,
                 weights: source.weights.clone(),
                 scales: source.scales.clone(),
                 hashes: source.hashes.clone(),
                 event: source.event.clone(),
                 request: source.request.clone(),
+                hash: None,
                 prefetch: None,
             });
         }
@@ -188,7 +190,12 @@ impl PreparedTables {
     pub fn descriptors(&self) -> Vec<i32> {
         self.data
             .iter()
-            .flat_map(|planes| planes.iter().map(|plane| plane.descriptor()))
+            // Prepared planes come from `load_segments`/`from_shared`, which are always memfd-backed.
+            .flat_map(|planes| {
+                planes
+                    .iter()
+                    .map(|plane| plane.descriptor().expect("prepared embedding planes are shareable"))
+            })
             .collect()
     }
 
@@ -289,6 +296,7 @@ impl PreparedTables {
                 manifest.context,
                 manifest.device,
                 stats,
+                2,
                 false,
             )?,
             rank: 0,

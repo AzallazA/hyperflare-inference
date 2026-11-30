@@ -22,6 +22,7 @@ mod protocol;
 mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
 mod runtime;
+mod steering_access;
 mod stops;
 #[cfg(feature = "runtime-core")]
 mod session;
@@ -120,6 +121,10 @@ pub struct ServerConfig {
     /// Serving key; Messages also accepts `x-api-key`. `/health` and `/metrics`
     /// are unauthenticated.
     pub api_key: Option<String>,
+    /// Steering keys; when nonempty, a request with a nonzero `steering_scale` must present one
+    /// in `X-Steering-Key` or `Authorization: Bearer` or is refused with 403. Empty = any client
+    /// may steer.
+    pub steering_api_keys: Vec<String>,
     /// Names requests may use for the model in addition to its identifier.
     pub served_names: Vec<String>,
     /// Default reasoning-token cap for conversational requests without a budget.
@@ -140,6 +145,7 @@ impl Default for ServerConfig {
             frontend_workers: 2,
             max_body_bytes: 32 * 1024 * 1024,
             api_key: None,
+            steering_api_keys: Vec::new(),
             served_names: Vec::new(),
             thinking_token_budget: None,
             context_hint: String::new(),
@@ -166,6 +172,7 @@ struct HttpState {
     run: u64,
     ids: AtomicU64,
     api_key: Option<String>,
+    steering_access: steering_access::SteeringAccess,
     thinking_token_budget: Option<u32>,
     context_hint: String,
     capacity_hint: String,
@@ -305,7 +312,7 @@ impl Server {
                 config.event_capacity,
                 frontend.clone(),
                 peers,
-                config.scheduling_policy,
+                config.scheduling_policy.clone(),
                 config.log_to_stderr,
             )?
         });
@@ -324,6 +331,7 @@ impl Server {
             run: run_id(),
             ids: AtomicU64::new(1),
             api_key: config.api_key.clone(),
+            steering_access: steering_access::SteeringAccess::new(&config.steering_api_keys),
             thinking_token_budget: config.thinking_token_budget,
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
@@ -332,6 +340,13 @@ impl Server {
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
         });
+        if config.log_to_stderr && state.steering_access.restricted() {
+            // The count only: keys never reach the log.
+            eprintln!(
+                "steering: steering_scale restricted to holders of {} configured steering key(s)",
+                config.steering_api_keys.len()
+            );
+        }
         let server_state = state.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -750,20 +765,19 @@ fn error_code(failure: &Error) -> &'static str {
     }
 }
 
+#[allow(deprecated)]
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-            == 0
+    use sha2::{Digest, Sha256};
+    let left_digest = Sha256::digest(left);
+    let right_digest = Sha256::digest(right);
+    ring::constant_time::verify_slices_are_equal(&left_digest, &right_digest).is_ok()
 }
 
 async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: Next) -> Response {
     let protocol = protocol::Protocol::from_path(request.uri().path());
     if let Some(key) = &state.api_key {
         let authorization = request.headers().get(axum::http::header::AUTHORIZATION);
-        let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+        let bearer = authorization.and_then(|value| steering_access::strip_bearer(value.as_bytes()));
         let anthropic = (protocol == protocol::Protocol::Messages)
             .then(|| request.headers().get("x-api-key"))
             .flatten()
@@ -1059,5 +1073,19 @@ mod observation_tests {
         assert_eq!(raw["worker_sm_count"], 8);
         assert_eq!(raw["state"], "running");
         assert_eq!(raw["counters"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn api_key_constant_time_compare_and_bearer_scheme_are_hardened() {
+        assert!(constant_time_eq(b"secret-key", b"secret-key"));
+        assert!(!constant_time_eq(b"secret-key", b"secret-kez"));
+        assert!(!constant_time_eq(b"secret-key", b"short"));
+        assert!(!constant_time_eq(b"", b"nonempty"));
+        assert!(constant_time_eq(b"", b""));
+        assert_eq!(steering_access::strip_bearer(b"Bearer tok"), Some(&b"tok"[..]));
+        assert_eq!(steering_access::strip_bearer(b"bearer tok"), Some(&b"tok"[..]));
+        assert_eq!(steering_access::strip_bearer(b"BEARER tok"), Some(&b"tok"[..]));
+        assert_eq!(steering_access::strip_bearer(b"Basic tok"), None);
+        assert_eq!(steering_access::strip_bearer(b"Bearer"), None);
     }
 }

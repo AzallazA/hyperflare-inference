@@ -10,7 +10,7 @@ use super::*;
 use crate::{
     cache::Fence,
     execution::{CompletionRecord, GraphKind},
-    scheduler::{RequestScheduler, RequestSpec, SchedulerLimits},
+    scheduler::{RequestHandle, RequestScheduler, RequestSpec, SchedulerLimits},
 };
 
 #[test]
@@ -46,6 +46,7 @@ pub(super) fn config() -> ModelConfig {
         eos_token_ids: vec![248046, 248044],
         sampling_ranges: Default::default(),
         sampling_defaults: SamplingParameters::default(),
+        steering_sidecar_sha256: None,
         max_new_tokens: 256,
         speculative_widths: Vec::new(),
         speculative_fixed_width: None,
@@ -131,6 +132,8 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: false,
+        tools: false,
+        reasoning_prompt: false,
     };
     // Unified validation rejects out-of-range and non-canonical -0.0 values in plan_admission_with_core_parameters.
     let out_of_range =
@@ -378,6 +381,8 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: false,
+        tools: false,
+        reasoning_prompt: false,
     };
     let requests = [0.125f32, 0.25, 0.5, 0.75]
         .into_iter()
@@ -504,6 +509,46 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
         assert_eq!(actual, expected, "{indexing:?}");
     }
 }
+#[test]
+fn steering_capability_selects_legacy_or_extended_parameter_rows() {
+    let stock = config();
+    let stock_manifest = manifest(&stock);
+    let width = |manifest: &crate::execution::ExecutionManifest| {
+        manifest
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "admission_parameters")
+            .unwrap()
+            .shape[1]
+    };
+    assert_eq!(width(&stock_manifest), 6);
+    Inputs::new(&stock, &stock_manifest).unwrap();
+
+    let mut steered = stock;
+    steered.steering_sidecar_sha256 = Some([9; 32]);
+    let steered_manifest = manifest(&steered);
+    assert_eq!(width(&steered_manifest), 7);
+    Inputs::new(&steered, &steered_manifest).unwrap();
+
+    let handle = RequestHandle { slot: 0, generation: 1 };
+    let admission = Admission {
+        handle,
+        sampling: SamplingParameters { steering_scale: 1., ..Default::default() },
+        core_parameters: Default::default(),
+        max_new_tokens: 1,
+        prompt: vec![7],
+        data: PromptData {
+            positions: vec![[0; 3]],
+            vision_token_indices: vec![-1],
+            ..Default::default()
+        },
+        grammar_mask: None,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    };
+    assert!(admission.validate(&config()).is_err());
+    admission.validate(&steered).unwrap();
+}
 
 #[test]
 fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics() {
@@ -526,6 +571,8 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
+            reasoning_prompt: false,
         })
         .unwrap();
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -674,6 +721,8 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
+            reasoning_prompt: false,
         })
         .unwrap();
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -986,6 +1035,8 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
             grammar_constrained: true,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
+            reasoning_prompt: false,
         })
         .unwrap();
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -1101,6 +1152,8 @@ fn legacy_copy_bindings_pack_neutral_sentinels_without_copy_proposals() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
+            reasoning_prompt: false,
         })
         .unwrap();
     let step = scheduler.plan().unwrap();
@@ -1231,6 +1284,8 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
                     grammar_constrained: false,
                     prompt_logprobs: false,
                     growable_output: false,
+                    tools: false,
+                    reasoning_prompt: false,
                 })
                 .unwrap();
             admissions[h.slot as usize] = Some(Admission {
@@ -1444,6 +1499,8 @@ fn state_transfer_and_resume_upload_fixture() {
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
+                tools: false,
+                reasoning_prompt: false,
             })
             .unwrap();
         let mut admissions: [_; 4] = std::array::from_fn(|_| None);
@@ -1663,6 +1720,8 @@ fn grammar_packing_fixture() -> (
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
+                tools: false,
+                reasoning_prompt: false,
             })
             .unwrap();
         admissions.push(Some(Admission {
@@ -1896,6 +1955,8 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: true,
+            tools: false,
+            reasoning_prompt: false,
         })
         .unwrap();
     scheduler
@@ -2004,7 +2065,7 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
             }
             scheduler.measured_graph_durations(&manifest.graphs).unwrap();
             let handle = scheduler.admit(RequestSpec { message_boundaries: vec![], prompt: vec![7; 64], conditioning: vec![],
-                max_new_tokens: 64, grammar_constrained: false, prompt_logprobs: false, growable_output: false }).unwrap();
+                max_new_tokens: 64, grammar_constrained: false, prompt_logprobs: false, growable_output: false, tools: false, reasoning_prompt: false }).unwrap();
             let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
             admissions[handle.slot as usize] = Some(Admission { handle, sampling: SamplingParameters::default(),
                 core_parameters: Default::default(),
@@ -2264,6 +2325,8 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
+                tools: false,
+                reasoning_prompt: false,
             })
             .unwrap();
         admissions[h.slot as usize] = Some(Admission {
@@ -2444,4 +2507,40 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
         read_i64(&ups, "lookahead_token_ids"),
         (1064i64..1576).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn partial_last_pages_cover_a_context_the_page_size_does_not_divide() {
+    // Three-rank context-parallel GLM pages hold 768 positions (256 local records per rank), which do not
+    // divide a 2^20 context; the page tables round up and a full-context request ends on a partial page.
+    let mut config = config();
+    config.contract.cache.page_tokens = 768;
+    config.prepared_sequence_tokens = 8192;
+    config.limits.max_sequence_tokens = 8192;
+    config.limits.pages = 64;
+    config.limits.max_active = 1;
+    let numbered = |mut manifest: crate::execution::ExecutionManifest| {
+        manifest.graphs.retain(|graph| graph.batch_capacity == 1 && graph.kind != GraphKind::Speculative);
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        manifest
+    };
+    let full = numbered(manifest(&config));
+    let names: std::collections::HashSet<_> = full.graphs.iter().map(|graph| graph.name.clone()).collect();
+    config.contract.graphs.retain(|graph| names.contains(&graph.graph));
+    catalog::validate(&config, &full).unwrap();
+    Inputs::new(&config, &full).unwrap();
+    config.fit_context();
+    assert_eq!(config.limits.max_sequence_tokens, 8192);
+    // A floored page table (10 columns, 7680 positions) cannot hold the prepared context's last 512 positions.
+    let mut floored = config.clone();
+    floored.prepared_sequence_tokens = 7680;
+    let error = Inputs::new(&config, &numbered(manifest(&floored))).err().unwrap().to_string();
+    assert!(error.contains("page-table view cannot cover"), "{error}");
+    // Fewer pages than the context still cap requests at whole pages.
+    config.limits.pages = 8;
+    config.fit_context();
+    assert_eq!(config.limits.max_sequence_tokens, 8 * 768);
+    catalog::validate(&config, &full).unwrap();
 }

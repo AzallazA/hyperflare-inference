@@ -219,6 +219,7 @@ pub(super) struct Metrics {
     pub persistent_worker: Option<crate::execution::PersistentWorkerReader>,
     prefill_tokens: AtomicU64,
     generated_tokens: AtomicU64,
+    slot_generated_tokens: Vec<AtomicU64>,
     accepted_drafts: AtomicU64,
     draft_rounds: AtomicU64,
     verification_drafts: AtomicU64,
@@ -245,6 +246,8 @@ pub(super) struct Metrics {
     snapshot_publications: AtomicU64,
     snapshot_evictions: AtomicU64,
     preemptions: AtomicU64,
+    context_variant_chunks: AtomicU64,
+    context_variant_tokens: AtomicU64,
     message_checkpoints: AtomicU64,
     prompt_checkpoints: AtomicU64,
     checkpoint_captures: [AtomicU64; 3],
@@ -326,6 +329,19 @@ impl Metrics {
                 .collect(),
             draft_sources: (0..token_capacity.saturating_sub(1)).map(|_| Default::default()).collect(),
             ..Self::default()
+        }
+    }
+
+    pub fn with_request_slots(mut self, request_slots: usize) -> Self {
+        self.slot_generated_tokens = (0..request_slots).map(|_| AtomicU64::new(0)).collect();
+        self
+    }
+
+    pub fn slot_generated(&self, slot: usize, tokens: u64) {
+        if tokens != 0
+            && let Some(counter) = self.slot_generated_tokens.get(slot)
+        {
+            counter.fetch_add(tokens, Ordering::Relaxed);
         }
     }
 
@@ -489,6 +505,8 @@ impl Metrics {
             (&self.snapshot_publications, stats.snapshot_publications),
             (&self.snapshot_evictions, stats.snapshot_evictions),
             (&self.preemptions, stats.preemptions),
+            (&self.context_variant_chunks, stats.context_variant_chunks),
+            (&self.context_variant_tokens, stats.context_variant_tokens),
             (&self.message_checkpoints, stats.message_checkpoints),
             (&self.prompt_checkpoints, stats.prompt_checkpoints),
             (&self.checkpoint_captures[0], stats.checkpoint_anchor_captures),
@@ -1139,6 +1157,16 @@ impl Metrics {
                 &self.preemptions,
             ),
             (
+                "context_variant_chunks_total",
+                "Prefill chunks run on a long-context variant graph (<base>-split-ctx<N>).",
+                &self.context_variant_chunks,
+            ),
+            (
+                "context_variant_tokens_total",
+                "Prompt tokens consumed by long-context variant prefill chunks.",
+                &self.context_variant_tokens,
+            ),
+            (
                 "host_cache_lookups_total",
                 "Host prefix store lookups above the GPU checkpoint during admission.",
                 &self.host_lookups,
@@ -1224,6 +1252,16 @@ impl Metrics {
             "Prefix lookups without a GPU-ready checkpoint.",
             self.cache_misses.load(Ordering::Relaxed),
         );
+        if !self.slot_generated_tokens.is_empty() {
+            text.push_str("# HELP flare_slot_generated_tokens_total Committed generated tokens per physical request slot, including host-forced tokens, EOS and tokens subsequently withheld by text stops.\n# TYPE flare_slot_generated_tokens_total counter\n");
+            for (slot, count) in self.slot_generated_tokens.iter().enumerate() {
+                let _ = writeln!(
+                    text,
+                    "flare_slot_generated_tokens_total{{slot=\"{slot}\"}} {}",
+                    count.load(Ordering::Relaxed)
+                );
+            }
+        }
         text.push_str("# HELP flare_graph_launches_total Successful native CUDA graph submissions.\n# TYPE flare_graph_launches_total counter\n");
         for (kind, count) in [
             "init",
@@ -1978,5 +2016,38 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
         assert_eq!(metrics.speculative[0].len(), capacity);
         assert_eq!(metrics.draft_sources.len(), drafts);
         assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn slot_generated_tokens_scale_dynamically_with_request_slots() {
+    for slots in [0usize, 1, 8, 16, 32] {
+        let metrics = Metrics::new(0, 0, 0, 16).with_request_slots(slots);
+        if slots > 0 {
+            metrics.slot_generated(0, 7);
+            metrics.slot_generated(slots - 1, 3);
+        }
+        // Out-of-range slot and zero increments are ignored safely.
+        metrics.slot_generated(slots, 99);
+        metrics.slot_generated(0, 0);
+        let text = metrics.render();
+        if slots == 0 {
+            assert!(!text.contains("flare_slot_generated_tokens_total"));
+            continue;
+        }
+        assert!(text.contains("# TYPE flare_slot_generated_tokens_total counter\n"));
+        let expected_first = if slots == 1 { 10 } else { 7 };
+        assert!(text.contains(&format!(
+            "flare_slot_generated_tokens_total{{slot=\"0\"}} {expected_first}\n"
+        )));
+        assert!(text.contains(&format!(
+            "flare_slot_generated_tokens_total{{slot=\"{}\"}} {}\n",
+            slots - 1,
+            if slots == 1 { 10 } else { 3 }
+        )));
+        assert!(!text.contains(&format!(
+            "flare_slot_generated_tokens_total{{slot=\"{slots}\"}}"
+        )));
     }
 }
