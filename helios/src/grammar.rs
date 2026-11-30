@@ -600,6 +600,7 @@ impl GrammarCompiler {
             eos_ids: self.eos_ids.clone(),
             accepting: false,
             stopped: false,
+            mask_dirty: false,
             error: None,
         };
         request.refresh_mask()?;
@@ -665,6 +666,8 @@ pub struct RequestGrammar {
     eos_ids: Arc<[u32]>,
     accepting: bool,
     stopped: bool,
+    /// True after `try_advance_unmasked` consumed a token without recomputing `mask`.
+    mask_dirty: bool,
     error: Option<Error>,
 }
 
@@ -672,10 +675,18 @@ impl RequestGrammar {
     /// Int32 words with token t stored in bit (t % 32) of word (t / 32).
     /// Padded model IDs and the mask of a stopped or failed parser are zero.
     pub fn mask(&self) -> &[i32] {
+        debug_assert!(
+            !self.mask_dirty,
+            "sync_mask must run before reading a deferred grammar mask"
+        );
         &self.mask
     }
 
     pub fn allows(&self, token: u32) -> bool {
+        debug_assert!(
+            !self.mask_dirty,
+            "sync_mask must run before querying a deferred grammar mask"
+        );
         (token as usize) < self.tokenizer_vocab
             && self.mask[token as usize / 32] as u32 & (1 << (token % 32)) != 0
     }
@@ -689,6 +700,78 @@ impl RequestGrammar {
         self.stopped
     }
 
+    /// Recomputes the vocabulary mask when `try_advance_unmasked` deferred it.
+    pub fn sync_mask(&mut self) -> Result<()> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if !self.mask_dirty || self.stopped {
+            return Ok(());
+        }
+        self.mask_dirty = false;
+        self.refresh_mask()
+    }
+
+    /// Validates and consumes a token generated without device mask enforcement.
+    /// Returns `Ok(false)` without modifying parser state when the token is
+    /// forbidden; defers full vocabulary mask computation until `sync_mask`.
+    pub fn try_advance_unmasked(&mut self, token: u32) -> Result<bool> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.stopped || (token as usize) >= self.tokenizer_vocab {
+            return Ok(false);
+        }
+        if self.eos_ids.contains(&token) {
+            let accepting = match self.matcher.is_accepting() {
+                Ok(value) => value,
+                Err(error) => {
+                    return self.fail(Error::Admission(AdmissionError::Grammar(Failure::boxed(
+                        format!("grammar acceptance check failed: {error:#}"),
+                        error.into_boxed_dyn_error(),
+                    ))));
+                }
+            };
+            if !accepting {
+                return Ok(false);
+            }
+            self.stopped = true;
+            self.accepting = true;
+            self.mask.fill(0);
+            self.mask_dirty = false;
+            return Ok(true);
+        }
+        let consumed = match self.matcher.try_consume_tokens(&[token]) {
+            Ok(consumed) => consumed,
+            Err(error) => {
+                return self.fail(Error::Admission(AdmissionError::Grammar(Failure::boxed(
+                    format!("grammar advancement failed: {error:#}"),
+                    error.into_boxed_dyn_error(),
+                ))));
+            }
+        };
+        if consumed == 0 {
+            return Ok(false);
+        }
+        if !self.matcher.stop_reason().is_ok() {
+            return self.fail(Error::admission(
+                AdmissionError::Grammar,
+                format!("grammar stopped with {:?}", self.matcher.stop_reason()),
+            ));
+        }
+        self.accepting = match self.matcher.is_accepting() {
+            Ok(value) => value,
+            Err(error) => {
+                return self.fail(Error::Admission(AdmissionError::Grammar(Failure::boxed(
+                    format!("grammar acceptance check failed: {error:#}"),
+                    error.into_boxed_dyn_error(),
+                ))));
+            }
+        };
+        self.mask_dirty = true;
+        Ok(true)
+    }
+
     pub fn advance(&mut self, token: u32) -> Result<()> {
         if let Some(error) = &self.error {
             return Err(error.clone());
@@ -698,6 +781,9 @@ impl RequestGrammar {
                 AdmissionError::Grammar,
                 "grammar already consumed EOS",
             ));
+        }
+        if self.mask_dirty {
+            self.sync_mask()?;
         }
         if !self.allows(token) {
             return self.fail(Error::admission(
@@ -714,6 +800,7 @@ impl RequestGrammar {
             }
             self.stopped = true;
             self.mask.fill(0);
+            self.mask_dirty = false;
             return Ok(());
         }
         if let Err(error) = self.matcher.consume_token(token) {
@@ -737,6 +824,7 @@ impl RequestGrammar {
 
     fn refresh_mask_available(&mut self) -> Result<bool> {
         self.mask.fill(0);
+        self.mask_dirty = false;
         if !self.matcher.stop_reason().is_ok() {
             return self.fail(Error::admission(
                 AdmissionError::Grammar,
@@ -774,6 +862,7 @@ impl RequestGrammar {
     fn fail<T>(&mut self, error: Error) -> Result<T> {
         self.mask.fill(0);
         self.accepting = false;
+        self.mask_dirty = false;
         self.error = Some(error.clone());
         Err(error)
     }
@@ -1761,6 +1850,73 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unmasked_advancement_matches_masked_decisions_and_defers_mask_sync() {
+        let mut tokenizer = byte_tokenizer();
+        tokenizer
+            .add_special_tokens([tokenizers::AddedToken::from("</think>", true)])
+            .unwrap();
+        let think_end = tokenizer.token_to_id("</think>").unwrap();
+        let tokenizer_vocab = tokenizer.get_vocab_size(true);
+        let model_vocab = tokenizer_vocab + 32;
+        let compiler =
+            GrammarCompiler::new(&tokenizer, model_vocab, &[256, 257], &[(think_end, "</think>".into())])
+                .unwrap();
+        let envelope = OutputEnvelope {
+            recipient: None,
+            reasoning_end: Some("</think>"),
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let schema = json!({"const": {"ok": true}});
+        let mut masked = compiler
+            .compile_json_schema_in(&schema, Some(&envelope))
+            .unwrap();
+        let mut unmasked = compiler
+            .compile_json_schema_in(&schema, Some(&envelope))
+            .unwrap();
+
+        // Reasoning tokens succeed without refreshing the mask.
+        for &byte in b"step 1" {
+            let token = u32::from(byte);
+            assert!(unmasked.try_advance_unmasked(token).unwrap());
+            masked.advance(token).unwrap();
+            assert_eq!(unmasked.is_accepting(), masked.is_accepting());
+        }
+        // Forbidden tokens (premature EOS and padded out-of-vocab ID) return Ok(false)
+        // without poisoning or mutating parser state.
+        assert!(!unmasked.try_advance_unmasked(256).unwrap());
+        assert!(!unmasked.try_advance_unmasked(257).unwrap());
+        assert!(!unmasked.try_advance_unmasked(tokenizer_vocab as u32).unwrap());
+        assert!(!unmasked.try_advance_unmasked((model_vocab - 1) as u32).unwrap());
+
+        // Closing reasoning stays valid; syncing the deferred mask reproduces the exact
+        // bitmask and accepting state of step-by-step masked advancement.
+        assert!(unmasked.try_advance_unmasked(think_end).unwrap());
+        masked.advance(think_end).unwrap();
+        unmasked.sync_mask().unwrap();
+        assert_eq!(unmasked.mask(), masked.mask());
+        assert_eq!(unmasked.is_accepting(), masked.is_accepting());
+
+        // Constrained continuation rejects invalid bytes and accepts the valid answer + EOS.
+        assert!(!unmasked.allows(u32::from(b'x')));
+        for &byte in br#"{"ok":true}"# {
+            let token = u32::from(byte);
+            unmasked.advance(token).unwrap();
+            masked.advance(token).unwrap();
+            assert_eq!(unmasked.mask(), masked.mask());
+        }
+        assert!(unmasked.is_accepting());
+        assert!(unmasked.try_advance_unmasked(256).unwrap());
+        masked.advance(256).unwrap();
+        assert!(unmasked.is_stopped());
+        assert!(!unmasked.try_advance_unmasked(u32::from(b'a')).unwrap());
     }
 }
 

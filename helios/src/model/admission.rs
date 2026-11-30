@@ -111,6 +111,7 @@ impl Admission {
         handle: RequestHandle,
         prompt: &crate::server::Prompt,
         ignore_eos: bool,
+        grammar_constrained: bool,
     ) -> Result<Self> {
         let admission = Self {
             handle,
@@ -119,10 +120,9 @@ impl Admission {
             max_new_tokens: prompt.max_new_tokens,
             prompt: prompt.tokens.clone(),
             data: prompt.data.clone(),
-            grammar_mask: prompt
-                .grammar
-                .as_ref()
-                .map(|grammar| grammar.mask().to_vec()),
+            grammar_mask: grammar_constrained
+                .then(|| prompt.grammar.as_ref().map(|grammar| grammar.mask().to_vec()))
+                .flatten(),
             ignore_eos,
             prompt_logprobs: prompt.prompt_logprobs,
         };

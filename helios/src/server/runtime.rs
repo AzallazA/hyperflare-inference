@@ -40,6 +40,8 @@ pub struct Prompt {
     pub stop_sequences: Vec<Vec<u32>>,
     pub stop_strings: Vec<String>,
     pub grammar: Option<crate::grammar::RequestGrammar>,
+    /// Output framing used to track open reasoning while `grammar` is active.
+    pub grammar_reasoning: Option<crate::output::OutputConfig>,
     /// Generate through end-of-sequence tokens until the output limit, as vLLM's `ignore_eos`.
     pub ignore_eos: bool,
     pub logprobs: bool,
@@ -209,6 +211,11 @@ struct Incoming {
     host_lookup_outcome: Option<crate::offload::LookupOutcome>,
     pool_plan: Option<crate::scheduler::AdmissionPlan>,
     restore_wait: RestoreWait,
+    /// Device grammar-enforcement mode when `prompt.grammar` is present.
+    /// `None` derives the initial mode from `prompt.grammar_reasoning`;
+    /// `Some(true)` validates reasoning tokens on the host so speculation and
+    /// two-frame pipelining stay enabled; `Some(false)` enforces masks on GPU.
+    grammar_reasoning_mode: Option<bool>,
 }
 
 /// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
@@ -243,13 +250,36 @@ impl Drop for Incoming {
 }
 
 impl Incoming {
+    fn speculative_grammar_reasoning(&self) -> bool {
+        self.prompt.grammar.is_some()
+            && self.grammar_reasoning_mode.unwrap_or_else(|| {
+                self.prompt.grammar_reasoning.as_ref().is_some_and(|out| {
+                    out.content.start == crate::output::tagged::OutputStart::Reasoning
+                })
+            })
+    }
+
+    fn allow_reasoning_reentry(&self) -> bool {
+        self.prompt.grammar.is_some()
+            && self.prompt.grammar_reasoning.as_ref().is_some_and(|out| {
+                matches!(
+                    out.syntax.tools.as_ref().map(|t| t.kind),
+                    Some(
+                        crate::model::contract::ToolParserKind::Atem
+                            | crate::model::contract::ToolParserKind::TmlJson
+                    )
+                )
+            })
+    }
+
     fn spec(&self) -> RequestSpec {
         RequestSpec {
             message_boundaries: self.prompt.message_boundaries.clone(),
             prompt: self.prompt.tokens.clone(),
             conditioning: self.prompt.conditioning.clone(),
             max_new_tokens: self.prompt.max_new_tokens,
-            grammar_constrained: self.prompt.grammar.is_some(),
+            grammar_constrained: self.prompt.grammar.is_some()
+                && !self.speculative_grammar_reasoning(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
         }
@@ -945,6 +975,7 @@ impl ModelRuntime {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
+                grammar_reasoning_mode: None,
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -1481,6 +1512,7 @@ impl<'a> Worker<'a> {
             });
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
             let spec = incoming.spec();
+            let grammar_constrained = spec.grammar_constrained;
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
             let admission = if let Some(store) =
@@ -1583,6 +1615,7 @@ impl<'a> Worker<'a> {
                 handle,
                 &incoming.prompt,
                 incoming.prompt.ignore_eos,
+                grammar_constrained,
             )?);
             let parked = match parked {
                 Some(parked) => parked,
@@ -1603,13 +1636,28 @@ impl<'a> Worker<'a> {
                     last_token: None,
                     carried: Carried::default(),
                     checkpoint_accounting: Default::default(),
-                    reasoning: incoming.prompt.reasoning_cut.as_mut().map(|cut| {
-                        super::output::Decoder::new(
-                            self.frontend,
-                            &self.config.eos_token_ids,
-                            cut.output.take(),
-                        )
-                    }),
+                    reasoning: incoming
+                        .prompt
+                        .reasoning_cut
+                        .as_mut()
+                        .map(|cut| {
+                            super::output::Decoder::new(
+                                self.frontend,
+                                &self.config.eos_token_ids,
+                                cut.output
+                                    .take()
+                                    .or_else(|| incoming.prompt.grammar_reasoning.clone()),
+                            )
+                        })
+                        .or_else(|| {
+                            incoming.prompt.grammar_reasoning.as_ref().map(|output| {
+                                super::output::Decoder::new(
+                                    self.frontend,
+                                    &self.config.eos_token_ids,
+                                    Some(output.clone()),
+                                )
+                            })
+                        }),
                     held_logprobs: VecDeque::new(),
                 },
             };
@@ -1822,21 +1870,104 @@ impl<'a> Worker<'a> {
         for token in &generated {
             burst_counts[token.request.slot as usize] += 1;
         }
+        struct GrammarTransition {
+            slot: usize,
+            handle: RequestHandle,
+            exact_len: usize,
+            emitted: u32,
+            remaining: u32,
+            speculative_reasoning: bool,
+            drop_reasoning: bool,
+        }
         let mut stopped = Vec::new();
+        let mut transitions: Vec<GrammarTransition> = Vec::new();
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
         for token in generated {
             let slot = token.request.slot as usize;
             let position = positions[slot];
             positions[slot] += 1;
-            if stopped.contains(&token.request) {
+            if stopped.contains(&token.request)
+                || transitions.iter().any(|t| t.handle == token.request)
+            {
                 continue;
             }
-            if let Some(request) = self.active[token.request.slot as usize]
+            if let Some(request) = self.active[slot]
                 .as_mut()
                 .filter(|a| a.request == token.request)
             {
+                let speculative_grammar = request.incoming.speculative_grammar_reasoning();
+                if speculative_grammar {
+                    let allowed = match request
+                        .incoming
+                        .prompt
+                        .grammar
+                        .as_mut()
+                        .unwrap()
+                        .try_advance_unmasked(token.token)
+                    {
+                        Ok(allowed) => allowed,
+                        Err(error) => {
+                            request.incoming.fail(
+                                ExecutionError::Completion(Failure::caused_by(
+                                    format!("grammar advancement failed: {error}"),
+                                    error,
+                                ))
+                                .into(),
+                            );
+                            stopped.push(token.request);
+                            continue;
+                        }
+                    };
+                    if !allowed {
+                        if let Err(error) = request
+                            .incoming
+                            .prompt
+                            .grammar
+                            .as_mut()
+                            .unwrap()
+                            .sync_mask()
+                        {
+                            request.incoming.fail(
+                                ExecutionError::Completion(Failure::caused_by(
+                                    format!("grammar advancement failed: {error}"),
+                                    error,
+                                ))
+                                .into(),
+                            );
+                            stopped.push(token.request);
+                            continue;
+                        }
+                        let live = self.scheduler.request(token.request)?;
+                        let skipped = burst_counts[slot].saturating_sub(position as u32);
+                        let emitted = live.generated_tokens.saturating_sub(skipped);
+                        let remaining = request.incoming.prompt.max_new_tokens.saturating_sub(emitted);
+                        let exact_len = live.prompt_tokens + emitted as usize;
+                        if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
+                            transitions.push(GrammarTransition {
+                                slot,
+                                handle: token.request,
+                                exact_len,
+                                emitted,
+                                remaining,
+                                speculative_reasoning: false,
+                                drop_reasoning: false,
+                            });
+                        } else {
+                            request.incoming.fail(Error::execution(
+                                ExecutionError::Completion,
+                                "grammar rejected token with no remaining output capacity",
+                            ));
+                            stopped.push(token.request);
+                        }
+                        continue;
+                    }
+                }
                 request.incoming.observe_token(token.token);
                 request.last_token = Some(token.token);
+                let was_open = request
+                    .reasoning
+                    .as_ref()
+                    .is_some_and(|reasoning| reasoning.reasoning_open());
                 if let Some(reasoning) = &mut request.reasoning {
                     if let Err(error) = reasoning.push(token.token) {
                         // The budget tracker surfaces errors the client decoder would also report.
@@ -1845,7 +1976,13 @@ impl<'a> Worker<'a> {
                         continue;
                     }
                 }
-                if let Some(grammar) = &mut request.incoming.prompt.grammar {
+                let is_open = request
+                    .reasoning
+                    .as_ref()
+                    .is_some_and(|reasoning| reasoning.reasoning_open());
+                if !speculative_grammar
+                    && let Some(grammar) = &mut request.incoming.prompt.grammar
+                {
                     if let Err(error) = grammar.advance(token.token) {
                         request.incoming.fail(
                             ExecutionError::Completion(Failure::caused_by(
@@ -1857,7 +1994,7 @@ impl<'a> Worker<'a> {
                         stopped.push(token.request);
                         continue;
                     }
-                    self.admissions[token.request.slot as usize]
+                    self.admissions[slot]
                         .as_mut()
                         .unwrap()
                         .grammar_updated(grammar.mask());
@@ -1920,10 +2057,112 @@ impl<'a> Worker<'a> {
                                 .and_then(|s| s.matched().map(str::to_owned)),
                         });
                     stopped.push(token.request);
+                } else if speculative_grammar && !is_open {
+                    let grammar_stopped = request
+                        .incoming
+                        .prompt
+                        .grammar
+                        .as_ref()
+                        .is_some_and(|grammar| grammar.is_stopped());
+                    let live = self.scheduler.request(token.request)?;
+                    let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
+                    let emitted = live.generated_tokens.saturating_sub(skipped);
+                    let exact_len = live.prompt_tokens + emitted as usize;
+                    // If reasoning closed on the final token of a thinking-budget pass
+                    // with no overshoot, let `publish()` publish the terminal checkpoint
+                    // and transition with KV reuse.
+                    let let_publish_cut = skipped == 0
+                        && emitted == request.incoming.prompt.max_new_tokens
+                        && request.incoming.prompt.reasoning_cut.is_some();
+                    if !terminating_eos && !grammar_stopped && !let_publish_cut {
+                        let extra = request
+                            .incoming
+                            .prompt
+                            .reasoning_cut
+                            .take()
+                            .map_or(0, |cut| cut.after);
+                        let remaining = request
+                            .incoming
+                            .prompt
+                            .max_new_tokens
+                            .saturating_sub(emitted)
+                            .saturating_add(extra);
+                        if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
+                            if let Err(error) = request
+                                .incoming
+                                .prompt
+                                .grammar
+                                .as_mut()
+                                .unwrap()
+                                .sync_mask()
+                            {
+                                request.incoming.fail(
+                                    ExecutionError::Completion(Failure::caused_by(
+                                        format!("grammar advancement failed: {error}"),
+                                        error,
+                                    ))
+                                    .into(),
+                                );
+                                stopped.push(token.request);
+                                continue;
+                            }
+                            let drop_reasoning = !request.incoming.allow_reasoning_reentry();
+                            transitions.push(GrammarTransition {
+                                slot,
+                                handle: token.request,
+                                exact_len,
+                                emitted,
+                                remaining,
+                                speculative_reasoning: false,
+                                drop_reasoning,
+                            });
+                        }
+                    }
+                } else if !speculative_grammar
+                    && request.incoming.allow_reasoning_reentry()
+                    && !was_open
+                    && is_open
+                {
+                    let grammar_ready = request
+                        .incoming
+                        .prompt
+                        .grammar
+                        .as_ref()
+                        .is_some_and(|grammar| !grammar.is_stopped() && !grammar.is_accepting());
+                    let live = self.scheduler.request(token.request)?;
+                    let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
+                    let emitted = live.generated_tokens.saturating_sub(skipped);
+                    let remaining = request.incoming.prompt.max_new_tokens.saturating_sub(emitted);
+                    let exact_len = live.prompt_tokens + emitted as usize;
+                    if !terminating_eos
+                        && grammar_ready
+                        && remaining > 1
+                        && exact_len + 1 < self.config.limits.max_sequence_tokens
+                    {
+                        transitions.push(GrammarTransition {
+                            slot,
+                            handle: token.request,
+                            exact_len,
+                            emitted,
+                            remaining,
+                            speculative_reasoning: true,
+                            drop_reasoning: false,
+                        });
+                    }
                 }
             }
         }
         self.retire(&stopped)?;
+        for transition in transitions {
+            self.park_grammar_transition(
+                transition.slot,
+                transition.exact_len,
+                transition.emitted,
+                transition.remaining,
+                transition.speculative_reasoning,
+                transition.drop_reasoning,
+            )?;
+        }
         Ok(())
     }
 
@@ -1975,6 +2214,24 @@ impl<'a> Worker<'a> {
                                 }))
                         {
                             let cut = request.incoming.prompt.reasoning_cut.take().unwrap();
+                            if let Some(grammar) = &mut request.incoming.prompt.grammar {
+                                if let Err(error) = grammar.sync_mask() {
+                                    let handle = request.request;
+                                    request.incoming.fail(
+                                        ExecutionError::Completion(Failure::caused_by(
+                                            format!(
+                                                "thinking_token_budget grammar advancement failed: {error}"
+                                            ),
+                                            error,
+                                        ))
+                                        .into(),
+                                    );
+                                    self.scheduler.cancel(handle)?;
+                                    self.clear_active_slot(slot);
+                                    progress = true;
+                                    continue;
+                                }
+                            }
                             let close_allowed = !cut.close.is_empty()
                                 && request.incoming.prompt.grammar.as_ref().is_none_or(
                                     |grammar| cut.close.len() == 1 && grammar.allows(cut.close[0]),
@@ -2020,6 +2277,9 @@ impl<'a> Worker<'a> {
                             }
                             let remaining = cut.after.saturating_sub(injected.len() as u32);
                             if remaining > 0 && !budget_stop {
+                                if request.incoming.prompt.grammar.is_some() {
+                                    request.incoming.grammar_reasoning_mode = Some(false);
+                                }
                                 let appended: &[u32] = if forced { &injected } else { &[] };
                                 self.park(slot, appended, remaining)?;
                                 progress = true;
@@ -2140,19 +2400,65 @@ impl<'a> Worker<'a> {
             trim_incomplete_utf8_tail(&self.frontend, &mut tokens, live.prompt_tokens);
         }
         tokens.extend_from_slice(appended);
-        let (generated, prompt_tokens, reused) = (
-            live.generated_tokens,
-            live.prompt_tokens,
-            live.reused_prompt_tokens(),
-        );
+        let generated = live.generated_tokens;
+        self.park_with_tokens(slot, tokens, generated, remaining, true, None, false)
+    }
+
+    fn park_grammar_transition(
+        &mut self,
+        slot: usize,
+        exact_len: usize,
+        emitted: u32,
+        remaining: u32,
+        speculative_reasoning: bool,
+        drop_reasoning: bool,
+    ) -> Result<()> {
+        let handle = self.active[slot].as_ref().unwrap().request;
+        let live = self.scheduler.request(handle)?;
+        let tokens = live.tokens()[..exact_len].to_vec();
+        self.park_with_tokens(
+            slot,
+            tokens,
+            emitted,
+            remaining,
+            false,
+            Some(speculative_reasoning),
+            drop_reasoning,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn park_with_tokens(
+        &mut self,
+        slot: usize,
+        tokens: Vec<u32>,
+        generated: u32,
+        remaining: u32,
+        publish_terminal: bool,
+        grammar_reasoning_mode: Option<bool>,
+        drop_reasoning: bool,
+    ) -> Result<()> {
+        let handle = self.active[slot].as_ref().unwrap().request;
+        let live = self.scheduler.request(handle)?;
+        let (prompt_tokens, reused) = (live.prompt_tokens, live.reused_prompt_tokens());
         let checkpoint_accounting = live.checkpoint_accounting();
-        self.scheduler.finish(handle)?;
-        let active = self.clear_active_slot(slot).unwrap();
+        if publish_terminal {
+            self.scheduler.finish(handle)?;
+        } else {
+            self.scheduler.cancel(handle)?;
+        }
+        let mut active = self.clear_active_slot(slot).unwrap();
+        if drop_reasoning {
+            active.reasoning = None;
+        }
         let mut incoming = active.incoming;
         crate::model::prompt_metadata(&mut incoming.prompt.data)
             .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
         incoming.prompt.tokens = tokens;
         incoming.prompt.max_new_tokens = remaining;
+        if let Some(mode) = grammar_reasoning_mode {
+            incoming.grammar_reasoning_mode = Some(mode);
+        }
         incoming.readmitted = true;
         incoming.blocked = None;
         incoming.pool_lookup = None;
@@ -3249,6 +3555,7 @@ mod tests {
                 prompt_logprobs: false,
                 ignore_eos: false,
                 grammar: None,
+                grammar_reasoning: None,
             },
             events,
             admission: Mutex::new(Some(admission)),
@@ -3267,6 +3574,7 @@ mod tests {
             host_lookup_outcome: None,
             pool_plan: None,
             restore_wait: RestoreWait::default(),
+            grammar_reasoning_mode: None,
         };
         (
             incoming,

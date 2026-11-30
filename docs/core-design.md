@@ -1694,11 +1694,17 @@ reasoning and tool delimiters. An answer grammar constrains the answer, not
 ordinary function arguments. An active strict function tool constrains its call
 using the declared schema and the core's tool syntax. The output encoder holds
 the call until it has validated the complete arguments; a truncated strict call
-does not publish partial arguments. The composed request grammar is active for
-the entire generation: reasoning, prose, and tool calls. Until that request
-finishes decoding, its MTP width is one and the [native replay loop](#native-replay-loop)
-keeps one step in flight for any decode batch containing it. These constraints
-do not begin or end at a tool delimiter.
+does not publish partial arguments. The composed request grammar validates the entire generation: reasoning, prose,
+and tool calls. While generation is inside an open reasoning region declared by
+the output envelope, the runtime validates emitted tokens on the host without
+device grammar masks, allowing multi-token speculation and two-frame executor
+pipelining; when reasoning closes or a token is rejected by the grammar, the
+runtime truncates any burst overshoot, drains any queued frame, syncs the
+grammar mask, and readmits the continuation with device grammar enforcement.
+While device grammar masking is active (outside open reasoning, including prose
+and tool calls), the request uses MTP width one and the
+[native replay loop](#native-replay-loop) keeps one step in flight for any
+decode batch containing it.
 `tool_choice=required` adds a prompt instruction and requires a completed call
 to a declared tool. Without a grammar it uses ordinary sampling. Named tool
 selection filters the definitions to that tool; it does not by itself enable a

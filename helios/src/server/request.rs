@@ -405,6 +405,25 @@ pub(super) fn prepare_validated_inference(
     if ignore_eos && grammar.is_some() {
         return Err("structured output cannot ignore end-of-sequence tokens".into());
     }
+    let grammar_reasoning = grammar
+        .is_some()
+        .then(|| {
+            output
+                .as_ref()
+                .filter(|out| {
+                    out.content.start == crate::output::tagged::OutputStart::Reasoning
+                        || envelope.as_ref().is_some_and(|env| {
+                            env.recipient.is_some()
+                                && matches!(
+                                    out.content.start,
+                                    crate::output::tagged::OutputStart::RecipientHeader
+                                        | crate::output::tagged::OutputStart::RecipientFrame
+                                )
+                        })
+                })
+                .cloned()
+        })
+        .flatten();
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,
@@ -419,6 +438,7 @@ pub(super) fn prepare_validated_inference(
             stop_sequences,
             stop_strings,
             grammar,
+            grammar_reasoning,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts

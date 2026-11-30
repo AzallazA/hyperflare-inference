@@ -410,12 +410,25 @@ frame index. A frame remains owned until its transfer and host consumption
 finish. Ordinary decode uses the same two-frame completion contract.
 
 MTP proposals are generated
-on the device; grammar-constrained MTP requests use width one because the
+on the device; grammar-constrained MTP requests use width one while device
+grammar masks are active because the
 runtime does not provide valid masks for those device-generated conditional
 prefixes. One grammar mask reused across draft positions is invalid.
-Grammar-constrained rounds require a step-level feedback barrier
+Device-constrained rounds require a step-level feedback barrier
 across the executor window until the native grammar state and uploaded masks
 are ready.
+
+While a grammar-constrained request is inside an open reasoning region declared
+by its output envelope (including reasoning opened after a constrained recipient
+or content-header frame), the runtime runs without device grammar masks so the
+request uses full speculative widths and two-frame executor pipelining without a
+feedback barrier. On completion, the runtime validates each emitted token
+against the request grammar on the host without recomputing the full vocabulary
+mask. When a token closes reasoning or is rejected by the grammar, the runtime
+suppresses any trailing overshoot tokens in that burst, cancels the live slot so
+any queued second frame drains without emitting output or publishing a terminal
+snapshot, syncs the vocabulary mask at the exact boundary prefix, and readmits
+the continuation with device grammar masking enabled.
 
 Host-evaluated custom stops (stop strings and stop token sequences) participate
 in multi-token speculative rounds and two-frame executor pipelining without a

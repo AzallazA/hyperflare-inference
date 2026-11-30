@@ -214,6 +214,7 @@ impl Fixture {
             prompt_logprobs: false,
             ignore_eos: false,
             grammar: None,
+            grammar_reasoning: None,
         }
     }
 
@@ -251,6 +252,7 @@ impl Fixture {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
+                grammar_reasoning_mode: None,
             },
             Generation {
                 events: receiver,
@@ -937,17 +939,22 @@ fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
             token("</function>"),
             token("</tool_call>"),
         ];
-        let first = &samples[..budget];
+        let park_at = if constrained && budget > 2 { 2 } else { budget };
+        let first = &samples[..park_at];
         budget_pass(&mut worker, &mut sequence, first);
         let (mut tokens, finished, _) = budget_events(&mut generation);
         assert!(finished.is_empty());
         let (incoming, parked) = worker.parked.front().unwrap();
         assert_eq!(&incoming.prompt.tokens[prompt_tokens..], first);
-        assert_eq!(incoming.prompt.max_new_tokens, (8 - budget) as u32);
-        assert_eq!(parked.carried.generated_tokens, budget as u32);
+        assert_eq!(incoming.prompt.max_new_tokens, (8 - park_at) as u32);
+        assert_eq!(parked.carried.generated_tokens, park_at as u32);
         assert_eq!(worker.metrics.snapshot(false).reasoning_budget_cuts, 0);
         let _ = worker.admit().unwrap();
-        budget_pass(&mut worker, &mut sequence, &samples[budget..]);
+        if constrained {
+            let handle = worker.active.iter().flatten().next().unwrap().request;
+            assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
+        }
+        budget_pass(&mut worker, &mut sequence, &samples[park_at..]);
         let (tail, finished, _) = budget_events(&mut generation);
         tokens.extend(tail);
         assert!(!tokens.contains(&token("</think>")));
@@ -6137,6 +6144,7 @@ fn zero_output_budget_requires_prompt_scoring_at_both_admission_checks() {
         },
         &incoming.prompt,
         false,
+        false,
     )
     .unwrap();
     admission.prompt_logprobs = false;
@@ -7208,4 +7216,855 @@ fn pipelined_speculative_host_stop_retires_in_flight_frame_without_leaking_outpu
         assert!(worker.plan().unwrap().0.is_none());
         assert!(worker.scheduler.free_page_count() > free_while_active);
     }
+}
+
+fn speculative_reasoning_fixture() -> (Fixture, crate::grammar::GrammarCompiler, u32, u32) {
+    let mut fixture = Fixture::reasoning();
+    fixture.config.speculative_widths = vec![1, 8];
+    fixture.config.speculative_fixed_width = Some(8);
+    let eos = fixture.frontend.tokenizer().token_to_id("<eos>").unwrap();
+    let think_end = fixture.frontend.tokenizer().token_to_id("</think>").unwrap();
+    let delimiters = vec![(think_end, "</think>".to_owned())];
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &[eos],
+        &delimiters,
+    )
+    .unwrap();
+    (fixture, compiler, eos, think_end)
+}
+
+fn reasoning_output_config(
+    fixture: &Fixture,
+    start: crate::output::tagged::OutputStart,
+) -> crate::output::OutputConfig {
+    let think_open = fixture.frontend.tokenizer().token_to_id("<think>").unwrap();
+    let think_end = fixture.frontend.tokenizer().token_to_id("</think>").unwrap();
+    crate::output::OutputConfig {
+        syntax: fixture.config.contract.frontend.clone(),
+        control_tokens: vec![
+            (think_open, "<think>".to_owned()),
+            (think_end, "</think>".to_owned()),
+        ],
+        content: crate::output::tagged::OutputConfig {
+            structured: true,
+            start,
+            tools: vec![],
+        },
+    }
+}
+
+fn speculative_burst_frame(
+    worker: &Worker<'_>,
+    step: &ScheduledPlan,
+    sequence: u64,
+    slot: usize,
+    consumed_before: i64,
+    generated_before: i64,
+    tokens: &[u32],
+    finished: bool,
+) -> FrameCompletion {
+    let mut frame = completion(worker, step, sequence, Some(*tokens.last().unwrap()));
+    let record = &mut frame.records[slot];
+    let count = tokens.len() as i64;
+    record.consumed_tokens = consumed_before + count;
+    record.generated_tokens = generated_before + count;
+    record.status = if finished { 2 } else { 1 };
+    let mut burst = vec![-1; 16];
+    for (index, &token) in tokens.iter().enumerate() {
+        burst[index] = token as i64;
+    }
+    record.vector = Some(crate::execution::TokenVector {
+        verification_width: step.token_capacity as i64,
+        offered_drafts: step.lanes[0].tokens as i64 - 1,
+        emitted_count: count,
+        accepted_drafts: (count - 1).max(0),
+        draft_cache_consumed: record.consumed_tokens - 1,
+        tokens: burst,
+        ..Default::default()
+    });
+    frame
+}
+
+fn enable_speculative_worker(worker: &mut Worker<'_>, config: &ModelConfig) {
+    let mut graphs = crate::model::testing::manifest(config).graphs;
+    for graph in &mut graphs {
+        graph.estimated_duration_ns = 10_000_000_000;
+    }
+    worker.scheduler.measured_graph_durations(&graphs).unwrap();
+    worker.scheduler.enable_speculation(&[1, 8]).unwrap();
+    worker.scheduler.fixed_speculative_width(Some(8)).unwrap();
+}
+
+#[test]
+fn speculative_grammar_reasoning_runs_pipelined_and_transitions_on_close_with_overshoot() {
+    let (fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+    let output_cfg = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+    let grammar = compiler
+        .compile_lark_in("start: \"cd\"", Some(&envelope))
+        .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    // Tokens: 0="a", 1="b", 2="c", 3="d", 4="x".
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+    incoming.prompt.grammar = Some(grammar);
+    incoming.prompt.grammar_reasoning = Some(output_cfg);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+    assert!(!worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar_mask.is_none());
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // "a" (reasoning)
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    // Two width-8 speculative frames pipeline concurrently while reasoning is open.
+    let first = planned(&mut worker, GraphKind::Speculative, 4);
+    assert_eq!(first.token_capacity, 8);
+    assert_eq!(first.lanes[0].tokens, 8);
+    assert!(!first.requires_feedback);
+
+    let second = planned(&mut worker, GraphKind::Speculative, 5);
+    assert_eq!(second.token_capacity, 8);
+    assert_eq!(second.lanes[0].tokens, 7); // 16 output limit - 1 prefill - 8 in frame 1
+    assert!(!second.requires_feedback);
+    let free_while_active = worker.scheduler.free_page_count();
+
+    let live = worker.scheduler.request(handle).unwrap();
+    let consumed_before = live.consumed_tokens as i64;
+    let generated_before = live.generated_tokens as i64;
+    // Burst crosses `</think>` with two invalid overshoot tokens `[4 ("x"), 4 ("x")]`.
+    let frame1 = speculative_burst_frame(
+        &worker,
+        &first,
+        4,
+        slot,
+        consumed_before,
+        generated_before,
+        &[1, think_end, 4, 4],
+        false,
+    );
+    let frame2 = speculative_burst_frame(
+        &worker,
+        &second,
+        5,
+        slot,
+        consumed_before + 4,
+        generated_before + 4,
+        &[4, 4],
+        false,
+    );
+
+    worker.complete(GraphKind::Speculative, frame1).unwrap();
+    assert!(worker.active.iter().all(Option::is_none));
+    assert_eq!(worker.parked.len(), 1);
+    let (parked_in, parked_state) = worker.parked.front().unwrap();
+    assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1, think_end]);
+    assert_eq!(parked_in.prompt.max_new_tokens, 13);
+    assert_eq!(parked_state.carried.generated_tokens, 3);
+    assert!(parked_state.reasoning.is_none());
+    let synced = parked_in.prompt.grammar.as_ref().unwrap();
+    assert!(synced.allows(2)); // "c" allowed after </think>
+    assert!(!synced.allows(4)); // "x" forbidden
+
+    // Frame 2 drains cleanly without emitting any tokens or corrupting state.
+    worker.complete(GraphKind::Speculative, frame2).unwrap();
+    assert!(worker.scheduler.free_page_count() > free_while_active);
+
+    // Readmission reuses the cached prompt checkpoint (`Restore`) and switches to
+    // device-constrained width-1 decoding with uploaded grammar mask.
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let next_handle = worker.active.iter().flatten().next().unwrap().request;
+    let next_slot = next_handle.slot as usize;
+    assert!(worker.scheduler.request(next_handle).unwrap().grammar_constrained);
+    assert!(worker.admissions[next_slot].as_ref().unwrap().grammar_mask.is_some());
+
+    advance(&mut worker, GraphKind::Restore, 6, None);
+    advance(&mut worker, GraphKind::Prefill, 7, Some(2)); // "c"
+    advance(&mut worker, GraphKind::Snapshot, 8, None);
+
+    let step = planned(&mut worker, GraphKind::Speculative, 9);
+    assert_eq!(step.lanes[0].tokens, 1);
+    assert!(step.requires_feedback);
+    let live = worker.scheduler.request(next_handle).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        9,
+        next_slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[3], // "d"
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+
+    let step = planned(&mut worker, GraphKind::Speculative, 10);
+    assert_eq!(step.lanes[0].tokens, 1);
+    assert!(step.requires_feedback);
+    let live = worker.scheduler.request(next_handle).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        10,
+        next_slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[eos],
+        true,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    if worker
+        .scheduler
+        .request(next_handle)
+        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+    {
+        advance(&mut worker, GraphKind::Snapshot, 11, None);
+    }
+    assert!(worker.publish().unwrap());
+
+    let mut observed = Vec::new();
+    let mut tokens = Vec::new();
+    let mut finished = None;
+    while let Ok(event) = generation.events.try_recv() {
+        match event {
+            GenerationEvent::ObservedToken { token, .. } => observed.push(token),
+            GenerationEvent::Token(token) => tokens.push(token),
+            GenerationEvent::Finished {
+                prompt_tokens,
+                generated_tokens,
+                reason,
+                termination,
+                ..
+            } => finished = Some((prompt_tokens, generated_tokens, reason, termination)),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(observed, vec![0, 1, think_end, 2, 3, eos]);
+    assert_eq!(tokens, vec![0, 1, think_end, 2, 3, eos]);
+    assert_eq!(
+        finished,
+        Some((2, 6, "stop", crate::output::Termination::Eos))
+    );
+}
+
+#[test]
+fn speculative_grammar_reasoning_rolls_back_forbidden_token_including_premature_eos() {
+    for first_token_forbidden in [false, true] {
+        let (fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+        let output_cfg =
+            reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+        let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+        let grammar = compiler
+            .compile_lark_in("start: \"c\"", Some(&envelope))
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 10);
+        incoming.prompt.grammar = Some(grammar);
+        incoming.prompt.grammar_reasoning = Some(output_cfg);
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let slot = handle.slot as usize;
+
+        advance(&mut worker, GraphKind::Init, 1, None);
+        if first_token_forbidden {
+            // Prefill emits premature EOS as token 0 while reasoning is still open.
+            let step = planned(&mut worker, GraphKind::Prefill, 2);
+            let mut frame = completion(&worker, &step, 2, Some(eos));
+            frame.records[slot].status = 2;
+            worker.complete(GraphKind::Prefill, frame).unwrap();
+            assert!(worker.active.iter().all(Option::is_none));
+            assert_eq!(worker.parked.len(), 1);
+            let (parked_in, parked_state) = worker.parked.front().unwrap();
+            assert_eq!(parked_in.prompt.tokens, vec![0, 1]);
+            assert_eq!(parked_in.prompt.max_new_tokens, 10);
+            assert_eq!(parked_state.carried.generated_tokens, 0);
+            assert!(!parked_in.prompt.grammar.as_ref().unwrap().allows(eos));
+            assert!(generation.events.try_recv().is_err());
+        } else {
+            advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+            advance(&mut worker, GraphKind::Snapshot, 3, None);
+            let step = planned(&mut worker, GraphKind::Speculative, 4);
+            assert_eq!(step.lanes[0].tokens, 8);
+            let live = worker.scheduler.request(handle).unwrap();
+            // Speculative burst emits valid reasoning token `1` then premature EOS (`status = 2`).
+            let frame = speculative_burst_frame(
+                &worker,
+                &step,
+                4,
+                slot,
+                live.consumed_tokens as i64,
+                live.generated_tokens as i64,
+                &[1, eos],
+                true,
+            );
+            worker.complete(GraphKind::Speculative, frame).unwrap();
+            assert!(worker.active.iter().all(Option::is_none));
+            assert_eq!(worker.parked.len(), 1);
+            let (parked_in, parked_state) = worker.parked.front().unwrap();
+            assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1]);
+            assert_eq!(parked_in.prompt.max_new_tokens, 8);
+            assert_eq!(parked_state.carried.generated_tokens, 2);
+            assert!(!parked_in.prompt.grammar.as_ref().unwrap().allows(eos));
+        }
+
+        // Readmission runs device-constrained so the forbidden EOS cannot be re-sampled.
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let next_handle = worker.active.iter().flatten().next().unwrap().request;
+        let next_slot = next_handle.slot as usize;
+        assert!(worker.scheduler.request(next_handle).unwrap().grammar_constrained);
+        assert!(worker.admissions[next_slot].as_ref().unwrap().grammar_mask.is_some());
+
+        let mut seq = 10;
+        if first_token_forbidden {
+            // Token 0 failed during Prefill before any prompt checkpoint was captured.
+            advance(&mut worker, GraphKind::Init, seq, None);
+        } else {
+            // Prompt checkpoint was published before the speculative burst; readmission restores it.
+            advance(&mut worker, GraphKind::Restore, seq, None);
+        }
+        seq += 1;
+        advance(&mut worker, GraphKind::Prefill, seq, Some(think_end));
+        seq += 1;
+        if worker
+            .scheduler
+            .request(next_handle)
+            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+        {
+            advance(&mut worker, GraphKind::Snapshot, seq, None);
+            seq += 1;
+        }
+        for &(token, done) in &[(2u32, false), (eos, true)] {
+            let step = planned(&mut worker, GraphKind::Speculative, seq);
+            assert_eq!(step.lanes[0].tokens, 1);
+            let live = worker.scheduler.request(next_handle).unwrap();
+            let frame = speculative_burst_frame(
+                &worker,
+                &step,
+                seq,
+                next_slot,
+                live.consumed_tokens as i64,
+                live.generated_tokens as i64,
+                &[token],
+                done,
+            );
+            worker.complete(GraphKind::Speculative, frame).unwrap();
+            seq += 1;
+        }
+        if worker
+            .scheduler
+            .request(next_handle)
+            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+        {
+            advance(&mut worker, GraphKind::Snapshot, seq, None);
+        }
+        assert!(worker.publish().unwrap());
+
+        let mut observed = Vec::new();
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::ObservedToken { token, .. } => observed.push(token),
+                GenerationEvent::Token(_) => {}
+                GenerationEvent::Finished {
+                    generated_tokens,
+                    reason,
+                    ..
+                } => finished = Some((generated_tokens, reason)),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        if first_token_forbidden {
+            assert_eq!(observed, vec![think_end, 2, eos]);
+            assert_eq!(finished, Some((3, "stop")));
+        } else {
+            assert_eq!(observed, vec![0, 1, think_end, 2, eos]);
+            assert_eq!(finished, Some((5, "stop")));
+        }
+    }
+}
+
+#[test]
+fn speculative_grammar_reasoning_integrates_with_thinking_budget_and_logprobs() {
+    for natural_close_before_budget in [true, false] {
+        let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+        fixture.config.max_top_logprobs = 2;
+        let output_cfg =
+            reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+        let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+        let grammar = compiler
+            .compile_lark_in("start: \"c\"", Some(&envelope))
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        // Total output budget = 4 (thinking budget) + 6 (after) = 10.
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 4);
+        incoming.prompt.logprobs = true;
+        incoming.prompt.grammar = Some(grammar);
+        incoming.prompt.grammar_reasoning = Some(output_cfg.clone());
+        incoming.prompt.reasoning_cut = Some(ReasoningCut {
+            close: vec![think_end],
+            after: 6,
+            output: Some(output_cfg),
+        });
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let slot = handle.slot as usize;
+        assert!(!worker.scheduler.request(handle).unwrap().grammar_constrained);
+
+        let lp = |token: u32| crate::execution::TokenLogprobs {
+            token,
+            logprob: -0.1,
+            top: vec![(token, -0.1)],
+        };
+        advance(&mut worker, GraphKind::Init, 1, None);
+        let prefill = planned(&mut worker, GraphKind::Prefill, 2);
+        let mut frame = completion(&worker, &prefill, 2, Some(0));
+        let mut logprobs = vec![vec![None; 16]; fixture.config.limits.request_capacity()];
+        logprobs[slot][0] = Some(lp(0));
+        frame.logprobs = Some(logprobs);
+        worker.complete(GraphKind::Prefill, frame).unwrap();
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+        let step = planned(&mut worker, GraphKind::Speculative, 4);
+        assert_eq!(step.lanes[0].tokens, 3); // capped at remaining thinking budget (4 - 1)
+        let live = worker.scheduler.request(handle).unwrap();
+        if natural_close_before_budget {
+            // Closes on token 2 of the burst with overshoot token `4` ("x").
+            let mut frame = speculative_burst_frame(
+                &worker,
+                &step,
+                4,
+                slot,
+                live.consumed_tokens as i64,
+                live.generated_tokens as i64,
+                &[think_end, 4],
+                false,
+            );
+            let mut logprobs = vec![vec![None; 16]; fixture.config.limits.request_capacity()];
+            logprobs[slot][0] = Some(lp(think_end));
+            logprobs[slot][1] = Some(lp(4));
+            frame.logprobs = Some(logprobs);
+            worker.complete(GraphKind::Speculative, frame).unwrap();
+
+            assert_eq!(worker.parked.len(), 1);
+            let (parked_in, parked_state) = worker.parked.front().unwrap();
+            // Thinking budget remaining (4 - 2 = 2) merged with cut.after (6) = 8.
+            assert_eq!(parked_in.prompt.max_new_tokens, 8);
+            assert!(parked_in.prompt.reasoning_cut.is_none());
+            assert_eq!(parked_state.carried.generated_tokens, 2);
+            assert!(parked_in.prompt.grammar.as_ref().unwrap().allows(2));
+        } else {
+            // Exhausts all 3 remaining budget tokens while reasoning stays open.
+            let mut frame = speculative_burst_frame(
+                &worker,
+                &step,
+                4,
+                slot,
+                live.consumed_tokens as i64,
+                live.generated_tokens as i64,
+                &[1, 1, 1],
+                true,
+            );
+            let mut logprobs = vec![vec![None; 16]; fixture.config.limits.request_capacity()];
+            logprobs[slot][0] = Some(lp(1));
+            logprobs[slot][1] = Some(lp(1));
+            logprobs[slot][2] = Some(lp(1));
+            frame.logprobs = Some(logprobs);
+            worker.complete(GraphKind::Speculative, frame).unwrap();
+            if worker
+                .scheduler
+                .request(handle)
+                .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+            {
+                advance(&mut worker, GraphKind::Snapshot, 5, None);
+            }
+            assert!(worker.publish().unwrap());
+            assert_eq!(worker.parked.len(), 1);
+            let (parked_in, parked_state) = worker.parked.front().unwrap();
+            // Forced `</think>` injected from `cut.after = 6`, leaving 5 answer tokens.
+            assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1, 1, 1, think_end]);
+            assert_eq!(parked_in.prompt.max_new_tokens, 5);
+            assert_eq!(parked_state.carried.generated_tokens, 5);
+            assert!(parked_in.prompt.grammar.as_ref().unwrap().allows(2));
+        }
+
+        // Readmitted answer runs device-constrained.
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let next_handle = worker.active.iter().flatten().next().unwrap().request;
+        let next_slot = next_handle.slot as usize;
+        assert!(worker.scheduler.request(next_handle).unwrap().grammar_constrained);
+        assert!(worker.admissions[next_slot].as_ref().unwrap().grammar_mask.is_some());
+
+        let mut logprob_tokens = Vec::new();
+        let mut plain_tokens = Vec::new();
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::LogprobToken(value) => logprob_tokens.push(value.token),
+                GenerationEvent::Token(token) => plain_tokens.push(token),
+                GenerationEvent::ObservedToken { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        if natural_close_before_budget {
+            // Overshoot token `4` never leaked into logprobs.
+            assert_eq!(logprob_tokens, vec![0, think_end]);
+            assert!(plain_tokens.is_empty());
+        } else {
+            // Forced `</think>` has no logprob; generated reasoning tokens keep theirs.
+            assert_eq!(logprob_tokens, vec![0, 1, 1, 1]);
+            assert_eq!(plain_tokens, vec![think_end]);
+        }
+        let _ = eos;
+    }
+}
+
+#[test]
+fn speculative_grammar_reasoning_preserves_mode_on_preemption_and_stays_constrained_without_reasoning() {
+    // 1. Without open reasoning (`OutputStart::Content`), admission is immediately constrained.
+    let (fixture, compiler, _eos, _think_end) = speculative_reasoning_fixture();
+    let content_cfg =
+        reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Content);
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&content_cfg).unwrap();
+    let grammar = compiler
+        .compile_lark_in("start: \"cd\"", Some(&envelope))
+        .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming(vec![0, 1], 8);
+    incoming.prompt.grammar = Some(grammar);
+    incoming.prompt.grammar_reasoning = None;
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert!(worker.admissions[0].as_ref().unwrap().grammar_mask.is_some());
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(2));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
+    assert_eq!(step.lanes[0].tokens, 1);
+    assert!(step.requires_feedback);
+
+    // 2. Preemption during speculative reasoning preserves speculative mode on readmission.
+    let (fixture, compiler, _eos, _think_end) = speculative_reasoning_fixture();
+    let output_cfg =
+        reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+    let grammar = compiler
+        .compile_lark_in("start: \"cd\"", Some(&envelope))
+        .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming(vec![0, 1], 12);
+    incoming.prompt.grammar = Some(grammar);
+    incoming.prompt.grammar_reasoning = Some(output_cfg);
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
+    let live = worker.scheduler.request(handle).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        4,
+        0,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[1],
+        true,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    if worker
+        .scheduler
+        .request(handle)
+        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+    {
+        advance(&mut worker, GraphKind::Snapshot, 5, None);
+    }
+    // Park as preemption does (without altering `grammar_reasoning_mode`).
+    worker.park(0, &[], 10).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let next_handle = worker.active.iter().flatten().next().unwrap().request;
+    let next_slot = next_handle.slot as usize;
+    assert!(!worker.scheduler.request(next_handle).unwrap().grammar_constrained);
+    assert!(worker.admissions[next_slot].as_ref().unwrap().grammar_mask.is_none());
+}
+
+#[test]
+fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns_to_constrained() {
+    let mut fixture = Fixture::with_template(
+        b"{% mark %}{{ messages[0].content }}",
+        &[
+            "<eos>",
+            "<|message_model|>",
+            "<|message_user|>",
+            "<|message_system|>",
+            "<|message_tool|>",
+            "<|content_text|>",
+            "<|content_thinking|>",
+            "<|content_invoke_tool_json|>",
+            "<|content_invoke_tool_text|>",
+            "<|content_tool_error|>",
+            "<|content_xml|>",
+            "<|content_image|>",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+            "<|begin_of_text|>",
+        ],
+        &[],
+    );
+    fixture.config.speculative_widths = vec![1, 8];
+    fixture.config.speculative_fixed_width = Some(8);
+    fixture.config.contract.frontend.reasoning = Some(crate::model::contract::ReasoningParser {
+        kind: crate::model::contract::ReasoningParserKind::ContentHeaders,
+        open: "<|content_thinking|>".into(),
+        close: "<|end_message|>".into(),
+        wrapping_newlines: 0,
+        terminal_markers: vec![],
+    });
+    fixture.config.contract.frontend.tools = Some(crate::model::contract::ToolParser {
+        kind: crate::model::contract::ToolParserKind::TmlJson,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+    });
+    let tok = fixture.frontend.tokenizer();
+    let id = |s: &str| tok.token_to_id(s).unwrap();
+    let eos = id("<eos>");
+    let model = id("<|message_model|>");
+    let think = id("<|content_thinking|>");
+    let text = id("<|content_text|>");
+    let end = id("<|end_message|>");
+    let controls: Vec<(u32, String)> = [
+        "<|message_model|>",
+        "<|message_user|>",
+        "<|message_system|>",
+        "<|message_tool|>",
+        "<|content_text|>",
+        "<|content_thinking|>",
+        "<|content_invoke_tool_json|>",
+        "<|content_invoke_tool_text|>",
+        "<|content_tool_error|>",
+        "<|content_xml|>",
+        "<|content_image|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+        "<|begin_of_text|>",
+    ]
+    .into_iter()
+    .map(|s| (id(s), s.to_owned()))
+    .collect();
+    let output_cfg = crate::output::OutputConfig {
+        syntax: fixture.config.contract.frontend.clone(),
+        control_tokens: controls.clone(),
+        content: crate::output::tagged::OutputConfig {
+            structured: true,
+            start: crate::output::tagged::OutputStart::RecipientHeader,
+            tools: vec![],
+        },
+    };
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+    let compiler = crate::grammar::GrammarCompiler::new(
+        tok,
+        fixture.config.contract.vocabulary,
+        &[eos],
+        &controls,
+    )
+    .unwrap();
+    let grammar = compiler
+        .compile_lark_in("start: \"c\"", Some(&envelope))
+        .unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, model], 16);
+    incoming.prompt.grammar = Some(grammar);
+    incoming.prompt.grammar_reasoning = Some(output_cfg);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    // Starts constrained at RecipientHeader until the header opens thinking.
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h0 = worker.active[0].as_ref().unwrap().request;
+    assert!(worker.scheduler.request(h0).unwrap().grammar_constrained);
+    assert!(worker.admissions[0].as_ref().unwrap().grammar_mask.is_some());
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    // Prefill emits `<|content_thinking|>`, opening reasoning and triggering transition.
+    advance(&mut worker, GraphKind::Prefill, 2, Some(think));
+    assert_eq!(worker.parked.len(), 1);
+
+    // Readmits in unconstrained speculative reasoning mode.
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h1 = worker.active.iter().flatten().next().unwrap().request;
+    let s1 = h1.slot as usize;
+    assert!(!worker.scheduler.request(h1).unwrap().grammar_constrained);
+    assert!(worker.admissions[s1].as_ref().unwrap().grammar_mask.is_none());
+
+    advance(&mut worker, GraphKind::Init, 3, None);
+    advance(&mut worker, GraphKind::Prefill, 4, Some(1)); // "b"
+    advance(&mut worker, GraphKind::Snapshot, 5, None);
+
+    let step = planned(&mut worker, GraphKind::Speculative, 6);
+    assert_eq!(step.lanes[0].tokens, 8);
+    assert!(!step.requires_feedback);
+    let live = worker.scheduler.request(h1).unwrap();
+    // Speculative burst closes reasoning with `<|end_message|>` and overshoots with invalid `4`.
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        6,
+        s1,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[0, end, 4],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_eq!(worker.parked.len(), 1);
+    let (parked_in, _) = worker.parked.front().unwrap();
+    assert_eq!(parked_in.prompt.tokens, vec![0, model, think, 1, 0, end]);
+    assert!(parked_in.prompt.grammar.as_ref().unwrap().allows(model));
+    assert!(!parked_in.prompt.grammar.as_ref().unwrap().allows(4));
+
+    // Readmits constrained (restoring the cached prompt checkpoint) for
+    // `<|message_model|><|content_text|>c<|end_message|><eos>`.
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h2 = worker.active.iter().flatten().next().unwrap().request;
+    let s2 = h2.slot as usize;
+    assert!(worker.scheduler.request(h2).unwrap().grammar_constrained);
+    assert!(worker.admissions[s2].as_ref().unwrap().grammar_mask.is_some());
+
+    advance(&mut worker, GraphKind::Restore, 7, None);
+    advance(&mut worker, GraphKind::Prefill, 8, Some(model));
+    if worker
+        .scheduler
+        .request(h2)
+        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+    {
+        advance(&mut worker, GraphKind::Snapshot, 9, None);
+    }
+    let mut seq = 10;
+    for &(token, done) in &[(text, false), (2u32, false), (end, false), (eos, true)] {
+        let step = planned(&mut worker, GraphKind::Speculative, seq);
+        assert_eq!(step.lanes[0].tokens, 1);
+        assert!(step.requires_feedback);
+        let live = worker.scheduler.request(h2).unwrap();
+        let frame = speculative_burst_frame(
+            &worker,
+            &step,
+            seq,
+            s2,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[token],
+            done,
+        );
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+        seq += 1;
+    }
+    if worker
+        .scheduler
+        .request(h2)
+        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+    {
+        advance(&mut worker, GraphKind::Snapshot, seq, None);
+    }
+    assert!(worker.publish().unwrap());
+
+    let mut observed = Vec::new();
+    let mut finished = None;
+    while let Ok(event) = generation.events.try_recv() {
+        match event {
+            GenerationEvent::ObservedToken { token, .. } => observed.push(token),
+            GenerationEvent::Token(_) => {}
+            GenerationEvent::Finished {
+                generated_tokens,
+                reason,
+                ..
+            } => finished = Some((generated_tokens, reason)),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(
+        observed,
+        vec![think, 1, 0, end, model, text, 2, end, eos]
+    );
+    assert_eq!(finished, Some((9, "stop")));
+}
+
+#[test]
+fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_envelopes() {
+    use crate::server::protocol::Protocol;
+    use serde_json::json;
+
+    // 1. Reasoning-open chat request with grammar gets `grammar_reasoning: Some(...)`.
+    let reasoning_fixture = Fixture::reasoning();
+    let (incoming, _, _, _) = prepared_budget_request(
+        &reasoning_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "add_generation_prompt": true,
+            "max_tokens": 8,
+            "grammar": "start: \"c\""
+        }),
+    );
+    assert!(incoming.prompt.grammar.is_some());
+    assert!(incoming.prompt.grammar_reasoning.is_some());
+    assert!(incoming.speculative_grammar_reasoning());
+    assert!(!incoming.spec().grammar_constrained);
+
+    // 2. Content-start chat request with grammar gets `grammar_reasoning: None` (constrained immediately).
+    let content_fixture = Fixture::new();
+    let (incoming, _, _, _) = prepared_budget_request(
+        &content_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "add_generation_prompt": true,
+            "max_tokens": 8,
+            "grammar": "start: \"c\""
+        }),
+    );
+    assert!(incoming.prompt.grammar.is_some());
+    assert!(incoming.prompt.grammar_reasoning.is_none());
+    assert!(!incoming.speculative_grammar_reasoning());
+    assert!(incoming.spec().grammar_constrained);
+
+    // 3. Raw completions request with grammar gets `grammar_reasoning: None` (constrained immediately).
+    let (incoming, _, _, _) = prepared_budget_request(
+        &reasoning_fixture,
+        Protocol::Completions,
+        json!({
+            "model": "qwen-worker-phases",
+            "prompt": "a",
+            "max_tokens": 8,
+            "grammar": "start: \"c\""
+        }),
+    );
+    assert!(incoming.prompt.grammar.is_some());
+    assert!(incoming.prompt.grammar_reasoning.is_none());
+    assert!(!incoming.speculative_grammar_reasoning());
+    assert!(incoming.spec().grammar_constrained);
 }
