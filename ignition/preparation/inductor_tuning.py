@@ -15,7 +15,7 @@ from pathlib import Path
 
 import torch
 
-from .device_binding import _device_source, _freeze_tuning_winners
+from .device_binding import _device_source, _filter_static_autotuners, _freeze_tuning_winners
 
 
 def _selected(tuner):
@@ -143,6 +143,7 @@ class InductorSelections:
                    {entry.cache_key: entry for entry in graph._triton_bundle.static_autotuners})
         module = _kernel_globals(graph) if entries else {}
         bindings = {}
+        discovered = []
         for node in ast.walk(ast.parse(graph.source_code)):
             if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
                     and ast.unparse(node.value.func) == 'async_compile.triton'):
@@ -161,14 +162,16 @@ class InductorSelections:
                     f'bundled={cache_key in entries}, static_entries={len(entries)}')
             identity = CompiledTritonKernels.key(_device_source(source, original, 0))
             bindings[cache_key] = identity, entries[cache_key], tuner
+            discovered.append((identity, tuner))
+        # Epilogue-fusion benchmarking bundles template candidates that final code never names.
+        if graph._triton_bundle is not None:
+            _filter_static_autotuners(graph._triton_bundle, graph.source_code, bindings)
+        for identity, tuner in discovered:
             instances = self.instances.setdefault(identity, {})
             if id(tuner) not in instances:
                 instances[id(tuner)] = tuner
                 if identity in self.winners:
                     _install(tuner, self.winners[identity])
-        # Epilogue-fusion benchmarking bundles template candidates that final code never names.
-        if any(entries[key].kernel_name in graph.source_code for key in set(entries) - set(bindings)):
-            raise ValueError("compiled forward has unbound static Inductor kernels")
         self.forwards[id(bound)] = backend, graph, bindings
 
     @contextmanager

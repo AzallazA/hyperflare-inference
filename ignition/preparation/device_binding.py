@@ -89,6 +89,47 @@ def _device_source(source, original, target, kernel_keys=None):
     return b"".join(parts).decode()
 
 
+def _referenced_kernel_names(source):
+    """Collect module identifiers and async_compile.triton kernel names in generated Inductor code."""
+    names = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif (isinstance(node, ast.Call) and ast.unparse(node.func) == "async_compile.triton"
+                and node.args and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)):
+            names.add(node.args[0].value)
+    return names
+
+
+def _source_kernel_keys(source):
+    from torch._inductor.async_compile import CompiledTritonKernels
+
+    keys = set()
+    for node in ast.walk(ast.parse(source)):
+        if (isinstance(node, ast.Call) and ast.unparse(node.func) == "async_compile.triton"
+                and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)):
+            keys.add(CompiledTritonKernels.key(node.args[1].value))
+    return keys
+
+
+def _filter_static_autotuners(bundle, source, bound_keys):
+    # Epilogue-fusion benchmarking bundles template candidates that final code never names;
+    # only static autotuners still named in the generated module require an async_compile binding.
+    referenced_names = None
+    retained = []
+    for entry_kernel in bundle.static_autotuners:
+        if entry_kernel.cache_key in bound_keys:
+            retained.append(entry_kernel)
+            continue
+        if referenced_names is None:
+            referenced_names = _referenced_kernel_names(source)
+        if entry_kernel.kernel_name in referenced_names:
+            raise ValueError("compiled forward has unbound static Inductor kernels")
+    return retained
+
+
 def _freeze_tuning_winners(bundle):
     """Preserve completed compile-time selections while rebuilding launchers.
 
@@ -138,17 +179,27 @@ def relocate_inductor(entry, original, *, freeze_tuning=False):
         raise ValueError("device binding requires a compiled inference forward")
     if graph.device_idxs != OrderedSet((original.index,)):
         raise ValueError("compiled forward must use one CUDA device")
-    if freeze_tuning and graph._triton_bundle is not None:
-        _freeze_tuning_winners(graph._triton_bundle)
     if not relocate:
+        if bundle := graph._triton_bundle:
+            retained = _filter_static_autotuners(bundle, graph.source_code, _source_kernel_keys(graph.source_code))
+            retained_bundle = replace(bundle, static_autotuners=retained)
+            _freeze_tuning_winners(retained_bundle)
+            graph._triton_bundle = retained_bundle
         return
     kernel_keys = {}
-    graph.source_code = _device_source(graph.source_code, original.index, target.index, kernel_keys)
-    graph.cache_key = code_hash(graph.source_code)
-    graph.device_idxs = OrderedSet((target.index,))
+    rebound_source = _device_source(graph.source_code, original.index, target.index, kernel_keys)
     if bundle := graph._triton_bundle:
+        retained = _filter_static_autotuners(bundle, rebound_source, kernel_keys)
+        if freeze_tuning:
+            retained_bundle = replace(bundle, static_autotuners=retained)
+            _freeze_tuning_winners(retained_bundle)
+            retained = retained_bundle.static_autotuners
+    graph.source_code = rebound_source
+    graph.cache_key = code_hash(rebound_source)
+    graph.device_idxs = OrderedSet((target.index,))
+    if bundle:
         autotuners = []
-        for entry_kernel in bundle.static_autotuners:
+        for entry_kernel in retained:
             kernel = entry_kernel.kernel
             kernel.device_props = kernel.device_props._replace(index=target.index)
             kernel.triton_meta["device"] = target.index
