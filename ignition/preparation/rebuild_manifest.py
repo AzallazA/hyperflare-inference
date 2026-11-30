@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from types import MappingProxyType
 import math
+import os
 import re
 
 from . import runtime_core_pb2 as proto
@@ -278,6 +279,8 @@ def _preparation_value(value):
         return {'float_value': value}
     if isinstance(value, str):
         return {'string_value': value}
+    if isinstance(value, os.PathLike):
+        return {'string_value': os.fspath(value)}
     if isinstance(value, (list, tuple)):
         return {'list_value': {'values': [_preparation_value(item) for item in value]}}
     raise TypeError(f'unsupported preparation parameter value type: {type(value).__name__}')
