@@ -926,7 +926,7 @@ class ForwardCache:
         compiled, loaded, cached_hits, sizes_cache, paths, pending = {}, {}, set(), {}, {}, []
         with phase(progress, "Compile model forwards", total=len(functions)) as stage, CompilePool(self.device,
                 headroom_bytes=self.headroom_bytes, options=self.options, compile_workers=self.compile_workers,
-                compile_headroom_bytes=self.compile_headroom_bytes,
+                compile_headroom_bytes=getattr(self, "compile_headroom_bytes", COMPILE_HEADROOM_BYTES),
                 forward_worker_bytes=getattr(self, "forward_worker_bytes", None),
                 forward_worker_device_bytes=getattr(self, "forward_worker_device_bytes", None)) as compiler:
             def finish():
@@ -1083,7 +1083,7 @@ class ForwardCache:
             try:
                 resources = compiler_resources(self.device, headroom_bytes=self.headroom_bytes,
                     options=self.options, compile_workers=self.compile_workers,
-                    compile_headroom_bytes=self.compile_headroom_bytes,
+                    compile_headroom_bytes=getattr(self, "compile_headroom_bytes", COMPILE_HEADROOM_BYTES),
                     forward_worker_bytes=getattr(self, "forward_worker_bytes", None),
                     forward_worker_device_bytes=getattr(self, "forward_worker_device_bytes", None))
             except Exception as failure:
