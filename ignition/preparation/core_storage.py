@@ -377,7 +377,10 @@ class CoreStorage:
         if self._host_cursor + region.extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             region.close()
             raise MemoryError("native core host-address range exhausted")
-        self._host_cursor += region.extent
+        # Leave one unmapped virtual guard page between distinct HostRegions so
+        # export zero-range coalescing (capture.rs merge_ranges) never spans two
+        # separate cuMemHostRegister allocations in one cuMemsetD8_v2 call.
+        self._host_cursor += region.extent + mmap.PAGESIZE
         self.host_regions.append(region)
         return region
 
