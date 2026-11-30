@@ -617,12 +617,20 @@ class ScratchPool:
         if self.unbacked:
             if not discard_unbacked:
                 raise RuntimeError("cannot retire unbacked ScratchPool; call materialize() first")
-            has_live = any(
-                block["state"] != "inactive"
+            live_bytes = sum(
+                block["size"]
                 for segment in torch.cuda.memory_snapshot(self.pool_id, include_traces=False)
                 for block in segment["blocks"]
+                if block["state"] != "inactive"
             )
-            if has_live:
+            if live_bytes:
+                total_unbacked = sum(size for _, size in self.unbacked)
+                free_mib = torch.cuda.mem_get_info(self.storage.device)[0] >> 20
+                print(
+                    f"[ScratchPool.retire] pool_id={self.pool_id} has live_mib={live_bytes >> 20} "
+                    f"unbacked_mib={total_unbacked >> 20} free_mib={free_mib}; materializing",
+                    flush=True,
+                )
                 self.materialize()
             else:
                 torch.cuda.synchronize(self.storage.device)
