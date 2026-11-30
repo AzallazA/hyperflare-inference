@@ -1185,7 +1185,7 @@ impl NativeModel {
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
         let integrated = self.ranks.iter().any(|rank| rank.integrated);
-        let prepared = crate::offload::prepare_with_inputs_budget(
+        let prepared = crate::offload::prepare_with_inputs_budget_with_progress(
             &options.prefix_cache,
             identity,
             geometry,
@@ -1197,6 +1197,7 @@ impl NativeModel {
                 integrated,
             },
             planned_host_budget,
+            |step| phase.detail(step),
         )?;
         phase.finish(self.attach_offload(prepared)?);
         Ok(())
