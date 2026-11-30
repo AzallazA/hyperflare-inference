@@ -25,7 +25,7 @@ _SECTIONS = {
                "scheduler_checkpoint_extra_work_fraction": (int, float)},
     "defaults": {"model": str, "max_concurrency": int},
     "memory": {"reserve": str},
-    "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str},
+    "preparation": {"compile_workers": int, "compile_headroom": str, "autotune_effort": str, "checkpoint_token_file": str},
     "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
                      "compression": str},
     "paths": {"hub_cache": str, "kernel_cache": str, "core_cache": str, "export_staging": str,
@@ -39,6 +39,7 @@ _BUILT_IN = {
     "server.scheduler_checkpoint_extra_work_fraction": 0.05,
     "memory.reserve": "0",
     "preparation.compile_workers": 0,
+    "preparation.compile_headroom": "8G",
     "preparation.autotune_effort": "default",
     "preparation.checkpoint_token_file": "~/.config/flare/agent.token",
     "prefix_cache.memory": "", "prefix_cache.disk_limit": "", "prefix_cache.drain_on_shutdown": "", "prefix_cache.max_age": "off",
@@ -97,6 +98,7 @@ class Configuration:
                 raise UsageError(f"{resolved}: unknown section [{section}]")
         configuration = cls(resolved, values, True)
         parse_size(configuration.get("memory.reserve").value)
+        parse_size(configuration.get("preparation.compile_headroom").value, "compile_headroom in [preparation]")
         for key in ("prefix_cache.memory", "prefix_cache.disk_limit"):
             if configuration.get(key).value:
                 parse_size(configuration.get(key).value, key.replace(".", " "))

@@ -4,7 +4,7 @@
 
 """Compile prepared model forwards and capture CUDA graphs for their shapes."""
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from time import monotonic
 
 import torch
@@ -14,8 +14,23 @@ from ignition.progress import graph_catalog, phase
 from .aot import DeferredCompiledForward, ForwardCache, allocation_order
 from .collectives import warmup_wait
 from .compilation import _defer_full_collection
+from .export_speed import forward_compile_settings
 from .host_memory import release_unused
 from .runtime_core import capture_graph, instantiate_graph, record_export_graph
+
+
+@contextmanager
+def _capture_collectives(collective, *, stream):
+    raw = (() if collective is None
+           else tuple(collective) if isinstance(collective, (tuple, list))
+           else (collective,))
+    seen = set()
+    with ExitStack() as stack:
+        for item in raw:
+            if item is not None and id(item) not in seen:
+                seen.add(id(item))
+                stack.enter_context(item.capture(stream=stream))
+        yield
 
 
 _warmup_streams = {}
@@ -76,6 +91,30 @@ def _capture_order(names, compiled, coordinator):
     return allocation_order(names, sizes, coordinator)
 
 
+def pool_request_report(compiled):
+    """One line: every compiled forward's Inductor graph-pool requests (``capture_allocation_sizes``), largest first.
+    TP3 fork diagnostic for the Inductor-planned memory scheme: all serving graphs allocate their combined pools from
+    one shared graph pool, so the largest request bounds the "Graph capture pool" and the KV that remains."""
+    rows = []
+    for name, forward in compiled.items():
+        try:
+            sizes = tuple(forward.capture_allocation_sizes)
+        except AttributeError:  # an eager or guarded forward without an Inductor memory plan
+            continue
+        rows.append((max(sizes, default=0), sum(sizes), name, sizes))
+    if not rows:
+        return "Graph pool requests: no compiled forward reports a memory plan"
+    rows.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+
+    def mib(value):
+        return f"{value / (1 << 20):.1f}"
+
+    entries = ", ".join(f"{name} {mib(total)}" + ("" if len(sizes) <= 1 else f" ({'+'.join(mib(s) for s in sizes)})")
+                        for _, total, name, sizes in rows)
+    return (f"Graph pool requests (MiB, {len(rows)} compiled forwards, largest first; max {mib(rows[0][0])} "
+            f"in {rows[0][2]}): {entries}")
+
+
 @_defer_full_collection()
 def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      collective=None, coordinator=None, compile_decoder=True, materialize=None,
@@ -115,10 +154,14 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     _seed_warmup_workspaces(warm, device)
     with ExitStack() as capture_scope:
         if compile_decoder:
+            # TP3 fork: FLARE_EXPORT_FORWARD_WORKERS / _WORKER_GIB / _WORKER_VRAM_MIB after tuning (export_speed.py); unset = tuning budget.
+            compile_workers, forward_worker_bytes, forward_worker_device_bytes = forward_compile_settings(session)
             cache = ForwardCache(namespace=session.namespace.to_dict(), device=device, root=cache_root,
                                  headroom_bytes=getattr(session, "headroom_bytes", 0),
                                  options=compile_options,
-                                 compile_workers=getattr(session, "requested_compile_workers", None),
+                                 compile_workers=compile_workers,
+                                 forward_worker_bytes=forward_worker_bytes,
+                                 forward_worker_device_bytes=forward_worker_device_bytes,
                                  lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune)
             forwards = {name: function for name, function in functions.items()
                         if name in names and signatures[name].kind in compile_kinds}
@@ -167,6 +210,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 warm.synchronize()
                 stage.update(advance=1)
         stream.wait_stream(warm)
+        torch.cuda.empty_cache()
         ordered_names = _capture_order(names, compiled, coordinator)
         retired = False
         with phase(progress, label, total=len(names)) as stage:
@@ -186,7 +230,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 stream.wait_stream(torch.cuda.current_stream(device))
                 exporting = retain_graphs and warmup_storage is not None
                 graph = torch.cuda.CUDAGraph(keep_graph=True) if exporting else capture_graph(retain_graphs=retain_graphs)
-                communication = nullcontext() if collective is None else collective.capture(stream=stream)
+                communication = _capture_collectives(collective, stream=stream)
                 def memory_detail():
                     free, total = torch.cuda.mem_get_info(device)
                     allocated = torch.cuda.memory_allocated(device)
