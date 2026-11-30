@@ -161,6 +161,7 @@ pub(super) fn prepare_validated_inference(
     use super::inference::{Constraint, RawPrompt};
     let opts = &request.options;
     if opts.sampling.steering_scale.unwrap_or(0.) != 0.
+        && config.contract.core_parameter("steering_scale").is_none()
         && config.steering_sidecar_sha256.is_none()
     {
         return Err(crate::Error::admission(
@@ -362,11 +363,13 @@ pub(super) fn prepare_validated_inference(
         message_boundaries.sort_unstable();
         message_boundaries.dedup();
     }
-    let mut sampling = sampling_parameters(object, &config.sampling_defaults, &config.sampling_ranges)?;
+    let (mut sampling, core_parameters) = resolve_steering_and_parameters(
+        config,
+        object,
+        opts.sampling.steering_scale,
+        &opts.core_parameters,
+    )?;
     sampling.seed = sampling.seed.wrapping_add(index as u64);
-    let core_parameters = config
-        .contract
-        .resolve_core_parameters(&opts.core_parameters)?;
     if let Some(event) = config
         .steering_sidecar_sha256
         .and_then(|digest| crate::cache::steering_conditioning_event(
@@ -690,6 +693,127 @@ fn requests_continuation(value: Option<&Value>) -> bool {
     })
 }
 
+pub(super) fn resolve_steering_and_parameters(
+    config: &ModelConfig,
+    object: &Map<String, Value>,
+    requested_legacy_steering: Option<f64>,
+    requested_core_parameters: &crate::model::CoreParameters,
+) -> Result<(SamplingParameters, crate::model::CoreParameters)> {
+    let steering_core_param = config.contract.core_parameter("steering_scale");
+    let has_legacy_steering = config.steering_sidecar_sha256.is_some();
+
+    let mut sampling_object = object.clone();
+    let mut effective_core = requested_core_parameters.clone();
+
+    if let Some(param) = steering_core_param {
+        // #505 core: steering_scale is a declared CoreParameter; legacy top-level and
+        // chat_template_kwargs steering_scale seamlessly translate into core_parameters.
+        if let (Some(legacy), Some(&core)) = (
+            requested_legacy_steering,
+            effective_core.get("steering_scale"),
+        ) {
+            if !legacy.is_finite() || !core.is_finite() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "steering_scale must be a finite number",
+                ));
+            }
+            if crate::model::contract::canonical_core_parameter(legacy as f32)
+                != crate::model::contract::canonical_core_parameter(core)
+            {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "steering_scale and core_parameters.steering_scale must match",
+                ));
+            }
+        }
+        if let Some(legacy) = requested_legacy_steering {
+            if !legacy.is_finite() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "steering_scale must be a finite number",
+                ));
+            }
+            let clamped = match param.range {
+                Some(range) => legacy.clamp(f64::from(range.min), f64::from(range.max)),
+                None => legacy,
+            };
+            let narrowed = clamped as f32;
+            if !narrowed.is_finite() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "steering_scale must be a finite number",
+                ));
+            }
+            if clamped > 0. && narrowed < f32::MIN_POSITIVE {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "steering_scale must be 0 or a positive normal FP32 value",
+                ));
+            }
+            effective_core.insert(
+                "steering_scale".into(),
+                crate::model::contract::canonical_core_parameter(narrowed),
+            );
+        } else if let Some(&core) = effective_core.get("steering_scale") {
+            if !core.is_finite() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "steering_scale must be a finite number",
+                ));
+            }
+            let clamped = match param.range {
+                Some(range) => core.clamp(range.min, range.max),
+                None => core,
+            };
+            if clamped > 0. && clamped < f32::MIN_POSITIVE {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "steering_scale must be 0 or a positive normal FP32 value",
+                ));
+            }
+        }
+        // Keep sampling.steering_scale at default 0.0 on #505 cores; the graph reads CoreParameter.
+        sampling_object.remove("steering_scale");
+    } else if has_legacy_steering {
+        // Legacy #404 core: translate core_parameters.steering_scale into sampling.steering_scale.
+        if let Some(core) = effective_core.remove("steering_scale") {
+            if !core.is_finite() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "steering_scale must be a finite number",
+                ));
+            }
+            if let Some(legacy) = requested_legacy_steering {
+                if !legacy.is_finite() {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "steering_scale must be a finite number",
+                    ));
+                }
+                if crate::model::contract::canonical_core_parameter(legacy as f32)
+                    != crate::model::contract::canonical_core_parameter(core)
+                {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "steering_scale and core_parameters.steering_scale must match",
+                    ));
+                }
+            } else {
+                sampling_object.insert("steering_scale".into(), serde_json::json!(f64::from(core)));
+            }
+        }
+    }
+
+    let sampling = sampling_parameters(
+        &sampling_object,
+        &config.sampling_defaults,
+        &config.sampling_ranges,
+    )?;
+    let core_parameters = config.contract.resolve_core_parameters(&effective_core)?;
+    Ok((sampling, core_parameters))
+}
+
 pub(super) fn sampling_parameters(
     object: &Map<String, Value>,
     defaults: &SamplingParameters,
@@ -798,6 +922,7 @@ fn integer(object: &Map<String, Value>, name: &str, default: u64) -> Result<u64>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::admission::validate_prompt;
 
     fn png_data_url(width: u32, height: u32) -> String {
         let mut info = png::Info::with_size(width, height);
@@ -1220,6 +1345,349 @@ mod tests {
         )
         .unwrap();
         assert_eq!(normal.steering_scale, f32::MIN_POSITIVE);
+    }
+
+    fn test_frontend_and_config() -> (Frontend, crate::grammar::GrammarCompiler, ModelConfig) {
+        use crate::frontend::{
+            Asset, FrontendAssets, FrontendSettings, PromptEncoder, TemplateEncoding,
+            TokenizerSettings,
+        };
+        use sha2::{Digest, Sha256};
+        use tokenizers::{AddedToken, Tokenizer};
+
+        let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .collect();
+        alphabet.sort_unstable();
+        let vocabulary = alphabet
+            .into_iter()
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), id as u32))
+            .collect::<tokenizers::models::bpe::Vocab>();
+        let model = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocabulary, Vec::new())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+        ));
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        tokenizer
+            .add_special_tokens(["<bos>", "<eos>"].map(|s| AddedToken::from(s, true)))
+            .unwrap();
+        let eos = tokenizer.token_to_id("<eos>").unwrap();
+        let bytes = tokenizer.to_string(false).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "flare-request-steering-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let template_text = "{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% mark %}{% endfor %}assistant:";
+        let template_path = path.with_extension("jinja");
+        std::fs::write(&template_path, template_text).unwrap();
+        let settings: FrontendSettings = serde_json::from_value(serde_json::json!({
+            "tokenizer": {},
+            "eos_token_ids": [eos],
+            "prompt_encoder": i32::from(PromptEncoder::Jinja),
+        }))
+        .unwrap();
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: path.clone(),
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(bytes.as_bytes())),
+                },
+                tokens: TokenizerSettings::default(),
+                chat_template: Some(Asset {
+                    path: template_path.clone(),
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(template_text.as_bytes())),
+                }),
+            },
+            Default::default(),
+            &settings,
+        )
+        .unwrap()
+        .with_template_encoding(TemplateEncoding::Text);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&template_path);
+        let mut config = crate::frontend::test_support::model_config(
+            crate::frontend::test_support::contract("deepseek41"),
+        );
+        config.eos_token_ids = vec![eos];
+        let compiler = crate::grammar::GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &config.eos_token_ids,
+            &[],
+        )
+        .unwrap();
+        (frontend, compiler, config)
+    }
+
+    fn core_505_config(base: &ModelConfig) -> ModelConfig {
+        let mut config = base.clone();
+        config.steering_sidecar_sha256 = None;
+        config.sampling_ranges.steering_scale = None;
+        config.contract.core_parameters = vec![crate::model::contract::CoreParameter {
+            name: "steering_scale".into(),
+            default_value: 0.0,
+            range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 1.0 }),
+        }];
+        config
+    }
+
+    fn core_404_config(base: &ModelConfig) -> ModelConfig {
+        let mut config = base.clone();
+        config.steering_sidecar_sha256 = Some([0x5a; 32]);
+        config.sampling_ranges.steering_scale = Some(SamplingRange { min: 0.0, max: 1.0 });
+        config.contract.core_parameters.clear();
+        config
+    }
+
+    #[test]
+    fn core_505_supports_core_parameters_across_all_protocols_and_legacy_translation() {
+        use crate::server::protocol::{self, Protocol};
+        let (frontend, compiler, base) = test_frontend_and_config();
+        let config = core_505_config(&base);
+
+        // 1. core_parameters.steering_scale works across all 4 protocols.
+        for (protocol, mut body) in [
+            (Protocol::Chat, serde_json::json!({"messages":[{"role":"user","content":"hi"}]})),
+            (Protocol::Completions, serde_json::json!({"prompt":"hi"})),
+            (Protocol::Responses, serde_json::json!({"input":"hi"})),
+            (Protocol::Messages, serde_json::json!({"max_tokens": 8, "messages":[{"role":"user","content":"hi"}]})),
+        ] {
+            body.as_object_mut().unwrap().insert(
+                "core_parameters".into(),
+                serde_json::json!({"steering_scale": 1.0}),
+            );
+            let decoded = protocol::decode(protocol, body, false).unwrap();
+            let prepared = prepare_validated_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(prepared.prompt.core_parameters["steering_scale"], 1.0);
+            assert_eq!(prepared.prompt.sampling.steering_scale, 0.0);
+            validate_prompt(&config, &prepared.prompt).unwrap();
+        }
+
+        // 2. Legacy top-level and chat_template_kwargs translate seamlessly into core_parameters
+        //    and produce identical prefix-cache identity as core_parameters.steering_scale.
+        let via_core = {
+            let decoded = protocol::decode(
+                Protocol::Chat,
+                serde_json::json!({"messages":[{"role":"user","content":"hi"}],"core_parameters":{"steering_scale": 1.0}}),
+                false,
+            ).unwrap();
+            prepare_validated_inference(&frontend, None, &compiler, &config, &decoded.request, 0, false, None).unwrap()
+        };
+        let via_top = {
+            let decoded = protocol::decode(
+                Protocol::Chat,
+                serde_json::json!({"messages":[{"role":"user","content":"hi"}],"steering_scale": 1.0}),
+                false,
+            ).unwrap();
+            prepare_validated_inference(&frontend, None, &compiler, &config, &decoded.request, 0, false, None).unwrap()
+        };
+        let via_kwargs = {
+            let decoded = protocol::decode(
+                Protocol::Chat,
+                serde_json::json!({"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"steering_scale": 0.5}}),
+                false,
+            ).unwrap();
+            prepare_validated_inference(&frontend, None, &compiler, &config, &decoded.request, 0, false, None).unwrap()
+        };
+        let unsteered = {
+            let decoded = protocol::decode(
+                Protocol::Chat,
+                serde_json::json!({"messages":[{"role":"user","content":"hi"}]}),
+                false,
+            ).unwrap();
+            prepare_validated_inference(&frontend, None, &compiler, &config, &decoded.request, 0, false, None).unwrap()
+        };
+        assert_eq!(via_top.prompt.core_parameters, via_core.prompt.core_parameters);
+        assert_eq!(via_top.prompt.sampling.steering_scale, 0.0);
+        assert_eq!(via_kwargs.prompt.core_parameters["steering_scale"], 0.5);
+        assert_eq!(unsteered.prompt.core_parameters["steering_scale"], 0.0);
+        validate_prompt(&config, &via_top.prompt).unwrap();
+        validate_prompt(&config, &via_kwargs.prompt).unwrap();
+        validate_prompt(&config, &unsteered.prompt).unwrap();
+
+        // Prefix-cache salting: steering_scale=1.0 via legacy and core_parameters share a key,
+        // while steering_scale=0.0 is strictly isolated.
+        let prefix_key = |p: &Prompt| {
+            let mut h = crate::cache::PrefixHistory::with_core_parameters(
+                config.identity,
+                p.core_parameters.iter().map(|(k, &v)| (k.as_str(), v)),
+            );
+            h.append(&p.tokens, &p.conditioning).unwrap();
+            h.key_at(p.tokens.len() as u64).unwrap()
+        };
+        assert_eq!(prefix_key(&via_core.prompt), prefix_key(&via_top.prompt));
+        assert_ne!(prefix_key(&via_core.prompt), prefix_key(&unsteered.prompt));
+        assert_ne!(prefix_key(&via_core.prompt), prefix_key(&via_kwargs.prompt));
+
+        // 3. Clamping [0.0, 1.0], -0.0 -> +0.0 canonicalization, f32::MIN_POSITIVE, and subnormal rejection.
+        for (body, expected) in [
+            (serde_json::json!({"messages":[{"role":"user","content":"hi"}],"core_parameters":{"steering_scale": -1.0}}), 0.0f32),
+            (serde_json::json!({"messages":[{"role":"user","content":"hi"}],"core_parameters":{"steering_scale": 2.0}}), 1.0f32),
+            (serde_json::json!({"messages":[{"role":"user","content":"hi"}],"core_parameters":{"steering_scale": -0.0}}), 0.0f32),
+            (serde_json::json!({"messages":[{"role":"user","content":"hi"}],"core_parameters":{"steering_scale": f64::from(f32::MIN_POSITIVE)}}), f32::MIN_POSITIVE),
+            (serde_json::json!({"messages":[{"role":"user","content":"hi"}],"steering_scale": 1e100}), 1.0f32),
+            (serde_json::json!({"messages":[{"role":"user","content":"hi"}],"steering_scale": -1e100}), 0.0f32),
+            (serde_json::json!({"messages":[{"role":"user","content":"hi"}],"steering_scale": -0.0}), 0.0f32),
+            (serde_json::json!({"messages":[{"role":"user","content":"hi"}],"steering_scale": f64::from(f32::MIN_POSITIVE)}), f32::MIN_POSITIVE),
+        ] {
+            let decoded = protocol::decode(Protocol::Chat, body, false).unwrap();
+            let prepared = prepare_validated_inference(&frontend, None, &compiler, &config, &decoded.request, 0, false, None).unwrap();
+            assert_eq!(
+                prepared.prompt.core_parameters["steering_scale"].to_bits(),
+                expected.to_bits()
+            );
+            validate_prompt(&config, &prepared.prompt).unwrap();
+        }
+        // Legacy subnormals on #505 core rejected with AdmissionError::Invalid.
+        for tiny in [1e-40_f64, 1e-320_f64] {
+            let decoded = protocol::decode(
+                Protocol::Chat,
+                serde_json::json!({"messages":[{"role":"user","content":"hi"}],"steering_scale": tiny}),
+                false,
+            ).unwrap();
+            let err = prepare_validated_inference(&frontend, None, &compiler, &config, &decoded.request, 0, false, None).err().unwrap();
+            assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))), "{tiny}: {err}");
+        }
+        // Direct subnormal in core_parameters (bypassing decode) is also rejected.
+        let mut direct_core = crate::model::CoreParameters::new();
+        direct_core.insert("steering_scale".into(), 1e-40_f32);
+        let err = resolve_steering_and_parameters(&config, &Map::new(), None, &direct_core).unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))), "{err}");
+        // Direct mismatch between legacy and core_parameters is rejected.
+        let mut direct_match_err = crate::model::CoreParameters::new();
+        direct_match_err.insert("steering_scale".into(), 1.0_f32);
+        let err = resolve_steering_and_parameters(&config, &Map::new(), Some(0.5), &direct_match_err).unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))), "{err}");
+
+        // 4. Non-regression of PR #621: unknown core_parameters rejected; other declared params work.
+        let decoded_unknown = protocol::decode(
+            Protocol::Chat,
+            serde_json::json!({"messages":[{"role":"user","content":"hi"}],"core_parameters":{"steering_scale": 1.0, "unknown": 0.5}}),
+            false,
+        ).unwrap();
+        assert!(prepare_validated_inference(&frontend, None, &compiler, &config, &decoded_unknown.request, 0, false, None).is_err());
+
+        let mut multi_config = config.clone();
+        multi_config.contract.core_parameters.push(crate::model::contract::CoreParameter {
+            name: "gain".into(),
+            default_value: 0.25,
+            range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 2.0 }),
+        });
+        let decoded_multi = protocol::decode(
+            Protocol::Chat,
+            serde_json::json!({"messages":[{"role":"user","content":"hi"}],"steering_scale": 0.75, "core_parameters":{"gain": 1.5}}),
+            false,
+        ).unwrap();
+        let prepared_multi = prepare_validated_inference(&frontend, None, &compiler, &multi_config, &decoded_multi.request, 0, false, None).unwrap();
+        assert_eq!(prepared_multi.prompt.core_parameters["steering_scale"], 0.75);
+        assert_eq!(prepared_multi.prompt.core_parameters["gain"], 1.5);
+        validate_prompt(&multi_config, &prepared_multi.prompt).unwrap();
+    }
+
+    #[test]
+    fn legacy_404_core_translates_core_parameters_steering_scale_and_preserves_validation() {
+        use crate::server::protocol::{self, Protocol};
+        let (frontend, compiler, base) = test_frontend_and_config();
+        let config = core_404_config(&base);
+
+        // 1. core_parameters.steering_scale translates into sampling.steering_scale across all 4 protocols.
+        for (protocol, mut body) in [
+            (Protocol::Chat, serde_json::json!({"messages":[{"role":"user","content":"hi"}]})),
+            (Protocol::Completions, serde_json::json!({"prompt":"hi"})),
+            (Protocol::Responses, serde_json::json!({"input":"hi"})),
+            (Protocol::Messages, serde_json::json!({"max_tokens": 8, "messages":[{"role":"user","content":"hi"}]})),
+        ] {
+            body.as_object_mut().unwrap().insert(
+                "core_parameters".into(),
+                serde_json::json!({"steering_scale": 1.0}),
+            );
+            let decoded = protocol::decode(protocol, body, false).unwrap();
+            let prepared = prepare_validated_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(prepared.prompt.sampling.steering_scale, 1.0);
+            assert!(prepared.prompt.core_parameters.is_empty());
+            assert_eq!(prepared.prompt.conditioning.len(), 1);
+            assert_eq!(prepared.prompt.conditioning[0].position, 0);
+            validate_prompt(&config, &prepared.prompt).unwrap();
+        }
+
+        // 2. Clamping and -0.0 -> +0.0 canonicalization work through translation.
+        for (scale, expected) in [(-1.0_f64, 0.0_f32), (2.0_f64, 1.0_f32), (-0.0_f64, 0.0_f32)] {
+            let decoded = protocol::decode(
+                Protocol::Chat,
+                serde_json::json!({"messages":[{"role":"user","content":"hi"}],"core_parameters":{"steering_scale": scale}}),
+                false,
+            ).unwrap();
+            let prepared = prepare_validated_inference(&frontend, None, &compiler, &config, &decoded.request, 0, false, None).unwrap();
+            assert_eq!(prepared.prompt.sampling.steering_scale.to_bits(), expected.to_bits());
+            assert!(prepared.prompt.core_parameters.is_empty());
+        }
+
+        // 3. Direct subnormal and mismatch rejections on legacy #404 core.
+        let mut subnormal_core = crate::model::CoreParameters::new();
+        subnormal_core.insert("steering_scale".into(), 1e-40_f32);
+        let err = resolve_steering_and_parameters(&config, &Map::new(), None, &subnormal_core).unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))), "{err}");
+
+        let mut mismatch_core = crate::model::CoreParameters::new();
+        mismatch_core.insert("steering_scale".into(), 1.0_f32);
+        let err = resolve_steering_and_parameters(&config, &Map::new(), Some(0.5), &mismatch_core).unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))), "{err}");
+
+        // 4. Unknown other core_parameters keys are still rejected (PR #621 non-regression).
+        let decoded_unknown = protocol::decode(
+            Protocol::Chat,
+            serde_json::json!({"messages":[{"role":"user","content":"hi"}],"core_parameters":{"steering_scale": 1.0, "unknown": 0.5}}),
+            false,
+        ).unwrap();
+        assert!(prepare_validated_inference(&frontend, None, &compiler, &config, &decoded_unknown.request, 0, false, None).is_err());
+
+        // 5. Unsteered core rejects both legacy nonzero steering_scale (Feature) and core_parameters.steering_scale.
+        let mut unsteered = base.clone();
+        unsteered.steering_sidecar_sha256 = None;
+        unsteered.sampling_ranges.steering_scale = None;
+        unsteered.contract.core_parameters.clear();
+        let decoded_legacy = protocol::decode(
+            Protocol::Chat,
+            serde_json::json!({"messages":[{"role":"user","content":"hi"}],"steering_scale": 1.0}),
+            false,
+        ).unwrap();
+        let err = prepare_validated_inference(&frontend, None, &compiler, &unsteered, &decoded_legacy.request, 0, false, None).err().unwrap();
+        assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))), "{err}");
+        let decoded_cp = protocol::decode(
+            Protocol::Chat,
+            serde_json::json!({"messages":[{"role":"user","content":"hi"}],"core_parameters":{"steering_scale": 1.0}}),
+            false,
+        ).unwrap();
+        assert!(prepare_validated_inference(&frontend, None, &compiler, &unsteered, &decoded_cp.request, 0, false, None).is_err());
     }
 }
 

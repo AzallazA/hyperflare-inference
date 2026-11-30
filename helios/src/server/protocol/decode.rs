@@ -46,11 +46,12 @@ fn reject(v: &Value, keys: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-fn core_parameter_map(value: &Value) -> Result<crate::model::CoreParameters> {
+fn core_parameter_map(value: &Value) -> Result<(crate::model::CoreParameters, Option<f64>)> {
     let object = value
         .as_object()
         .ok_or("core_parameters must be a JSON object")?;
     let mut result = crate::model::CoreParameters::new();
+    let mut steering_scale_raw = None;
     for (name, value) in object {
         if name.is_empty() {
             return Err("core_parameters names must be nonempty".into());
@@ -63,15 +64,24 @@ fn core_parameter_map(value: &Value) -> Result<crate::model::CoreParameters> {
             .filter(|value| value.is_finite() && value.abs() <= f32::MAX as f64)
             .ok_or_else(|| format!("core_parameters.{name} must be a finite FP32 number"))?;
         let narrowed = wide as f32;
+        if name == "steering_scale" && wide > 0. && narrowed < f32::MIN_POSITIVE {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Invalid,
+                "steering_scale must be 0 or a positive normal FP32 value",
+            ));
+        }
         if !narrowed.is_finite() || (wide != 0. && narrowed == 0.) {
             return Err(format!("core_parameters.{name} is outside the finite FP32 range").into());
+        }
+        if name == "steering_scale" {
+            steering_scale_raw = Some(wide);
         }
         result.insert(
             name.clone(),
             crate::model::contract::canonical_core_parameter(narrowed),
         );
     }
-    Ok(result)
+    Ok((result, steering_scale_raw))
 }
 fn strings(v: Option<&Value>) -> Result<Vec<String>> {
     match v {
@@ -663,8 +673,11 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             options.template.insert(key.into(), value.clone());
         }
     }
+    let mut core_steering_scale = None;
     if present(body, "core_parameters") {
-        options.core_parameters = core_parameter_map(&body["core_parameters"])?;
+        let (params, steering_raw) = core_parameter_map(&body["core_parameters"])?;
+        options.core_parameters = params;
+        core_steering_scale = steering_raw;
     }
     if present(body, "chat_template_kwargs") {
         let mut template = body["chat_template_kwargs"]
@@ -686,6 +699,14 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             options.sampling.steering_scale = Some(nested);
         }
         options.template.extend(template);
+    }
+    if let (Some(legacy), Some(core)) = (options.sampling.steering_scale, core_steering_scale)
+        && legacy != core
+    {
+        return Err(crate::Error::admission(
+            crate::AdmissionError::Invalid,
+            "steering_scale and core_parameters.steering_scale must match",
+        ));
     }
     if options.sampling.steering_scale.is_some_and(|scale| scale != 0.0)
         && !matches!(protocol, Protocol::Chat | Protocol::Completions)
@@ -1092,6 +1113,82 @@ mod tests {
             json!({"core_parameters": {"alpha": 1e-100}}),
         ] {
             assert!(chat(invalid.clone()).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn core_parameters_steering_scale_decodes_across_protocols_rejects_subnormals_and_conflicts() {
+        // core_parameters.steering_scale works across all 4 protocols.
+        for (protocol, mut body) in [
+            (Protocol::Chat, json!({"messages":[{"role":"user","content":"x"}]})),
+            (Protocol::Completions, json!({"prompt":"x"})),
+            (Protocol::Responses, json!({"input":"x"})),
+            (Protocol::Messages, json!({"max_tokens": 4, "messages":[{"role":"user","content":"x"}]})),
+        ] {
+            body.as_object_mut().unwrap().insert(
+                "core_parameters".into(),
+                json!({"steering_scale": 1.0}),
+            );
+            let decoded = decode(protocol, body, false).unwrap();
+            assert_eq!(decoded.request.options.core_parameters["steering_scale"], 1.0);
+            assert_eq!(decoded.request.options.sampling.steering_scale, None);
+        }
+
+        let chat = |extra: Value| {
+            let mut body = json!({"messages":[{"role":"user","content":"x"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            decode(Protocol::Chat, body, false)
+        };
+
+        // -0.0 canonicalizes to +0.0; f32::MIN_POSITIVE is accepted.
+        let neg_zero = chat(json!({"core_parameters": {"steering_scale": -0.0}})).unwrap();
+        assert_eq!(
+            neg_zero.request.options.core_parameters["steering_scale"].to_bits(),
+            0.0f32.to_bits()
+        );
+        let min_pos = chat(json!({"core_parameters": {"steering_scale": f64::from(f32::MIN_POSITIVE)}})).unwrap();
+        assert_eq!(
+            min_pos.request.options.core_parameters["steering_scale"],
+            f32::MIN_POSITIVE
+        );
+
+        // Positive subnormals (1e-40) and f32 underflows (1e-320) are rejected with AdmissionError::Invalid.
+        for tiny in [1e-40_f64, 1e-45_f64, 1e-320_f64] {
+            let err = chat(json!({"core_parameters": {"steering_scale": tiny}}))
+                .err()
+                .unwrap();
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Invalid(_))),
+                "{tiny}: {err}"
+            );
+        }
+
+        // Matching combinations across top-level, chat_template_kwargs, and core_parameters succeed
+        // (including non-dyadic decimals like 0.3 and -0.0 == 0.0).
+        for matching in [
+            json!({"steering_scale": 0.3, "core_parameters": {"steering_scale": 0.3}}),
+            json!({"chat_template_kwargs": {"steering_scale": 0.3}, "core_parameters": {"steering_scale": 0.3}}),
+            json!({"steering_scale": 0.5, "chat_template_kwargs": {"steering_scale": 0.5}, "core_parameters": {"steering_scale": 0.5}}),
+            json!({"steering_scale": -0.0, "core_parameters": {"steering_scale": 0.0}}),
+            json!({"steering_scale": 1.0, "core_parameters": {"steering_scale": 1}}),
+        ] {
+            assert!(chat(matching.clone()).is_ok(), "{matching}");
+        }
+
+        // 3-way conflict detection rejects any mismatch across the 3 steering_scale fields.
+        for conflicting in [
+            json!({"steering_scale": 0.5, "chat_template_kwargs": {"steering_scale": 1.0}}),
+            json!({"steering_scale": 0.5, "core_parameters": {"steering_scale": 1.0}}),
+            json!({"chat_template_kwargs": {"steering_scale": 0.5}, "core_parameters": {"steering_scale": 1.0}}),
+            json!({"steering_scale": 0.5, "chat_template_kwargs": {"steering_scale": 0.5}, "core_parameters": {"steering_scale": 1.0}}),
+            json!({"steering_scale": 0.5, "chat_template_kwargs": {"steering_scale": 1.0}, "core_parameters": {"steering_scale": 1.0}}),
+            json!({"steering_scale": 0.0, "core_parameters": {"steering_scale": 0.5}}),
+            json!({"steering_scale": 0.5, "core_parameters": {"steering_scale": 0.0}}),
+            json!({"steering_scale": 0.3, "core_parameters": {"steering_scale": 0.30000001}}),
+        ] {
+            assert!(chat(conflicting.clone()).is_err(), "{conflicting}");
         }
     }
 }
