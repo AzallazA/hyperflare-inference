@@ -1614,10 +1614,14 @@ fn gather_threads(bytes: usize, max_threads: usize) -> usize {
 struct GatherJob {
     data: *const u8,
     data_len: usize,
+    scales: *const u8,
+    scales_len: usize,
     ids: *const i64,
     ids_len: usize,
     output: *mut u8,
+    out_scales: *mut u8,
     row_bytes: usize,
+    scale_row_bytes: usize,
     threads: usize,
     generation: u64,
 }
@@ -1648,10 +1652,14 @@ impl GatherPool {
                 job: std::sync::Mutex::new(GatherJob {
                     data: std::ptr::null(),
                     data_len: 0,
+                    scales: std::ptr::null(),
+                    scales_len: 0,
                     ids: std::ptr::null(),
                     ids_len: 0,
                     output: std::ptr::null_mut(),
+                    out_scales: std::ptr::null_mut(),
                     row_bytes: 0,
+                    scale_row_bytes: 0,
                     threads: 0,
                     generation: 0,
                 }),
@@ -1669,7 +1677,19 @@ impl GatherPool {
                         crate::os::unpin_current_thread();
                         let mut seen = 0u64;
                         loop {
-                            let (data, data_len, ids, ids_len, output, row_bytes, threads) = {
+                            let (
+                                data,
+                                data_len,
+                                scales,
+                                scales_len,
+                                ids,
+                                ids_len,
+                                output,
+                                out_scales,
+                                row_bytes,
+                                scale_row_bytes,
+                                threads,
+                            ) = {
                                 let mut guard = s.job.lock().unwrap_or_else(|e| e.into_inner());
                                 while guard.generation == seen {
                                     guard = s.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -1678,10 +1698,14 @@ impl GatherPool {
                                 (
                                     guard.data,
                                     guard.data_len,
+                                    guard.scales,
+                                    guard.scales_len,
                                     guard.ids,
                                     guard.ids_len,
                                     guard.output,
+                                    guard.out_scales,
                                     guard.row_bytes,
+                                    guard.scale_row_bytes,
                                     guard.threads,
                                 )
                             };
@@ -1699,7 +1723,24 @@ impl GatherPool {
                                                 output.add(start * row_bytes),
                                                 (end - start) * row_bytes,
                                             );
-                                            copy_rows(data_slice, row_bytes, ids_slice, out_slice);
+                                            if !scales.is_null() {
+                                                let scales_slice = std::slice::from_raw_parts(scales, scales_len);
+                                                let out_scales_slice = std::slice::from_raw_parts_mut(
+                                                    out_scales.add(start * scale_row_bytes),
+                                                    (end - start) * scale_row_bytes,
+                                                );
+                                                copy_rows_fused(
+                                                    data_slice,
+                                                    row_bytes,
+                                                    scales_slice,
+                                                    scale_row_bytes,
+                                                    ids_slice,
+                                                    out_slice,
+                                                    out_scales_slice,
+                                                );
+                                            } else {
+                                                copy_rows(data_slice, row_bytes, ids_slice, out_slice);
+                                            }
                                         }
                                     }
                                 }));
@@ -1743,10 +1784,14 @@ impl GatherPool {
             let mut job = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
             job.data = data.as_ptr();
             job.data_len = data.len();
+            job.scales = std::ptr::null();
+            job.scales_len = 0;
             job.ids = ids.as_ptr();
             job.ids_len = ids.len();
             job.output = output.as_mut_ptr();
+            job.out_scales = std::ptr::null_mut();
             job.row_bytes = row_bytes;
+            job.scale_row_bytes = 0;
             job.threads = active_chunks;
             job.generation = job.generation.wrapping_add(1);
             self.shared.wake.notify_all();
@@ -1766,6 +1811,107 @@ impl GatherPool {
             panic!("engram gather worker panicked");
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_fused(
+        &self,
+        weights: &[u8],
+        weight_row_bytes: usize,
+        scales: &[u8],
+        scale_row_bytes: usize,
+        ids: &[i64],
+        out_weights: &mut [u8],
+        out_scales: &mut [u8],
+        threads: usize,
+    ) {
+        let threads = threads.min(self.workers + 1);
+        if threads <= 1 {
+            copy_rows_fused(
+                weights,
+                weight_row_bytes,
+                scales,
+                scale_row_bytes,
+                ids,
+                out_weights,
+                out_scales,
+            );
+            return;
+        }
+        let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let rows_per = ids.len().div_ceil(threads);
+        let active_chunks = ids.len().div_ceil(rows_per);
+        if active_chunks <= 1 {
+            copy_rows_fused(
+                weights,
+                weight_row_bytes,
+                scales,
+                scale_row_bytes,
+                ids,
+                out_weights,
+                out_scales,
+            );
+            return;
+        }
+        let worker_chunks = active_chunks - 1;
+        self.shared.panicked.store(false, Ordering::Release);
+        self.shared.remaining.store(worker_chunks, Ordering::Release);
+        {
+            let mut job = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
+            job.data = weights.as_ptr();
+            job.data_len = weights.len();
+            job.scales = scales.as_ptr();
+            job.scales_len = scales.len();
+            job.ids = ids.as_ptr();
+            job.ids_len = ids.len();
+            job.output = out_weights.as_mut_ptr();
+            job.out_scales = out_scales.as_mut_ptr();
+            job.row_bytes = weight_row_bytes;
+            job.scale_row_bytes = scale_row_bytes;
+            job.threads = active_chunks;
+            job.generation = job.generation.wrapping_add(1);
+            self.shared.wake.notify_all();
+        }
+        let end0 = rows_per.min(ids.len());
+        let local_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            copy_rows_fused(
+                weights,
+                weight_row_bytes,
+                scales,
+                scale_row_bytes,
+                &ids[..end0],
+                &mut out_weights[..end0 * weight_row_bytes],
+                &mut out_scales[..end0 * scale_row_bytes],
+            );
+        }));
+        while self.shared.remaining.load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+        if let Err(payload) = local_res {
+            std::panic::resume_unwind(payload);
+        }
+        if self.shared.panicked.load(Ordering::Acquire) {
+            panic!("engram gather worker panicked");
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn prefetch_row(base: *const u8, row_bytes: usize, id: i64) {
+    if id >= 0 {
+        let ptr = unsafe { base.add(id as usize * row_bytes) };
+        if row_bytes == 256 {
+            prefetch_read(ptr);
+            prefetch_read(unsafe { ptr.add(64) });
+            prefetch_read(unsafe { ptr.add(128) });
+            prefetch_read(unsafe { ptr.add(192) });
+        } else {
+            let mut offset = 0;
+            while offset < row_bytes {
+                prefetch_read(unsafe { ptr.add(offset) });
+                offset += 64;
+            }
+        }
+    }
 }
 
 fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut [u8], max_threads: usize) {
@@ -1780,14 +1926,55 @@ fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut 
     copy_rows(data, row_bytes, ids, output);
 }
 
+fn gather_resident_pair(
+    weights: &Resident,
+    weight_row_bytes: usize,
+    scales: &Resident,
+    scale_row_bytes: usize,
+    ids: &[i64],
+    output: &mut [u8],
+    max_threads: usize,
+) {
+    let weight_bytes = ids.len() * weight_row_bytes;
+    let scale_bytes = ids.len() * scale_row_bytes;
+    let (out_weights, rest) = output.split_at_mut(weight_bytes);
+    let out_scales = &mut rest[..scale_bytes];
+    let threads = gather_threads(weight_bytes + scale_bytes, max_threads);
+    if threads > 1 {
+        GatherPool::global().run_fused(
+            weights.bytes(),
+            weight_row_bytes,
+            scales.bytes(),
+            scale_row_bytes,
+            ids,
+            out_weights,
+            out_scales,
+            threads,
+        );
+        return;
+    }
+    copy_rows_fused(
+        weights.bytes(),
+        weight_row_bytes,
+        scales.bytes(),
+        scale_row_bytes,
+        ids,
+        out_weights,
+        out_scales,
+    );
+}
+
 fn copy_rows(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
     let base = data.as_ptr();
+    let prefetch_init = ids.len().min(PREFETCH_DISTANCE);
+    for &id in &ids[..prefetch_init] {
+        // SAFETY: Every nonnegative ID in `ids` was validated against the plane extent.
+        unsafe { prefetch_row(base, row_bytes, id) };
+    }
     for (row, &id) in ids.iter().enumerate() {
         if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE) {
-            if next_id >= 0 {
-                // SAFETY: Every nonnegative ID in `ids` was validated against the plane extent.
-                prefetch_read(unsafe { base.add(next_id as usize * row_bytes) });
-            }
+            // SAFETY: Every nonnegative ID in `ids` was validated against the plane extent.
+            unsafe { prefetch_row(base, row_bytes, next_id) };
         }
         let target = &mut output[row * row_bytes..(row + 1) * row_bytes];
         if id < 0 {
@@ -1795,6 +1982,50 @@ fn copy_rows(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
         } else {
             let start = id as usize * row_bytes;
             target.copy_from_slice(&data[start..start + row_bytes]);
+        }
+    }
+}
+
+fn copy_rows_fused(
+    weights: &[u8],
+    weight_row_bytes: usize,
+    scales: &[u8],
+    scale_row_bytes: usize,
+    ids: &[i64],
+    out_weights: &mut [u8],
+    out_scales: &mut [u8],
+) {
+    let w_base = weights.as_ptr();
+    let s_base = scales.as_ptr();
+    // Lead-in prefetches overlap DRAM fetches for all cachelines of each weight row
+    // (+0, +64, +128, +192 for 256-byte rows) plus its scale row even on small decode batches.
+    let prefetch_init = ids.len().min(PREFETCH_DISTANCE);
+    for &id in &ids[..prefetch_init] {
+        // SAFETY: Every nonnegative ID in `ids` was validated against both plane extents.
+        unsafe {
+            prefetch_row(w_base, weight_row_bytes, id);
+            prefetch_row(s_base, scale_row_bytes, id);
+        }
+    }
+    for (row, &id) in ids.iter().enumerate() {
+        if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE) {
+            // SAFETY: Every nonnegative ID in `ids` was validated against both plane extents.
+            unsafe {
+                prefetch_row(w_base, weight_row_bytes, next_id);
+                prefetch_row(s_base, scale_row_bytes, next_id);
+            }
+        }
+        let w_target = &mut out_weights[row * weight_row_bytes..(row + 1) * weight_row_bytes];
+        let s_target = &mut out_scales[row * scale_row_bytes..(row + 1) * scale_row_bytes];
+        if id < 0 {
+            w_target.fill(0);
+            s_target.fill(0);
+        } else {
+            let idx = id as usize;
+            let w_start = idx * weight_row_bytes;
+            let s_start = idx * scale_row_bytes;
+            w_target.copy_from_slice(&weights[w_start..w_start + weight_row_bytes]);
+            s_target.copy_from_slice(&scales[s_start..s_start + scale_row_bytes]);
         }
     }
 }
@@ -1963,11 +2194,15 @@ impl Reader {
             Data::Disk(reader) => reader.gather(planes, ids, output).map(|()| false),
             Data::Cached(reader) => reader.gather_into_output(planes, ids, output),
             Data::Ram(data) => {
-                let mut base = 0;
-                for (plane, data) in planes.iter().zip(data) {
-                    gather_resident(data, plane.row_bytes, ids, &mut output[base..], self.gather_threads);
-                    base += ids.len() * plane.row_bytes;
-                }
+                gather_resident_pair(
+                    &data[0],
+                    planes[0].row_bytes,
+                    &data[1],
+                    planes[1].row_bytes,
+                    ids,
+                    output,
+                    self.gather_threads,
+                );
                 Ok(false)
             }
         };
@@ -2031,6 +2266,44 @@ mod tests {
         assert_eq!(gather_threads(1 << 20, 16), 8);
         // A zero cap never divides by zero or disables the copy.
         assert_eq!(gather_threads(2 << 20, 0), 1);
+    }
+
+    #[test]
+    fn fused_copy_rows_is_bit_exact_across_decode_and_prefill_shapes() {
+        let rows = 512usize;
+        for (w_row, s_row) in [(256usize, 8usize), (128, 8), (80, 10), (256, 16)] {
+            let weights: Vec<u8> = (0..rows * w_row)
+                .map(|i| (i.wrapping_mul(37).wrapping_add(i >> 7)) as u8)
+                .collect();
+            let scales: Vec<u8> = (0..rows * s_row)
+                .map(|i| (i.wrapping_mul(73).wrapping_add(11)) as u8)
+                .collect();
+            for count in [0usize, 1, 4, 8, 15, 16, 64, 600] {
+                let ids: Vec<i64> = (0..count)
+                    .map(|i| {
+                        if i % 7 == 0 {
+                            -1
+                        } else if i % 11 == 0 {
+                            0
+                        } else if i % 13 == 0 {
+                            (rows - 1) as i64
+                        } else {
+                            ((i * 197 + 13) % rows) as i64
+                        }
+                    })
+                    .collect();
+                let mut exp_w = vec![0x5Au8; count * w_row];
+                let mut exp_s = vec![0xA5u8; count * s_row];
+                gather_resident_slice(&weights, w_row, &ids, &mut exp_w);
+                gather_resident_slice(&scales, s_row, &ids, &mut exp_s);
+
+                let mut act_w = vec![0xCCu8; count * w_row];
+                let mut act_s = vec![0x33u8; count * s_row];
+                copy_rows_fused(&weights, w_row, &scales, s_row, &ids, &mut act_w, &mut act_s);
+                assert_eq!(act_w, exp_w, "weight mismatch for ({w_row}, {s_row}) count={count}");
+                assert_eq!(act_s, exp_s, "scale mismatch for ({w_row}, {s_row}) count={count}");
+            }
+        }
     }
 
     #[test]
