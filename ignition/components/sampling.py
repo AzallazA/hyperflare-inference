@@ -562,6 +562,14 @@ class PreparedSampling:
         self.broadcast = broadcast
         return broadcast
 
+    def prepare_broadcast(self, *, runtime, session, coordinator, name, buffers=None):
+        """Attach a PreparedBroadcast covering this sampler's result tensors."""
+        from ignition.components.collectives import PreparedBroadcast
+
+        return self.attach_broadcast(PreparedBroadcast(
+            self.broadcast_tensors, runtime=runtime, session=session,
+            coordinator=coordinator, name=name, buffers=buffers))
+
     def prepare(self) -> None:
         """Compile and warm all operators before CUDA graph capture."""
         self.logprobs = PreparedLogprobs(*self._logprob_args)
