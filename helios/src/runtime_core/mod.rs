@@ -1453,6 +1453,10 @@ impl NativeResources {
         Ok(())
     }
 
+    pub(super) fn has_any_peer_copy_graphs(&self) -> bool {
+        self.peer_copy_graphs.iter().any(|&has_peer| has_peer)
+    }
+
     unsafe fn clamp_cooperative_launch(
         &self,
         params: &mut KernelParams,

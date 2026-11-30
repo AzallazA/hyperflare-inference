@@ -724,7 +724,7 @@ impl ModelRuntime {
                         if let Some(warning) = prepared.intake_warning() {
                             if log_to_stderr { eprintln!("warning: {warning}"); }
                         }
-                        crate::offload::open_with_gate(prepared, gpu_cubins, Some(copy_gate))
+                        crate::offload::open_with_gate(prepared, gpu_cubins, copy_gate)
                     })
                     .transpose()
                 {
@@ -2579,27 +2579,6 @@ impl<'a> Worker<'a> {
         if let Some(read_ahead) = &mut self.read_ahead {
             read_ahead.submit(step, fence.0, &self.scheduler, &self.admissions);
         }
-        if step
-            .lanes
-            .iter()
-            .enumerate()
-            .any(|(row, _)| step.lane_kind(row).is_prefill())
-            && self.store.is_some()
-        {
-            if self.prefill_started.len() >= 8 {
-                self.prefill_started.pop_front();
-            }
-            self.prefill_started.push_back((
-                fence,
-                std::time::Instant::now(),
-                step.lanes
-                    .iter()
-                    .enumerate()
-                    .filter(|(row, _)| step.lane_kind(*row).is_prefill())
-                    .map(|(_, lane)| lane.tokens as u64)
-                    .sum(),
-            ));
-        }
         let mut flags = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
         let mut counts = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
         let mut selections = Vec::new();
@@ -2657,6 +2636,27 @@ impl<'a> Worker<'a> {
         )? != Some(fence)
         {
             return Err("executor refused a reserved scheduler submission".into());
+        }
+        if step
+            .lanes
+            .iter()
+            .enumerate()
+            .any(|(row, _)| step.lane_kind(row).is_prefill())
+            && self.store.is_some()
+        {
+            if self.prefill_started.len() >= 8 {
+                self.prefill_started.pop_front();
+            }
+            self.prefill_started.push_back((
+                fence,
+                std::time::Instant::now(),
+                step.lanes
+                    .iter()
+                    .enumerate()
+                    .filter(|(row, _)| step.lane_kind(*row).is_prefill())
+                    .map(|(_, lane)| lane.tokens as u64)
+                    .sum(),
+            ));
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         self.metrics
