@@ -603,12 +603,30 @@ class ScratchPool:
     def __exit__(self, *exc):
         self.scope.__exit__(*exc)
 
-    def retire(self):
-        """Close allocations and return cached segments after all allocation contexts have exited."""
+    def retire(self, *, discard_unbacked=False):
+        """Close allocations and return cached segments after all allocation contexts have exited.
+
+        When ``discard_unbacked=True`` and every block in the pool is already inactive (all
+        referencing tensors have been released), unbacked segments can be retired directly
+        without re-allocating physical VRAM via ``materialize()``: CUDA VMM ``cuMemUnmap``
+        on an already-unmapped range is a documented no-op, so ``flare_core_free`` reclaims
+        the virtual address range at zero peak physical memory cost.
+        """
         import torch
 
         if self.unbacked:
-            raise RuntimeError("cannot retire unbacked ScratchPool; call materialize() first")
+            if not discard_unbacked:
+                raise RuntimeError("cannot retire unbacked ScratchPool; call materialize() first")
+            has_live = any(
+                block["state"] != "inactive"
+                for segment in torch.cuda.memory_snapshot(self.pool_id, include_traces=False)
+                for block in segment["blocks"]
+            )
+            if has_live:
+                self.materialize()
+            else:
+                torch.cuda.synchronize(self.storage.device)
+                self.unbacked.clear()
         self.pool = None
         torch.cuda.empty_cache()
 
