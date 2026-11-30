@@ -67,10 +67,13 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     shared = torch.cuda.get_device_properties(device).is_integrated
     device_bytes = _WORKER_DEVICE_BYTES if shared else (_DISCRETE_WORKER_DEVICE_BYTES
         if forward_worker_device_bytes is None else forward_worker_device_bytes)
-    if free - headroom_bytes < device_bytes:
+    # Compiler workers exit before graph capture begins; when the TP3 fork explicitly
+    # sizes discrete-GPU worker VRAM, do not subtract post-compile chunk-capture headroom.
+    device_headroom = headroom_bytes if (shared or forward_worker_device_bytes is None) else min(headroom_bytes, 256 << 20)
+    if free - device_headroom < device_bytes:
         torch.cuda.empty_cache()
         free = device_memory_info(device)[0]
-    capacity = max(0, (free - headroom_bytes) // device_bytes)
+    capacity = max(0, (free - device_headroom) // device_bytes)
     if compile_workers is None:
         capacity = min(8, capacity)
     if shared:
