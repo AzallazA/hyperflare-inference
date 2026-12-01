@@ -2449,7 +2449,7 @@ impl RequestScheduler {
             origin => origin,
         };
         self.refresh.validate(origin)?;
-        if origin == PlanOrigin::AcceptanceStart
+        if origin.is_acceptance()
             && (self.speculative_fixed_width.is_some() || step.token_capacity <= 1
                 || !matches!(step.kind, GraphKind::Speculative | GraphKind::Mixed)) {
             return Err("acceptance learning requires an adaptive speculative choice".into());
@@ -2520,13 +2520,13 @@ impl RequestScheduler {
             origin: match origin {
                 PlanOrigin::Ordinary => TimingOrigin::Ordinary,
                 PlanOrigin::Discovery => TimingOrigin::Discovery,
-                PlanOrigin::AcceptanceStart => TimingOrigin::Acceptance,
+                PlanOrigin::AcceptanceStart(_) => TimingOrigin::Acceptance,
                 _ => TimingOrigin::Refresh,
             },
             credit_ns: if origin.is_acceptance() { self.refresh.acceptance_credit_ns } else { self.refresh.credit_ns }, commit_ns: self.now_ns,
             selected_at_ns: plan.selected_cost.selected_at_ns,
             refresh_episode: match origin {
-                PlanOrigin::RefreshStart(_) | PlanOrigin::AcceptanceStart => Some(fence.0),
+                PlanOrigin::RefreshStart(_) | PlanOrigin::AcceptanceStart(_) => Some(fence.0),
                 _ => None,
             },
         };
@@ -2873,6 +2873,7 @@ impl RequestScheduler {
                 // The population and GPU confidence calibration learn from the exact
                 // offered, determined prefix outcomes that update the request's profile.
                 if host_population || collect_calibration {
+                    let mut row_population = Vec::new();
                     for (depth, realized) in speculation::observed_prefixes(
                         offered,
                         vector.accepted_drafts as usize,
@@ -2880,11 +2881,14 @@ impl RequestScheduler {
                         survival,
                     ) {
                         if host_population {
-                            population.push((depth, realized));
+                            row_population.push((depth, realized));
                         }
                         if collect_calibration {
                             calibration.push((row, depth, realized));
                         }
+                    }
+                    if !row_population.is_empty() {
+                        population.push(row_population);
                     }
                 }
             }
@@ -2981,8 +2985,8 @@ impl RequestScheduler {
                 request.scheduled_consumed = request.consumed_tokens;
             }
         }
-        for (depth, value) in population {
-            self.forecasts.observe_population(depth, value as f32);
+        for row_population in population {
+            self.forecasts.observe_population_row(&row_population);
         }
         if let Some(confidence) = confidence {
             self.observe_packed_forecasts(&step, records, confidence, &calibration);

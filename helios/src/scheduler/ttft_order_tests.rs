@@ -95,17 +95,17 @@ fn ordered(order: TtftOrder, interleave: u32, max_chunk: usize) -> PolicyConfig 
 
 /// `oldest` reproduces the rounds of the guard before `TtftOrder` existed (digests and first-token
 /// rounds recorded on bece44e6 with this file's scenarios and the policy code unchanged). The GLM
-/// digest was re-recorded with the acceptance population (#306), and both traces were updated
-/// with per-step speculative calibration (#644) and prefill coalescing/cost modeling (#645), which
-/// kept DS41 at 92 rounds / identical first-token rounds and improved GLM first tokens (80->77,
-/// 121->120, 128->127).
+/// digest was re-recorded with the acceptance population (#306), per-step speculative calibration
+/// (#644), prefill coalescing/cost modeling (#645), and conditional speculative acceptance (#656),
+/// which kept DS41 at 92 rounds / identical first-token rounds and widened GLM host-estimated
+/// speculative rounds (129 rounds).
 #[test]
 fn golden_oldest_order_rounds() {
     for (name, trace, digest, first) in [
         ("ds41", ds41_long_load(ordered(TtftOrder::Oldest, 1, 0)), (92usize, 1426702121750617756u64),
             vec![(0, Some(21)), (0, Some(41)), (0, Some(61)), (0, Some(81)), (6, Some(83)), (40, Some(85)), (40, Some(91))]),
-        ("glm", glm_long_load(ordered(TtftOrder::Oldest, 2, 2048)), (128, 12774214185769665554),
-            vec![(0, Some(48)), (0, Some(93)), (0, Some(120)), (3, Some(77)), (25, Some(127)), (26, Some(104))]),
+        ("glm", glm_long_load(ordered(TtftOrder::Oldest, 2, 2048)), (129, 12774214185769665554),
+            vec![(0, Some(48)), (0, Some(93)), (0, Some(121)), (3, Some(80)), (25, Some(128)), (26, Some(107))]),
     ] {
         assert_eq!(trace.first_tokens, first, "{name}");
         if name == "ds41" {

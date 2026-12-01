@@ -7,7 +7,8 @@
 
 use super::{policy::{Candidate, bits}, utility::{LaneValue, ValueRate, best_cohort}, *};
 
-const POPULATION_WEIGHT: f32 = 1.0 / 64.0;
+const POPULATION_PRIOR_WEIGHT: f32 = 4.0;
+const POPULATION_MAX_WEIGHT: f32 = 64.0;
 const CALIBRATION_PRIOR_WEIGHT: f64 = 4.0;
 const POPULATION_CALIBRATION_MAX_WEIGHT: f64 = 64.0;
 const CALIBRATION_FACTOR_MAX: f64 = 4.0;
@@ -326,27 +327,68 @@ impl Forecast {
 pub(super) struct Forecasts {
     requests: [Option<Forecast>; REQUEST_LANES],
     pub(super) population: Vec<f32>,
+    population_weight: Vec<f32>,
     calibration: Vec<DepthCalibration>,
     surplus: SurplusHistory,
 }
 
 impl Forecasts {
     pub(super) fn new(token_capacity: usize) -> Self {
-        let population: Vec<f32> = (0..token_capacity - 1)
+        let depths = token_capacity - 1;
+        let population: Vec<f32> = (0..depths)
             .map(|i| 0.5f32.powi(i as i32 + 1)).collect();
-        let calibration = vec![DepthCalibration::new(0.5); token_capacity - 1];
+        let population_weight = vec![POPULATION_PRIOR_WEIGHT; depths];
+        let calibration = vec![DepthCalibration::new(0.5); depths];
         Self {
             requests: std::array::from_fn(|_| None),
             population,
+            population_weight,
             calibration,
             surplus: SurplusHistory::new(),
         }
     }
 
-    /// Moves the mean survival of the prefix at `depth` toward one observed value.
+    /// Moves the mean survival of the prefix at `depth` toward one observed value,
+    /// warming up from `POPULATION_PRIOR_WEIGHT` to `POPULATION_MAX_WEIGHT`.
     pub(super) fn observe_population(&mut self, depth: usize, prefix: f32) {
         debug_assert!(prefix.is_finite() && (0.0..=1.0).contains(&prefix));
-        self.population[depth] += POPULATION_WEIGHT * (prefix - self.population[depth]);
+        let weight = (self.population_weight[depth] + 1.0).min(POPULATION_MAX_WEIGHT);
+        self.population_weight[depth] = weight;
+        self.population[depth] += (prefix - self.population[depth]) / weight;
+    }
+
+    /// Updates the host population prior along the conditional per-step chain rule from
+    /// one lane's observed cumulative prefix survivals, keeping deeper unobserved prefixes
+    /// proportional to observed shallower acceptance.
+    pub(super) fn observe_population_row(&mut self, observed: &[(usize, f64)]) {
+        if observed.is_empty() {
+            return;
+        }
+        let len = self.population.len();
+        let mut conditional = Vec::with_capacity(len);
+        let mut prev_pop = 1.0f64;
+        for &p in &self.population {
+            let target = f64::from(p).clamp(0.0, prev_pop);
+            conditional.push(if prev_pop > 1e-6 { (target / prev_pop).clamp(0.0, 1.0) } else { 0.0 });
+            prev_pop = target;
+        }
+        let mut prev_realized = 1.0f64;
+        for &(depth, realized) in observed {
+            let sample_weight = prev_realized.clamp(0.0, 1.0);
+            if sample_weight > 1e-6 {
+                let cond = (realized / sample_weight).clamp(0.0, 1.0);
+                let weight = (f64::from(self.population_weight[depth]) + sample_weight)
+                    .min(f64::from(POPULATION_MAX_WEIGHT));
+                self.population_weight[depth] = weight as f32;
+                conditional[depth] += sample_weight * (cond - conditional[depth]) / weight;
+            }
+            prev_realized = realized.clamp(0.0, prev_realized);
+        }
+        let mut survival = 1.0f64;
+        for (dst, cond) in self.population.iter_mut().zip(conditional) {
+            survival *= cond.clamp(0.0, 1.0);
+            *dst = survival as f32;
+        }
     }
 
     /// Calibrates raw per-step GPU confidence against realized conditional survival at `depth`.

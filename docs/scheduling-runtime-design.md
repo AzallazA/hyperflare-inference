@@ -88,23 +88,31 @@ prefixes, and committed state agree across ranks.
 Confidence forecasts and verified acceptance are separate observations.
 A request's stored forecast averages its completed joint-prefix probabilities,
 starting from a population prior. That prior begins at `0.5^d` for the `d`-th
-draft position and moves toward each observed prefix value with weight one
-sixty-fourth. It is one mean per position across all requests, so it follows
+draft position with prior weight `4.0` and moves toward each observed sample
+with weight `sample_weight / min(weight + sample_weight, 64.0)`, so cold
+servers converge within a few rounds while steady-state updates retain a `1/64`
+EWMA step. It is one mean per position across all requests, so it follows
 whichever traffic ran most recently. A model whose graphs allocate prefix
 lengths on the GPU takes the stored value from the completed prefix probability
 of each lane in the round's confidence sidecar; a model with any such graph is
-treated this way for all its rounds. Every other model takes it from the
-verification outcome: for each position a completed MTP round determined, the
-value is the reported survival, or one for an accepted position and zero for a
-rejected one. On this path only lanes whose request is live and whose status
+treated this way for all its rounds. Every other model updates the population
+and each request's acceptance profile along the survival-weighted conditional
+per-step chain rule from verification outcomes: for each determined depth `d`,
+the preceding depth's realized survival `w_d` (with `w_0 = 1.0`, clamped to
+`[0, 1]`) weights the conditional step observation `clamp(realized_d / w_d, 0, 1)`
+when `w_d > 1e-6`, and cumulative prefix survival is the product of per-step
+estimates `0..=d`. Updating conditional step probabilities preserves monotonic
+prefix survival and keeps unobserved deeper prefixes proportional to observed
+shallower acceptance rather than freezing them below a rising shallow prefix.
+On this path only lanes whose request is live and whose status
 is not an error count, which are the rounds the request's own acceptance
 profile learns from. Each round updates the population once, by one of the two
 sources. On a model without GPU confidence a new request's MTP acceptance
-estimates start at the population with weight two; with GPU confidence, they
-start at `0.5^d`. Forecast and acceptance prefix
-estimates start with weight two, cap at 128, and age with a half-life of 128
-generated tokens.
-Unobserved suffixes retain their means.
+estimates seed their conditional steps from the population with weight two;
+with GPU confidence, they start at conditional `0.5` (`0.5^d` cumulative).
+Forecast and acceptance step estimates start with weight two, cap at 128, and
+age with a half-life of 128 generated tokens. Unobserved suffixes retain their
+conditional means.
 
 When pricing candidate shapes on a GPU-confidence model, the stored per-request
 confidence forecast is adjusted by two online corrections derived solely from
@@ -521,12 +529,16 @@ episode can be active. Equal gains prefer the least-informed added prefix,
 then the shorter execution and smaller physical geometry.
 Fixed-width execution does not probe acceptance.
 
-An acceptance episode pays one complete graph interval, including readiness
-stalls. Forecast observations stop at each lane's frozen `min(D + 1, W)`
-ceiling. Timing and acceptance ledgers never charge the same execution. An
-already-started episode can incur debt; another episode waits for full credit.
-For ordinary duration `O`, acceptance-probe duration `P`, and one episode's
-actual duration `D`, the bound is `P <= 0.01 / 0.99 * O + D`. Initial cost
+An acceptance episode pays the incremental physical execution time beyond the
+displaced ordinary candidate's measured duration, floored at
+`min(duration, 5 ms)` so a noisy or stale baseline cannot make probes free:
+`charge = max(duration - ordinary_duration, min(duration, 5 ms))`, including
+readiness stalls. Forecast observations stop at each lane's frozen
+`min(D + 1, W)` ceiling. Timing and acceptance ledgers never charge the same
+execution. An already-started episode can incur debt; another episode waits for
+full credit. For ordinary duration `O`, cumulative incremental acceptance-probe
+charges `C`, and one episode's incremental charge `D_extra`, the bound is
+`C <= 0.01 / 0.99 * O + D_extra`. Initial cost
 discovery is accounted separately. Both timing-refresh and acceptance-learning
 ledgers retain bounded earned credit (`<= 5 ms`) and negative debt across idle,
 while abort discards positive credit and preserves debt. Cost-model estimates

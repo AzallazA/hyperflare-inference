@@ -2124,12 +2124,20 @@ fn acceptance_keeps_request_and_censored_prefixes_separate() {
     let mut a = AcceptanceProfile::default();
     let b = AcceptanceProfile::default();
     a.observe(2, 5, 2, false, None);
-    assert!(a.prefix_probability(0).unwrap() > 0.5);
-    assert!(a.prefix_probability(1).unwrap() > 0.25);
-    assert_eq!(a.prefix_probability(2), Some(0.125));
+    let p0 = a.prefix_probability(0).unwrap();
+    let p1 = a.prefix_probability(1).unwrap();
+    let p2 = a.prefix_probability(2).unwrap();
+    assert!(p0 > 0.5);
+    assert!(p1 > 0.25);
+    // Censored depth 2 keeps its 0.5 conditional prior, so S_2 = S_1 * 0.5.
+    assert!((p2 - p1 * 0.5).abs() < 1e-12);
     a.observe(2, 5, 2, true, None);
-    assert!(a.prefix_probability(2).unwrap() < 0.125);
-    assert!(a.prefix_probability(3).unwrap() < 0.0625);
+    let p1_after = a.prefix_probability(1).unwrap();
+    let p2_after = a.prefix_probability(2).unwrap();
+    let p3_after = a.prefix_probability(3).unwrap();
+    // Rejected depth 2 lowers conditional step 2 below 0.5; unobserved depth 3 stays S_2 * 0.5.
+    assert!(p2_after < p1_after * 0.5);
+    assert!((p3_after - p2_after * 0.5).abs() < 1e-12);
     assert_eq!(b.prefix_probability(0), Some(0.5));
     assert_eq!(b.expected_tokens(0), 0.0);
     assert_eq!(b.expected_tokens(3), 1.75);
@@ -2169,8 +2177,11 @@ fn offered_prefix_cannot_exceed_the_reserved_logical_lane() {
             assert_eq!(profile.rounds(), 0);
             assert_eq!(profile.prefix_probability(0), Some(0.5));
         } else {
-            assert!(profile.prefix_probability(0).unwrap() > 0.5);
-            assert_eq!(profile.prefix_probability(1), Some(0.25));
+            let p0 = profile.prefix_probability(0).unwrap();
+            let p1 = profile.prefix_probability(1).unwrap();
+            assert!(p0 > 0.5);
+            // Unoffered depth 1 retains its 0.5 conditional prior relative to depth 0.
+            assert!((p1 - p0 * 0.5).abs() < 1e-12);
         }
     }
 }
@@ -2192,8 +2203,11 @@ fn completion_learns_only_proven_acceptance_and_is_transactional() {
         let profile = s.request(h).unwrap().acceptance();
         assert_eq!(profile.rounds(), 1);
         if accepted == 1 {
-            assert!(profile.prefix_probability(0).unwrap() > 0.5);
-            assert_eq!(profile.prefix_probability(1), Some(0.25));
+            let p0 = profile.prefix_probability(0).unwrap();
+            let p1 = profile.prefix_probability(1).unwrap();
+            assert!(p0 > 0.5);
+            // Censored depth 1 retains its 0.5 conditional prior relative to depth 0.
+            assert!((p1 - p0 * 0.5).abs() < 1e-12);
         } else {
             assert!(profile.prefix_probability(0).unwrap() < 0.5);
             assert!(profile.prefix_probability(1).unwrap() < 0.25);

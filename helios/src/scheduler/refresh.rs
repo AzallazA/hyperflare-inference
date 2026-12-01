@@ -16,7 +16,8 @@ pub(super) enum PlanOrigin {
     Ordinary,
     Discovery,
     RefreshStart(cost::Key),
-    AcceptanceStart,
+    /// Funded acceptance probe carrying the displaced ordinary candidate's measured duration (ns).
+    AcceptanceStart(u64),
 }
 
 impl PlanOrigin {
@@ -25,7 +26,7 @@ impl PlanOrigin {
     }
 
     pub fn is_acceptance(self) -> bool {
-        matches!(self, Self::AcceptanceStart)
+        matches!(self, Self::AcceptanceStart(_))
     }
 }
 
@@ -51,7 +52,7 @@ impl RefreshState {
     pub fn validate(&self, origin: PlanOrigin) -> Result<()> {
         match origin {
             PlanOrigin::RefreshStart(_) if !self.ready() => Err("refresh requires full credit and no active episode".into()),
-            PlanOrigin::AcceptanceStart if !self.acceptance_ready() => Err("acceptance learning requires full credit and no active episode".into()),
+            PlanOrigin::AcceptanceStart(_) if !self.acceptance_ready() => Err("acceptance learning requires full credit and no active episode".into()),
             _ => Ok(()),
         }
     }
@@ -77,10 +78,18 @@ impl RefreshState {
                 }
             }
             PlanOrigin::Discovery => {}
-            _ => {
+            PlanOrigin::AcceptanceStart(baseline_ns) => {
                 let duration = cost::observed_duration_ns(timing).unwrap_or(timing.wall_ns);
-                if origin.is_acceptance() { self.acceptance_credit_ns -= duration as f64; }
-                else { self.credit_ns -= duration as f64; }
+                // Charge incremental probe overhead beyond the displaced ordinary choice,
+                // floored at min(duration, CREDIT_CAP_NS) so a noisy baseline never makes probes free.
+                let floor = duration.min(CREDIT_CAP_NS as u64);
+                let charge = duration.saturating_sub(baseline_ns).max(floor);
+                self.acceptance_credit_ns -= charge as f64;
+                self.active = false;
+            }
+            PlanOrigin::RefreshStart(_) => {
+                let duration = cost::observed_duration_ns(timing).unwrap_or(timing.wall_ns);
+                self.credit_ns -= duration as f64;
                 self.active = false;
             }
         }

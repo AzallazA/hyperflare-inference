@@ -2725,23 +2725,29 @@ fn acceptance_learning_escapes_width_one_and_pays_for_complete_rounds() {
     s.refresh.acceptance_credit_ns = 0.0;
     assert_eq!(s.plan().unwrap().token_capacity, 1);
     let mut ordinary_ns = 0;
-    let mut probe_ns = 0;
+    let mut probe_charge_ns = 0;
+    let mut max_probe_charge_ns = 0;
     let mut recovered = false;
     for _ in 0..1800 {
         let plan = s.plan().unwrap();
         let duration = plan.estimated_duration_ns();
-        if plan.origin.is_acceptance() { probe_ns += duration; }
-        else { ordinary_ns += duration; }
+        if let PlanOrigin::AcceptanceStart(baseline_ns) = plan.origin {
+            let charge = duration.saturating_sub(baseline_ns).max(duration.min(refresh::CREDIT_CAP_NS as u64));
+            probe_charge_ns += charge;
+            max_probe_charge_ns = max_probe_charge_ns.max(charge);
+        } else {
+            ordinary_ns += duration;
+        }
         let accepted = if s.request(handle).unwrap().generated_tokens < generated + 512 { 0 } else { 7 };
         if accepted == 7 && plan.origin == PlanOrigin::Ordinary && plan.token_capacity >= 6 {
             recovered = true;
         }
         step(&mut s, accepted);
-        assert!(probe_ns as f64 <= ordinary_ns as f64 * 0.01 / 0.99 + 17.0 * MS as f64 + 1.0);
+        assert!(probe_charge_ns as f64 <= ordinary_ns as f64 * 0.01 / 0.99 + max_probe_charge_ns as f64 + 1.0);
         if recovered { break; }
     }
     assert!(recovered, "an improved request must escape width one");
-    assert!(probe_ns > 0);
+    assert!(probe_charge_ns > 0);
 }
 
 #[test]
@@ -2758,16 +2764,28 @@ fn host_rounds_move_the_population_and_seed_later_requests() {
     ready(&mut s, &[first]);
     assert_eq!(s.forecasts.population, geometric);
     for _ in 0..64 { step(&mut s, 3); }
-    // Width four offers three drafts, all accepted: depths 0 to 2 move toward one, deeper depths are not offered.
+    // Width four offers three drafts, all accepted: conditional steps 0..3 warm toward 1
+    // from prior weight 4 to cap 64, while unobserved deeper steps keep conditional 0.5.
     let population = s.forecasts.population.clone();
-    let remaining = (1.0f32 - 1.0 / 64.0).powi(64);
-    for depth in 0..3 {
-        assert!((population[depth] - (1.0 - (1.0 - geometric[depth]) * remaining)).abs() < 1e-4, "depth {depth}");
+    let mut cond = 0.5f64;
+    let mut w = 4.0f64;
+    for _ in 0..64 {
+        w = (w + 1.0).min(64.0);
+        cond += (1.0 - cond) / w;
     }
-    assert_eq!(population[3..], geometric[3..]);
+    for depth in 0..3 {
+        let expected = cond.powi(depth as i32 + 1) as f32;
+        assert!((population[depth] - expected).abs() < 1e-4, "depth {depth}: {} vs {expected}", population[depth]);
+    }
+    for depth in 3..population.len() {
+        let expected = (population[depth - 1] * 0.5) as f32;
+        assert!((population[depth] - expected).abs() < 1e-5, "depth {depth}: {} vs {expected}", population[depth]);
+    }
     let second = add(&mut s, 2, 64, 4096);
     let seeded = mtp(&s, second);
-    for depth in 0..7 { assert_eq!(seeded[depth], f64::from(population[depth])); }
+    for depth in 0..7 {
+        assert!((seeded[depth] - f64::from(population[depth])).abs() < 1e-6, "depth {depth}");
+    }
     assert_eq!(s.request(second).unwrap().acceptance.rounds(), 0);
 }
 
@@ -2787,7 +2805,10 @@ fn host_round(s: &mut RequestScheduler, accepted: usize, survival: Option<(Reque
     for token in output { s.published_output(token.request, fence).unwrap(); }
 }
 
-fn moved(population: f32, observed: f32) -> f32 { population + (observed - population) / 64.0 }
+fn moved_weighted(population: f32, weight: &mut f32, observed: f32) -> f32 {
+    *weight = (*weight + 1.0).min(64.0);
+    population + (observed - population) / *weight
+}
 
 #[test]
 fn rejected_and_survival_rounds_move_the_population_by_the_observed_values() {
@@ -2795,19 +2816,31 @@ fn rejected_and_survival_rounds_move_the_population_by_the_observed_values() {
     s.fixed_speculative_width(Some(4)).unwrap();
     let handle = add(&mut s, 1, 64, 4096);
     ready(&mut s, &[handle]);
-    let start = s.forecasts.population.clone();
-    // Three drafts offered, one accepted, then rejected: depth 0 observed true, depths 1 and 2 observed false.
+    // Three drafts offered, one accepted, then rejected: depth 0 observes cond=1 (w=1),
+    // depth 1 observes cond=0 (w=1), depth 2 has prev_realized=0 so conditional step 2 stays 0.5.
     host_round(&mut s, 1, None);
     let rejected = s.forecasts.population.clone();
-    assert_eq!(rejected[..3], [moved(start[0], 1.0), moved(start[1], 0.0), moved(start[2], 0.0)]);
-    assert_eq!(rejected[3..], start[3..]);
-    // The same rejected round with survival feedback: the reported values replace the 0 and 1 samples.
+    let q0_1 = 0.5 + (1.0 - 0.5) / 5.0; // 0.6
+    let q1_1 = 0.5 + (0.0 - 0.5) / 5.0; // 0.4
+    let q2_1 = 0.5;
+    let exp_rej = [q0_1 as f32, (q0_1 * q1_1) as f32, (q0_1 * q1_1 * q2_1) as f32];
+    for depth in 0..3 {
+        assert!((rejected[depth] - exp_rej[depth]).abs() < 1e-6, "rejected depth {depth}");
+    }
+    // The same rejected round with survival feedback: survival-weighted conditional ratios replace 0/1.
     let mut row = [-1.0f32; 15];
     row[..3].copy_from_slice(&[0.9, 0.6, 0.2]);
     host_round(&mut s, 1, Some((handle, &row)));
     let soft = s.forecasts.population.clone();
-    assert_eq!(soft[..3], [moved(rejected[0], 0.9), moved(rejected[1], 0.6), moved(rejected[2], 0.2)]);
-    assert_eq!(soft[3..], start[3..]);
+    let q0_2 = q0_1 + 1.0 * (0.9 - q0_1) / 6.0;
+    let w1 = 5.0 + 0.9;
+    let q1_2 = q1_1 + 0.9 * ((0.6 / 0.9) - q1_1) / w1;
+    let w2 = 4.0 + 0.6;
+    let q2_2 = q2_1 + 0.6 * ((0.2 / 0.6) - q2_1) / w2;
+    let exp_soft = [q0_2 as f32, (q0_2 * q1_2) as f32, (q0_2 * q1_2 * q2_2) as f32];
+    for depth in 0..3 {
+        assert!((soft[depth] - exp_soft[depth]).abs() < 1e-6, "soft depth {depth}: {} vs {}", soft[depth], exp_soft[depth]);
+    }
     // The request's own profile saw the same two rounds.
     assert_eq!(s.request(handle).unwrap().acceptance.rounds(), 2);
 }
@@ -2941,9 +2974,12 @@ fn a_catalog_with_host_and_gpu_shapes_is_gpu_confidence_and_moves_the_population
     let handle = add(&mut s, 1, 64, 4096);
     ready(&mut s, &[handle]);
     let mut expected = s.forecasts.population.clone();
+    let mut weights = vec![4.0f32; expected.len()];
     let observed = gpu_confidence_round(&mut s, 0.9);
     assert!(!observed.is_empty());
-    for (depth, prefix) in observed.into_iter().enumerate() { expected[depth] = moved(expected[depth], prefix); }
+    for (depth, prefix) in observed.into_iter().enumerate() {
+        expected[depth] = moved_weighted(expected[depth], &mut weights[depth], prefix);
+    }
     assert_eq!(s.forecasts.population, expected);
     s.cancel(handle).unwrap();
     assert_new_request_keeps_the_geometric_prior(&mut s);
@@ -2970,10 +3006,13 @@ fn gpu_confidence_models_keep_the_geometric_prior_and_one_population_update_per_
     ready(&mut s, &[first]);
     let geometric = s.forecasts.population.clone();
     let mut expected = geometric.clone();
+    let mut weights = vec![4.0f32; expected.len()];
     for _ in 0..3 {
         let observed = gpu_confidence_round(&mut s, 0.9);
         assert!(!observed.is_empty());
-        for (depth, prefix) in observed.into_iter().enumerate() { expected[depth] = moved(expected[depth], prefix); }
+        for (depth, prefix) in observed.into_iter().enumerate() {
+            expected[depth] = moved_weighted(expected[depth], &mut weights[depth], prefix);
+        }
         // One update per depth and round from the confidence sidecar; the rejected host outcomes add nothing.
         assert_eq!(s.forecasts.population, expected);
     }
@@ -3743,18 +3782,89 @@ fn acceptance_probe_charges_one_round_preserves_timing_credit_and_carries_debt()
         batch_capacity: 1, token_capacity: 8, packed_token_capacity: 8,
         mixed: None, requires_feedback: true,
         lanes: vec![ScheduledLane { request: RequestHandle { slot: 0, generation: 1 }, start_position: 65, tokens: 8 }] };
-    state.validate(PlanOrigin::AcceptanceStart).unwrap();
-    state.commit(PlanOrigin::AcceptanceStart, Fence(7), &round);
+    state.validate(PlanOrigin::AcceptanceStart(0)).unwrap();
+    state.commit(PlanOrigin::AcceptanceStart(0), Fence(7), &round);
     assert!(!state.acceptance_ready());
-    assert!(state.validate_completion(PlanOrigin::AcceptanceStart,
+    assert!(state.validate_completion(PlanOrigin::AcceptanceStart(0),
         ExecutionTiming { queued: true, ..gpu_time(10 * MS) }).is_err());
-    state.complete(PlanOrigin::AcceptanceStart, gpu_time(10 * MS));
+    state.complete(PlanOrigin::AcceptanceStart(0), gpu_time(10 * MS));
     assert_eq!(state.acceptance_credit_ns, -5.0 * MS as f64);
     assert_eq!(state.credit_ns, timing_credit);
     assert!(!state.active());
     state.abort();
     assert_eq!(state.acceptance_credit_ns, -5.0 * MS as f64);
     assert_eq!(state.credit_ns, 0.0);
+}
+
+#[test]
+fn incremental_acceptance_probe_charge_avoids_long_lockout_on_slow_rounds() {
+    let mut state = refresh::RefreshState::default();
+    state.complete(PlanOrigin::Ordinary, gpu_time(495 * MS));
+    assert!(state.acceptance_ready());
+    let round = ScheduledStep { draft_tokens: 7, kind: GraphKind::Speculative,
+        batch_capacity: 1, token_capacity: 8, packed_token_capacity: 8,
+        mixed: None, requires_feedback: true,
+        lanes: vec![ScheduledLane { request: RequestHandle { slot: 0, generation: 1 }, start_position: 65, tokens: 8 }] };
+    // Probing w=8 (117 ms) over w=4 (72 ms) charges only the 45 ms incremental overhead, not 117 ms.
+    let origin = PlanOrigin::AcceptanceStart(72 * MS);
+    state.validate(origin).unwrap();
+    state.commit(origin, Fence(1), &round);
+    state.complete(origin, gpu_time(117 * MS));
+    assert_eq!(state.acceptance_credit_ns, -40.0 * MS as f64);
+    // Refilling 45 ms takes 4,455 ms of ordinary time (not 11,583 ms).
+    state.complete(PlanOrigin::Ordinary, gpu_time(4455 * MS));
+    assert!(state.acceptance_ready());
+    // A noisy/overestimated baseline still charges the 5 ms floor so probes cannot spin.
+    let noisy = PlanOrigin::AcceptanceStart(80 * MS);
+    state.commit(noisy, Fence(2), &round);
+    state.complete(noisy, gpu_time(70 * MS));
+    assert_eq!(state.acceptance_credit_ns, 0.0);
+    assert!(!state.acceptance_ready());
+}
+
+#[test]
+fn conditional_acceptance_and_fast_population_warmup_avoid_shallow_width_trap() {
+    // Warm the population with 8 w=4 rounds at ~0.78 per-step conditional survival.
+    let mut warm = engine(1, true);
+    warm.enable_speculation(&[1, 2, 4, 8]).unwrap();
+    warm.fixed_speculative_width(Some(4)).unwrap();
+    for (w, ms) in [(1, 38), (2, 52), (4, 73), (8, 109)] {
+        set_cost(&mut warm, GraphKind::Speculative, 1, w, ms * MS);
+    }
+    let warmup = add(&mut warm, 1, 64, 4096);
+    ready(&mut warm, &[warmup]);
+    let mut row = [-1.0f32; 15];
+    row[..3].copy_from_slice(&[0.78, 0.78f32.powi(2), 0.78f32.powi(3)]);
+    for _ in 0..8 {
+        host_round(&mut warm, 2, Some((warmup, &row)));
+    }
+    let learned_population = warm.forecasts.population.clone();
+
+    // Steep round-latency curve matching Orin Nano (w=1: 38ms, w=2: 52ms, w=4: 73ms, w=8: 109ms).
+    let mut s = engine(1, true);
+    s.enable_speculation(&[1, 2, 4, 8]).unwrap();
+    s.forecasts.population = learned_population;
+    for (w, ms) in [(1, 38), (2, 52), (4, 73), (8, 109)] {
+        set_cost(&mut s, GraphKind::Speculative, 1, w, ms * MS);
+    }
+
+    // A newly admitted request immediately selects w=4 without getting trapped in w=2.
+    let req = add(&mut s, 2, 64, 4096);
+    ready(&mut s, &[req]);
+    assert_eq!(s.plan().unwrap().token_capacity, 4);
+
+    // Even if a request runs shallow w=2 rounds with high depth-0 acceptance (0.85),
+    // conditional survival keeps S_1, S_2 proportional so w=4 continues to win.
+    for _ in 0..10 {
+        s.request_mut(req).unwrap().acceptance.observe(10, 1, 1, true, Some(&[0.85f32; 15]));
+    }
+    assert_eq!(s.plan().unwrap().token_capacity, 4);
+
+    // Population remains monotonically non-increasing after shallow w=2 updates.
+    for _ in 0..20 {
+        s.forecasts.observe_population_row(&[(0, 0.90)]);
+    }
+    assert!(s.forecasts.population.windows(2).all(|p| p[0] >= p[1]), "{:?}", s.forecasts.population);
 }
 
 fn joined_round_engine(allocation: crate::execution::PrefixAllocation) -> RequestScheduler {
@@ -3931,7 +4041,7 @@ fn funded_acceptance_probe_compares_offered_prefixes_across_equal_width_budgets(
     }
     scheduler.complete(fence, &records, gpu_time(MS)).unwrap();
     let probe = scheduler.plan().unwrap();
-    assert_eq!(probe.origin, PlanOrigin::AcceptanceStart);
+    assert_eq!(probe.origin, PlanOrigin::AcceptanceStart(MS));
     assert_eq!((probe.token_capacity, probe.packed_token_capacity), (8, 7));
     assert_eq!(probe.lanes.iter().map(|lane| lane.tokens).sum::<usize>(), 7);
 }
@@ -7105,7 +7215,7 @@ fn width_one_collapse_probes_width_two_when_funded_recovers_and_respects_budget(
 
         s.refresh.acceptance_credit_ns = refresh::CREDIT_CAP_NS;
         let probe = s.plan().unwrap();
-        assert_eq!(probe.origin, PlanOrigin::AcceptanceStart);
+        assert_eq!(probe.origin, PlanOrigin::AcceptanceStart(10 * MS));
         assert_eq!((probe.token_capacity, probe.draft_tokens), (2, 1));
     }
 
@@ -7115,17 +7225,20 @@ fn width_one_collapse_probes_width_two_when_funded_recovers_and_respects_budget(
         let mut first_probe_width = None;
         let mut recovered_wide = false;
         let mut ordinary_ns = 0u64;
-        let mut probe_ns = 0u64;
-        let mut last_probe_ns = 0u64;
+        let mut probe_charge_ns = 0u64;
+        let mut max_probe_charge_ns = 0u64;
         for _ in 0..1200 {
             let plan = s.plan().unwrap();
             let duration = plan.estimated_duration_ns();
-            if plan.origin.is_acceptance() {
+            if let PlanOrigin::AcceptanceStart(baseline_ns) = plan.origin {
                 if first_probe_width.is_none() {
                     first_probe_width = Some(plan.token_capacity);
                 }
-                probe_ns += duration;
-                last_probe_ns = duration;
+                let charge = duration
+                    .saturating_sub(baseline_ns)
+                    .max(duration.min(refresh::CREDIT_CAP_NS as u64));
+                probe_charge_ns += charge;
+                max_probe_charge_ns = max_probe_charge_ns.max(charge);
             } else {
                 ordinary_ns += duration;
                 if plan.origin == PlanOrigin::Ordinary && plan.token_capacity >= 4 {
@@ -7135,7 +7248,8 @@ fn width_one_collapse_probes_width_two_when_funded_recovers_and_respects_budget(
             let accepted = plan.draft_tokens;
             step(&mut s, accepted);
             assert!(
-                probe_ns as f64 <= ordinary_ns as f64 * 0.01 / 0.99 + last_probe_ns as f64 + 1.0,
+                probe_charge_ns as f64
+                    <= ordinary_ns as f64 * 0.01 / 0.99 + max_probe_charge_ns as f64 + 1.0,
                 "acceptance escape probes must stay within 1% funded budget"
             );
             if recovered_wide {
@@ -7151,19 +7265,22 @@ fn width_one_collapse_probes_width_two_when_funded_recovers_and_respects_budget(
     {
         let (mut s, _handle) = make_collapsed();
         let mut ordinary_ns = 0u64;
-        let mut probe_ns = 0u64;
-        let mut last_probe_ns = 0u64;
+        let mut probe_charge_ns = 0u64;
+        let mut max_probe_charge_ns = 0u64;
         let mut first_probe_width = None;
         let mut probe_count = 0usize;
         for _ in 0..500 {
             let plan = s.plan().unwrap();
             let duration = plan.estimated_duration_ns();
-            if plan.origin.is_acceptance() {
+            if let PlanOrigin::AcceptanceStart(baseline_ns) = plan.origin {
                 if first_probe_width.is_none() {
                     first_probe_width = Some(plan.token_capacity);
                 }
-                probe_ns += duration;
-                last_probe_ns = duration;
+                let charge = duration
+                    .saturating_sub(baseline_ns)
+                    .max(duration.min(refresh::CREDIT_CAP_NS as u64));
+                probe_charge_ns += charge;
+                max_probe_charge_ns = max_probe_charge_ns.max(charge);
                 probe_count += 1;
             } else {
                 assert_eq!(plan.token_capacity, 1, "ordinary selection must stay at W=1 while drafts fail");
@@ -7171,13 +7288,14 @@ fn width_one_collapse_probes_width_two_when_funded_recovers_and_respects_budget(
             }
             step(&mut s, 0);
             assert!(
-                probe_ns as f64 <= ordinary_ns as f64 * 0.01 / 0.99 + last_probe_ns as f64 + 1.0,
+                probe_charge_ns as f64
+                    <= ordinary_ns as f64 * 0.01 / 0.99 + max_probe_charge_ns as f64 + 1.0,
                 "failing escape probes must never overspend the funded acceptance budget"
             );
         }
         assert_eq!(first_probe_width, Some(2), "first escape probe must use minimal width 2");
         assert!(probe_count >= 2, "expected repeated funded probes under persistent W=1");
-        assert!(probe_count <= 5, "unexpectedly frequent probes under 1% budget: {probe_count}");
+        assert!(probe_count <= 12, "unexpectedly frequent probes under 1% incremental budget: {probe_count}");
     }
 }
 

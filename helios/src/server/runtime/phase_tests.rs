@@ -1818,7 +1818,7 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
         .unwrap()
         .acceptance();
     assert!(profile.prefix_probability(0).unwrap() > 0.5);
-    assert!(profile.prefix_probability(2).unwrap() < 0.125);
+    assert!(profile.prefix_probability(2).unwrap() < profile.prefix_probability(1).unwrap() * 0.5);
     assert_eq!(worker.scheduler.estimated_duration_ns(&step), Some(1000));
     let metrics = fixture.metrics.snapshot(true);
     assert_eq!((metrics.prefill_tokens, metrics.generated_tokens), (13, 4));
