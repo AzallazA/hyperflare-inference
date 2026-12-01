@@ -71,8 +71,10 @@ pub(super) struct Layout {
 
 pub(super) fn alias_plane(unit: u64, largest: u64, row: u64, page: u64, alignment: u64) -> bool {
     // A tiny plane can exclude hundreds of pages for one mapping granule. Borrow
-    // from planes whose granules span at most a row's page cost, including the densest.
-    unit == largest || alignment.div_ceil(unit) <= row.div_ceil(page)
+    // from planes whose granules span at most a row's page cost, including the densest
+    // and any plane at least half as dense (so mixed-width latent planes such as DS41's
+    // 18 KiB and 36 KiB planes participate without dragging in tiny index planes).
+    unit.saturating_mul(2) >= largest || alignment.div_ceil(unit) <= row.div_ceil(page)
 }
 
 impl Layout {
@@ -1361,6 +1363,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ds41_eight_plane_aliases_all_four_latent_planes_and_preserves_invariants() {
+        // Exact DS41 8-plane KV page layout (layer{2,8,14,20}.{latent,index}_page):
+        // 3x 18,432 B + 1x 36,864 B latent planes (all >= largest / 2) and
+        // 3x 4,352 B + 1x 8,704 B index planes (all < largest / 2).
+        let alignment = 2 << 20;
+        let units = [18_432, 4_352, 18_432, 4_352, 18_432, 4_352, 36_864, 8_704];
+        let largest = *units.iter().max().unwrap();
+        let page_bytes: u64 = units.iter().sum();
+        let row_bytes = 3_043_840u64;
+        let eligible: Vec<bool> = units
+            .iter()
+            .map(|&u| alias_plane(u, largest, row_bytes, page_bytes, alignment))
+            .collect();
+        assert_eq!(eligible, [true, false, true, false, true, false, true, false]);
+
+        let pages = 34_212u64; // ~2.19M tokens at 64 tok/page
+        let execution = 17u64;
+        // Total aliasable bytes across the 4 latent planes: ~3,153 MiB -> >1,000 rows at 3.04 MiB
+        // (or ~518 snapshots at 6.08 MiB/row with 2.5x multiplier over layer20-only).
+        let snapshots = 518u64;
+        let g = geometry(row_bytes, &units, pages, execution + snapshots);
+        let alignments = vec![alignment; units.len()];
+        let before = Layout::unmerged(&g, execution, &alignments, alignment).unwrap();
+        let packed = Layout::new(&g, execution, &alignments, alignment).unwrap();
+        assert_eq!(before.fixed_bytes, packed.fixed_bytes);
+        assert_eq!(before.aliases, packed.aliases);
+        assert_eq!(packed.aliases.len(), snapshots as usize);
+
+        // Every plane byte is mapped exactly once in contiguous aligned chunks.
+        let physical = packed.fixed_bytes + packed.chunks.iter().map(|c| c.bytes).sum::<u64>();
+        let expected = packed.fixed_bytes
+            + units
+                .iter()
+                .map(|&u| (u * pages).div_ceil(alignment) * alignment)
+                .sum::<u64>();
+        assert_eq!(physical, expected);
+        for (plane, &unit) in units.iter().enumerate() {
+            let mut pieces: Vec<_> = packed.chunks.iter().filter(|c| c.plane == plane).collect();
+            pieces.sort_by_key(|c| c.offset);
+            let mut end = 0;
+            for piece in pieces {
+                assert_eq!(piece.offset, end);
+                assert_eq!(piece.bytes % alignment, 0);
+                assert_eq!(piece.row_offset % alignment, 0);
+                if !eligible[plane] {
+                    assert_eq!(piece.row_bytes, 0, "index plane {plane} must remain unaliased");
+                }
+                end += piece.bytes;
+            }
+            assert_eq!(end, (unit * pages).div_ceil(alignment) * alignment);
+        }
+
+        // Every continuation row byte is covered without gaps or overlap, and every aliased
+        // chunk's conflicting pages lie strictly inside `packed.aliases[snapshot]`.
+        let mut aliased_chunks: Vec<_> = packed.chunks.iter().filter(|c| c.row_bytes != 0).collect();
+        aliased_chunks.sort_by_key(|c| c.row_offset);
+        let mut row_cursor = packed.fixed_bytes;
+        for chunk in aliased_chunks {
+            assert_eq!(chunk.row_offset, row_cursor);
+            assert!(chunk.row_bytes <= chunk.bytes);
+            row_cursor += chunk.row_bytes;
+        }
+        assert_eq!(row_cursor, ((execution + snapshots) * row_bytes).div_ceil(alignment) * alignment);
+
+        for row in 0..(execution + snapshots) {
+            assert_eq!(conflicts(&before, &g, row), conflicts(&packed, &g, row), "row {row}");
+        }
+        for (snapshot, range) in packed.aliases.iter().enumerate() {
+            let row = execution + snapshot as u64;
+            let row_conflicts = conflicts(&packed, &g, row);
+            if row_conflicts.is_empty() {
+                assert!(range.is_empty());
+            } else {
+                let lo = *row_conflicts.first().unwrap() as u32;
+                let hi = *row_conflicts.last().unwrap() as u32 + 1;
+                assert!(range.start <= lo && range.end >= hi, "snapshot {snapshot}: {range:?} vs {lo}..{hi}");
+            }
+        }
+        // Cumulative KV pages excluded by 32 snapshots drops from ~2,650 (layer20-only) to ~1,200.
+        let mut locked_32 = BTreeSet::new();
+        for range in &packed.aliases[..32] {
+            locked_32.extend(range.clone());
+        }
+        assert!(
+            locked_32.len() < 1_300,
+            "32 snapshots should lock <1,300 KV pages across 4 aliased latent planes, got {}",
+            locked_32.len()
+        );
+        // Handle charge stays comfortably below the Linux RM limit.
+        let readers = vec![1u64; units.len()];
+        assert!(packed.handle_charge(1, &readers).unwrap() * 3 < RM_HANDLE_RANGE);
     }
 }
 
