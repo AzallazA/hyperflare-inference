@@ -23,6 +23,7 @@ from .host_memory import COMPILE_HEADROOM_BYTES, cpu_workers, device_memory_info
 _WORKER_DEVICE_BYTES = 2 << 30
 # A discrete GPU's worker holds only device memory, about 0.7 GiB for Kimi K3's 93-layer forwards.
 _DISCRETE_WORKER_DEVICE_BYTES = 1 << 30
+_DEFAULT_MAX_WORKERS = 8
 
 
 @dataclass(frozen=True)
@@ -62,26 +63,30 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     limit = min(cpu_workers(compile_workers), cpu_workers())
     if compile_workers is None:
         limit = min(limit, options['compile_threads'])
-    available = host_memory.available_bytes()
-    free = device_memory_info(device)[0]
     shared = torch.cuda.get_device_properties(device).is_integrated
     device_bytes = _WORKER_DEVICE_BYTES if shared else (_DISCRETE_WORKER_DEVICE_BYTES
         if forward_worker_device_bytes is None else forward_worker_device_bytes)
     # Compiler workers exit before graph capture begins; when the TP3 fork explicitly
     # sizes discrete-GPU worker VRAM, do not subtract post-compile chunk-capture headroom.
     device_headroom = headroom_bytes if (shared or forward_worker_device_bytes is None) else min(headroom_bytes, 256 << 20)
-    if free - device_headroom < device_bytes:
-        torch.cuda.empty_cache()
-        free = device_memory_info(device)[0]
-    capacity = max(0, (free - device_headroom) // device_bytes)
-    if compile_workers is None:
-        capacity = min(8, capacity)
+    forward = host_memory.FORWARD_WORKER_BYTES if forward_worker_bytes is None else forward_worker_bytes
+    worker_bytes = forward + (device_bytes if shared else 0)
+    headroom = max(compile_headroom_bytes, headroom_bytes if shared else 0)
+    max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
+    available = host_memory.available_bytes()
+    free = device_memory_info(device)[0]
     if shared:
         available = min(available, free)
-    forward = host_memory.FORWARD_WORKER_BYTES if forward_worker_bytes is None else forward_worker_bytes
-    return CompilerResources(capacity, available, limit,
-        forward + (device_bytes if shared else 0),
-        max(compile_headroom_bytes, headroom_bytes if shared else 0),
+    if (available - headroom < max_workers * worker_bytes if shared
+            else free - device_headroom < max_workers * device_bytes):
+        torch.cuda.empty_cache()
+        free = device_memory_info(device)[0]
+        if shared:
+            available = min(host_memory.available_bytes(), free)
+    capacity = max(0, (free - device_headroom) // device_bytes)
+    if compile_workers is None:
+        capacity = min(_DEFAULT_MAX_WORKERS, capacity)
+    return CompilerResources(capacity, available, limit, worker_bytes, headroom,
         forward_worker_bytes, free, device_bytes)
 
 
