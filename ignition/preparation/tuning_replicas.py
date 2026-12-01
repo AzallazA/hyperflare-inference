@@ -139,9 +139,10 @@ def _resolve_recipe(prepare, recipe_name):
     return module.RECIPE
 
 
-def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options):
+def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options, extra_roots=()):
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(gpu_uuids)
     from ignition import runtime_patches
+    from .source_identity import source_roots
 
     runtime_patches.apply()
     import flare_heliopause
@@ -154,7 +155,7 @@ def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options)
     recipe = _resolve_recipe(prepare, recipe_name)
     plan = Plan(recipe=recipe, **values)
     torch.cuda.set_device(0)
-    with CoreStorage(world=plan.world_size) as storage:
+    with source_roots(extra_roots), CoreStorage(world=plan.world_size) as storage:
         try:
             prepare(snapshot, plan, compile_forwards=False, retain_graphs=False, progress=None,
                     core_storage=storage, **options)
@@ -179,6 +180,9 @@ def prepare_recipe(prepare, snapshot, plan, **options):
         values = {field.name: getattr(root, field.name) for field in fields(root) if field.name != "recipe"}
         values["checkpoint"] = replace(plan.checkpoint,
             scale_compressed_device_bytes=dict(plan.checkpoint.scale_compressed_device_bytes))
+        from .source_identity import _EXTRA_ROOTS
+
+        extra_roots = _EXTRA_ROOTS.get()
         try:
             for replica in range(1, replicas):
                 gpus = plan.tuning_gpus[replica * plan.world_size:(replica + 1) * plan.world_size]
@@ -186,7 +190,7 @@ def prepare_recipe(prepare, snapshot, plan, **options):
                 worker = context.Process(target=_replica,
                     args=(os.getpid(), prepare, plan.recipe.name, snapshot, peer,
                           tuple(gpu.uuid for gpu in gpus),
-                          {"kernel_cache": options.get("kernel_cache")}), name=f"flare-tuning-{replica}")
+                          {"kernel_cache": options.get("kernel_cache")}, extra_roots), name=f"flare-tuning-{replica}")
                 worker.start()
                 processes.append(worker)
             prepared = prepare(snapshot, root, **options)
