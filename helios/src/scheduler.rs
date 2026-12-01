@@ -2664,6 +2664,14 @@ impl RequestScheduler {
                 "completion contains an active physical slot outside the submitted lanes".into(),
             );
         }
+        // Packed speculative graphs with narrowed target widths (recipes #105) execute and report
+        // `effective_width = min(token_capacity, draft_tokens + 1)` while preserving the logical
+        // `token_capacity` graph signature.
+        let valid_spec_width = |vw: i64| -> bool {
+            vw == step.token_capacity as i64
+                || (step.packed_token_capacity != 0
+                    && vw == step.token_capacity.min(step.draft_tokens.saturating_add(1)) as i64)
+        };
         // Validate every live lane before committing any completion state.
         if step.kind == GraphKind::Speculative && step.packed_token_capacity != 0 {
             let mut physical = 0usize;
@@ -2674,7 +2682,7 @@ impl RequestScheduler {
                 if record.status != 0 && record.status != 3 {
                     let offered = usize::try_from(vector.offered_drafts)
                         .map_err(|_| "negative speculative prefix offer")?;
-                    if offered >= lane.tokens || vector.verification_width != step.token_capacity as i64 {
+                    if offered >= lane.tokens || !valid_spec_width(vector.verification_width) {
                         return Err("speculative round completion exceeds its frozen lane ceiling".into());
                     }
                     if record.status == 2 && vector.emitted_count == 0 {
@@ -2741,7 +2749,7 @@ impl RequestScheduler {
             if let Some(vector) = record.vector.as_ref() {
                 if vector.emitted_count != emitted
                     || (matches!(kind, GraphKind::Speculative)
-                        && (vector.verification_width != width
+                        && (!valid_spec_width(vector.verification_width)
                             || record.consumed_tokens - request.consumed_tokens as i64 != emitted))
                 {
                     return Err("token vector does not match committed request progress".into());
