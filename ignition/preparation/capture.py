@@ -273,7 +273,9 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     progress(f"captured {name} in {monotonic() - started:.2f}s{cached}")
                 del function
                 if torch.cuda.memory_allocated(device) > capture_baseline + (64 << 20):
+                    torch.cuda.synchronize(device)
                     release_unused()
+                    torch.cuda.empty_cache()
     if retired:
         release_unused()
     torch.cuda.synchronize(device)
