@@ -281,6 +281,17 @@ pub(super) fn node(value: wire::Node) -> Result<Node> {
         },
         Operation::Empty(_) => Node::Empty,
         Operation::EventWait(value) => Node::EventWait { event: value.event },
+        Operation::BatchMemOp(value) => Node::BatchMemOp {
+            flags: value.flags,
+            operations: convert(value.operations, |entry| {
+                Ok(super::format::BatchMemOpEntry {
+                    operation: entry.operation,
+                    address: entry.address.map(reference).transpose()?,
+                    value: entry.value,
+                    flags: entry.flags,
+                })
+            })?,
+        },
     })
 }
 
@@ -1875,5 +1886,74 @@ mod payload_tests {
                 "expected mutation {mutation} to fail validation"
             );
         }
+    }
+
+    #[test]
+    fn batch_mem_op_node_round_trips_additively_without_breaking_legacy_nodes() {
+        use prost::Message;
+        // Legacy Wave 20 EventWait node (field 5) decodes identically.
+        let legacy = wire::Node {
+            operation: Some(wire::node::Operation::EventWait(wire::EventWait {
+                event: "engram_ready".into(),
+            })),
+        };
+        let legacy_decoded = node(wire::Node::decode(legacy.encode_to_vec().as_slice()).unwrap()).unwrap();
+        assert!(matches!(
+            legacy_decoded,
+            Node::EventWait { event } if event == "engram_ready"
+        ));
+
+        // New BatchMemOp node (field 6) round-trips all fields including Peer/Device refs and barriers.
+        let wire_node = wire::Node {
+            operation: Some(wire::node::Operation::BatchMemOp(wire::BatchMemOp {
+                flags: 0,
+                operations: vec![
+                    wire::BatchMemOpEntry {
+                        operation: 2,
+                        address: Some(wire::Reference {
+                            allocation: "peer_signal".into(),
+                            offset: 128,
+                        }),
+                        value: 99,
+                        flags: 0,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: 1,
+                        address: Some(wire::Reference {
+                            allocation: "local_signal".into(),
+                            offset: 64,
+                        }),
+                        value: 99,
+                        flags: 1,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: 6,
+                        address: None,
+                        value: 0,
+                        flags: 0,
+                    },
+                ],
+            })),
+        };
+        let bytes = wire_node.encode_to_vec();
+        let decoded = node(wire::Node::decode(bytes.as_slice()).unwrap()).unwrap();
+        let Node::BatchMemOp { flags, operations } = decoded else {
+            panic!("expected BatchMemOp node");
+        };
+        assert_eq!(flags, 0);
+        assert_eq!(operations.len(), 3);
+        assert_eq!(operations[0].operation, 2);
+        assert_eq!(
+            operations[0].address,
+            Some(Reference {
+                allocation: "peer_signal".into(),
+                offset: 128
+            })
+        );
+        assert_eq!(operations[0].value, 99);
+        assert_eq!(operations[1].operation, 1);
+        assert_eq!(operations[1].flags, 1);
+        assert_eq!(operations[2].operation, 6);
+        assert_eq!(operations[2].address, None);
     }
 }

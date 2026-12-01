@@ -177,6 +177,74 @@ struct CopyParams {
     height: usize,
     depth: usize,
 }
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct StreamBatchMemOpWaitWrite {
+    operation: c_uint,
+    _pad0: c_uint,
+    address: u64,
+    value: u64,
+    flags: c_uint,
+    _pad1: c_uint,
+    alias: u64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct StreamBatchMemOpBarrier {
+    operation: c_uint,
+    flags: c_uint,
+    _pad: [u64; 5],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+union StreamBatchMemOpParams {
+    operation: c_uint,
+    wait_write: StreamBatchMemOpWaitWrite,
+    barrier: StreamBatchMemOpBarrier,
+    pad: [u64; 6],
+}
+#[repr(C)]
+struct BatchMemOpNodeParams {
+    ctx: Handle,
+    count: c_uint,
+    _pad0: c_uint,
+    param_array: *mut StreamBatchMemOpParams,
+    flags: c_uint,
+    _pad1: c_uint,
+}
+impl Default for BatchMemOpNodeParams {
+    fn default() -> Self {
+        Self {
+            ctx: std::ptr::null_mut(),
+            count: 0,
+            _pad0: 0,
+            param_array: std::ptr::null_mut(),
+            flags: 0,
+            _pad1: 0,
+        }
+    }
+}
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<StreamBatchMemOpWaitWrite>() == 40);
+    assert!(align_of::<StreamBatchMemOpWaitWrite>() == 8);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, operation) == 0);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, address) == 8);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, value) == 16);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, flags) == 24);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, alias) == 32);
+    assert!(size_of::<StreamBatchMemOpBarrier>() == 48);
+    assert!(offset_of!(StreamBatchMemOpBarrier, operation) == 0);
+    assert!(offset_of!(StreamBatchMemOpBarrier, flags) == 4);
+    assert!(size_of::<StreamBatchMemOpParams>() == 48);
+    assert!(align_of::<StreamBatchMemOpParams>() == 8);
+    assert!(size_of::<BatchMemOpNodeParams>() == 32);
+    assert!(align_of::<BatchMemOpNodeParams>() == 8);
+    assert!(offset_of!(BatchMemOpNodeParams, ctx) == 0);
+    assert!(offset_of!(BatchMemOpNodeParams, count) == 8);
+    assert!(offset_of!(BatchMemOpNodeParams, param_array) == 16);
+    assert!(offset_of!(BatchMemOpNodeParams, flags) == 24);
+};
 
 fn kernel_params(cuda: &Cuda, node: Handle) -> ExportResult<(KernelParams, usize)> {
     let mut params = KernelParams::default();
@@ -472,6 +540,14 @@ struct RecordedKernel {
     attribute_11: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedBatchMemOp {
+    operation: u32,
+    address: Option<u64>,
+    value: u64,
+    flags: u32,
+}
+
 #[derive(Debug)]
 enum RecordedNode {
     Kernel(RecordedKernel),
@@ -490,6 +566,10 @@ enum RecordedNode {
     },
     Empty,
     EventWait(usize),
+    BatchMemOp {
+        flags: u32,
+        operations: Vec<RecordedBatchMemOp>,
+    },
 }
 
 #[derive(Debug)]
@@ -675,6 +755,82 @@ fn record_graph(
                     &mut event
                 )?;
                 RecordedNode::EventWait(event as usize)
+            }
+            12 => {
+                let mut params = BatchMemOpNodeParams::default();
+                cu!(
+                    cuda,
+                    "cuGraphBatchMemOpNodeGetParams",
+                    (Handle, *mut BatchMemOpNodeParams),
+                    node,
+                    &mut params
+                )?;
+                if params.flags != 0 || params.count == 0 || params.param_array.is_null() {
+                    return Err(invalid("invalid CUDA batch mem op graph node"));
+                }
+                // SAFETY: `cuGraphBatchMemOpNodeGetParams` returns a node-owned array of
+                // `params.count` initialized `StreamBatchMemOpParams` entries valid while `node`
+                // remains alive and unmodified.
+                let slice = unsafe {
+                    std::slice::from_raw_parts(params.param_array, params.count as usize)
+                };
+                let mut operations = Vec::with_capacity(slice.len());
+                for entry in slice {
+                    let op = unsafe { entry.operation };
+                    operations.push(match op {
+                        1 | 2 => {
+                            let ww = unsafe { entry.wait_write };
+                            RecordedBatchMemOp {
+                                operation: op,
+                                address: Some(ww.address),
+                                value: u64::from(ww.value as u32),
+                                flags: ww.flags,
+                            }
+                        }
+                        4 | 5 => {
+                            let ww = unsafe { entry.wait_write };
+                            RecordedBatchMemOp {
+                                operation: op,
+                                address: Some(ww.address),
+                                value: ww.value,
+                                flags: ww.flags,
+                            }
+                        }
+                        3 => {
+                            let barrier = unsafe { entry.barrier };
+                            if barrier.flags != 0 {
+                                return Err(invalid("invalid flush-remote-writes batch mem op"));
+                            }
+                            RecordedBatchMemOp {
+                                operation: op,
+                                address: None,
+                                value: 0,
+                                flags: barrier.flags,
+                            }
+                        }
+                        6 => {
+                            let barrier = unsafe { entry.barrier };
+                            if barrier.flags > 1 {
+                                return Err(invalid("invalid memory-barrier batch mem op"));
+                            }
+                            RecordedBatchMemOp {
+                                operation: op,
+                                address: None,
+                                value: 0,
+                                flags: barrier.flags,
+                            }
+                        }
+                        other => {
+                            return Err(invalid(format!(
+                                "unsupported CUDA batch mem op type {other}"
+                            )));
+                        }
+                    });
+                }
+                RecordedNode::BatchMemOp {
+                    flags: params.flags,
+                    operations,
+                }
             }
             kind => return Err(invalid(format!("unsupported CUDA graph node type {kind}"))),
         };
@@ -974,6 +1130,67 @@ fn capture_graph(
                             invalid(format!("graph {name}: undeclared external readiness event"))
                         })?;
                     Operation::EventWait(wire::EventWait { event: name })
+                }
+                RecordedNode::BatchMemOp { flags, operations } => {
+                    if *flags != 0 || operations.is_empty() {
+                        return Err(invalid(format!(
+                            "graph {name}: invalid batch mem op node"
+                        )));
+                    }
+                    let mut encoded = Vec::with_capacity(operations.len());
+                    for op in operations {
+                        let (address, value) = match op.operation {
+                            1 | 2 => {
+                                let addr = op.address.ok_or_else(|| {
+                                    invalid("32-bit batch mem op lacks address")
+                                })?;
+                                if addr % 4 != 0 || op.value > u32::MAX as u64 {
+                                    return Err(invalid(
+                                        "invalid 32-bit batch mem op alignment or value",
+                                    ));
+                                }
+                                (Some(reference(allocations, addr, 4)?), op.value)
+                            }
+                            4 | 5 => {
+                                let addr = op.address.ok_or_else(|| {
+                                    invalid("64-bit batch mem op lacks address")
+                                })?;
+                                if addr % 8 != 0 {
+                                    return Err(invalid("invalid 64-bit batch mem op alignment"));
+                                }
+                                (Some(reference(allocations, addr, 8)?), op.value)
+                            }
+                            3 => {
+                                if op.address.is_some() || op.value != 0 || op.flags != 0 {
+                                    return Err(invalid(
+                                        "invalid flush-remote-writes batch mem op",
+                                    ));
+                                }
+                                (None, 0)
+                            }
+                            6 => {
+                                if op.address.is_some() || op.value != 0 || op.flags > 1 {
+                                    return Err(invalid("invalid memory-barrier batch mem op"));
+                                }
+                                (None, 0)
+                            }
+                            other => {
+                                return Err(invalid(format!(
+                                    "unsupported CUDA batch mem op type {other}"
+                                )));
+                            }
+                        };
+                        encoded.push(wire::BatchMemOpEntry {
+                            operation: op.operation,
+                            address,
+                            value,
+                            flags: op.flags,
+                        });
+                    }
+                    Operation::BatchMemOp(wire::BatchMemOp {
+                        flags: *flags,
+                        operations: encoded,
+                    })
                 }
             };
             Ok(wire::Node {
@@ -4974,6 +5191,76 @@ mod tests {
             panic!()
         };
         assert_eq!(event.event, "ready");
+    }
+
+    #[test]
+    fn batch_mem_op_graph_node_relocates_device_peer_and_mapped_host_addresses() {
+        let mut peer_alloc = allocation("peer_flag", 0x9000, 0x100);
+        peer_alloc.memory = "peer".into();
+        let mut host_alloc = allocation("host_flag", 0xa000, 0x1000);
+        host_alloc.memory = "mapped_host".into();
+        let allocations = vec![allocation("local_flag", 0x1000, 0x100), peer_alloc, host_alloc];
+        let graph = RecordedGraph {
+            context: 0x10,
+            flags: 0,
+            layouts: BTreeMap::new(),
+            nodes: vec![RecordedNode::BatchMemOp {
+                flags: 0,
+                operations: vec![
+                    RecordedBatchMemOp {
+                        operation: 2, // WRITE_VALUE_32 to Peer IPC handle
+                        address: Some(0x9010),
+                        value: 42,
+                        flags: 0,
+                    },
+                    RecordedBatchMemOp {
+                        operation: 1, // WAIT_VALUE_32 on Device flag
+                        address: Some(0x1024),
+                        value: 42,
+                        flags: 1,
+                    },
+                    RecordedBatchMemOp {
+                        operation: 5, // WRITE_VALUE_64 to MappedHost flag
+                        address: Some(0xa008),
+                        value: 0x1122_3344_5566_7788,
+                        flags: 0,
+                    },
+                    RecordedBatchMemOp {
+                        operation: 6, // BARRIER
+                        address: None,
+                        value: 0,
+                        flags: 0,
+                    },
+                ],
+            }],
+            edges: vec![],
+        };
+        let (nodes, _, _) = capture_graph(
+            &metadata_cuda(),
+            "allreduce_sync",
+            &graph,
+            &allocations,
+            &[],
+            &[],
+            &HashMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let Some(wire::node::Operation::BatchMemOp(batch)) = &nodes[0].operation else {
+            panic!("expected BatchMemOp operation");
+        };
+        assert_eq!(batch.flags, 0);
+        assert_eq!(batch.operations.len(), 4);
+        assert_eq!(batch.operations[0].address.as_ref().unwrap().allocation, "peer_flag");
+        assert_eq!(batch.operations[0].address.as_ref().unwrap().offset, 0x10);
+        assert_eq!(batch.operations[0].value, 42);
+        assert_eq!(batch.operations[1].address.as_ref().unwrap().allocation, "local_flag");
+        assert_eq!(batch.operations[1].address.as_ref().unwrap().offset, 0x24);
+        assert_eq!(batch.operations[1].flags, 1);
+        assert_eq!(batch.operations[2].address.as_ref().unwrap().allocation, "host_flag");
+        assert_eq!(batch.operations[2].address.as_ref().unwrap().offset, 0x8);
+        assert_eq!(batch.operations[2].value, 0x1122_3344_5566_7788);
+        assert_eq!(batch.operations[3].address, None);
     }
 
     #[test]

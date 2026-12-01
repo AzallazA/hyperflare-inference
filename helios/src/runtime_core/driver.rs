@@ -58,6 +58,67 @@ pub struct CopyParams {
     pub depth: usize,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct StreamBatchMemOpWaitWrite {
+    pub operation: c_uint,
+    pub _pad0: c_uint,
+    pub address: u64,
+    pub value: u64,
+    pub flags: c_uint,
+    pub _pad1: c_uint,
+    pub alias: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct StreamBatchMemOpBarrier {
+    pub operation: c_uint,
+    pub flags: c_uint,
+    pub _pad: [u64; 5],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union StreamBatchMemOpParams {
+    pub operation: c_uint,
+    pub wait_write: StreamBatchMemOpWaitWrite,
+    pub barrier: StreamBatchMemOpBarrier,
+    pub pad: [u64; 6],
+}
+
+#[repr(C)]
+pub struct BatchMemOpNodeParams {
+    pub ctx: Handle,
+    pub count: c_uint,
+    pub _pad0: c_uint,
+    pub param_array: *mut StreamBatchMemOpParams,
+    pub flags: c_uint,
+    pub _pad1: c_uint,
+}
+
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<StreamBatchMemOpWaitWrite>() == 40);
+    assert!(align_of::<StreamBatchMemOpWaitWrite>() == 8);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, operation) == 0);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, address) == 8);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, value) == 16);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, flags) == 24);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, alias) == 32);
+    assert!(size_of::<StreamBatchMemOpBarrier>() == 48);
+    assert!(offset_of!(StreamBatchMemOpBarrier, operation) == 0);
+    assert!(offset_of!(StreamBatchMemOpBarrier, flags) == 4);
+    assert!(size_of::<StreamBatchMemOpParams>() == 48);
+    assert!(align_of::<StreamBatchMemOpParams>() == 8);
+    assert!(size_of::<BatchMemOpNodeParams>() == 32);
+    assert!(align_of::<BatchMemOpNodeParams>() == 8);
+    assert!(offset_of!(BatchMemOpNodeParams, ctx) == 0);
+    assert!(offset_of!(BatchMemOpNodeParams, count) == 8);
+    assert!(offset_of!(BatchMemOpNodeParams, param_array) == 16);
+    assert!(offset_of!(BatchMemOpNodeParams, flags) == 24);
+};
+
 #[repr(C, align(64))]
 pub struct TensorMap(pub [u8; 128]);
 
@@ -299,6 +360,7 @@ driver! {
     graph_empty: "cuGraphAddEmptyNode"(*mut Handle, Handle, *const Handle, usize);
     graph_child: "cuGraphAddChildGraphNode"(*mut Handle, Handle, *const Handle, usize, Handle);
     graph_event_wait: "cuGraphAddEventWaitNode"(*mut Handle, Handle, *const Handle, usize, Handle);
+    graph_batch_mem_op: "cuGraphAddBatchMemOpNode"(*mut Handle, Handle, *const Handle, usize, *const BatchMemOpNodeParams);
     graph_attribute: "cuGraphKernelNodeSetAttribute"(Handle, c_int, *const c_void);
     graph_edges: "cuGraphAddDependencies_v2"(Handle, *const Handle, *const Handle, *const [u8; 8], usize);
     graph_instantiate: "cuGraphInstantiateWithFlags"(*mut Handle, Handle, u64);

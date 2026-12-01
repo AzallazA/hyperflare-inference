@@ -814,6 +814,16 @@ message Memset {
 message Copy { Reference source = 1; Reference destination = 2; uint64 nbytes = 3; }
 message Empty {}
 message EventWait { string event = 1; }
+message BatchMemOpEntry {
+  uint32 operation = 1;
+  Reference address = 2;
+  uint64 value = 3;
+  uint32 flags = 4;
+}
+message BatchMemOp {
+  uint32 flags = 1;
+  repeated BatchMemOpEntry operations = 2;
+}
 message Node {
   oneof operation {
     Kernel kernel = 1;
@@ -821,6 +831,7 @@ message Node {
     Copy copy = 3;
     Empty empty = 4;
     EventWait event_wait = 5;
+    BatchMemOp batch_mem_op = 6;
   }
 }
 message Edge { uint64 source = 1; uint64 destination = 2; bytes data = 3; }

@@ -228,6 +228,26 @@ impl Reachability {
                         .allocation,
                 )?,
                 Operation::Empty(_) | Operation::EventWait(_) => {}
+                Operation::BatchMemOp(batch) => {
+                    for op in &batch.operations {
+                        match op.operation {
+                            1 | 2 | 4 | 5 => {
+                                self.reference(
+                                    &op.address
+                                        .as_ref()
+                                        .ok_or_else(|| invalid("batch mem op lacks address"))?
+                                        .allocation,
+                                )?;
+                            }
+                            3 | 6 => {}
+                            other => {
+                                return Err(invalid(format!(
+                                    "unsupported batch mem op type {other}"
+                                )));
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -702,5 +722,50 @@ mod tests {
             assert!(!dropped_worker.reached.contains(&plane.name));
             assert!(!dropped_serve.reached.contains(&plane.name));
         }
+    }
+
+    #[test]
+    fn batch_mem_op_graph_node_marks_referenced_allocations_reachable() {
+        let mut peer_flag = allocation("peer_flag", 0x9000_0000);
+        peer_flag.memory = "peer".into();
+        let local_flag = allocation("local_flag", 0x1000_0000);
+        let unused = allocation("unused", 0x2000_0000);
+        let allocations = vec![local_flag, peer_flag, unused];
+        let mut reach = Reachability::new(&allocations, &[], &[], &[]).unwrap();
+        let nodes = vec![wire::Node {
+            operation: Some(wire::node::Operation::BatchMemOp(wire::BatchMemOp {
+                flags: 0,
+                operations: vec![
+                    wire::BatchMemOpEntry {
+                        operation: 2,
+                        address: Some(wire::Reference {
+                            allocation: "peer_flag".into(),
+                            offset: 0,
+                        }),
+                        value: 1,
+                        flags: 0,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: 1,
+                        address: Some(wire::Reference {
+                            allocation: "local_flag".into(),
+                            offset: 4,
+                        }),
+                        value: 1,
+                        flags: 1,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: 6,
+                        address: None,
+                        value: 0,
+                        flags: 0,
+                    },
+                ],
+            })),
+        }];
+        reach.graph(&nodes, &[]).unwrap();
+        assert!(reach.reached.contains("peer_flag"));
+        assert!(reach.reached.contains("local_flag"));
+        assert!(!reach.reached.contains("unused"));
     }
 }

@@ -89,8 +89,9 @@ use crate::{
     startup::{Phase, StartupProgress},
 };
 use driver::{
-    AllocationProperties, CopyEndpoint, CopyParams, Driver, Handle, KernelParams, Location,
-    MemsetParams, TensorMap,
+    AllocationProperties, BatchMemOpNodeParams, CopyEndpoint, CopyParams, Driver, Handle,
+    KernelParams, Location, MemsetParams, StreamBatchMemOpBarrier, StreamBatchMemOpParams,
+    StreamBatchMemOpWaitWrite, TensorMap,
 };
 use format::{Blob, Core, Memory, Node, Reference, Relocation, RelocationKind, invalid};
 
@@ -1280,6 +1281,50 @@ impl NativeResources {
                                     null(),
                                     0,
                                     self.events[event],
+                                ),
+                            )?;
+                        }
+                        Node::BatchMemOp { flags, operations } => {
+                            let mut entries: Vec<StreamBatchMemOpParams> = operations
+                                .iter()
+                                .map(|entry| match entry.operation {
+                                    1 | 2 | 4 | 5 => StreamBatchMemOpParams {
+                                        wait_write: StreamBatchMemOpWaitWrite {
+                                            operation: entry.operation,
+                                            _pad0: 0,
+                                            address: self.address(entry.address.as_ref().unwrap()),
+                                            value: entry.value,
+                                            flags: entry.flags,
+                                            _pad1: 0,
+                                            alias: 0,
+                                        },
+                                    },
+                                    3 | 6 => StreamBatchMemOpParams {
+                                        barrier: StreamBatchMemOpBarrier {
+                                            operation: entry.operation,
+                                            flags: entry.flags,
+                                            _pad: [0; 5],
+                                        },
+                                    },
+                                    _ => unreachable!("validated batch mem op type"),
+                                })
+                                .collect();
+                            let params = BatchMemOpNodeParams {
+                                ctx: graph_context,
+                                count: entries.len() as u32,
+                                _pad0: 0,
+                                param_array: entries.as_mut_ptr(),
+                                flags: *flags,
+                                _pad1: 0,
+                            };
+                            driver.check(
+                                "cuGraphAddBatchMemOpNode",
+                                (driver.graph_batch_mem_op)(
+                                    &mut result,
+                                    handle,
+                                    null(),
+                                    0,
+                                    &params,
                                 ),
                             )?;
                         }

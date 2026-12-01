@@ -130,7 +130,7 @@ pub(super) struct Function {
     pub attributes: Vec<[i32; 2]>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Reference {
     pub allocation: String,
     pub offset: usize,
@@ -170,6 +170,14 @@ pub(super) struct Attribute {
     pub value: Blob,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BatchMemOpEntry {
+    pub operation: u32,
+    pub address: Option<Reference>,
+    pub value: u64,
+    pub flags: u32,
+}
+
 #[derive(Debug)]
 pub(super) enum Node {
     Kernel {
@@ -196,6 +204,10 @@ pub(super) enum Node {
     Empty,
     EventWait {
         event: String,
+    },
+    BatchMemOp {
+        flags: u32,
+        operations: Vec<BatchMemOpEntry>,
     },
 }
 
@@ -622,6 +634,50 @@ impl Core {
                     return Err(invalid("graph waits on an undeclared external event"));
                 }
             }
+            Node::BatchMemOp { flags, operations } => {
+                if *flags != 0 || operations.is_empty() || operations.len() > u32::MAX as usize {
+                    return Err(invalid("invalid batch mem op graph node"));
+                }
+                for entry in operations {
+                    match entry.operation {
+                        1 | 2 => {
+                            let address = entry
+                                .address
+                                .as_ref()
+                                .ok_or_else(|| invalid("32-bit batch mem op lacks address"))?;
+                            if entry.value > u32::MAX as u64 || address.offset % 4 != 0 {
+                                return Err(invalid(
+                                    "invalid 32-bit batch mem op value or alignment",
+                                ));
+                            }
+                            self.validate_reference(address, 4)?;
+                        }
+                        4 | 5 => {
+                            let address = entry
+                                .address
+                                .as_ref()
+                                .ok_or_else(|| invalid("64-bit batch mem op lacks address"))?;
+                            if address.offset % 8 != 0 {
+                                return Err(invalid("invalid 64-bit batch mem op alignment"));
+                            }
+                            self.validate_reference(address, 8)?;
+                        }
+                        3 => {
+                            if entry.address.is_some() || entry.value != 0 || entry.flags != 0 {
+                                return Err(invalid("invalid flush-remote-writes batch mem op"));
+                            }
+                        }
+                        6 => {
+                            if entry.address.is_some() || entry.value != 0 || entry.flags > 1 {
+                                return Err(invalid("invalid memory-barrier batch mem op"));
+                            }
+                        }
+                        other => {
+                            return Err(invalid(format!("unsupported batch mem op type {other}")));
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -875,6 +931,193 @@ mod tests {
         for flags in [2, 4, 16, u64::MAX] {
             value.graphs[0].flags = flags;
             assert!(value.validate().is_err(), "flags={flags}");
+        }
+    }
+
+    #[test]
+    fn batch_mem_op_node_validates_types_alignment_bounds_and_peer_addresses() {
+        let mut value = core();
+        value.allocations.push(Allocation {
+            name: "peer_flag".into(),
+            nbytes: 256,
+            alignment: 256,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address: Some(0x2000_0000_0000),
+            memory: Memory::Peer,
+            sizing: None,
+        });
+        let valid = Node::BatchMemOp {
+            flags: 0,
+            operations: vec![
+                BatchMemOpEntry {
+                    operation: 1, // WAIT_VALUE_32
+                    address: Some(Reference {
+                        allocation: "state".into(),
+                        offset: 16,
+                    }),
+                    value: 7,
+                    flags: 0x1, // EQ
+                },
+                BatchMemOpEntry {
+                    operation: 2, // WRITE_VALUE_32
+                    address: Some(Reference {
+                        allocation: "peer_flag".into(),
+                        offset: 4,
+                    }),
+                    value: u32::MAX as u64,
+                    flags: 0,
+                },
+                BatchMemOpEntry {
+                    operation: 3, // FLUSH_REMOTE_WRITES
+                    address: None,
+                    value: 0,
+                    flags: 0,
+                },
+                BatchMemOpEntry {
+                    operation: 4, // WAIT_VALUE_64
+                    address: Some(Reference {
+                        allocation: "state".into(),
+                        offset: 24,
+                    }),
+                    value: 0x0123_4567_89ab_cdef,
+                    flags: 0,
+                },
+                BatchMemOpEntry {
+                    operation: 5, // WRITE_VALUE_64
+                    address: Some(Reference {
+                        allocation: "peer_flag".into(),
+                        offset: 248,
+                    }),
+                    value: 42,
+                    flags: 0,
+                },
+                BatchMemOpEntry {
+                    operation: 6, // BARRIER
+                    address: None,
+                    value: 0,
+                    flags: 1, // GPU
+                },
+            ],
+        };
+        value.validate_node(&valid).unwrap();
+
+        let bad_cases = [
+            // Non-zero node flags
+            Node::BatchMemOp {
+                flags: 1,
+                operations: vec![BatchMemOpEntry {
+                    operation: 6,
+                    address: None,
+                    value: 0,
+                    flags: 0,
+                }],
+            },
+            // Empty operations
+            Node::BatchMemOp {
+                flags: 0,
+                operations: vec![],
+            },
+            // 32-bit value overflow
+            Node::BatchMemOp {
+                flags: 0,
+                operations: vec![BatchMemOpEntry {
+                    operation: 2,
+                    address: Some(Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    }),
+                    value: (u32::MAX as u64) + 1,
+                    flags: 0,
+                }],
+            },
+            // Unaligned 32-bit offset
+            Node::BatchMemOp {
+                flags: 0,
+                operations: vec![BatchMemOpEntry {
+                    operation: 1,
+                    address: Some(Reference {
+                        allocation: "state".into(),
+                        offset: 2,
+                    }),
+                    value: 1,
+                    flags: 0,
+                }],
+            },
+            // Unaligned 64-bit offset
+            Node::BatchMemOp {
+                flags: 0,
+                operations: vec![BatchMemOpEntry {
+                    operation: 5,
+                    address: Some(Reference {
+                        allocation: "state".into(),
+                        offset: 4,
+                    }),
+                    value: 1,
+                    flags: 0,
+                }],
+            },
+            // Out-of-bounds 64-bit extent
+            Node::BatchMemOp {
+                flags: 0,
+                operations: vec![BatchMemOpEntry {
+                    operation: 5,
+                    address: Some(Reference {
+                        allocation: "peer_flag".into(),
+                        offset: 252,
+                    }),
+                    value: 1,
+                    flags: 0,
+                }],
+            },
+            // Missing address for wait/write
+            Node::BatchMemOp {
+                flags: 0,
+                operations: vec![BatchMemOpEntry {
+                    operation: 1,
+                    address: None,
+                    value: 1,
+                    flags: 0,
+                }],
+            },
+            // Unsupported op code (atomic reduction = 8)
+            Node::BatchMemOp {
+                flags: 0,
+                operations: vec![BatchMemOpEntry {
+                    operation: 8,
+                    address: None,
+                    value: 0,
+                    flags: 0,
+                }],
+            },
+            // Flush with non-zero flags
+            Node::BatchMemOp {
+                flags: 0,
+                operations: vec![BatchMemOpEntry {
+                    operation: 3,
+                    address: None,
+                    value: 0,
+                    flags: 1,
+                }],
+            },
+            // Barrier with invalid scope flag
+            Node::BatchMemOp {
+                flags: 0,
+                operations: vec![BatchMemOpEntry {
+                    operation: 6,
+                    address: None,
+                    value: 0,
+                    flags: 2,
+                }],
+            },
+        ];
+        for (idx, bad) in bad_cases.iter().enumerate() {
+            assert!(
+                value.validate_node(bad).is_err(),
+                "expected invalid batch_mem_op case {idx} to be rejected"
+            );
         }
     }
 }
