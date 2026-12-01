@@ -5,77 +5,32 @@
 
 //! Observe memory before creating CUDA contexts, so occupied limits include driver setup.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int};
 
 use super::{NativeResources, driver::Driver, format::invalid, memory::MemorySnapshot};
 use crate::Result;
+use crate::nvml::Nvml;
 
-#[repr(C)]
-#[derive(Default)]
-struct NvmlMemory {
-    total: u64,
-    free: u64,
-    used: u64,
-}
-
-fn check(operation: &str, status: c_int) -> Result<()> {
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(invalid(format!(
-            "occupied memory accounting: {operation} failed with NVML error {status}"
-        )))
-    }
+fn nvml_error(operation: &str, status: c_int) -> crate::Error {
+    invalid(format!(
+        "occupied memory accounting: {operation} failed with NVML error {status}"
+    ))
 }
 
 /// CUDA's cuMemGetInfo requires a context. NVML can observe discrete memory without one.
 /// Its device is resolved by PCI address so CUDA visibility and NVML ordinals cannot disagree.
 unsafe fn discrete_free(pci: &[c_char]) -> Result<u64> {
-    #[cfg(unix)]
-    let library = unsafe { libloading::Library::new("libnvidia-ml.so.1") };
-    #[cfg(windows)]
-    let library = unsafe {
-        libloading::os::windows::Library::load_with_flags(
-            "nvml.dll",
-            windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
-        )
-        .map(libloading::Library::from)
-    };
-    let library =
-        library.map_err(|e| invalid(format!("occupied memory limits require NVIDIA NVML: {e}")))?;
-    // SAFETY: Signatures and NvmlMemory match NVIDIA's NVML ABI. The library remains live,
-    // and shutdown balances initialization even if a subsequent query fails.
-    unsafe {
-        let init = library
-            .get::<unsafe extern "C" fn() -> c_int>(b"nvmlInit_v2\0")
-            .map_err(|e| e.to_string())?;
-        let shutdown = library
-            .get::<unsafe extern "C" fn() -> c_int>(b"nvmlShutdown\0")
-            .map_err(|e| e.to_string())?;
-        let device = library
-            .get::<unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int>(
-                b"nvmlDeviceGetHandleByPciBusId_v2\0",
-            )
-            .map_err(|e| e.to_string())?;
-        let info = library
-            .get::<unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> c_int>(
-                b"nvmlDeviceGetMemoryInfo\0",
-            )
-            .map_err(|e| e.to_string())?;
-        check("nvmlInit_v2", init())?;
-        let result = (|| {
-            let mut handle = std::ptr::null_mut();
-            check(
-                "nvmlDeviceGetHandleByPciBusId_v2",
-                device(pci.as_ptr(), &mut handle),
-            )?;
-            let mut memory = NvmlMemory::default();
-            check("nvmlDeviceGetMemoryInfo", info(handle, &mut memory))?;
-            Ok(memory.free)
-        })();
-        shutdown();
-        result
-    }
+    let nvml = Nvml::load()
+        .map_err(|e| invalid(format!("occupied memory limits require NVIDIA NVML: {e}")))?;
+    // SAFETY: `pci` is NUL-terminated by `cuDeviceGetPCIBusId`.
+    let bus_id = unsafe { CStr::from_ptr(pci.as_ptr()) };
+    let handle = nvml
+        .device_by_pci_bus_id(bus_id)
+        .map_err(|code| nvml_error("nvmlDeviceGetHandleByPciBusId_v2", code))?;
+    let memory = nvml
+        .device_memory_info(handle)
+        .map_err(|code| nvml_error("nvmlDeviceGetMemoryInfo", code))?;
+    Ok(memory.free)
 }
 
 impl NativeResources {

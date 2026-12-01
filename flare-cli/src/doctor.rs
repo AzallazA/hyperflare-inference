@@ -402,68 +402,28 @@ pub(crate) fn format_run_check_error(failed: &[Check]) -> String {
 /// the first non-NVLink pair. Returns `None` when NVML cannot be loaded or queried.
 #[cfg(target_os = "linux")]
 fn all_pairs_nvlink_by_pci_bdfs(gpu_bdfs: &[String]) -> Option<bool> {
-    use std::ffi::{CString, c_char, c_int, c_uint, c_void};
-
-    type Device = *mut c_void;
-    const NVML_P2P_CAPS_INDEX_NVLINK: c_uint = 2;
-    const NVML_P2P_STATUS_OK: c_uint = 0;
+    use flare_helios::nvml::{Nvml, P2P_CAPS_INDEX_NVLINK, P2P_STATUS_OK};
+    use std::ffi::CString;
 
     if gpu_bdfs.len() <= 1 {
         return Some(false);
     }
-    // SAFETY: Only the system NVML library is loaded and kept alive for the duration of this call.
-    let library = unsafe { libloading::Library::new("libnvidia-ml.so.1") }.ok()?;
-    // SAFETY: Function signatures match nvml.h; shutdown balances init before library drop.
-    unsafe {
-        let init = library
-            .get::<unsafe extern "C" fn() -> c_int>(b"nvmlInit_v2\0")
-            .ok()?;
-        let shutdown = library
-            .get::<unsafe extern "C" fn() -> c_int>(b"nvmlShutdown\0")
-            .ok()?;
-        let get_by_pci = library
-            .get::<unsafe extern "C" fn(*const c_char, *mut Device) -> c_int>(
-                b"nvmlDeviceGetHandleByPciBusId_v2\0",
-            )
-            .ok()?;
-        let get_p2p = library
-            .get::<unsafe extern "C" fn(Device, Device, c_uint, *mut c_uint) -> c_int>(
-                b"nvmlDeviceGetP2PStatus\0",
-            )
-            .ok()?;
-        if init() != 0 {
-            return None;
-        }
-        let result = (|| -> Option<bool> {
-            let mut handles = Vec::with_capacity(gpu_bdfs.len());
-            for bdf in gpu_bdfs {
-                let c_bdf = CString::new(bdf.as_str()).ok()?;
-                let mut device: Device = std::ptr::null_mut();
-                if get_by_pci(c_bdf.as_ptr(), &mut device) != 0 {
-                    return None;
-                }
-                handles.push(device);
-            }
-            for i in 0..handles.len() {
-                for j in (i + 1)..handles.len() {
-                    let mut status: c_uint = 0;
-                    if get_p2p(
-                        handles[i],
-                        handles[j],
-                        NVML_P2P_CAPS_INDEX_NVLINK,
-                        &mut status,
-                    ) != 0
-                        || status != NVML_P2P_STATUS_OK
-                    {
-                        return Some(false);
-                    }
-                }
-            }
-            Some(true)
-        })();
-        let _ = shutdown();
-        result
+    let nvml = Nvml::load().ok()?;
+    let mut handles = Vec::with_capacity(gpu_bdfs.len());
+    for bdf in gpu_bdfs {
+        let c_bdf = CString::new(bdf.as_str()).ok()?;
+        let device = nvml.device_by_pci_bus_id(&c_bdf).ok()?;
+        handles.push(device);
     }
+    for i in 0..handles.len() {
+        for j in (i + 1)..handles.len() {
+            let status = nvml.device_p2p_status(handles[i], handles[j], P2P_CAPS_INDEX_NVLINK)?;
+            if status != Ok(P2P_STATUS_OK) {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Render a human-readable `flare doctor` report into `canvas`.
@@ -1236,23 +1196,8 @@ fn probe_linux_gpus(requested: &[i32], inherited: Option<&str>) -> Result<GpuPro
 
 #[cfg(target_os = "linux")]
 fn probe_nvml_gpus(requested: &[i32], inherited: Option<&str>) -> Result<GpuProbe> {
-    use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
-
-    type Device = *mut c_void;
-
-    #[repr(C)]
-    struct PciInfo {
-        _bus_id_legacy: [c_char; 16],
-        _domain: c_uint,
-        _bus: c_uint,
-        _device: c_uint,
-        _device_id: c_uint,
-        _subsystem_id: c_uint,
-        bus_id: [c_char; 32],
-    }
-
-    const NVML_P2P_CAPS_INDEX_NVLINK: c_uint = 2;
-    const NVML_P2P_STATUS_OK: c_uint = 0;
+    use flare_helios::nvml::{Device, Nvml, P2P_CAPS_INDEX_NVLINK, P2P_STATUS_OK};
+    use std::ffi::CString;
 
     // Resolve explicit --gpus or inherited CUDA_VISIBLE_DEVICES before loading NVML.
     let explicit_selection: Option<Vec<String>> = if !requested.is_empty() {
@@ -1274,201 +1219,120 @@ fn probe_nvml_gpus(requested: &[i32], inherited: Option<&str>) -> Result<GpuProb
         None
     };
 
-    // SAFETY: Only the system NVML library is loaded and kept alive for the duration of this call.
-    let library = unsafe { libloading::Library::new("libnvidia-ml.so.1") }
-        .map_err(|error| format!("cannot load libnvidia-ml.so.1: {error}"))?;
+    let nvml = Nvml::load()?;
+    let total = nvml
+        .device_count()
+        .map_err(|code| format!("nvmlDeviceGetCount_v2 failed with NVML error {code}"))?;
 
-    // SAFETY: Function signatures and PciInfo match nvml.h; all output pointers are valid.
-    unsafe {
-        let init = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlInit_v2\0")?;
-        let shutdown = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlShutdown\0")?;
-        let code = init();
-        if code != 0 {
-            return Err(format!("nvmlInit_v2 failed with NVML error {code}").into());
-        }
-        let result = (|| -> Result<GpuProbe> {
-            let get_count = library
-                .get::<unsafe extern "C" fn(*mut c_uint) -> c_int>(b"nvmlDeviceGetCount_v2\0")?;
-            let get_by_index = library.get::<unsafe extern "C" fn(c_uint, *mut Device) -> c_int>(
-                b"nvmlDeviceGetHandleByIndex_v2\0",
-            )?;
-            let get_by_uuid = library
-                .get::<unsafe extern "C" fn(*const c_char, *mut Device) -> c_int>(
-                    b"nvmlDeviceGetHandleByUUID\0",
-                )?;
-            let get_name = library
-                .get::<unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int>(
-                    b"nvmlDeviceGetName\0",
-                )?;
-            let get_uuid = library
-                .get::<unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int>(
-                    b"nvmlDeviceGetUUID\0",
-                )?;
-            let get_pci = library.get::<unsafe extern "C" fn(Device, *mut PciInfo) -> c_int>(
-                b"nvmlDeviceGetPciInfo_v3\0",
-            )?;
-            let get_p2p = library
-                .get::<unsafe extern "C" fn(Device, Device, c_uint, *mut c_uint) -> c_int>(
-                    b"nvmlDeviceGetP2PStatus\0",
-                )
-                .ok();
-
-            let mut total: c_uint = 0;
-            let code = get_count(&mut total);
-            if code != 0 {
-                return Err(format!("nvmlDeviceGetCount_v2 failed with NVML error {code}").into());
-            }
-
-            let mut handles: Vec<(u32, Device)> = Vec::new();
-            if let Some(entries) = explicit_selection {
-                // Build UUID lookup table only if a shortened UUID prefix is encountered.
-                let mut all_uuids: Option<Vec<(u32, String, Device)>> = None;
-                for (visible_idx, entry) in entries.iter().enumerate() {
-                    let mut device: Device = std::ptr::null_mut();
-                    let nvml_idx = if let Ok(index) = entry.parse::<u32>() {
-                        let code = get_by_index(index, &mut device);
-                        if code != 0 {
-                            return Err(format!(
-                                "GPU {index} is unavailable (nvmlDeviceGetHandleByIndex_v2 error {code})"
-                            )
-                            .into());
-                        }
-                        index
-                    } else if entry.len() == 40 {
-                        let c_uuid = CString::new(entry.as_str())?;
-                        let code = get_by_uuid(c_uuid.as_ptr(), &mut device);
-                        if code != 0 {
-                            return Err(format!(
-                                "GPU {entry} is unavailable (nvmlDeviceGetHandleByUUID error {code})"
-                            )
-                            .into());
-                        }
-                        visible_idx as u32
-                    } else {
-                        let list = match all_uuids.as_ref() {
-                            Some(list) => list,
-                            None => {
-                                let mut list = Vec::with_capacity(total as usize);
-                                for idx in 0..total {
-                                    let mut candidate: Device = std::ptr::null_mut();
-                                    if get_by_index(idx, &mut candidate) == 0 {
-                                        let mut buf = [0 as c_char; 96];
-                                        if get_uuid(candidate, buf.as_mut_ptr(), 96) == 0 {
-                                            let uuid = CStr::from_ptr(buf.as_ptr())
-                                                .to_string_lossy()
-                                                .into_owned();
-                                            list.push((idx, uuid, candidate));
-                                        }
-                                    }
-                                }
-                                all_uuids.insert(list)
-                            }
-                        };
-                        let matches: Vec<_> = list
-                            .iter()
-                            .filter(|(_, uuid, _)| uuid.starts_with(entry.as_str()))
-                            .collect();
-                        let [matched] = matches.as_slice() else {
-                            return Err(format!(
-                                "CUDA_VISIBLE_DEVICES entry {entry:?} does not uniquely identify one GPU"
-                            )
-                            .into());
-                        };
-                        device = matched.2;
-                        matched.0
-                    };
-                    handles.push((nvml_idx, device));
-                }
+    let mut handles: Vec<(u32, Device)> = Vec::new();
+    if let Some(entries) = explicit_selection {
+        // Build UUID lookup table only if a shortened UUID prefix is encountered.
+        let mut all_uuids: Option<Vec<(u32, String, Device)>> = None;
+        for (visible_idx, entry) in entries.iter().enumerate() {
+            let (nvml_idx, device) = if let Ok(index) = entry.parse::<u32>() {
+                let device = nvml.device_by_index(index).map_err(|code| {
+                    format!("GPU {index} is unavailable (nvmlDeviceGetHandleByIndex_v2 error {code})")
+                })?;
+                (index, device)
+            } else if entry.len() == 40 {
+                let c_uuid = CString::new(entry.as_str())?;
+                let device = nvml.device_by_uuid(&c_uuid).map_err(|code| {
+                    format!("GPU {entry} is unavailable (nvmlDeviceGetHandleByUUID error {code})")
+                })?;
+                let nvml_idx = nvml
+                    .device_index(device)
+                    .and_then(|res| res.ok())
+                    .unwrap_or(visible_idx as u32);
+                (nvml_idx, device)
             } else {
-                for index in 0..total {
-                    let mut device: Device = std::ptr::null_mut();
-                    let code = get_by_index(index, &mut device);
-                    if code != 0 {
-                        return Err(format!(
-                            "nvmlDeviceGetHandleByIndex_v2({index}) failed with NVML error {code}"
-                        )
-                        .into());
+                let list = match all_uuids.as_ref() {
+                    Some(list) => list,
+                    None => {
+                        let mut list = Vec::with_capacity(total as usize);
+                        for idx in 0..total {
+                            if let Ok(candidate) = nvml.device_by_index(idx)
+                                && let Ok(uuid) = nvml.device_uuid(candidate)
+                            {
+                                list.push((idx, uuid, candidate));
+                            }
+                        }
+                        all_uuids.insert(list)
                     }
-                    handles.push((index, device));
-                }
-            }
-
-            let mut gpus = Vec::with_capacity(handles.len());
-            for &(index, device) in &handles {
-                let mut name_buf = [0 as c_char; 256];
-                let name = if get_name(device, name_buf.as_mut_ptr(), name_buf.len() as c_uint) == 0
-                {
-                    CStr::from_ptr(name_buf.as_ptr())
-                        .to_string_lossy()
-                        .into_owned()
-                } else {
-                    format!("NVIDIA GPU {index}")
                 };
-                let mut uuid_buf = [0 as c_char; 96];
-                let uuid = if get_uuid(device, uuid_buf.as_mut_ptr(), uuid_buf.len() as c_uint) == 0
-                {
-                    CStr::from_ptr(uuid_buf.as_ptr())
-                        .to_string_lossy()
-                        .into_owned()
-                } else {
-                    String::new()
-                };
-                let mut pci: PciInfo = std::mem::zeroed();
-                let code = get_pci(device, &mut pci);
-                if code != 0 {
+                let matches: Vec<_> = list
+                    .iter()
+                    .filter(|(_, uuid, _)| uuid.starts_with(entry.as_str()))
+                    .collect();
+                let [matched] = matches.as_slice() else {
                     return Err(format!(
-                        "nvmlDeviceGetPciInfo_v3({index}) failed with NVML error {code}"
+                        "CUDA_VISIBLE_DEVICES entry {entry:?} does not uniquely identify one GPU"
                     )
                     .into());
-                }
-                let raw_bus_id = CStr::from_ptr(pci.bus_id.as_ptr()).to_string_lossy();
-                let pci_bus_id = normalize_pci_bdf(&raw_bus_id)
-                    .unwrap_or_else(|| raw_bus_id.to_ascii_lowercase());
-                gpus.push(InspectedGpu {
-                    index,
-                    name,
-                    pci_bus_id,
-                    uuid,
-                });
-            }
-
-            let interconnect = if handles.is_empty() {
-                Interconnect::NoGpus
-            } else if handles.len() == 1 {
-                Interconnect::SingleGpu
-            } else if let Some(get_p2p) = get_p2p {
-                let mut nvlink_pairs = 0usize;
-                let mut pcie_pairs = 0usize;
-                for i in 0..handles.len() {
-                    for j in (i + 1)..handles.len() {
-                        let mut status: c_uint = 0;
-                        let code =
-                            get_p2p(handles[i].1, handles[j].1, NVML_P2P_CAPS_INDEX_NVLINK, &mut status);
-                        if code == 0 && status == NVML_P2P_STATUS_OK {
-                            nvlink_pairs += 1;
-                        } else {
-                            pcie_pairs += 1;
-                        }
-                    }
-                }
-                match (nvlink_pairs > 0, pcie_pairs > 0) {
-                    (true, false) => Interconnect::NvLink,
-                    (true, true) => Interconnect::Mixed,
-                    (false, _) => Interconnect::Pcie,
-                }
-            } else {
-                Interconnect::Pcie
+                };
+                (matched.0, matched.2)
             };
-
-            Ok(GpuProbe {
-                gpus,
-                interconnect,
-                notes: Vec::new(),
-            })
-        })();
-        let _ = shutdown();
-        result
+            handles.push((nvml_idx, device));
+        }
+    } else {
+        for index in 0..total {
+            let device = nvml.device_by_index(index).map_err(|code| {
+                format!("nvmlDeviceGetHandleByIndex_v2({index}) failed with NVML error {code}")
+            })?;
+            handles.push((index, device));
+        }
     }
+
+    let mut gpus = Vec::with_capacity(handles.len());
+    for &(index, device) in &handles {
+        let name = nvml
+            .device_name(device)
+            .unwrap_or_else(|_| format!("NVIDIA GPU {index}"));
+        let uuid = nvml.device_uuid(device).unwrap_or_default();
+        let pci = nvml.device_pci_info(device).map_err(|code| {
+            format!("nvmlDeviceGetPciInfo_v3({index}) failed with NVML error {code}")
+        })?;
+        let raw_bus_id = pci.bus_id_lossy();
+        let pci_bus_id =
+            normalize_pci_bdf(&raw_bus_id).unwrap_or_else(|| raw_bus_id.to_ascii_lowercase());
+        gpus.push(InspectedGpu {
+            index,
+            name,
+            pci_bus_id,
+            uuid,
+        });
+    }
+
+    let interconnect = if handles.is_empty() {
+        Interconnect::NoGpus
+    } else if handles.len() == 1 {
+        Interconnect::SingleGpu
+    } else {
+        let mut nvlink_pairs = 0usize;
+        let mut pcie_pairs = 0usize;
+        for i in 0..handles.len() {
+            for j in (i + 1)..handles.len() {
+                let is_nvlink = nvml
+                    .device_p2p_status(handles[i].1, handles[j].1, P2P_CAPS_INDEX_NVLINK)
+                    .is_some_and(|status| status == Ok(P2P_STATUS_OK));
+                if is_nvlink {
+                    nvlink_pairs += 1;
+                } else {
+                    pcie_pairs += 1;
+                }
+            }
+        }
+        match (nvlink_pairs > 0, pcie_pairs > 0) {
+            (true, false) => Interconnect::NvLink,
+            (true, true) => Interconnect::Mixed,
+            (false, _) => Interconnect::Pcie,
+        }
+    };
+
+    Ok(GpuProbe {
+        gpus,
+        interconnect,
+        notes: Vec::new(),
+    })
 }
 
 #[cfg(target_os = "linux")]

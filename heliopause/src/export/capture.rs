@@ -2177,53 +2177,20 @@ fn current_platform(cuda: &Cuda) -> ExportResult<Option<String>> {
     let slot = attribute("cuDeviceGetAttribute", 34, b"cuDeviceGetAttribute\0")?;
     let domain = attribute("cuDeviceGetAttribute", 50, b"cuDeviceGetAttribute\0")?;
     let bus_id = std::ffi::CString::new(format!("{domain:04x}:{bus:02x}:{slot:02x}.0"))?;
-    let soname = if cfg!(windows) {
-        "nvml.dll"
-    } else {
-        "libnvidia-ml.so.1"
-    };
-    let library = unsafe { Library::new(soname) }
+    let nvml = helios_core::nvml::Nvml::load()
         .map_err(|error| invalid(format!("NVML is required to name an export: {error}")))?;
-    #[repr(C)]
-    struct PciInfo {
-        _bus_id_legacy: [c_char; 16],
-        _domain: c_uint,
-        _bus: c_uint,
-        _device: c_uint,
-        device_id: c_uint,
-        _subsystem_id: c_uint,
-        _bus_id: [c_char; 32],
-    }
-    unsafe {
-        let init = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlInit_v2\0")?;
-        let shutdown = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlShutdown\0")?;
-        cuda.check("nvmlInit_v2", init())?;
-        let result = (|| -> ExportResult<Option<String>> {
-            let mut handle: *mut c_void = std::ptr::null_mut();
-            let get = library
-                .get::<unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int>(
-                    b"nvmlDeviceGetHandleByPciBusId_v2\0",
-                )?;
-            cuda.check(
-                "nvmlDeviceGetHandleByPciBusId_v2",
-                get(bus_id.as_ptr(), &mut handle),
-            )?;
-            let mut pci = std::mem::zeroed::<PciInfo>();
-            let get_pci = library
-                .get::<unsafe extern "C" fn(*mut c_void, *mut PciInfo) -> c_int>(
-                    b"nvmlDeviceGetPciInfo_v3\0",
-                )?;
-            cuda.check("nvmlDeviceGetPciInfo_v3", get_pci(handle, &mut pci))?;
-            match helios_core::core::naming::platform_from_pci(pci.device_id) {
-                Some(platform) => Ok(Some(platform.to_string())),
-                None => Err(invalid(format!(
-                    "NVML reports unsupported GPU PCI id {:#010x}",
-                    pci.device_id
-                ))),
-            }
-        })();
-        let _ = shutdown();
-        result
+    let handle = nvml
+        .device_by_pci_bus_id(&bus_id)
+        .map_err(|code| invalid(format!("nvmlDeviceGetHandleByPciBusId_v2: NVML error {code}")))?;
+    let pci = nvml
+        .device_pci_info(handle)
+        .map_err(|code| invalid(format!("nvmlDeviceGetPciInfo_v3: NVML error {code}")))?;
+    match helios_core::core::naming::platform_from_pci(pci.device_id) {
+        Some(platform) => Ok(Some(platform.to_string())),
+        None => Err(invalid(format!(
+            "NVML reports unsupported GPU PCI id {:#010x}",
+            pci.device_id
+        ))),
     }
 }
 

@@ -183,7 +183,6 @@ impl PrefixCacheOffload {
             (target_intake_slots(
                 layout,
                 inputs.max_active,
-                self.disk_only(),
                 inputs.integrated,
             ) as u64)
                 .min(budget)
@@ -227,16 +226,16 @@ pub fn intake_slots(layout: &Layout, max_active: usize) -> usize {
 /// Target intake slot count for local tiers before clamping to the host budget
 /// and the `intake_slots(layout, 1)` two-window floor.
 ///
-/// Disk-only offload on an integrated-memory device (`CU_DEVICE_ATTRIBUTE_INTEGRATED`)
-/// shares physical RAM with the GPU KV cache, so it targets two streaming windows and
-/// two continuation rows (`intake_slots(layout, 1)`) rather than scaling with `max_active`.
+/// Local offload tiers on an integrated-memory device (`CU_DEVICE_ATTRIBUTE_INTEGRATED`)
+/// share physical RAM with the GPU KV cache, so they target two streaming windows and
+/// two continuation rows (`intake_slots(layout, 1)`) rather than scaling with `max_active`,
+/// whether warm host memory is zero or positive.
 fn target_intake_slots(
     layout: &Layout,
     max_active: usize,
-    disk_only: bool,
     integrated: bool,
 ) -> usize {
-    if integrated && disk_only {
+    if integrated {
         intake_slots(layout, 1)
     } else {
         intake_slots(layout, max_active)
@@ -662,13 +661,8 @@ pub fn prepare_with_inputs_budget_with_progress(
         disk_limit: Some(disk_limit),
         ..options.clone()
     };
-    let sized_concurrency = if integrated && effective.disk_only() {
-        1
-    } else {
-        max_active
-    };
-    let required_intake =
-        target_intake_slots(&layout, max_active, effective.disk_only(), integrated);
+    let sized_concurrency = if integrated { 1 } else { max_active };
+    let required_intake = target_intake_slots(&layout, max_active, integrated);
     let directory_lock = directory
         .as_deref()
         .map(record::DirectoryLock::acquire)

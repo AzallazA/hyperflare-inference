@@ -222,9 +222,25 @@ pub struct LegacyVerified {
 }
 pub struct AuthorizedCore {
     pub(super) kind: AuthorizedKind,
+    pub(super) loadable: bool,
 }
 
 impl AuthorizedCore {
+    /// Whether this authorization verified supporting payloads and may enter a GPU loader.
+    pub fn is_loadable(&self) -> bool {
+        self.loadable
+    }
+
+    pub(super) fn require_loadable(&self) -> Result<()> {
+        if self.is_loadable() {
+            Ok(())
+        } else {
+            Err(invalid(
+                "metadata-only authorized core cannot be loaded; authorize with payload verification",
+            ))
+        }
+    }
+
     /// Canonical model ID followed by serving aliases from the signed serving contract.
     pub fn model_names(&self) -> Result<Vec<&str>> {
         let contract = match &self.kind {
@@ -425,6 +441,20 @@ impl PayloadSource {
     pub(super) fn rank_position(&self, rank: usize) -> Result<usize> {
         payload_rank_position(self.authorized.verified().ranks(), rank)
     }
+    fn unique_files(&self) -> Vec<&File> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut unique = Vec::new();
+        if seen.insert(Arc::as_ptr(&self.primary) as usize) {
+            unique.push(self.primary.as_ref());
+        }
+        for file in self.files.values() {
+            if seen.insert(Arc::as_ptr(&file.file) as usize) {
+                unique.push(file.file.as_ref());
+            }
+        }
+        unique
+    }
+
     fn token_span(&self, use_: &crate::core::schema::wire::PayloadUse) -> Result<wire::Span> {
         let slice = use_
             .slice
@@ -638,7 +668,16 @@ impl LegacyVerified {
         self.archive.protection.verify_data(&self.archive)
     }
     /// Require explicit acceptance of the authenticated publisher namespace.
-    pub fn authorize(mut self, accepted: &str, verify_weights: bool) -> Result<AuthorizedCore> {
+    pub fn authorize(self, accepted: &str, verify_weights: bool) -> Result<AuthorizedCore> {
+        self.authorize_with_loadable(accepted, verify_weights, true)
+    }
+
+    fn authorize_with_loadable(
+        mut self,
+        accepted: &str,
+        verify_weights: bool,
+        loadable: bool,
+    ) -> Result<AuthorizedCore> {
         if accepted != self.archive.protection.publisher.namespace {
             return Err(invalid("publisher namespace acceptance does not match"));
         }
@@ -651,6 +690,7 @@ impl LegacyVerified {
                 archive: self.archive,
                 index: self.index,
             },
+            loadable,
         })
     }
 }
@@ -808,7 +848,8 @@ impl VerifiedCore {
     }
 
     /// Authorize signed metadata without reading payload bytes. A controller that mirrors only a
-    /// node-held core's index leaves payload verification to the serving ranks.
+    /// node-held core's index leaves payload verification to the serving ranks. The returned core
+    /// is metadata-only and rejected by GPU loaders.
     pub fn authorize_metadata(
         self,
         accepted: &str,
@@ -831,7 +872,7 @@ impl VerifiedCore {
                 let phase = progress
                     .filter(|_| verify)
                     .map(|progress| progress.phase("Verify stored data", None));
-                let authorized = core.authorize(accepted, verify)?;
+                let authorized = core.authorize_with_loadable(accepted, verify, verify_payloads)?;
                 if let Some(phase) = phase {
                     phase.finish("stored-data contents");
                 }
@@ -844,6 +885,7 @@ impl VerifiedCore {
                     verify_payloads,
                     progress,
                 )?),
+                loadable: verify_payloads,
             }),
         }
     }
@@ -1867,7 +1909,11 @@ impl super::payload::Files for PayloadSource {
             })
         }
     }
-    fn release_page_cache(&self) {}
+    fn release_page_cache(&self) {
+        for file in self.unique_files() {
+            crate::os::release_page_cache(file);
+        }
+    }
     fn direct_files(&self) -> Box<dyn Iterator<Item = Result<Arc<File>>> + '_> {
         Box::new(self.files.values().map(|file| file.direct()))
     }
@@ -2644,6 +2690,9 @@ impl PayloadAuthorizedCore {
     pub fn source(&self) -> &PayloadSource {
         &self.source
     }
+    pub fn is_loadable(&self) -> bool {
+        self.source.supporting_verified
+    }
     pub fn rank_count(&self) -> usize {
         self.cores.len()
     }
@@ -2787,6 +2836,11 @@ impl PayloadAuthorizedCore {
     /// # Safety
     /// The core must be trusted and the selected device must match its architecture.
     pub unsafe fn load(mut self, rank: usize, ordinal: i32) -> Result<super::NativeResources> {
+        if !self.is_loadable() {
+            return Err(invalid(
+                "metadata-only authorized core cannot be loaded; authorize with payload verification",
+            ));
+        }
         if rank >= self.cores.len() {
             return Err(invalid("payload rank is outside the deployment"));
         }
@@ -4416,6 +4470,86 @@ mod payload_core_tests {
                 "asset descriptor must stay retained for /proc/self/fd reads"
             );
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn authorize_metadata_is_not_loadable() {
+        let (root, publishers) = two_initializer_core();
+        let verified = VerifiedCore::open_tensor_parallel(&root, &publishers, 1, None).unwrap();
+        let authorized = verified
+            .authorize_metadata(&publishers[0].namespace, false)
+            .unwrap();
+        assert!(!authorized.is_loadable());
+        let error = unsafe { super::super::NativeResources::load(authorized, 0) }
+            .err()
+            .expect("metadata-only core must be rejected by NativeResources::load");
+        assert!(
+            error.to_string().contains("metadata-only authorized core"),
+            "{error}"
+        );
+
+        let verified = VerifiedCore::open_tensor_parallel(&root, &publishers, 1, None).unwrap();
+        let authorized = verified
+            .authorize_metadata(&publishers[0].namespace, false)
+            .unwrap();
+        let error = unsafe {
+            super::super::NativeModel::load(
+                authorized,
+                &[0],
+                &super::super::LoadOptions::default(),
+                &crate::startup::StartupProgress::silent(),
+            )
+        }
+        .err()
+        .expect("metadata-only core must be rejected by NativeModel::load");
+        assert!(
+            error.to_string().contains("metadata-only authorized core"),
+            "{error}"
+        );
+
+        let verified = VerifiedCore::open_tensor_parallel(&root, &publishers, 1, None).unwrap();
+        let authorized = verified
+            .authorize_metadata(&publishers[0].namespace, false)
+            .unwrap();
+        let AuthorizedKind::Payload(payload) = authorized.kind else {
+            panic!("expected payload backend");
+        };
+        assert!(!payload.is_loadable());
+        let error = unsafe { payload.load(0, 0) }
+            .err()
+            .expect("metadata-only payload core must be rejected by PayloadAuthorizedCore::load");
+        assert!(
+            error.to_string().contains("metadata-only authorized core"),
+            "{error}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn payload_source_release_page_cache_deduplicates_unique_files() {
+        use super::super::payload::Files;
+
+        let (root, publishers) = two_initializer_core();
+        let verified = VerifiedCore::open_tensor_parallel(&root, &publishers, 1, None).unwrap();
+        let authorized = verified.authorize(&publishers[0].namespace, true).unwrap();
+        assert!(authorized.is_loadable());
+        let AuthorizedKind::Payload(payload) = &authorized.kind else {
+            panic!("expected payload backend");
+        };
+        let unique = payload.source.unique_files();
+        let mut expected = std::collections::BTreeSet::new();
+        expected.insert(Arc::as_ptr(&payload.source.primary) as usize);
+        for file in payload.source.files.values() {
+            expected.insert(Arc::as_ptr(&file.file) as usize);
+        }
+        assert_eq!(unique.len(), expected.len());
+        assert!(
+            unique.len() <= payload.source.files.len() + 1,
+            "deduplicated file count cannot exceed primary + payload entries"
+        );
+        payload.source.release_page_cache();
         let _ = std::fs::remove_dir_all(root);
     }
 }

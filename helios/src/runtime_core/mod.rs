@@ -275,6 +275,7 @@ impl NativeResources {
     /// Cooperative kernels must tolerate fewer worker CTAs in the largest grid dimension.
     /// This method makes the owner's context current on the calling thread.
     pub unsafe fn load(authorized: AuthorizedCore, ordinal: i32) -> Result<Self> {
+        authorized.require_loadable()?;
         let (archive, mut index) = match authorized.kind {
             protection::AuthorizedKind::Legacy { archive, index } => (archive, index),
             protection::AuthorizedKind::Payload(payload) => {

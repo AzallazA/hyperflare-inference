@@ -15,6 +15,7 @@ pub mod execution;
 #[cfg(feature = "grammar")]
 pub mod grammar;
 pub mod model;
+pub mod nvml;
 pub mod offload;
 mod os;
 #[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]

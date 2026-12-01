@@ -771,7 +771,10 @@ fn prepare_with_inputs_budget_avoids_post_kv_alloc_shrinkage_and_capture_failure
             panic!("missing store");
         };
         let pool_mem = prepared.memory_pool.as_ref().unwrap();
-        assert_eq!(pool_mem.intake_slots(), intake_slots(&layout, 16));
+        assert_eq!(
+            pool_mem.intake_slots(),
+            intake_slots(&layout, if integrated { 1 } else { 16 })
+        );
         assert!(prepared.intake_warning().is_none());
     }
 
@@ -987,8 +990,8 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
     );
     drop(discrete);
 
-    // Discrete GPUs, nonzero warm memory on integrated GPUs, disabled disk_limit = 0,
-    // and pool-only capture keep concurrency-scaled or capture-chain sizing.
+    // Discrete GPUs keep concurrency-scaled intake; integrated GPUs with nonzero warm memory
+    // (composite or memory-only) also bound intake to two streaming windows without warnings.
     let (_, discrete_host) = disk_only
         .headroom_with_inputs(1, &layout, inputs(active), None)
         .unwrap();
@@ -1005,11 +1008,11 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
     let (_, warm_host) = warm_and_disk
         .headroom_with_inputs_for_budget(1, &layout, integrated_inputs, None, soc_budget)
         .unwrap();
-    assert_eq!(warm_host, warm_bytes + full_bytes);
+    assert_eq!(warm_host, warm_bytes + bounded_bytes);
     let Preparation::Store(warm_prepared) = super::prepare_with_inputs_budget(
         &warm_and_disk,
         [0; 32],
-        geometry,
+        geometry.clone(),
         vec![(0, 0)],
         integrated_inputs,
         Some(warm_host - warm_bytes),
@@ -1018,12 +1021,27 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
     .unwrap() else {
         panic!("no warm+disk store")
     };
+    assert_eq!(warm_prepared.required_intake, bounded);
+    assert_eq!(warm_prepared.sized_concurrency, 1);
     assert_eq!(
         warm_prepared.memory_pool.as_ref().unwrap().intake_slots(),
-        full
+        bounded
     );
     assert!(warm_prepared.intake_warning().is_none());
     drop(warm_prepared);
+
+    let warm_only = PrefixCacheOffload {
+        memory_bytes: Some(warm_bytes),
+        ..Default::default()
+    };
+    let (_, warm_only_host) = warm_only
+        .headroom_with_inputs_for_budget(1, &layout, integrated_inputs, None, soc_budget)
+        .unwrap();
+    assert_eq!(warm_only_host, warm_bytes + bounded_bytes);
+    let (_, discrete_warm_host) = warm_and_disk
+        .headroom_with_inputs_for_budget(1, &layout, inputs(active), None, soc_budget)
+        .unwrap();
+    assert_eq!(discrete_warm_host, warm_bytes + full_bytes);
 
     let disabled_disk = PrefixCacheOffload {
         disk_limit: Some(0),

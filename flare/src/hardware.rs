@@ -9,9 +9,9 @@
 mod monitor;
 pub use monitor::{HardwareMonitor, HardwareSnapshot};
 
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CString, c_int};
 
-use libloading::Library;
+use flare_helios::nvml::{NOT_SUPPORTED as NVML_ERROR_NOT_SUPPORTED, Nvml};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -24,120 +24,71 @@ fn platform_from_capability(major: u32, minor: u32) -> Option<&'static str> {
     flare_helios::core::naming::platform_from_capability(major, minor)
 }
 
-const NVML_ERROR_NOT_SUPPORTED: c_int = 3;
-
 pub fn detect(count: usize) -> Result<&'static str> {
     let inherited = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     let indices: Vec<_> = (0..count as i32).collect();
     let visible = crate::environment::visibility(&indices, inherited.as_deref())?;
-    // SAFETY: Only the system driver is loaded, and the library remains live through all calls.
-    #[cfg(unix)]
-    let library = unsafe { Library::new("libnvidia-ml.so.1") };
-    #[cfg(windows)]
-    let library = unsafe {
-        libloading::os::windows::Library::load_with_flags(
-            "nvml.dll",
-            windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
-        )
-        .map(Library::from)
-    };
-    let library = library.map_err(|error| {
+    let nvml = Nvml::load().map_err(|error| {
         format!("cannot detect hardware without NVIDIA NVML: {error}; specify --revision")
     })?;
-    // SAFETY: These signatures and PciInfo match nvml.h; output pointers are valid.
-    unsafe {
-        let init = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlInit_v2\0")?;
-        let shutdown = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlShutdown\0")?;
-        check("nvmlInit_v2", init())?;
-        let result = (|| {
-            let get = library.get::<unsafe extern "C" fn(c_uint, *mut Device) -> c_int>(
-                b"nvmlDeviceGetHandleByIndex_v2\0",
-            )?;
-            let get_by_uuid = library
-                .get::<unsafe extern "C" fn(*const c_char, *mut Device) -> c_int>(
-                    b"nvmlDeviceGetHandleByUUID\0",
-                )?;
-            let get_count = library
-                .get::<unsafe extern "C" fn(*mut c_uint) -> c_int>(b"nvmlDeviceGetCount_v2\0")?;
-            let get_uuid = library
-                .get::<unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int>(
-                    b"nvmlDeviceGetUUID\0",
-                )?;
-            let get_pci = library.get::<unsafe extern "C" fn(Device, *mut PciInfo) -> c_int>(
-                b"nvmlDeviceGetPciInfo_v3\0",
-            )?;
-            let get_capability = library
-                .get::<unsafe extern "C" fn(Device, *mut c_int, *mut c_int) -> c_int>(
-                    b"nvmlDeviceGetCudaComputeCapability\0",
-                )
-                .ok();
-            let mut selected = None;
-            for entry in visible.split(',') {
-                let mut device = std::ptr::null_mut();
-                if let Ok(index) = entry.parse::<u32>() {
-                    check("nvmlDeviceGetHandleByIndex_v2", get(index, &mut device))?;
-                } else if entry.len() == 40 {
-                    let uuid = CString::new(entry)?;
-                    check(
-                        "nvmlDeviceGetHandleByUUID",
-                        get_by_uuid(uuid.as_ptr(), &mut device),
-                    )?;
-                } else {
-                    let mut total = 0;
-                    check("nvmlDeviceGetCount_v2", get_count(&mut total))?;
-                    let mut candidates = Vec::new();
-                    for index in 0..total {
-                        let mut candidate = std::ptr::null_mut();
-                        check("nvmlDeviceGetHandleByIndex_v2", get(index, &mut candidate))?;
-                        let mut uuid = [0; 96];
-                        check(
-                            "nvmlDeviceGetUUID",
-                            get_uuid(candidate, uuid.as_mut_ptr(), 96),
-                        )?;
-                        candidates.push((
-                            CStr::from_ptr(uuid.as_ptr()).to_str()?.to_owned(),
-                            candidate,
-                        ));
-                    }
-                    device = candidates[unique_uuid(entry, &candidates)?].1;
-                }
-                let mut pci: PciInfo = std::mem::zeroed();
-                let pci_status = get_pci(device, &mut pci);
-                let detected = if pci_status == NVML_ERROR_NOT_SUPPORTED {
-                    let (mut major, mut minor) = (0, 0);
-                    let capability = get_capability.as_ref().and_then(|query| {
-                        (query(device, &mut major, &mut minor) == 0 && major > 0 && minor >= 0)
-                            .then_some((major as u32, minor as u32))
+    let mut selected = None;
+    for entry in visible.split(',') {
+        let device = if let Ok(index) = entry.parse::<u32>() {
+            nvml.device_by_index(index)
+                .map_err(|code| nvml_error("nvmlDeviceGetHandleByIndex_v2", code))?
+        } else if entry.len() == 40 {
+            let uuid = CString::new(entry)?;
+            nvml.device_by_uuid(&uuid)
+                .map_err(|code| nvml_error("nvmlDeviceGetHandleByUUID", code))?
+        } else {
+            let total = nvml
+                .device_count()
+                .map_err(|code| nvml_error("nvmlDeviceGetCount_v2", code))?;
+            let mut candidates = Vec::new();
+            for index in 0..total {
+                let candidate = nvml
+                    .device_by_index(index)
+                    .map_err(|code| nvml_error("nvmlDeviceGetHandleByIndex_v2", code))?;
+                let uuid = nvml
+                    .device_uuid(candidate)
+                    .map_err(|code| nvml_error("nvmlDeviceGetUUID", code))?;
+                candidates.push((uuid, candidate));
+            }
+            candidates[unique_uuid(entry, &candidates)?].1
+        };
+        let detected = match nvml.device_pci_info(device) {
+            Err(NVML_ERROR_NOT_SUPPORTED) => {
+                let capability = nvml
+                    .device_cuda_compute_capability(device)
+                    .and_then(|res| res.ok())
+                    .and_then(|(major, minor)| {
+                        (major > 0 && minor >= 0).then_some((major as u32, minor as u32))
                     });
-                    capability
-                        .and_then(|(major, minor)| platform_from_capability(major, minor))
-                        .ok_or_else(|| {
-                            format!(
-                                "GPU {entry} does not report a PCI ID and has unsupported compute capability; specify --revision"
-                            )
-                        })?
-                } else {
-                    check("nvmlDeviceGetPciInfo_v3", pci_status)?;
-                    platform(pci.device_id).ok_or_else(|| {
+                capability
+                    .and_then(|(major, minor)| platform_from_capability(major, minor))
+                    .ok_or_else(|| {
                         format!(
-                            "GPU {entry} has unsupported PCI ID {:#010x}; specify --revision",
-                            pci.device_id
+                            "GPU {entry} does not report a PCI ID and has unsupported compute capability; specify --revision"
                         )
                     })?
-                };
-                if selected.is_some_and(|value| value != detected) {
-                    return Err(
-                        "selected GPUs span multiple platforms; select one platform or specify --revision"
-                            .into(),
-                    );
-                }
-                selected = Some(detected);
             }
-            selected.ok_or_else(|| "select at least one GPU or specify --revision".into())
-        })();
-        let closed = check("nvmlShutdown", shutdown());
-        result.and_then(|revision| closed.map(|()| revision))
+            Err(code) => return Err(nvml_error("nvmlDeviceGetPciInfo_v3", code)),
+            Ok(pci) => platform(pci.device_id).ok_or_else(|| {
+                format!(
+                    "GPU {entry} has unsupported PCI ID {:#010x}; specify --revision",
+                    pci.device_id
+                )
+            })?,
+        };
+        if selected.is_some_and(|value| value != detected) {
+            return Err(
+                "selected GPUs span multiple platforms; select one platform or specify --revision"
+                    .into(),
+            );
+        }
+        selected = Some(detected);
     }
+    selected.ok_or_else(|| "select at least one GPU or specify --revision".into())
 }
 
 /// Driver-reported GPU metadata; querying NVML creates no CUDA context.
@@ -153,138 +104,61 @@ pub struct GpuInfo {
     pub platform: Option<String>,
 }
 
-#[repr(C)]
-struct NvmlMemory {
-    total: u64,
-    free: u64,
-    used: u64,
-}
-
 /// Enumerate actual NVIDIA devices and their inherited visibility without changing process policy.
 pub fn inventory() -> Result<Vec<GpuInfo>> {
-    #[cfg(unix)]
-    let library = unsafe { Library::new("libnvidia-ml.so.1") };
-    #[cfg(windows)]
-    let library = unsafe {
-        libloading::os::windows::Library::load_with_flags(
-            "nvml.dll",
-            windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
-        )
-        .map(Library::from)
-    };
-    let library =
-        library.map_err(|error| format!("NVIDIA device information is unavailable: {error}"))?;
-    // SAFETY: These NVML signatures match the system driver. Every output buffer is live and
-    // the library remains loaded until the initialized NVML reference has been released.
-    unsafe {
-        let init = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlInit_v2\0")?;
-        let shutdown = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlShutdown\0")?;
-        let initialized = init();
-        if initialized != 0 {
-            return Err(format!("NVIDIA device query failed with NVML error {initialized}").into());
+    let nvml =
+        Nvml::load().map_err(|error| format!("NVIDIA device information is unavailable: {error}"))?;
+    let count = nvml
+        .device_count()
+        .map_err(|code| format!("NVIDIA device enumeration failed with NVML error {code}"))?;
+    let mut devices = Vec::new();
+    for ordinal in 0..count {
+        let device = nvml
+            .device_by_index(ordinal)
+            .map_err(|code| format!("Cannot query NVIDIA GPU {ordinal}: NVML error {code}"))?;
+        let name = nvml
+            .device_name(device)
+            .unwrap_or_else(|_| format!("NVIDIA GPU {ordinal}"));
+        let uuid = nvml.device_uuid(device).unwrap_or_default();
+        let memory = nvml.device_memory_info(device).ok();
+        let memory_known =
+            memory.is_some_and(|info| info.total > 0 && info.total != u64::MAX);
+        let architecture = nvml
+            .device_cuda_compute_capability(device)
+            .and_then(|res| res.ok())
+            .and_then(|(major, minor)| {
+                (major > 0 && minor >= 0).then_some([major as u32, minor as u32])
+            });
+        let platform = nvml
+            .device_pci_info(device)
+            .ok()
+            .and_then(|pci| platform(pci.device_id))
+            .or_else(|| {
+                architecture.and_then(|[major, minor]| platform_from_capability(major, minor))
+            })
+            .map(str::to_owned);
+        // NVML also enumerates accelerators without CUDA capability or a supported GPU identity.
+        if architecture.is_none() && platform.is_none() {
+            continue;
         }
-        let result = (|| -> Result<Vec<GpuInfo>> {
-            let count_fn = library
-                .get::<unsafe extern "C" fn(*mut c_uint) -> c_int>(b"nvmlDeviceGetCount_v2\0")?;
-            let get = library.get::<unsafe extern "C" fn(c_uint, *mut Device) -> c_int>(
-                b"nvmlDeviceGetHandleByIndex_v2\0",
-            )?;
-            let name_fn = library
-                .get::<unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int>(
-                    b"nvmlDeviceGetName\0",
-                )?;
-            let uuid_fn = library
-                .get::<unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int>(
-                    b"nvmlDeviceGetUUID\0",
-                )?;
-            let memory_fn = library.get::<unsafe extern "C" fn(Device, *mut NvmlMemory) -> c_int>(
-                b"nvmlDeviceGetMemoryInfo\0",
-            )?;
-            let architecture_fn = library
-                .get::<unsafe extern "C" fn(Device, *mut c_int, *mut c_int) -> c_int>(
-                    b"nvmlDeviceGetCudaComputeCapability\0",
-                )
-                .ok();
-            let pci_fn = library.get::<unsafe extern "C" fn(Device, *mut PciInfo) -> c_int>(
-                b"nvmlDeviceGetPciInfo_v3\0",
-            )?;
-            let mut count = 0;
-            let code = count_fn(&mut count);
-            if code != 0 {
-                return Err(
-                    format!("NVIDIA device enumeration failed with NVML error {code}").into(),
-                );
-            }
-            let mut devices = Vec::new();
-            for ordinal in 0..count {
-                let mut device = std::ptr::null_mut();
-                let code = get(ordinal, &mut device);
-                if code != 0 {
-                    return Err(
-                        format!("Cannot query NVIDIA GPU {ordinal}: NVML error {code}").into(),
-                    );
-                }
-                let mut name = [0 as c_char; 256];
-                let mut uuid = [0 as c_char; 96];
-                let name = if name_fn(device, name.as_mut_ptr(), name.len() as u32) == 0 {
-                    CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned()
-                } else {
-                    format!("NVIDIA GPU {ordinal}")
-                };
-                let uuid = if uuid_fn(device, uuid.as_mut_ptr(), uuid.len() as u32) == 0 {
-                    CStr::from_ptr(uuid.as_ptr()).to_string_lossy().into_owned()
-                } else {
-                    String::new()
-                };
-                let mut memory: NvmlMemory = std::mem::zeroed();
-                let memory_known = memory_fn(device, &mut memory) == 0
-                    && memory.total > 0
-                    && memory.total != u64::MAX;
-                let mut major = 0;
-                let mut minor = 0;
-                let architecture = architecture_fn.as_ref().and_then(|query| {
-                    (query(device, &mut major, &mut minor) == 0 && major > 0 && minor >= 0)
-                        .then_some([major as u32, minor as u32])
-                });
-                let mut pci: PciInfo = std::mem::zeroed();
-                let platform = (pci_fn(device, &mut pci) == 0)
-                    .then(|| platform(pci.device_id))
-                    .flatten()
-                    .or_else(|| {
-                        architecture
-                            .and_then(|[major, minor]| platform_from_capability(major, minor))
-                    })
-                    .map(str::to_owned);
-                // NVML also enumerates accelerators without CUDA capability or a supported GPU identity.
-                if architecture.is_none() && platform.is_none() {
-                    continue;
-                }
-                devices.push(GpuInfo {
-                    ordinal,
-                    visible_ordinal: None,
-                    name,
-                    uuid,
-                    total_memory_bytes: memory_known.then_some(memory.total),
-                    free_memory_bytes: (memory_known && memory.free <= memory.total)
-                        .then_some(memory.free),
-                    architecture,
-                    platform,
-                });
-            }
-            assign_visibility(
-                &mut devices,
-                std::env::var("CUDA_VISIBLE_DEVICES").ok().as_deref(),
-            )?;
-            Ok(devices)
-        })();
-        let released = shutdown();
-        if released != 0 {
-            return Err(
-                format!("NVIDIA device query shutdown failed with NVML error {released}").into(),
-            );
-        }
-        result
+        devices.push(GpuInfo {
+            ordinal,
+            visible_ordinal: None,
+            name,
+            uuid,
+            total_memory_bytes: memory.filter(|_| memory_known).map(|info| info.total),
+            free_memory_bytes: memory
+                .filter(|info| memory_known && info.free <= info.total)
+                .map(|info| info.free),
+            architecture,
+            platform,
+        });
     }
+    assign_visibility(
+        &mut devices,
+        std::env::var("CUDA_VISIBLE_DEVICES").ok().as_deref(),
+    )?;
+    Ok(devices)
 }
 
 fn assign_visibility(devices: &mut [GpuInfo], inherited: Option<&str>) -> Result<()> {
@@ -306,7 +180,7 @@ fn assign_visibility(devices: &mut [GpuInfo], inherited: Option<&str>) -> Result
             .filter_map(|(index, device)| {
                 let matches = identifier.parse::<u32>().map_or_else(
                     |_| !device.uuid.is_empty() && device.uuid.starts_with(identifier),
-                    |ordinal| index == ordinal as usize,
+                    |ordinal| device.ordinal == ordinal,
                 );
                 matches.then_some(index)
             })
@@ -322,21 +196,7 @@ fn assign_visibility(devices: &mut [GpuInfo], inherited: Option<&str>) -> Result
     Ok(())
 }
 
-type Device = *mut c_void;
-
-/// nvmlPciInfo_t as filled by nvmlDeviceGetPciInfo_v3.
-#[repr(C)]
-struct PciInfo {
-    _bus_id_legacy: [c_char; 16],
-    _domain: c_uint,
-    _bus: c_uint,
-    _device: c_uint,
-    device_id: c_uint,
-    _subsystem_id: c_uint,
-    _bus_id: [c_char; 32],
-}
-
-fn unique_uuid(prefix: &str, candidates: &[(String, Device)]) -> Result<usize> {
+fn unique_uuid<T>(prefix: &str, candidates: &[(String, T)]) -> Result<usize> {
     let mut matches = candidates
         .iter()
         .enumerate()
@@ -349,14 +209,9 @@ fn unique_uuid(prefix: &str, candidates: &[(String, Device)]) -> Result<usize> {
     }
 }
 
-fn check(operation: &str, code: c_int) -> Result<()> {
-    if code != 0 {
-        return Err(format!(
-            "hardware detection: {operation} failed with NVML error {code}; specify --revision"
-        )
-        .into());
-    }
-    Ok(())
+fn nvml_error(operation: &str, code: c_int) -> Box<dyn std::error::Error> {
+    format!("hardware detection: {operation} failed with NVML error {code}; specify --revision")
+        .into()
 }
 
 #[cfg(test)]
@@ -405,11 +260,34 @@ mod tests {
     }
 
     #[test]
+    fn gpu_inventory_visibility_matches_nvml_ordinal_when_non_cuda_devices_skipped() {
+        let mut devices = vec![
+            GpuInfo {
+                ordinal: 1,
+                uuid: "GPU-bbbb".into(),
+                ..Default::default()
+            },
+            GpuInfo {
+                ordinal: 3,
+                uuid: "GPU-dddd".into(),
+                ..Default::default()
+            },
+        ];
+        assign_visibility(&mut devices, Some("3,1")).unwrap();
+        assert_eq!(devices[0].visible_ordinal, Some(1));
+        assert_eq!(devices[1].visible_ordinal, Some(0));
+        for device in &mut devices {
+            device.visible_ordinal = None;
+        }
+        assert!(assign_visibility(&mut devices, Some("0")).is_err());
+    }
+
+    #[test]
     fn uuid_selection_requires_an_unambiguous_prefix() {
         let candidates = vec![
-            ("GPU-abcdef01".into(), std::ptr::null_mut()),
-            ("GPU-abcdef02".into(), std::ptr::null_mut()),
-            ("GPU-12345678".into(), std::ptr::null_mut()),
+            ("GPU-abcdef01".into(), 0usize),
+            ("GPU-abcdef02".into(), 1usize),
+            ("GPU-12345678".into(), 2usize),
         ];
         assert_eq!(unique_uuid("GPU-abcdef01", &candidates).unwrap(), 0);
         assert_eq!(unique_uuid("GPU-123", &candidates).unwrap(), 2);

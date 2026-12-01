@@ -407,6 +407,15 @@ pub(super) fn bytes(core: &Core, capacity: i32, units: u64) -> Result<u64> {
         })
 }
 
+/// Host memory reserved for post-KV-sizing allocations: offload tiers/index/restore staging plus
+/// one prepared-input staging window and one decoded-source retention window.
+fn planned_host_future(offload_host: u64, input_window: u64, source_window: u64) -> Result<u64> {
+    offload_host
+        .checked_add(input_window)
+        .and_then(|bytes| bytes.checked_add(source_window))
+        .ok_or_else(|| invalid("CPU image input windows overflow host memory"))
+}
+
 /// Additional per-GPU cost above the capture buffer reserved before pool registration.
 fn capture_growth(
     layout: &flare_selene::Layout,
@@ -1063,8 +1072,7 @@ impl NativeModel {
                 flare_selene::input::INDEX_HEADROOM_BYTES
             };
             let host = tier_host
-                .checked_add(staging)
-                .and_then(|n| n.checked_add(index))
+                .checked_add(index)
                 .and_then(|n| n.checked_add(restore_host))
                 .ok_or_else(|| invalid("prepared input staging overflows host memory"))?;
             (device, host, tier_host)
@@ -1084,10 +1092,7 @@ impl NativeModel {
         };
         #[cfg(not(feature = "images"))]
         let source_window = 0;
-        let host_future = offload_host
-            .checked_add(input_window)
-            .and_then(|bytes| bytes.checked_add(source_window))
-            .ok_or_else(|| invalid("CPU image input windows overflow host memory"))?;
+        let host_future = planned_host_future(offload_host, input_window, source_window)?;
         let integrated_lazy_reserve = self
             .ranks
             .iter()
@@ -1792,7 +1797,15 @@ mod tests {
         let (_, warm_host) = warm_and_disk
             .headroom_with_inputs_for_budget(1, &layout, inputs, None, orin_warm_budget)
             .unwrap();
-        assert_eq!(warm_host, warm_bytes + full);
+        assert_eq!(warm_host, warm_bytes + bounded);
+        let discrete_inputs = crate::offload::PrepareInputs {
+            integrated: false,
+            ..inputs
+        };
+        let (_, discrete_warm_host) = warm_and_disk
+            .headroom_with_inputs_for_budget(1, &layout, discrete_inputs, None, orin_warm_budget)
+            .unwrap();
+        assert_eq!(discrete_warm_host, warm_bytes + full);
     }
 
     #[test]
@@ -2275,5 +2288,23 @@ mod tests {
                 16 << 20
             );
         }
+    }
+
+    #[test]
+    fn planned_host_future_counts_input_window_once() {
+        let tier_host = 256u64 << 20;
+        let input_window = 64u64 << 20;
+        let index_headroom = flare_selene::input::INDEX_HEADROOM_BYTES;
+        let restore_host = 32u64 << 20;
+        let source_window = 16u64 << 20;
+        let offload_host = tier_host + index_headroom + restore_host;
+        assert_eq!(
+            planned_host_future(offload_host, input_window, source_window).unwrap(),
+            tier_host + index_headroom + restore_host + input_window + source_window
+        );
+        assert_eq!(
+            planned_host_future(0, input_window, source_window).unwrap(),
+            input_window + source_window
+        );
     }
 }

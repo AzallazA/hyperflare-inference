@@ -273,9 +273,11 @@ impl NativeModel {
                 Self::load_agreeing(authorized, devices, options, progress, agree)
             },
             super::ModelCore::Payload(payload) => unsafe {
+                let loadable = payload.is_loadable();
                 Self::load_agreeing(
                     AuthorizedCore {
                         kind: AuthorizedKind::Payload(payload),
+                        loadable,
                     },
                     devices,
                     options,
@@ -359,6 +361,7 @@ impl Staged {
         options: &LoadOptions,
         progress: &StartupProgress,
     ) -> Result<Self> {
+        authorized.require_loadable()?;
         // Compatibility shim, kept at the entry of the load path: until the CLI populates
         // `embedding_table_storage_per_table`, the legacy FLARE_ENGRAM_RAM_TABLES/_LAYERS pair is
         // read here exactly once and then only the resolved options are consulted below. A parse
