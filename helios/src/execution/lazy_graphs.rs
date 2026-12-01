@@ -26,7 +26,7 @@ use crate::cache::Fence;
 pub const LAZY_PREFILL_GRAPHS_ENV: &str = "FLARE_LAZY_PREFILL_GRAPHS";
 /// Maximum concurrently uploaded lazy `CUgraphExec`s per rank (`4` default, `3..=64`).
 pub const LAZY_PREFILL_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_PREFILL_CACHE_SLOTS";
-pub const DEFAULT_LAZY_PREFILL_CACHE_SLOTS: usize = 4;
+pub const DEFAULT_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
 pub const MIN_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
 pub const MAX_LAZY_PREFILL_CACHE_SLOTS: usize = 64;
 
@@ -57,7 +57,7 @@ pub(crate) fn parse_lazy_prefill_enabled(value: Option<&str>) -> bool {
     )
 }
 
-/// Parse `FLARE_LAZY_PREFILL_CACHE_SLOTS`: defaults to 4 and clamps to `3..=64`.
+/// Parse `FLARE_LAZY_PREFILL_CACHE_SLOTS`: defaults to 3 and clamps to `3..=64`.
 pub(crate) fn parse_lazy_prefill_cache_slots(value: Option<&str>) -> usize {
     let Some(raw) = value else {
         return DEFAULT_LAZY_PREFILL_CACHE_SLOTS;
@@ -117,13 +117,14 @@ pub(crate) fn lazy_graph_reserve_bytes(deferred_node_counts: &[usize], cache_slo
     let mut sorted = deferred_node_counts.to_vec();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let top_nodes: u64 = sorted.iter().take(active_slots).map(|&n| n as u64).sum();
-    // Measured ~2.9 KiB/node on Blackwell; budget 4 KiB/node + 4 MiB fixed exec overhead per
-    // active cache slot + 16 MiB allocator fragmentation cushion.
+    // Measured ~2.6-2.9 KiB/node (~16-20 MiB per largest DS41 prefill graph) on Blackwell SM120;
+    // budget 3.5 KiB/node + 2 MiB fixed exec overhead per active cache slot + 12 MiB cushion,
+    // capped at 22 MiB/slot (66 MiB for 3 slots, 88 MiB for 4 slots).
     let estimate = top_nodes
-        .saturating_mul(4096)
-        .saturating_add((active_slots as u64).saturating_mul(4 << 20))
-        .saturating_add(16 << 20);
-    let cap = (active_slots as u64).saturating_mul(32 << 20).min(256 << 20);
+        .saturating_mul(3584)
+        .saturating_add((active_slots as u64).saturating_mul(2 << 20))
+        .saturating_add(12 << 20);
+    let cap = (active_slots as u64).saturating_mul(22 << 20).min(256 << 20);
     estimate.min(cap)
 }
 
@@ -246,13 +247,14 @@ mod tests {
 
     #[test]
     fn cache_slots_parsing_defaults_and_clamps_to_safe_bounds() {
-        assert_eq!(parse_lazy_prefill_cache_slots(None), 4);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("")), 4);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("invalid")), 4);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("0")), 4);
+        assert_eq!(parse_lazy_prefill_cache_slots(None), 3);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("")), 3);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("invalid")), 3);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("0")), 3);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("1")), 3);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("2")), 3);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("3")), 3);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("4")), 4);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("6")), 6);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("999")), 64);
     }
@@ -284,17 +286,19 @@ mod tests {
         let mut ds41_nodes = vec![1500; 36];
         ds41_nodes.extend([3072, 3072, 3072, 3072]);
         let ds41_reserve = lazy_graph_reserve_bytes(&ds41_nodes, 4);
-        // 12288 * 4096 (48 MiB) + 4 * 4 MiB (16 MiB) + 16 MiB = 80 MiB.
-        assert_eq!(ds41_reserve, 80 << 20);
+        // 12288 * 3584 (42 MiB) + 4 * 2 MiB (8 MiB) + 12 MiB = 62 MiB.
+        assert_eq!(ds41_reserve, 62 << 20);
 
         // Small model with only 2 lazy graphs of 512 nodes each.
         let small = lazy_graph_reserve_bytes(&[512, 512], 4);
-        // 1024 * 4096 (4 MiB) + 2 * 4 MiB (8 MiB) + 16 MiB = 28 MiB.
-        assert_eq!(small, 28 << 20);
+        // 1024 * 3584 (3.5 MiB) + 2 * 2 MiB (4 MiB) + 12 MiB = 19.5 MiB.
+        assert_eq!(small, (19 << 20) + (512 << 10));
 
-        // Huge graphs cap at 32 MiB/slot (128 MiB for 4 slots).
-        let huge = lazy_graph_reserve_bytes(&[100_000; 8], 4);
-        assert_eq!(huge, 128 << 20);
+        // Huge graphs cap at 22 MiB/slot (66 MiB for 3 slots, 88 MiB for 4 slots).
+        let huge3 = lazy_graph_reserve_bytes(&[100_000; 8], 3);
+        assert_eq!(huge3, 66 << 20);
+        let huge4 = lazy_graph_reserve_bytes(&[100_000; 8], 4);
+        assert_eq!(huge4, 88 << 20);
     }
 
     #[test]
