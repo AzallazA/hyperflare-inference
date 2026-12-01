@@ -84,6 +84,7 @@ pub(super) struct PrefillPredictor {
     u_min: f64,
     u_max: f64,
     t_at_umax: f64,
+    h_at_umax: f64,
     has_deep_context: bool,
 }
 
@@ -97,6 +98,7 @@ impl PrefillPredictor {
             u_min: 1.0,
             u_max: 1.0,
             t_at_umax: nanos_f,
+            h_at_umax: 0.0,
             has_deep_context: false,
         }
     }
@@ -122,6 +124,19 @@ impl PrefillPredictor {
 
     pub fn with_borrowed_context_slope(mut self, theta2: f64) -> Self {
         if !self.has_deep_context && theta2 > 0.0 && theta2.is_finite() {
+            if self.h_at_umax > 0.0 && self.h_at_umax.is_finite() {
+                // Anchor the borrowed slope at the observed (u_max, h_at_umax) point so a
+                // capacity only ever seen as a deep-context tail chunk keeps its measured
+                // runtime at h_at_umax and scales upward at deeper contexts rather than
+                // staying flat forever and hijacking larger prefill capacities.
+                let shift = theta2 * self.h_at_umax;
+                let base_at_umax = self.theta[0] + self.theta[1] * self.u_max;
+                let floor = 0.25 * base_at_umax;
+                self.theta[0] = (self.theta[0] - shift)
+                    .max(floor - self.theta[1] * self.u_max)
+                    .max(0.0);
+                self.t_at_umax = (self.t_at_umax - shift).max(0.25 * self.t_at_umax);
+            }
             self.theta[2] = theta2;
             self.constant_nanos = None;
         }
@@ -320,7 +335,7 @@ impl PrefillCostModel {
         let mut u_max = f64::NEG_INFINITY;
         let mut t_at_umax = 0.0f64;
         let mut h_at_umax = f64::INFINITY;
-        let mut has_deep_context = false;
+        let mut ctx_strata_mask = 0u8;
         for (stratum_idx, bucket) in self.strata.iter().enumerate() {
             let Some((t, u, h)) = bucket.median() else {
                 continue;
@@ -328,9 +343,7 @@ impl PrefillCostModel {
             if t <= 0.0 || !t.is_finite() {
                 continue;
             }
-            if stratum_idx % PREFILL_CTX_STRATA > 0 {
-                has_deep_context = true;
-            }
+            ctx_strata_mask |= 1u8 << (stratum_idx % PREFILL_CTX_STRATA);
             pts[n] = (t, u, h);
             n += 1;
             u_min = u_min.min(u);
@@ -340,6 +353,10 @@ impl PrefillCostModel {
                 h_at_umax = h;
             }
         }
+        // Identifying an entry's own context slope requires observations in at least two
+        // distinct context strata; a single deep tail observation cannot identify theta[2]
+        // and must remain eligible to borrow the context slope from a larger capacity.
+        let has_deep_context = ctx_strata_mask.count_ones() >= 2;
         if n == 0 {
             return PrefillPredictor::constant(self.capacity, 1);
         }
@@ -406,6 +423,7 @@ impl PrefillCostModel {
             u_min,
             u_max,
             t_at_umax,
+            h_at_umax: if h_at_umax.is_finite() { h_at_umax } else { 0.0 },
             has_deep_context,
         }
     }
@@ -1176,5 +1194,87 @@ mod tests {
         costs.observe(&step_for(4096, 4096, 65_536), timing(120_000_000));
         let own_4096 = costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 65_536).unwrap();
         assert!((own_4096 as i64 - 120_000_000).abs() < 2_000_000, "own_4096={own_4096}");
+    }
+
+    #[test]
+    fn single_deep_tail_observation_still_borrows_peer_context_slope() {
+        use crate::execution::ExecutionTiming;
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+
+        let make_prefill = |name: &str, cap: usize| GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let step_for = |cap: usize, tokens: usize, start_position: u64| ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position,
+                tokens,
+            }],
+            requires_feedback: true,
+        };
+        let timing = |ns: u64| {
+            let mut gpu_ns = [None; 16];
+            gpu_ns[0] = Some(ns);
+            ExecutionTiming {
+                gpu_ns,
+                wall_ns: ns,
+                queued: false,
+                readiness: None,
+            }
+        };
+
+        let graphs = vec![
+            make_prefill("p12288", 12288),
+            make_prefill("p15360", 15360),
+            make_prefill("p18432", 18432),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        let ttl = 60_000_000_000u64;
+        costs.advance_to(1_000_000_000, ttl);
+
+        // DS41 32K -> 64K sequence: 18432 observed across 3 context strata (positive context slope),
+        // while 15360 is observed once as a 32K tail (start=18432) and 12288 once as a 64K tail (start=55296).
+        costs.observe(&step_for(18432, 18432, 0), timing(355_000_000));
+        costs.observe(&step_for(18432, 18432, 18_432), timing(364_000_000));
+        costs.observe(&step_for(18432, 18432, 36_864), timing(374_000_000));
+        costs.observe(&step_for(15360, 14_334, 18_432), timing(305_000_000));
+        costs.observe(&step_for(12288, 10_238, 55_296), timing(245_000_000));
+
+        // Anchored at its observed tail point, 12288 preserves its measured runtime.
+        let at_55k = costs.prefill_duration(GraphKind::Prefill, 12288, 10_238, 55_296).unwrap();
+        assert!((at_55k as i64 - 245_000_000).abs() < 2_000_000, "at_55k={at_55k}");
+
+        // At 128K, 256K, and 512K, 18432 must remain strictly cheaper per token than both 15360 and 12288.
+        for start in [131_072u64, 262_144, 524_288] {
+            let ns_18k = costs.prefill_duration(GraphKind::Prefill, 18432, 18432, start).unwrap();
+            let ns_15k = costs.prefill_duration(GraphKind::Prefill, 15360, 15360, start).unwrap();
+            let ns_12k = costs.prefill_duration(GraphKind::Prefill, 12288, 12288, start).unwrap();
+            assert!(
+                u128::from(ns_18k) * 15360 < u128::from(ns_15k) * 18432,
+                "start={start}: 18432 ({ns_18k}) must beat 15360 ({ns_15k}) per token"
+            );
+            assert!(
+                u128::from(ns_18k) * 12288 < u128::from(ns_12k) * 18432,
+                "start={start}: 18432 ({ns_18k}) must beat 12288 ({ns_12k}) per token"
+            );
+        }
     }
 }
