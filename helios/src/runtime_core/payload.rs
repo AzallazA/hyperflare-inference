@@ -137,12 +137,12 @@ pub(super) trait Files: Sync {
 
 const CHUNK: usize = 16 << 20;
 const MAX_RECORD: usize = 1 << 20;
-const SLOTS: usize = 8;
+const SLOTS: usize = 12;
 pub(super) const READERS: usize = 4;
 const BLOCK: usize = 4096;
 
 /// Per-rank NVMe payload read chunk size: keeps total transient pinned staging bounded
-/// within `CHUNK * SLOTS` (128 MiB across all ranks) while aligning chunk strides to `BLOCK`
+/// within `CHUNK * SLOTS` (192 MiB across all ranks) while aligning chunk strides to `BLOCK`
 /// so consecutive O_DIRECT reads avoid cross-block re-reads.
 fn payload_chunk_bytes(ranks: usize) -> usize {
     ((CHUNK / ranks.max(1)) / BLOCK * BLOCK).max(BLOCK)
@@ -222,6 +222,16 @@ impl Chunk {
             skip,
             (skip + self.nbytes).next_multiple_of(BLOCK),
         )
+    }
+
+    /// True when a `MappedHost` chunk satisfies all `O_DIRECT` alignment invariants
+    /// (4096-byte aligned file offset, exact 4096-byte multiple length, and 4096-byte
+    /// aligned host destination) and can read directly without bouncing through staging.
+    fn can_read_direct_host(&self) -> bool {
+        matches!(self.memory, Memory::MappedHost)
+            && self.file_offset % BLOCK as u64 == 0
+            && self.nbytes % BLOCK == 0
+            && (self.destination as usize) % BLOCK == 0
     }
 
     fn read<'a>(&self, file: &File, buffer: &'a mut [u8]) -> io::Result<&'a [u8]> {
@@ -350,26 +360,45 @@ pub(super) unsafe fn load<F: Files>(
                             }
                             let file = &direct.as_ref().unwrap().1;
                             let (_, _, nbytes) = chunk.read_range();
-                            // SAFETY: A slot has one reader and is returned only after
-                            // its upload event completes. Host chunks are disjoint
-                            // validated ranges in mappings retained until scope exit.
-                            let destination = unsafe {
-                                std::slice::from_raw_parts_mut(buffers[slot] as *mut u8, nbytes)
-                            };
-                            let bytes = chunk.read(file, destination).map_err(|error| {
-                                invalid(format!(
-                                    "read {} at {}: {error}",
-                                    path.display(),
-                                    chunk.file_offset
-                                ))
-                            })?;
-                            if matches!(chunk.memory, Memory::MappedHost) {
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        bytes.as_ptr(),
+                            if chunk.can_read_direct_host() {
+                                // SAFETY: Host chunks are disjoint validated ranges in
+                                // pinned MappedHost mappings retained until scope exit, and
+                                // `can_read_direct_host` ensures exact BLOCK alignment/size.
+                                let destination = unsafe {
+                                    std::slice::from_raw_parts_mut(
                                         chunk.destination as *mut u8,
-                                        chunk.nbytes,
-                                    );
+                                        nbytes,
+                                    )
+                                };
+                                chunk.read(file, destination).map_err(|error| {
+                                    invalid(format!(
+                                        "read {} at {}: {error}",
+                                        path.display(),
+                                        chunk.file_offset
+                                    ))
+                                })?;
+                            } else {
+                                // SAFETY: A slot has one reader and is returned only after
+                                // its upload event completes. Host chunks are disjoint
+                                // validated ranges in mappings retained until scope exit.
+                                let destination = unsafe {
+                                    std::slice::from_raw_parts_mut(buffers[slot] as *mut u8, nbytes)
+                                };
+                                let bytes = chunk.read(file, destination).map_err(|error| {
+                                    invalid(format!(
+                                        "read {} at {}: {error}",
+                                        path.display(),
+                                        chunk.file_offset
+                                    ))
+                                })?;
+                                if matches!(chunk.memory, Memory::MappedHost) {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            bytes.as_ptr(),
+                                            chunk.destination as *mut u8,
+                                            chunk.nbytes,
+                                        );
+                                    }
                                 }
                             }
                             Ok(())
@@ -502,6 +531,51 @@ mod tests {
             );
         }
         assert_eq!(CHUNK, 16 << 20);
-        assert_eq!(SLOTS, 8);
+        assert_eq!(SLOTS, 12);
+    }
+
+    #[test]
+    fn mapped_host_direct_read_requires_block_alignment_and_reads_exact_bytes() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-direct-host-read-{}",
+            std::process::id()
+        ));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let reader = crate::os::direct_file(&path, false).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let payload: Vec<_> = (0..2 * BLOCK).map(|i| ((i * 7 + 13) % 251) as u8).collect();
+        file.seek(SeekFrom::Start(BLOCK as u64)).unwrap();
+        file.write_all(&payload).unwrap();
+
+        let mut aligned = Aligned([0u8; 3 * BLOCK]);
+        let dst = aligned.0.as_mut_ptr() as u64;
+        assert_eq!(dst % BLOCK as u64, 0);
+
+        let make = |memory, file_offset, destination, nbytes| Chunk {
+            file: Arc::new(reader.try_clone().unwrap()),
+            file_offset,
+            destination,
+            nbytes,
+            memory,
+        };
+        let good = make(Memory::MappedHost, BLOCK as u64, dst, 2 * BLOCK);
+        assert!(good.can_read_direct_host());
+        assert!(!make(Memory::Device, BLOCK as u64, dst, 2 * BLOCK).can_read_direct_host());
+        assert!(!make(Memory::MappedHost, BLOCK as u64 + 8, dst, 2 * BLOCK).can_read_direct_host());
+        assert!(!make(Memory::MappedHost, BLOCK as u64, dst + 8, 2 * BLOCK).can_read_direct_host());
+        assert!(!make(Memory::MappedHost, BLOCK as u64, dst, 2 * BLOCK - 1).can_read_direct_host());
+
+        let (_, _, nbytes) = good.read_range();
+        assert_eq!(nbytes, 2 * BLOCK);
+        let dest_slice =
+            unsafe { std::slice::from_raw_parts_mut(good.destination as *mut u8, nbytes) };
+        good.read(&reader, dest_slice).unwrap();
+        assert_eq!(&aligned.0[..2 * BLOCK], payload.as_slice());
+        assert!(aligned.0[2 * BLOCK..].iter().all(|&b| b == 0));
     }
 }
