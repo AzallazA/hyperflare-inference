@@ -310,6 +310,7 @@ pub(super) fn run_reader(
     reader: &mut reader::Reader,
     planes: &[Plane; 2],
     buffers: &[Arc<[Staging; STAGING_FRAMES]>],
+    host_targets: &super::HostTargets,
     row_bytes: usize,
     stop: &AtomicBool,
     stats: &Stats,
@@ -325,7 +326,16 @@ pub(super) fn run_reader(
                 spin_rounds = 0;
                 let sequence = job.sequence;
                 let lane = job.lane;
-                serve(reader, planes, &buffers[lane], row_bytes, stop, &mut ids_buf, job);
+                serve(
+                    reader,
+                    planes,
+                    &buffers[lane],
+                    host_targets,
+                    row_bytes,
+                    stop,
+                    &mut ids_buf,
+                    job,
+                );
                 if served_lanes.mark(sequence, lane) {
                     advisory.served(sequence);
                 }
