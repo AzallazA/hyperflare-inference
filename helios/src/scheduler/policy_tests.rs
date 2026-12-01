@@ -7750,3 +7750,221 @@ fn skip_suffix_18432_terminal_prefill_window_and_remainders() {
     );
     assert!(!s.request(h64).unwrap().deferred_prefill);
 }
+
+#[test]
+fn terminal_prefill_pipelines_behind_nonfeedback_prefill_and_blocks_following() {
+    let make_scheduler = || {
+        let mut s = RequestScheduler::new(
+            [11; 32],
+            SchedulerLimits {
+                max_active: 2,
+                request_slots: 2,
+                pages: 2048,
+                snapshots: 8,
+                max_sequence_tokens: 131_072,
+                prefill_chunk_size: 4096,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 8,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.prefill_graphs(&[4096]).unwrap();
+        s.terminal_prefill_graphs(&[4096]).unwrap();
+        let mut graphs = super::tests::duration_graphs(2);
+        graphs.retain(|g| !g.kind.is_prefill());
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            handle: 301,
+            name: "prefill4096".into(),
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: 4096,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            confidence_width: 0,
+            sampling_mode: crate::execution::SamplingMode::General,
+            input_bindings: vec![],
+            estimated_duration_ns: 40 * MS,
+        });
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            handle: 302,
+            name: "terminal_prefill4096".into(),
+            kind: GraphKind::TerminalPrefill,
+            batch_capacity: 1,
+            token_capacity: 4096,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            confidence_width: 0,
+            sampling_mode: crate::execution::SamplingMode::General,
+            input_bindings: vec![],
+            estimated_duration_ns: 55 * MS,
+        });
+        s.measured_graph_durations(&graphs).unwrap();
+        s.costs = super::tests::measured_costs(&graphs);
+        s.configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.0,
+            ..PolicyConfig::default()
+        })
+        .unwrap();
+        s
+    };
+
+    // 1) Two-chunk prompt (8192 = 4096 Prefill + 4096 TerminalPrefill):
+    //    TerminalPrefill pipelines behind the non-feedback Prefill chunk, then blocks all following work.
+    let mut s = make_scheduler();
+    let h = add(&mut s, 1, 8192, 16);
+    initialize(&mut s, h);
+    let p1 = s.plan().unwrap();
+    assert_eq!((p1.kind, p1.lanes[0].start_position, p1.lanes[0].tokens), (GraphKind::Prefill, 0, 4096));
+    assert!(!s.plan_requires_feedback(&p1));
+    assert!(!s.plan_requires_empty_queue(&p1));
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&p1, f1).unwrap();
+    assert_eq!(s.submissions.len(), 1);
+    assert!(s.request(h).unwrap().deferred_prefill);
+
+    // While Frame 0 (Prefill) is still in flight, Frame 1 (TerminalPrefill) pipelines immediately.
+    let p2 = s.plan().unwrap();
+    assert_eq!((p2.kind, p2.lanes[0].start_position, p2.lanes[0].tokens), (GraphKind::TerminalPrefill, 4096, 4096));
+    assert!(s.plan_requires_feedback(&p2));
+    assert!(!s.plan_requires_empty_queue(&p2));
+    let f2 = Fence(f1.0 + 1);
+    s.commit(&p2, f2).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+    assert!(s.submitted_step(f2).unwrap().requires_feedback);
+    assert!(!s.submission_requires_empty_queue(f2).unwrap());
+    assert!(s.plan().is_none(), "2-frame window is full");
+
+    // Even after Frame 0 completes (submissions.len() == 1), TerminalPrefill MUST block any following step!
+    let h_other = add(&mut s, 2, 8192, 16);
+    complete(&mut s, &p1, f1, 0, false);
+    assert_eq!(s.submissions.len(), 1);
+    assert!(
+        s.plan().is_none(),
+        "in-flight TerminalPrefill must block following steps until completion"
+    );
+
+    // Completing Frame 1 (TerminalPrefill) clears deferred_prefill, preserves the armed
+    // prompt-anchor Snapshot capture across the pipelined Frame 0 completion, and unlocks work.
+    complete(&mut s, &p2, f2, 1, false);
+    assert!(s.submissions.is_empty());
+    let req = s.request(h).unwrap();
+    assert!(!req.deferred_prefill);
+    assert_eq!(req.consumed_tokens, 8192);
+    assert_eq!(
+        req.phase,
+        RequestPhase::Snapshot,
+        "pipelined TerminalPrefill must preserve its armed prompt-anchor Snapshot capture"
+    );
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    let fsnap = Fence(s.submitted.0 + 1);
+    s.commit(&snap, fsnap).unwrap();
+    complete(&mut s, &snap, fsnap, 0, false);
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Decode);
+    let _ = h_other;
+
+    // 2) TerminalPrefill NEVER pipelines behind an in-flight Decode frame!
+    let mut s = make_scheduler();
+    let decoder = add(&mut s, 1, 4096, 64);
+    let prefiller = add(&mut s, 2, 4096, 64);
+    initialize(&mut s, decoder);
+    initialize(&mut s, prefiller);
+    // Advance decoder to Decode phase via a 4096-token TerminalPrefill + prompt Snapshot.
+    let init_dec = s.plan().unwrap();
+    assert_eq!(init_dec.lanes[0].request, decoder);
+    let fd0 = Fence(s.submitted.0 + 1);
+    s.commit(&init_dec, fd0).unwrap();
+    complete(&mut s, &init_dec, fd0, 1, false);
+    if s.request(decoder).unwrap().phase == RequestPhase::Snapshot {
+        let dec_snap = s.phase_plan(GraphKind::Snapshot, Some(decoder));
+        let fds = Fence(s.submitted.0 + 1);
+        s.commit(&dec_snap, fds).unwrap();
+        complete(&mut s, &dec_snap, fds, 0, false);
+    }
+    assert_eq!(s.request(decoder).unwrap().phase, RequestPhase::Decode);
+
+    // Commit a non-feedback Decode step for `decoder`.
+    let dec_plan = s.phase_plan(GraphKind::Decode, Some(decoder));
+    assert!(!s.plan_requires_feedback(&dec_plan));
+    let fd1 = Fence(s.submitted.0 + 1);
+    s.commit(&dec_plan, fd1).unwrap();
+
+    // TerminalPrefill for `prefiller` MUST require an empty queue while Decode is in flight.
+    let term_plan = s.phase_plan(GraphKind::TerminalPrefill, Some(prefiller));
+    assert_eq!(term_plan.kind, GraphKind::TerminalPrefill);
+    assert!(s.plan_requires_empty_queue(&term_plan));
+    assert!(s.commit(&term_plan, Fence(fd1.0 + 1)).is_err());
+    complete(&mut s, &dec_plan, fd1, 1, false);
+
+    // 3) Grammar-constrained TerminalPrefill MUST still require an empty queue behind Prefill.
+    let mut s = make_scheduler();
+    let h_gram = s
+        .admit(RequestSpec {
+            prompt: (0..8192u32).collect(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: true,
+            prompt_logprobs: false,
+            growable_output: false,
+            tools: false,
+            reasoning_prompt: false,
+        })
+        .unwrap();
+    initialize(&mut s, h_gram);
+    let g1 = s.plan().unwrap();
+    assert!(s.plan_requires_feedback(&g1));
+    assert!(s.plan_requires_empty_queue(&g1));
+    let fg1 = Fence(s.submitted.0 + 1);
+    s.commit(&g1, fg1).unwrap();
+    assert!(s.plan().is_none(), "grammar-constrained prefill must not pipeline");
+    complete(&mut s, &g1, fg1, 0, false);
+
+    // 4) Stale cost on TerminalPrefill MUST require an empty queue behind non-feedback Prefill.
+    let mut s = make_scheduler();
+    let h_stale = add(&mut s, 3, 8192, 16);
+    initialize(&mut s, h_stale);
+    let sp1 = s.plan().unwrap();
+    let sf1 = Fence(s.submitted.0 + 1);
+    s.commit(&sp1, sf1).unwrap();
+    // Advance past cost TTL so TerminalPrefill cost becomes stale while sp1 is still in flight
+    // (construct a fresh TerminalPrefill plan after advancing clock beyond TTL on an empty queue first,
+    // or verify via cost expiry on a second request).
+    complete(&mut s, &sp1, sf1, 0, false);
+    let ttl_ns = 60_000 * MS;
+    s.advance_to(s.now_ns + ttl_ns).unwrap();
+    // Refresh Prefill(4096) only so Prefill is fresh while TerminalPrefill(4096) remains stale.
+    let h_other2 = add(&mut s, 4, 12288, 16);
+    initialize(&mut s, h_other2);
+    let refresh_p = s.phase_plan(GraphKind::Prefill, Some(h_other2));
+    let rf = Fence(s.submitted.0 + 1);
+    s.commit(&refresh_p, rf).unwrap();
+    let mut timing = crate::execution::ExecutionTiming::default();
+    timing.gpu_ns[0] = Some(40 * MS);
+    complete_timed(&mut s, &refresh_p, rf, 0, false, timing);
+    // Now commit non-feedback Prefill(4096) for h_other2; TerminalPrefill for h_stale has stale cost.
+    let p_live = s.phase_plan(GraphKind::Prefill, Some(h_other2));
+    assert!(!s.plan_requires_feedback(&p_live));
+    let pf = Fence(s.submitted.0 + 1);
+    s.commit(&p_live, pf).unwrap();
+    let stale_term = s.phase_plan(GraphKind::TerminalPrefill, Some(h_stale));
+    assert_eq!(stale_term.kind, GraphKind::TerminalPrefill);
+    assert!(
+        s.plan_requires_empty_queue(&stale_term),
+        "stale TerminalPrefill cost must drain queue for clean timing measurement"
+    );
+    assert!(s.commit(&stale_term, Fence(pf.0 + 1)).is_err());
+}

@@ -265,8 +265,8 @@ mod tests {
             fn completions_mut(&mut self) -> &mut [Option<FrameCompletion>] { &mut self.completions }
         }
 
-        // Graph 0 = nonterminal Prefill (pipelines = true, peer copies = true)
-        // Graph 1 = TerminalPrefill (pipelines = false, peer copies = true)
+        // Graph 0 = nonterminal Prefill (blocks_following = false, requires_empty_queue = false)
+        // Graph 1 = TerminalPrefill (blocks_following = true, requires_empty_queue = false)
         let mut m = manifest();
         m.graphs[0].kind = GraphKind::Prefill;
         let mut term = m.graphs[0].clone();
@@ -299,8 +299,9 @@ mod tests {
         for round in 0..40 {
             let terminal = round % 7 == 6;
             let graph = usize::from(terminal);
-            let barrier = !m.graphs[graph].kind.pipelines();
-            // Mirror RankExecutor::can_submit: drain when offload earned a turn OR on TerminalPrefill barrier.
+            let barrier = m.graphs[graph].kind.requires_empty_queue();
+            let blocks_following = m.graphs[graph].kind.blocks_following();
+            // Mirror RankExecutor::can_submit: drain when offload earned a turn OR on a barrier.
             while !(!leases.should_drain_for_offload() && can_submit_pending(&pending, barrier, &m)) {
                 let done = pending.pop_front().expect("drained empty queue while blocked");
                 leases.release_through(done.fence);
@@ -312,7 +313,7 @@ mod tests {
             pending.push_back(StubPending {
                 fence,
                 graph,
-                grammar: barrier,
+                grammar: blocks_following,
                 ready: vec![],
                 completions: vec![],
             });

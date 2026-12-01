@@ -552,6 +552,7 @@ impl ScheduledPlan {
 
 struct Submission {
     step: ScheduledStep,
+    requires_empty_queue: bool,
     cleared_pages: Vec<PageId>,
     expected_finish_ns: u64,
     estimated_duration_ns: u64,
@@ -1243,7 +1244,7 @@ impl RequestScheduler {
             plan.packed_token_capacity, plan.prefill_capacity());
         let kind_requires_feedback = match plan.kind {
             GraphKind::Prefill => self.prefill_step_requires_feedback(plan),
-            kind => !kind.pipelines(),
+            kind => kind.blocks_following(),
         };
         plan.requires_feedback
             || kind_requires_feedback
@@ -1252,6 +1253,50 @@ impl RequestScheduler {
                 request.grammar_constrained))
             || !self.costs.is_fresh(cost::Key::from_step(plan))
             || plan.origin.is_probe()
+    }
+
+    /// Whether `plan` must wait for the in-flight execution queue to drain empty before
+    /// submission. `TerminalPrefill` still sets `requires_feedback = true` so nothing can
+    /// follow it until completion, but may overlap H2D/Engram preparation behind a preceding
+    /// non-feedback `Prefill` chunk when no grammar, checkpoint cut, logprob, probe, or stale
+    /// cost barrier is active.
+    pub fn plan_requires_empty_queue(&self, plan: &ScheduledPlan) -> bool {
+        if plan.kind != GraphKind::TerminalPrefill {
+            return self.plan_requires_feedback(plan);
+        }
+        let geometry = (
+            plan.kind,
+            plan.batch_capacity,
+            plan.draft_tokens,
+            plan.token_capacity,
+            plan.packed_token_capacity,
+            plan.prefill_capacity(),
+        );
+        !self
+            .submissions
+            .values()
+            .all(|step| step.kind == GraphKind::Prefill && !step.requires_feedback)
+            || self
+                .capabilities
+                .completion_inputs
+                .iter()
+                .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+            || plan.lanes.iter().any(|lane| {
+                self.request(lane.request).map_or(true, |request| {
+                    request.grammar_constrained
+                        || request.prompt_logprobs
+                        || request.checkpoint_capture.is_some()
+                })
+            })
+            || !self.costs.is_fresh(cost::Key::from_step(plan))
+            || plan.origin.is_probe()
+    }
+
+    pub fn submission_requires_empty_queue(&self, fence: Fence) -> Result<bool> {
+        self.submissions
+            .get(&fence)
+            .map(|submission| submission.requires_empty_queue)
+            .ok_or_else(|| "unknown scheduled submission".into())
     }
 
     fn selected_cost(&self, key: cost::Key) -> SelectedCost {
@@ -2463,8 +2508,9 @@ impl RequestScheduler {
             }
         }
         let feedback = self.plan_requires_feedback(plan);
+        let requires_empty_queue = self.plan_requires_empty_queue(plan);
         if self.submissions.len() >= 2
-            || (feedback && !self.submissions.is_empty())
+            || (requires_empty_queue && !self.submissions.is_empty())
             || self.submissions.values().any(|step| step.requires_feedback)
         {
             return Err("submission window or feedback barrier is full".into());
@@ -2571,6 +2617,7 @@ impl RequestScheduler {
             fence,
             Submission {
                 step: ScheduledStep { requires_feedback: feedback, ..step.clone() },
+                requires_empty_queue,
                 cleared_pages,
                 expected_finish_ns,
                 estimated_duration_ns: plan.estimated_duration_ns,
@@ -3056,8 +3103,20 @@ impl RequestScheduler {
             }
         }
         for lane in &step.lanes {
-            let release = self.request_mut(lane.request).ok().and_then(|request| request.checkpoint_capture.take());
-            if let Some(capture) = release { self.release_snapshot(capture.snapshot); }
+            let release = self.request_mut(lane.request).ok().and_then(|request| {
+                // Keep an armed checkpoint capture that belongs to a later pipelined
+                // frame (e.g. `TerminalPrefill` behind non-feedback `Prefill`) still
+                // in flight past the current completion's `consumed_tokens`.
+                let keep = request.pending > 0
+                    && request.error_code.is_none()
+                    && request
+                        .checkpoint_capture
+                        .is_some_and(|capture| capture.endpoint > request.consumed_tokens);
+                (!keep).then(|| request.checkpoint_capture.take()).flatten()
+            });
+            if let Some(capture) = release {
+                self.release_snapshot(capture.snapshot);
+            }
         }
         self.observe_service(fence, &submission.participants, &useful_tokens, timing);
         self.refill_reservations()?;

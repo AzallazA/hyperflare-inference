@@ -28,7 +28,7 @@ pub(crate) fn can_submit_pending<P: PendingFrame>(
         && pending.back().is_none_or(|frame| frame.committed())
         && (!barrier || pending.is_empty())
         && !pending.iter().any(|frame| {
-            frame.grammar() || !manifest.graphs[frame.graph()].kind.pipelines()
+            frame.grammar() || manifest.graphs[frame.graph()].kind.blocks_following()
         })
 }
 

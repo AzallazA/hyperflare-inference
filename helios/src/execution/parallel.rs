@@ -266,12 +266,12 @@ impl TensorParallelExecutor {
             return Err(invalid("tensor-parallel executor is closed"));
         }
         let barrier = grammar
-            || !self
+            || self
                 .local
                 .manifest()
                 .graphs
                 .get(graph)
-                .is_some_and(|g| g.kind.pipelines());
+                .is_none_or(|g| g.kind.requires_empty_queue());
         if !self.can_submit(barrier) { return Ok(None); }
         let Some(fence) = self.local.validate_submission(graph, uploads, cleared_pages, grammar)? else {
             return Ok(None);

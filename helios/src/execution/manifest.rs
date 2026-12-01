@@ -86,8 +86,25 @@ impl GraphKind {
         matches!(self, Self::Prefill | Self::TerminalPrefill | Self::ScoredPrefill)
     }
 
+    /// Whether submitting this graph prevents any subsequent graph from entering the
+    /// 2-frame pipeline until it completes (e.g. because host scheduling needs its
+    /// completion feedback or state transition before deciding what runs next).
+    pub fn blocks_following(self) -> bool {
+        !matches!(self, Self::Decode | Self::Speculative | Self::Prefill)
+    }
+
+    /// Whether this graph requires the execution queue to drain empty before it is
+    /// submitted. `TerminalPrefill` blocks *following* frames once queued, but can
+    /// overlap H2D/Engram preparation behind a preceding non-feedback `Prefill` chunk.
+    pub fn requires_empty_queue(self) -> bool {
+        !matches!(
+            self,
+            Self::Decode | Self::Speculative | Self::Prefill | Self::TerminalPrefill
+        )
+    }
+
     pub fn pipelines(self) -> bool {
-        matches!(self, Self::Decode | Self::Speculative | Self::Prefill)
+        !self.blocks_following()
     }
 
     pub fn samples(self) -> bool {

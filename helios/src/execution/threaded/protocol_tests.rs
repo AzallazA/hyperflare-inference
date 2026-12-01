@@ -361,11 +361,18 @@ fn rank_coordinator_matches_model_pending_window() {
     assert!(!can_submit_pending(&pending, true, &manifest));
     manifest.graphs[0].kind = GraphKind::Prefill;
     assert!(can_submit_pending(&pending, false, &manifest));
+    assert!(
+        can_submit_pending(&pending, GraphKind::TerminalPrefill.requires_empty_queue(), &manifest),
+        "TerminalPrefill may pipeline behind a non-blocking Prefill frame"
+    );
     pending[0].grammar = true;
     assert!(!can_submit_pending(&pending, false, &manifest));
     pending[0].grammar = false;
     manifest.graphs[0].kind = GraphKind::TerminalPrefill;
-    assert!(!can_submit_pending(&pending, false, &manifest));
+    assert!(
+        !can_submit_pending(&pending, false, &manifest),
+        "TerminalPrefill must block any following frame once queued"
+    );
     manifest.graphs[0].kind = GraphKind::Speculative;
     assert!(can_submit_pending(&pending, false, &manifest));
     pending[0].grammar = true;

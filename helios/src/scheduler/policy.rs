@@ -1470,7 +1470,7 @@ impl RequestScheduler {
             let selected = 1u64 << slot;
             // `materialize` computes the authoritative `plan_requires_feedback` after
             // checkpoint cuts and any prefill resizing are resolved.
-            let feedback = !kind.pipelines();
+            let feedback = kind.blocks_following();
             output.push(Candidate {
                 host_lengths: None,
                 draft_tokens: 0,
@@ -1518,7 +1518,7 @@ impl RequestScheduler {
         let feedback = !self.costs.is_fresh(cost::Key { drafts,
             kind, batch, tokens: capacity, prefill: 0, packed,
         })
-            || !kind.pipelines()
+            || kind.blocks_following()
             || bits(selected).any(|slot| {
                 self.slots[slot].request.as_ref().unwrap().grammar_constrained
             });
@@ -1972,9 +1972,11 @@ impl RequestScheduler {
         }
         let plan = self.materialize(candidate, log_scale, origin);
         // A winning feedback operation drains the queue instead of yielding to
-        // lower-value work that would keep its execution window occupied.
+        // lower-value work that would keep its execution window occupied, except
+        // `TerminalPrefill` when allowed to pipeline behind a non-feedback `Prefill`.
         if self.checkpoint_anchor_waiting(&plan.checkpoint_plans)
-            || (self.plan_requires_feedback(&plan) && !self.submissions.is_empty()) {
+            || (self.plan_requires_empty_queue(&plan) && !self.submissions.is_empty())
+        {
             return None;
         }
         Some(plan)
@@ -2013,7 +2015,7 @@ impl RequestScheduler {
         candidate.prefill_capacity = prefill;
         candidate.work = work;
         candidate.duration_ns = duration_ns;
-        candidate.feedback = !kind.pipelines();
+        candidate.feedback = kind.blocks_following();
         let slot = request.handle.slot as usize;
         let kind = if mixed { GraphKind::Prefill } else { candidate.kind };
         let mut expected = self.lane_value_for_tokens(request, kind, candidate.batch, work, duration_ns, values[slot]);

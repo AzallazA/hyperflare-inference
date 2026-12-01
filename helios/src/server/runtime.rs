@@ -2540,7 +2540,7 @@ impl<'a> Worker<'a> {
     fn submit(&mut self, executor: &mut RankExecutor, step: &ScheduledPlan) -> Result<bool> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
-        if !executor.can_submit(self.scheduler.plan_requires_feedback(step))
+        if !executor.can_submit(self.scheduler.plan_requires_empty_queue(step))
             || !self
                 .scheduler
                 .submission_window_available(step.estimated_duration_ns())
@@ -2574,6 +2574,7 @@ impl<'a> Worker<'a> {
             _ => graph,
         };
         let feedback = self.scheduler.submitted_step(fence)?.requires_feedback;
+        let barrier = self.scheduler.submission_requires_empty_queue(fence)?;
         // TP3 fork (perf/engram-readahead): before the launch, so the readers start while the
         // previous step still replays. A no-op unless a disk-backed table reads ahead.
         if let Some(read_ahead) = &mut self.read_ahead {
@@ -2632,7 +2633,7 @@ impl<'a> Worker<'a> {
             graph,
             &uploads,
             self.scheduler.cleared_pages(fence)?,
-            feedback,
+            barrier,
         )? != Some(fence)
         {
             return Err("executor refused a reserved scheduler submission".into());

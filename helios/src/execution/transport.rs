@@ -1469,7 +1469,7 @@ impl GraphExecutor {
         let fence = self.next_fence()?;
         validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
         validate_cleared_pages(&self.manifest, cleared_pages)?;
-        if !self.can_submit(grammar || !self.manifest.graphs[graph].kind.pipelines()) {
+        if !self.can_submit(grammar || self.manifest.graphs[graph].kind.requires_empty_queue()) {
             return Ok(None);
         }
         if crate::engram::consumes(self.manifest.graphs[graph].kind) {
@@ -1547,7 +1547,8 @@ impl GraphExecutor {
             self.manifest.graphs.get(graph_index).ok_or_else(|| {
                 Error::execution(ExecutionError::State, "graph index out of range")
             })?;
-        let grammar_constrained = grammar_constrained || !graph.kind.pipelines();
+        let requires_empty = grammar_constrained || graph.kind.requires_empty_queue();
+        let blocks_following = grammar_constrained || graph.kind.blocks_following();
         let mut resolved = validate_uploads(
             &self.manifest,
             graph_index,
@@ -1555,7 +1556,7 @@ impl GraphExecutor {
             &mut self.resolved_uploads,
         )?;
         validate_cleared_pages(&self.manifest, cleared_pages)?;
-        if (resources.frames.iter().any(|frame| frame.pending.is_some()) && grammar_constrained)
+        if (resources.frames.iter().any(|frame| frame.pending.is_some()) && requires_empty)
             || resources
                 .frames
                 .iter()
@@ -1606,7 +1607,7 @@ impl GraphExecutor {
             prompt_rows,
             fence,
             graph_index,
-            grammar: grammar_constrained,
+            grammar: blocks_following,
             dispatched,
             queued,
         });
