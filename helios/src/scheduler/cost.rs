@@ -803,6 +803,14 @@ impl ActionCosts {
             .map(|estimate| estimate.nanos)
     }
 
+    pub fn measured_duration(&self, kind: GraphKind, tokens: usize) -> Option<u64> {
+        let batch = self.batches(kind).first().copied()?;
+        let key = Key { drafts: 0, kind, batch, tokens, prefill: 0, packed: 0 };
+        self.entry(key)
+            .filter(|estimate| estimate.nanos != 0)
+            .map(|estimate| estimate.nanos)
+    }
+
     pub fn stale_keys(&self) -> impl Iterator<Item = Key> + '_ {
         self.entries.iter().filter(|(_, estimate)| estimate.nanos != 0
             && !estimate.fresh(self.now_ns, self.ttl_ns)).map(|(key, _)| *key)
@@ -1000,8 +1008,13 @@ mod tests {
             requires_feedback: false,
         };
         assert_eq!(costs.fresh_duration(GraphKind::Snapshot, 1), None);
+        assert_eq!(costs.measured_duration(GraphKind::Snapshot, 1), None);
         costs.set_measured(&step, 750_000);
         assert_eq!(costs.fresh_duration(GraphKind::Snapshot, 1), Some(750_000));
+        assert_eq!(costs.measured_duration(GraphKind::Snapshot, 1), Some(750_000));
+        costs.advance_to(costs.ttl_ns, costs.ttl_ns);
+        assert_eq!(costs.fresh_duration(GraphKind::Snapshot, 1), None);
+        assert_eq!(costs.measured_duration(GraphKind::Snapshot, 1), Some(750_000));
     }
 
     #[test]

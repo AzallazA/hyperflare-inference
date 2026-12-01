@@ -621,7 +621,7 @@ impl RequestScheduler {
         let Some(prefill) = accounting.initial_prefill_ns else {
             return (accounting, true, false);
         };
-        let Some(copy_ns) = self.costs.fresh_duration(GraphKind::Snapshot, 1) else {
+        let Some(copy_ns) = self.costs.measured_duration(GraphKind::Snapshot, 1) else {
             return (accounting, true, false);
         };
         let mut unknown = false;
@@ -982,7 +982,7 @@ impl RequestScheduler {
         if capture.role == RetentionRole::Anchor {
             return Ok(true);
         }
-        if self.costs.fresh_duration(GraphKind::Snapshot, 1).is_none() {
+        if self.costs.measured_duration(GraphKind::Snapshot, 1).is_none() {
             return Ok(false);
         }
         let accounting = &self.request(handle)?.checkpoints;
@@ -1046,16 +1046,36 @@ impl RequestScheduler {
         if request.deferred_prefill {
             return Ok(None);
         }
+        if self.policy.checkpoint_extra_work_fraction == 0.0 {
+            self.stats.checkpoint_skip_work_budget += 1;
+            return Ok(None);
+        }
         let (mut accounting, _, _) = self.checkpoint_selection(request);
         accounting.cuts.clear();
         accounting.reserved_ns = 0;
-        let Some(cost) = self.costs.fresh_duration(GraphKind::Snapshot, 1) else {
-            self.stats.checkpoint_skip_unknown_cost += 1;
-            return Ok(None);
-        };
         let Some(prefill) = accounting.initial_prefill_ns else {
             self.stats.checkpoint_skip_unknown_cost += 1;
             return Ok(None);
+        };
+        let cost = match self.costs.measured_duration(GraphKind::Snapshot, 1) {
+            Some(cost) => cost,
+            None => {
+                // Allow a single cold-boot discovery capture when no request already
+                // owns or is capturing a snapshot row so GraphKind::Snapshot is measured
+                // on Call #1 (dispatched automatically as PlanOrigin::Discovery).
+                // Do not check `r.phase == RequestPhase::Snapshot` because `handle`
+                // itself transitioned before calling here.
+                let capture_active = self.slots.iter().filter_map(|s| s.request.as_ref()).any(|r| {
+                    r.terminal_snapshot.is_some()
+                        || r.boundary_capture.is_some()
+                        || r.checkpoint_capture.is_some()
+                });
+                if capture_active {
+                    self.stats.checkpoint_skip_unknown_cost += 1;
+                    return Ok(None);
+                }
+                0
+            }
         };
         if accounting.extra_spent_ns.saturating_add(cost)
             > allowance(
@@ -1652,7 +1672,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_prefill_or_stale_snapshot_cost_disables_extras() {
+    fn unknown_prefill_or_unmeasured_snapshot_cost_disables_extras_while_stale_keeps_them() {
         let mut scheduler = super::super::tests::scheduler(1, 128, 16);
         let mut spec = super::super::tests::spec(1024, 3);
         spec.message_boundaries = vec![128, 256, 512, 896];
@@ -1663,12 +1683,221 @@ mod tests {
         assert_eq!(unknown.initial_prefill_ns, None);
         assert_eq!(unknown.cuts.len(), 1);
         linear_costs(&mut scheduler);
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 0);
+        let (unmeasured_snap, _, _) =
+            scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert_eq!(unmeasured_snap.initial_prefill_ns, Some(1_024_000));
+        assert_eq!(unmeasured_snap.cuts.len(), 1);
+        linear_costs(&mut scheduler);
         scheduler
             .advance_to(scheduler.policy.estimate_ttl_ns)
             .unwrap();
-        let (stale, _, _) = scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        let (stale, unknown, budget) =
+            scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert!(!unknown);
+        assert!(!budget);
         assert_eq!(stale.initial_prefill_ns, Some(1_024_000));
-        assert_eq!(stale.cuts.len(), 1);
+        assert_eq!(
+            stale.cuts.iter().map(|cut| cut.endpoint).collect::<Vec<_>>(),
+            [128, 256, 512, 896, 1024]
+        );
+    }
+
+    #[test]
+    fn single_turn_cold_boot_and_post_ttl_idle_capture_endpoint_snapshot_on_first_call() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        // Cold boot: every graph starts unmeasured (duration = 0).
+        let mut graphs = super::super::tests::duration_graphs(2);
+        for g in &mut graphs {
+            g.estimated_duration_ns = 0;
+        }
+        scheduler.graph_durations(&graphs).unwrap();
+        scheduler
+            .configure_policy(PolicyConfig {
+                prefill_tail_merge: super::super::PrefillTailMerge::On,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(scheduler.costs.measured_duration(GraphKind::Snapshot, 1), None);
+
+        // Zero extra-work fraction must never allow cold-boot discovery capture.
+        let mut zero_sched = super::super::tests::scheduler(1, 128, 16);
+        zero_sched.graph_durations(&graphs).unwrap();
+        zero_sched
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.0,
+                prefill_tail_merge: super::super::PrefillTailMerge::On,
+                ..Default::default()
+            })
+            .unwrap();
+        measure(&mut zero_sched, GraphKind::Prefill, 512, 512_000);
+        let h_zero = zero_sched.admit(super::super::tests::spec(512, 2)).unwrap();
+        assert_eq!(zero_sched.allocate_terminal_capture(h_zero).unwrap(), None);
+
+        // Call #1 (single-turn enable_thinking=False: user turn ends at 510 followed by
+        // 2-token assistant generation prompt 510..512, reasoning_prompt=false, tools=false,
+        // PrefillTailMerge::On -> prefill merges through 510..512 with ZERO prefill snapshots,
+        // leaving GraphKind::Snapshot unmeasured until allocate_terminal_capture at EOS).
+        let mut spec1 = super::super::tests::spec(512, 2);
+        spec1.prompt = (100..612).collect();
+        spec1.message_boundaries = vec![510];
+        spec1.reasoning_prompt = false;
+        spec1.tools = false;
+        let h1 = scheduler.admit(spec1.clone()).unwrap();
+        let mut fence_id = 0u64;
+        let mut discovery_snapshots = 0usize;
+        for _ in 0..32 {
+            let Some(plan) = scheduler.plan() else {
+                break;
+            };
+            if plan.kind == GraphKind::Snapshot {
+                assert_eq!(plan.origin, super::super::refresh::PlanOrigin::Discovery);
+                discovery_snapshots += 1;
+            }
+            fence_id += 1;
+            let fence = Fence(fence_id);
+            scheduler.commit(&plan, fence).unwrap();
+            let dur_ns = if plan.kind.is_prefill() {
+                512_000
+            } else if plan.kind == GraphKind::Snapshot {
+                20_000
+            } else {
+                10_000
+            };
+            let mut records = vec![crate::execution::CompletionRecord::default(); 2];
+            let lane = &plan.lanes[0];
+            let req = scheduler.request(lane.request).unwrap();
+            let generated = if plan.kind.samples() { 1 } else { 0 };
+            let next_generated = req.generated_tokens + generated;
+            let finished = plan.kind.samples() && next_generated >= req.max_new_tokens;
+            records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                generation: req.handle.generation as i64,
+                submission_sequence: fence.0 as i64,
+                consumed_tokens: lane.start_position as i64 + lane.tokens as i64,
+                generated_tokens: next_generated as i64,
+                token_id: if plan.kind.samples() {
+                    900 + next_generated as i64
+                } else {
+                    -1
+                },
+                status: if finished { 2 } else { 1 },
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+            let mut timing = crate::execution::ExecutionTiming {
+                wall_ns: dur_ns,
+                ..Default::default()
+            };
+            timing.gpu_ns[0] = Some(dur_ns);
+            scheduler.complete(fence, &records, timing).unwrap();
+            if scheduler.request(h1).unwrap().phase == RequestPhase::Finishing {
+                break;
+            }
+        }
+        assert_eq!(
+            discovery_snapshots, 1,
+            "cold-boot Call #1 must trigger exactly 1 discovery Snapshot capture at EOS"
+        );
+        assert_eq!(
+            scheduler.costs.measured_duration(GraphKind::Snapshot, 1),
+            Some(20_000)
+        );
+        let cp1 = scheduler.finish(h1).unwrap();
+        assert!(cp1.is_some(), "Call #1 must publish its terminal endpoint snapshot");
+        // Call #2 continuing from Call #1's prompt + 1 consumed generated token immediately reuses
+        // the terminal endpoint published by Call #1 (513 tokens = 512 prompt + 1 consumed decode token).
+        let mut follow_up1 = spec1.clone();
+        follow_up1.prompt.extend([901, 902, 7777, 7778]);
+        let reuse1 = scheduler.plan_admission(&follow_up1).unwrap().resident_tokens();
+        assert_eq!(reuse1, 513, "Call #1 endpoint snapshot must be cached");
+
+        // Verify 1-shot gate blocks a second simultaneous cold discovery capture.
+        let mut concurrent = super::super::tests::scheduler(2, 128, 16);
+        concurrent.graph_durations(&graphs).unwrap();
+        measure(&mut concurrent, GraphKind::Prefill, 512, 512_000);
+        let a = concurrent.admit(super::super::tests::spec(512, 2)).unwrap();
+        let b = concurrent.admit(super::super::tests::spec(512, 2)).unwrap();
+        let snap_a = concurrent.allocate_terminal_capture(a).unwrap();
+        assert!(snap_a.is_some());
+        concurrent.request_mut(a).unwrap().terminal_snapshot = snap_a;
+        assert_eq!(concurrent.allocate_terminal_capture(b).unwrap(), None);
+
+        // Advance past estimate_ttl_ns (>30s idle): fresh_duration is None, measured_duration is Some.
+        let idle_at = scheduler.now_ns + scheduler.policy.estimate_ttl_ns + 1_000_000;
+        scheduler.advance_to(idle_at).unwrap();
+        assert_eq!(scheduler.costs.fresh_duration(GraphKind::Snapshot, 1), None);
+        assert_eq!(
+            scheduler.costs.measured_duration(GraphKind::Snapshot, 1),
+            Some(20_000)
+        );
+
+        // Call #3 (brand new single-turn prompt after >30s idle) still captures endpoint on Call #1!
+        let mut spec3 = super::super::tests::spec(512, 2);
+        spec3.prompt = (2000..2512).collect();
+        spec3.message_boundaries = vec![510];
+        spec3.reasoning_prompt = false;
+        spec3.tools = false;
+        let h3 = scheduler.admit(spec3.clone()).unwrap();
+        let mut post_idle_snapshots = 0usize;
+        for _ in 0..32 {
+            let Some(plan) = scheduler.plan() else {
+                break;
+            };
+            if plan.kind == GraphKind::Snapshot {
+                post_idle_snapshots += 1;
+            }
+            fence_id += 1;
+            let fence = Fence(fence_id);
+            scheduler.commit(&plan, fence).unwrap();
+            let dur_ns = if plan.kind.is_prefill() {
+                512_000
+            } else if plan.kind == GraphKind::Snapshot {
+                20_000
+            } else {
+                10_000
+            };
+            let mut records = vec![crate::execution::CompletionRecord::default(); 2];
+            let lane = &plan.lanes[0];
+            let req = scheduler.request(lane.request).unwrap();
+            let generated = if plan.kind.samples() { 1 } else { 0 };
+            let next_generated = req.generated_tokens + generated;
+            let finished = plan.kind.samples() && next_generated >= req.max_new_tokens;
+            records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                generation: req.handle.generation as i64,
+                submission_sequence: fence.0 as i64,
+                consumed_tokens: lane.start_position as i64 + lane.tokens as i64,
+                generated_tokens: next_generated as i64,
+                token_id: if plan.kind.samples() {
+                    950 + next_generated as i64
+                } else {
+                    -1
+                },
+                status: if finished { 2 } else { 1 },
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+            let mut timing = crate::execution::ExecutionTiming {
+                wall_ns: dur_ns,
+                ..Default::default()
+            };
+            timing.gpu_ns[0] = Some(dur_ns);
+            scheduler.complete(fence, &records, timing).unwrap();
+            if scheduler.request(h3).unwrap().phase == RequestPhase::Finishing {
+                break;
+            }
+        }
+        assert!(
+            post_idle_snapshots >= 1,
+            "post-TTL idle Call #1 must still capture endpoint Snapshot"
+        );
+        let cp3 = scheduler.finish(h3).unwrap();
+        let _ = cp3;
+        // After >30s idle, `measured_duration(Snapshot)` remains Some(20_000) so Call #3
+        // captures its prompt-end Endpoint checkpoint (512 tokens) on Call #1!
+        let reuse3 = scheduler.plan_admission(&spec3).unwrap().resident_tokens();
+        assert_eq!(reuse3, 512, "post-TTL idle prompt endpoint snapshot must be cached");
     }
 
     #[test]
