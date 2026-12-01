@@ -1170,6 +1170,14 @@ pub(crate) struct Shared {
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     read_ahead: bool,
 }
+/// CPU/NVMe-loaded Engram table readers prior to binding CUDA staging memory and worker threads.
+/// Loading readers has zero CUDA driver interaction and can safely overlap with GPU weight loading.
+pub(crate) struct PreparedReaders {
+    index: Arc<Index>,
+    readers: Vec<reader::Reader>,
+    stats: Arc<Stats>,
+}
+
 impl Shared {
     #[cfg(test)]
     pub(crate) fn layout_fixture(index: Index, ranks: usize) -> Arc<Self> {
@@ -1183,21 +1191,18 @@ impl Shared {
         })
     }
 
-    pub fn new(
+    /// Load RAM-resident planes and initialize disk/cache readers on CPU without touching CUDA.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_readers(
         index: Index,
         files: &[Arc<std::fs::File>],
-        ranks: usize,
         max_tokens: usize,
-        context: usize,
-        device: i32,
         storage: &[Storage],
         cache_bytes: u64,
         workers: usize,
         gather_threads: usize,
         resident_scales: bool,
-        pin_cpu_base: usize,
-        prefetch: bool,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<PreparedReaders> {
         if storage.len() != index.tables.len() {
             return Err("embedding table storage list does not match the table count".into());
         }
@@ -1246,17 +1251,64 @@ impl Shared {
                 .map(|reader| reader.with_gather_threads(gather_threads))
             })
             .collect::<Result<Vec<_>>>()?;
-        Self::with_readers(
+        Ok(PreparedReaders {
             index,
             readers,
+            stats,
+        })
+    }
+
+    /// Attach previously loaded CPU readers to CUDA staging buffers and spawn reader threads.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach_readers(
+        prepared: PreparedReaders,
+        ranks: usize,
+        max_tokens: usize,
+        context: usize,
+        device: i32,
+        pin_cpu_base: usize,
+        prefetch: bool,
+    ) -> Result<Arc<Self>> {
+        Self::with_readers(
+            prepared.index,
+            prepared.readers,
             ranks,
             max_tokens,
             context,
             device,
-            stats,
+            prepared.stats,
             pin_cpu_base,
             prefetch,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        index: Index,
+        files: &[Arc<std::fs::File>],
+        ranks: usize,
+        max_tokens: usize,
+        context: usize,
+        device: i32,
+        storage: &[Storage],
+        cache_bytes: u64,
+        workers: usize,
+        gather_threads: usize,
+        resident_scales: bool,
+        pin_cpu_base: usize,
+        prefetch: bool,
+    ) -> Result<Arc<Self>> {
+        let prepared = Self::load_readers(
+            index,
+            files,
+            max_tokens,
+            storage,
+            cache_bytes,
+            workers,
+            gather_threads,
+            resident_scales,
+        )?;
+        Self::attach_readers(prepared, ranks, max_tokens, context, device, pin_cpu_base, prefetch)
     }
 
     fn with_readers(

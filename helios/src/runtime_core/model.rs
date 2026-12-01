@@ -949,6 +949,101 @@ impl NativeModel {
                 pool.reach(flare_selene::pool::STARTUP_WAIT)?;
                 phase.finish("manager reached");
             }
+            // Overlap CPU/NVMe Engram embedding-table loading concurrently with GPU
+            // weight loading, kernel loading, and graph preparation; attach CUDA staging
+            // buffers after GPU execution prep completes (before Plan cache).
+            struct EngramBgGuard(
+                Option<
+                    std::thread::JoinHandle<
+                        Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>>,
+                    >,
+                >,
+            );
+            impl EngramBgGuard {
+                fn finish(
+                    mut self,
+                ) -> Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>> {
+                    match self.0.take() {
+                        None => Ok(Vec::new()),
+                        Some(handle) => handle
+                            .join()
+                            .map_err(|_| invalid("background embedding table loader panicked"))?,
+                    }
+                }
+            }
+            impl Drop for EngramBgGuard {
+                fn drop(&mut self) {
+                    if let Some(handle) = self.0.take() {
+                        let _ = handle.join();
+                    }
+                }
+            }
+            let has_engram = !engram.is_empty();
+            let has_prefetch_mailbox = engram
+                .iter()
+                .flat_map(|(index, _)| &index.tables)
+                .any(|table| table.prefetch.is_some());
+            let engram_loader = if has_engram {
+                // The row-cache budget is shared by the groups that still have a disk-backed table;
+                // all-RAM groups need none of it. Within a group, `load_readers` splits by disk bytes.
+                let cached_groups = table_storage
+                    .iter()
+                    .filter(|group| group.contains(&crate::engram::Storage::Disk))
+                    .count()
+                    .max(1) as u64;
+                let group_budget = embedding_table_cache_bytes / cached_groups;
+                let workers = options.embedding_workers();
+                let gather_threads = options.embedding_gather_threads();
+                // Open direct-I/O handles only for containers that actually carry embedding
+                // planes rather than every weight companion in the deployment.
+                let mut mapped_files = std::collections::BTreeMap::new();
+                let mut direct_files = Vec::new();
+                for (index, _) in &mut engram {
+                    for table in &mut index.tables {
+                        for plane in &mut table.planes {
+                            let target = match mapped_files.entry(plane.file) {
+                                std::collections::btree_map::Entry::Occupied(entry) => {
+                                    *entry.get()
+                                }
+                                std::collections::btree_map::Entry::Vacant(slot) => {
+                                    let next = direct_files.len();
+                                    direct_files.push(files.direct_file(plane.file)?);
+                                    *slot.insert(next)
+                                }
+                            };
+                            plane.file = target;
+                        }
+                    }
+                }
+                let bg_storage = table_storage.clone();
+                let groups: Vec<_> = engram.into_iter().zip(engram_tokens).collect();
+                let handle = std::thread::Builder::new()
+                    .name("flare-engram-load".into())
+                    .spawn(move || {
+                        let mut loaded = Vec::with_capacity(groups.len());
+                        for (position, ((index, ranks), tokens)) in groups.into_iter().enumerate() {
+                            let has_disk =
+                                bg_storage[position].contains(&crate::engram::Storage::Disk);
+                            let prepared = crate::engram::Shared::load_readers(
+                                index,
+                                &direct_files,
+                                tokens,
+                                &bg_storage[position],
+                                if has_disk { group_budget } else { 0 },
+                                workers,
+                                gather_threads,
+                                embedding_table_resident_scales,
+                            )?;
+                            loaded.push((ranks, tokens, prepared));
+                        }
+                        Ok(loaded)
+                    })
+                    .map_err(|e| invalid(format!("start background embedding loader: {e}")))?;
+                EngramBgGuard(Some(handle))
+            } else {
+                EngramBgGuard(None)
+            };
+
             let phase = progress.phase("Load weights", Some(payload_bytes));
             phase.advance_bytes(0);
             model.parallel(&cores, &files, |rank, core, path| {
@@ -996,70 +1091,23 @@ impl NativeModel {
                 .any(NativeResources::has_any_peer_copy_graphs)
                 .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
             phase.finish(format!("concurrency {active}"));
-            if !engram.is_empty() {
+            if has_engram {
                 let phase = progress.phase("Prepare embedding tables", None);
-                // The row-cache budget is shared by the groups that still have a disk-backed table;
-                // all-RAM groups need none of it. Within a group, `Shared::new` splits by disk bytes.
-                let group_has_disk = |position: usize| {
-                    table_storage[position].contains(&crate::engram::Storage::Disk)
-                };
-                let cached_groups = (0..engram.len())
-                    .filter(|position| group_has_disk(*position))
-                    .count()
-                    .max(1) as u64;
-                let group_budget = embedding_table_cache_bytes / cached_groups;
-                let gather_threads = options.embedding_gather_threads();
-                // Open direct-I/O handles only for containers that actually carry embedding
-                // planes rather than every weight companion in the deployment.
-                let mut mapped_files = std::collections::BTreeMap::new();
-                let mut direct_files = Vec::new();
-                for (index, _) in &mut engram {
-                    for table in &mut index.tables {
-                        for plane in &mut table.planes {
-                            let target = match mapped_files.entry(plane.file) {
-                                std::collections::btree_map::Entry::Occupied(entry) => {
-                                    *entry.get()
-                                }
-                                std::collections::btree_map::Entry::Vacant(slot) => {
-                                    let next = direct_files.len();
-                                    direct_files.push(files.direct_file(plane.file)?);
-                                    *slot.insert(next)
-                                }
-                            };
-                            plane.file = target;
-                        }
-                    }
-                }
-                let has_prefetch_mailbox = engram
-                    .iter()
-                    .flat_map(|(index, _)| &index.tables)
-                    .any(|table| table.prefetch.is_some());
+                let loaded_groups = engram_loader.finish()?;
                 let mut bindings = Vec::new();
                 // Rank 0 runs on CPU 1 and ranks 1..N-1 on CPUs 2..N, leaving CPU 0 free for OS IRQs.
                 // Each Engram reader group (including per-rank sharded groups) receives disjoint CPUs.
                 let mut next_engram_cpu = 1 + devices.len();
-                for (position, ((index, ranks), tokens)) in
-                    engram.into_iter().zip(engram_tokens).enumerate()
-                {
+                for (position, (ranks, tokens, prepared)) in loaded_groups.into_iter().enumerate() {
                     let first = ranks[0];
                     let pin_cpu_base = next_engram_cpu;
                     next_engram_cpu += table_storage[position].len();
-                    let shared = crate::engram::Shared::new(
-                        index,
-                        &direct_files,
+                    let shared = crate::engram::Shared::attach_readers(
+                        prepared,
                         ranks.len(),
                         tokens,
                         model.ranks[first].context as usize,
                         devices[first],
-                        &table_storage[position],
-                        if group_has_disk(position) {
-                            group_budget
-                        } else {
-                            0
-                        },
-                        options.embedding_workers(),
-                        gather_threads,
-                        embedding_table_resident_scales,
                         pin_cpu_base,
                         embedding_table_prefetch,
                     )?;

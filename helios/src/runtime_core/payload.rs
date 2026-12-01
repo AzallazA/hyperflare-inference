@@ -135,11 +135,18 @@ pub(super) trait Files: Sync {
     ) -> crate::Result<Box<dyn std::io::Read + 'a>>;
 }
 
-const CHUNK: usize = 4 << 20;
+const CHUNK: usize = 16 << 20;
 const MAX_RECORD: usize = 1 << 20;
-const SLOTS: usize = 4;
+const SLOTS: usize = 8;
 pub(super) const READERS: usize = 4;
 const BLOCK: usize = 4096;
+
+/// Per-rank NVMe payload read chunk size: keeps total transient pinned staging bounded
+/// within `CHUNK * SLOTS` (128 MiB across all ranks) while aligning chunk strides to `BLOCK`
+/// so consecutive O_DIRECT reads avoid cross-block re-reads.
+fn payload_chunk_bytes(ranks: usize) -> usize {
+    ((CHUNK / ranks.max(1)) / BLOCK * BLOCK).max(BLOCK)
+}
 
 struct Staging<'a> {
     driver: &'a Driver,
@@ -243,7 +250,7 @@ pub(super) unsafe fn load<F: Files>(
     phase: &Phase,
     ranks: usize,
 ) -> Result<()> {
-    let chunk_bytes = CHUNK / ranks;
+    let chunk_bytes = payload_chunk_bytes(ranks);
     let mut chunks = Vec::new();
     for allocation in &core.allocations {
         if allocation.is_payload_bound() {
@@ -479,5 +486,22 @@ mod tests {
                 io::ErrorKind::UnexpectedEof
             );
         }
+    }
+
+    #[test]
+    fn payload_chunk_bytes_stays_block_aligned_and_within_staging_budget() {
+        for ranks in [1usize, 2, 3, 4, 8, 16] {
+            let chunk = payload_chunk_bytes(ranks);
+            assert!(chunk >= BLOCK, "ranks={ranks}");
+            assert_eq!(chunk % BLOCK, 0, "ranks={ranks}");
+            let total_staging = chunk * SLOTS * ranks;
+            assert!(
+                total_staging <= CHUNK * SLOTS,
+                "ranks={ranks}: total_staging={total_staging} exceeds {}",
+                CHUNK * SLOTS
+            );
+        }
+        assert_eq!(CHUNK, 16 << 20);
+        assert_eq!(SLOTS, 8);
     }
 }
