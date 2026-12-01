@@ -769,23 +769,32 @@ def _balance_compilations(counts, workers):
         assigned[idlest].append(assigned[busiest].pop())
 
 
-def _share_artifacts(owned, group, ranks):
-    """Copy every rank's compiled forwards to ranks on other hosts, which load them by the same path.
+def _resolve_shared_path(root, name):
+    candidate = Path(name)
+    if root is None:
+        return candidate
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise ValueError(f"shared forward artifact path must stay relative to cache root: {name!r}")
+    return Path(root) / candidate
 
-    `owned[i]` lists the artifacts rank `ranks[i]` compiled. Each rank keeps its own cache
-    directory; a rank receives only artifacts it lacks or whose contents differ from their
-    compiler's.
+
+def _share_artifacts(owned, group, ranks, root=None):
+    """Copy every rank's compiled forwards to ranks on other hosts, resolved under each host's `root`.
+
+    `owned[i]` lists the artifacts rank `ranks[i]` compiled. When `root` is provided,
+    entries are cache-root-relative POSIX paths so hosts with different cache directories
+    exchange artifacts without assuming identical absolute paths.
     """
     import torch.distributed as dist
 
     me = ranks.index(dist.get_rank())
     digests = [None] * len(ranks)
-    dist.all_gather_object(digests, {path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    dist.all_gather_object(digests, {path: hashlib.sha256(_resolve_shared_path(root, path).read_bytes()).hexdigest()
                                      for path in owned[me]}, group=group)
 
     def current(path, digest):
         try:
-            return hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest
+            return hashlib.sha256(_resolve_shared_path(root, path).read_bytes()).hexdigest() == digest
         except OSError:
             return False
 
@@ -796,10 +805,10 @@ def _share_artifacts(owned, group, ranks):
     wanted = set().union(*wanted)
     for index, compiled in enumerate(digests):
         for path in sorted(wanted.intersection(compiled)):
-            payload = [Path(path).read_bytes() if index == me else None]
+            payload = [_resolve_shared_path(root, path).read_bytes() if index == me else None]
             dist.broadcast_object_list(payload, src=ranks[index], group=group)
             if path in missing:
-                target = Path(path)
+                target = _resolve_shared_path(root, path)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as file:
                     file.write(payload[0])
@@ -1134,7 +1143,7 @@ class ForwardCache:
                                 temporary.unlink(missing_ok=True)
                         sent.append((borrower, str(job)))
                         # The borrower compiles it before every rank gathers the outcome below.
-                        paths[name, variant] = str(path), True
+                        paths[name, variant] = path.relative_to(self.root).as_posix(), True
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             mailed = [None] * len(ranks)
@@ -1153,8 +1162,8 @@ class ForwardCache:
                         # Restored and bound to this rank's own forward already.
                         selected[name] = bound
                     if name is not None:
-                        # Each forward's path, and whether this launch compiled it rather than restoring it.
-                        paths[name, variant] = str(path), bound.pending is not None
+                        # Each forward's cache-relative path, and whether this launch compiled it rather than restoring it.
+                        paths[name, variant] = Path(path).relative_to(self.root).as_posix(), bound.pending is not None
                         stage.update(advance=1)
 
                 for index, (name, variant, forward) in enumerate(work):
@@ -1163,7 +1172,7 @@ class ForwardCache:
                     if index in restored:
                         bound, path = restored[index]
                         if stream:
-                            paths[name, variant] = str(path), False
+                            paths[name, variant] = Path(path).relative_to(self.root).as_posix(), False
                             stage.update(advance=1)
                             continue
                     else:
@@ -1206,7 +1215,7 @@ class ForwardCache:
         # Ranks on one host compiled into its cache directory; only other hosts lack their shares.
         if coordinator.spans_hosts:
             _share_artifacts([sorted({path for path, _ in compiled.values()}) for compiled, _ in outcomes],
-                             group, ranks)
+                             group, ranks, root=self.root)
         error, sizes = None, None
         try:
             release_unused()
@@ -1215,7 +1224,8 @@ class ForwardCache:
             sizes = {
                 name: (selected[name].capture_allocation_sizes if name in selected
                        else sizes_cache[name] if name in sizes_cache
-                       else self._allocation_sizes(paths[name, getattr(forward, "compilation_variant", "shared")][0]))
+                       else self._allocation_sizes(
+                           _resolve_shared_path(self.root, paths[name, getattr(forward, "compilation_variant", "shared")][0])))
                 for name, forward in functions.items()
             }
         except Exception as failure:
@@ -1239,9 +1249,10 @@ class ForwardCache:
                     if name in selected:
                         bound = selected.pop(name)
                     else:
-                        path, compiled = paths[name, variant]
+                        rel_path, compiled = paths[name, variant]
+                        local_path = _resolve_shared_path(self.root, rel_path)
                         with _guard_code_cache(self.root / 'guards'):
-                            bound = self._load(forward, Path(path), required=True,
+                            bound = self._load(forward, local_path, required=True,
                                                before_run=call_before_run)
                         bound.cache_hit = not compiled
                     selections.register(bound)
@@ -1260,15 +1271,16 @@ class ForwardCache:
                 failure = None
                 try:
                     selections.freeze(bound)
-                    path, _ = paths[name, variant]
+                    rel_path, _ = paths[name, variant]
+                    local_path = _resolve_shared_path(self.root, rel_path)
                     if compilers[name, variant] == share:
-                        bound.artifact.save_compiled_function(path)
-                        published.append(path)
+                        bound.artifact.save_compiled_function(str(local_path))
+                        published.append(rel_path)
                     if stream:
                         selected[name] = DeferredCompiledForward(
                             cache=self,
                             owner=forward,
-                            path=Path(path),
+                            path=local_path,
                             cache_hit=bound.cache_hit,
                             capture_allocation_sizes=bound.capture_allocation_sizes,
                             before_run=call_before_run,
@@ -1293,7 +1305,7 @@ class ForwardCache:
                 stage.update(f"{released >> 20} MiB portable state released; guards and kernel owners retained")
         release_unused()
         if coordinator.spans_hosts:
-            _share_artifacts(selections._gather(published), group, ranks)
+            _share_artifacts(selections._gather(published), group, ranks, root=self.root)
         return selected
 
     def _allocation_sizes(self, path):

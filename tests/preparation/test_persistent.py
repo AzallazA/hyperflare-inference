@@ -37,7 +37,9 @@ class Memory:
             address, size = args[0].value, args[1].value
             assert self.address <= address < address + size <= self.address + self.capacity
             self.mapped.append((address, size))
-        elif name == "cuMemsetD8_v2":
+        elif name == "cuMemsetD8Async":
+            assert len(args) == 4
+            assert args[3].value == 0x1234
             C.memset(args[0].value, args[1].value, args[2].value)
         elif name == "cuMemUnmap":
             self.mapped.remove((args[0].value, args[1].value))
@@ -53,6 +55,10 @@ def packed_storage(monkeypatch):
     memory = Memory()
     storage = CoreStorage.__new__(CoreStorage)
     storage.device, storage.rank, storage.world = 0, 0, 1
+    def fake_current_stream(device=None):
+        assert device == storage.device
+        return SimpleNamespace(cuda_stream=0x1234)
+    monkeypatch.setattr(torch.cuda, "current_stream", fake_current_stream)
     storage.cuda, storage.granularity, storage.gpudirect = memory, 128, True
     storage.DEVICE_BASE = memory.address
     storage.RESERVATION_BYTES = memory.capacity * 2
@@ -114,7 +120,7 @@ def test_state_transfer_pointer_tables_use_packed_storage_without_numeric_regist
     storage.close()
 
 
-@pytest.mark.parametrize("failure", ["cuMemMap", "cuMemSetAccess", "cuMemsetD8_v2"])
+@pytest.mark.parametrize("failure", ["cuMemMap", "cuMemSetAccess", "cuMemsetD8Async"])
 def test_mapping_failure_preserves_existing_destinations(packed_storage, failure):
     storage = packed_storage
     with storage:

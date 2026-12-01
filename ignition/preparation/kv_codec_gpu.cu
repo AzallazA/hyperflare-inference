@@ -863,10 +863,10 @@ __global__ void kv_crc32_finish_gpu(
     U *crc_out
 ) {
     int tid = threadIdx.x; // 0..255
-    __shared__ U gf2_pow[30][32];
+    __shared__ U gf2_pow[64][32];
     __shared__ U sh_crc[CRC_BLOCKS];
     __shared__ uint64_t sh_len[CRC_BLOCKS];
-    init_gf2_pow_sh(gf2_pow, 30, tid);
+    init_gf2_pow_sh(gf2_pow, 64, tid);
     sh_crc[tid] = partials[tid];
     sh_len[tid] = part_lens[tid];
     __syncthreads();
@@ -875,7 +875,7 @@ __global__ void kv_crc32_finish_gpu(
         if ((tid & (2 * stride - 1)) == 0) {
             U c2 = sh_crc[tid + stride];
             uint64_t l2 = sh_len[tid + stride];
-            sh_crc[tid] = crc32_combine_dev(gf2_pow, 30, sh_crc[tid], c2, l2);
+            sh_crc[tid] = crc32_combine_dev(gf2_pow, 64, sh_crc[tid], c2, l2);
             sh_len[tid] += l2;
         }
         __syncthreads();
@@ -1565,41 +1565,41 @@ __global__ void kv_build_packet_plan_gpu(
     U num_mats
 ) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    U total_lanes = num_mats * 4u;
-    U meta = (U)HEADER_BYTES + num_chunks * 4u + total_lanes * 2u;
+    uint64_t total_lanes = (uint64_t)num_mats * 4ull;
+    uint64_t meta = (uint64_t)HEADER_BYTES + (uint64_t)num_chunks * 4ull + total_lanes * 2ull;
 
-    U pos = meta;
+    uint64_t pos = meta;
     for (U i = 0; i < num_chunks; ++i) {
         U w = chunk_words[i];
         U len = w & ~RAW_FLAG;
-        chunk_pkt_offs[i] = pos;
-        pos += len;
+        chunk_pkt_offs[i] = (U)pos;
+        pos += (uint64_t)len;
     }
-    U low_base = pos;
-    U low_bytes = 0u;
-    for (U i = 0; i < total_lanes; ++i) {
-        lane_byte_offs[i] = low_bytes;
-        low_bytes += (U)lane_u32s[i] * 4u;
+    uint64_t low_base = pos;
+    uint64_t low_bytes = 0ull;
+    for (uint64_t i = 0; i < total_lanes; ++i) {
+        lane_byte_offs[i] = (U)low_bytes;
+        low_bytes += (uint64_t)lane_u32s[i] * 4ull;
     }
-    U total_pkt = low_base + low_bytes;
-    *total_pkt_out = (uint64_t)total_pkt;
-    *low_base_out = low_base;
+    uint64_t total_pkt = low_base + low_bytes;
+    *total_pkt_out = total_pkt;
+    *low_base_out = (total_pkt < (uint64_t)orig_bytes) ? (U)low_base : 0u;
 
-    if (total_pkt >= orig_bytes) return;
+    if (total_pkt >= (uint64_t)orig_bytes) return;
 
     store_u32_le(d_pkt + 0, GKV1_MAGIC);
     store_u32_le(d_pkt + 4, GKV1_VERSION);
     store_u32_le(d_pkt + 8, orig_bytes);
     store_u32_le(d_pkt + 12, num_chunks);
     store_u32_le(d_pkt + 16, num_mats);
-    store_u32_le(d_pkt + 20, low_bytes);
+    store_u32_le(d_pkt + 20, (U)low_bytes);
 
-    U dir_end = (U)HEADER_BYTES + num_chunks * 4u;
+    size_t dir_end = (size_t)HEADER_BYTES + (size_t)num_chunks * 4u;
     for (U i = 0; i < num_chunks; ++i) {
-        store_u32_le(d_pkt + HEADER_BYTES + i * 4u, chunk_words[i]);
+        store_u32_le(d_pkt + (size_t)HEADER_BYTES + (size_t)i * 4u, chunk_words[i]);
     }
-    for (U i = 0; i < total_lanes; ++i) {
-        store_u16_le(d_pkt + dir_end + i * 2u, lane_u32s[i]);
+    for (uint64_t i = 0; i < total_lanes; ++i) {
+        store_u16_le(d_pkt + dir_end + (size_t)i * 2u, lane_u32s[i]);
     }
 }
 
@@ -1632,15 +1632,15 @@ __global__ void kv_compact_packet_gpu(
         U nwords = (U)lane_u32s[lane_id];
         if (nwords == 0u) return;
         const B *src = reinterpret_cast<const B *>(low_padded_in + (size_t)lane_id * LANE_STRIDE);
-        B *dst = d_pkt + (size_t)(*low_base_ptr + lane_byte_offs[lane_id]);
+        B *dst = d_pkt + (size_t)(*low_base_ptr) + (size_t)lane_byte_offs[lane_id];
         copy_span_cta(dst, src, (size_t)nwords * 4u);
     }
 }
 
 // Multi-page batched packet plan builder for non-matrix page batches (`grid = 1`, `block = 1..64`).
-// Strides across `blockDim.x` so both `block = 64` (parallel) and `block = 1` (older binaries)
-// pack all `batch` (<= 64) packets contiguously into `d_pkt` (leaving `orig_bytes` literal slots
-// for incompressible pages), computing per-page directories and writing `GKV1/v2` headers.
+// Strides across `blockDim.x` so any `batch` size packs contiguously into `d_pkt` (leaving
+// `orig_bytes` literal slots for incompressible pages), computing per-page directories and
+// writing `GKV1/v2` headers without a fixed shared-memory batch cap.
 __global__ void kv_build_packet_plan_batch_gpu(
     B *d_pkt,
     const U *chunk_words,
@@ -1653,41 +1653,36 @@ __global__ void kv_build_packet_plan_batch_gpu(
     int batch
 ) {
     if (blockIdx.x != 0) return;
-    __shared__ uint64_t page_used_sh[64];
-    __shared__ uint64_t page_off_sh[64];
-    __shared__ U page_pos_sh[64];
 
-    U meta = (U)HEADER_BYTES + num_chunks_per_page * 4u;
+    uint64_t meta = (uint64_t)HEADER_BYTES + (uint64_t)num_chunks_per_page * 4ull;
     for (int p = threadIdx.x; p < batch; p += blockDim.x) {
-        U pos = meta;
-        U base_c = (U)p * num_chunks_per_page;
+        uint64_t pos = meta;
+        size_t base_c = (size_t)p * (size_t)num_chunks_per_page;
         for (U c = 0; c < num_chunks_per_page; ++c) {
             U w = chunk_words[base_c + c];
             U len = w & ~RAW_FLAG;
-            chunk_pkt_offs[base_c + c] = pos;
-            pos += len;
+            chunk_pkt_offs[base_c + c] = (U)pos;
+            pos += (uint64_t)len;
         }
-        total_pkt_arr[p] = (uint64_t)pos;
-        page_pos_sh[p] = pos;
-        page_used_sh[p] = (pos < orig_bytes) ? (uint64_t)pos : (uint64_t)orig_bytes;
+        total_pkt_arr[p] = pos;
     }
     __syncthreads();
 
     if (threadIdx.x == 0) {
         uint64_t batch_pos = 0ull;
         for (int i = 0; i < batch; ++i) {
-            page_off_sh[i] = batch_pos;
-            batch_pos += page_used_sh[i];
+            pkt_out_offs[i] = batch_pos;
+            uint64_t pos = total_pkt_arr[i];
+            batch_pos += (pos < (uint64_t)orig_bytes) ? pos : (uint64_t)orig_bytes;
         }
         *total_batch_bytes_out = batch_pos;
     }
     __syncthreads();
 
     for (int p = threadIdx.x; p < batch; p += blockDim.x) {
-        uint64_t out_off = page_off_sh[p];
-        pkt_out_offs[p] = out_off;
-        if (page_pos_sh[p] < orig_bytes) {
-            U base_c = (U)p * num_chunks_per_page;
+        uint64_t out_off = pkt_out_offs[p];
+        if (total_pkt_arr[p] < (uint64_t)orig_bytes) {
+            size_t base_c = (size_t)p * (size_t)num_chunks_per_page;
             B *hdr = d_pkt + out_off;
             store_u32_le(hdr + 0, GKV1_MAGIC);
             store_u32_le(hdr + 4, GKV1_VERSION);
@@ -1696,7 +1691,7 @@ __global__ void kv_build_packet_plan_batch_gpu(
             store_u32_le(hdr + 16, 0u);
             store_u32_le(hdr + 20, 0u);
             for (U c = 0; c < num_chunks_per_page; ++c) {
-                store_u32_le(hdr + HEADER_BYTES + c * 4u, chunk_words[base_c + c]);
+                store_u32_le(hdr + (size_t)HEADER_BYTES + (size_t)c * 4u, chunk_words[base_c + c]);
             }
         }
     }

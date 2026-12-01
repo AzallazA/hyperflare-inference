@@ -47,7 +47,7 @@ class _Location(C.Structure):
 
 
 class _Access(C.Structure):
-    _fields_ = [("location", _Location), ("flags", C.c_uint64)]
+    _fields_ = [("location", _Location), ("flags", C.c_uint32)]
 
 
 class PeerStorage(CudaRTLibrary):

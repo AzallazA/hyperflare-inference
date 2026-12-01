@@ -91,3 +91,8 @@ def test_runtime_allocator_group_view_exports_only_receivers_and_shares_ownershi
         assert pointer not in owner.owned
     finally:
         os.close(descriptor)
+
+
+def test_cuda_mem_access_desc_ctypes_layout_matches_abi():
+    assert C.sizeof(peer_storage._Location) == 8
+    assert C.sizeof(peer_storage._Access) == 12

@@ -146,14 +146,23 @@ impl ReadRing {
     fn flush(&mut self) -> io::Result<()> {
         if self.queued != 0 {
             let mut submitted = 0;
-            // A submission failure leaves all entries queued. Drop abandons those
-            // entries instead of allowing them to execute after buffer reuse.
             let begin = Instant::now();
             let status = unsafe { SubmitIoRing(self.handle, 0, 0, &mut submitted) };
             self.timings.submit += begin.elapsed().as_nanos() as u64;
+            // Account for every entry the kernel accepted before propagating a
+            // submission error so Drop drains in-flight DMA before freeing buffers.
+            let reported = submitted as usize;
+            let overflowed = reported > self.queued;
+            let accepted = reported.min(self.queued);
+            self.queued -= accepted;
+            self.in_flight += accepted;
             check(status)?;
-            self.queued -= submitted as usize;
-            self.in_flight += submitted as usize;
+            if overflowed {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Windows I/O ring reported more submissions than queued",
+                ));
+            }
             if self.queued != 0 {
                 return Err(io::Error::other("incomplete Windows I/O ring submission"));
             }

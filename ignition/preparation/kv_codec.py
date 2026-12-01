@@ -47,6 +47,7 @@ def _target_arch(capability: tuple[int, int]) -> str:
 def compile_gpu_codec_cubin(
     capability: tuple[int, int] | None = None,
     *,
+    device: int | None = None,
     cache_dir: Path | None = None,
 ) -> Path:
     """Compile `kv_codec_gpu.cu` into a target-architecture ELF cubin and return its path.
@@ -58,7 +59,7 @@ def compile_gpu_codec_cubin(
     if capability is None:
         import torch
 
-        capability = tuple(int(x) for x in torch.cuda.get_device_capability())
+        capability = tuple(int(x) for x in torch.cuda.get_device_capability(device))
     cache_key = (capability, None if cache_dir is None else Path(cache_dir))
     cached = _CACHE.get(cache_key)
     if cached is not None and cached.is_file():

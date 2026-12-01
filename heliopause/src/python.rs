@@ -566,7 +566,7 @@ fn serve_tensor_parallel_rank(
 #[cfg(target_os = "linux")]
 #[pyclass(name = "RankSupervisor", module = "flare_heliopause")]
 struct NativeRankSupervisor {
-    supervisor: Mutex<crate::processes::RankSupervisor>,
+    supervisor: crate::processes::RankSupervisor,
 }
 
 #[cfg(target_os = "linux")]
@@ -575,37 +575,24 @@ impl NativeRankSupervisor {
     #[new]
     fn new(pids: Vec<i32>) -> PyResult<Self> {
         Ok(Self {
-            supervisor: Mutex::new(
-                crate::processes::RankSupervisor::new(&pids)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?,
-            ),
+            supervisor: crate::processes::RankSupervisor::new(&pids)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
         })
     }
 
     #[pyo3(signature = (timeout_ms=30000))]
-    fn begin_shutdown(&self, timeout_ms: u64) -> PyResult<()> {
-        self.supervisor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .begin_shutdown(Duration::from_millis(timeout_ms))
+    fn begin_shutdown(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<()> {
+        py.detach(|| self.supervisor.begin_shutdown(Duration::from_millis(timeout_ms)))
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn finish_shutdown(&self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| {
-            self.supervisor
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .finish_shutdown()
-        })
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        py.detach(|| self.supervisor.finish_shutdown())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
-    fn abort(&self, reason: &str) {
-        self.supervisor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .abort(reason)
+    fn abort(&self, py: Python<'_>, reason: &str) {
+        py.detach(|| self.supervisor.abort(reason))
     }
 }
 

@@ -558,8 +558,7 @@ fn occupied_runs(view: &WeightViewInput) -> Result<Vec<(u64, u64)>> {
         let mut dimension = 0;
         loop {
             if dimension == outer.len() {
-                runs.sort_unstable();
-                return Ok(merge_runs(runs));
+                return Ok(super::reachability::merge_ranges(runs));
             }
             indices[dimension] += 1;
             if indices[dimension] < outer[dimension].0 {
@@ -569,18 +568,6 @@ fn occupied_runs(view: &WeightViewInput) -> Result<Vec<(u64, u64)>> {
             dimension += 1;
         }
     }
-}
-
-fn merge_runs(runs: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
-    for (start, end) in runs {
-        match merged.last_mut() {
-            Some(last) if last.1 == start => last.1 = end,
-            Some(last) if last.1 >= end => {}
-            _ => merged.push((start, end)),
-        }
-    }
-    merged
 }
 
 struct AllocationIndex<'a> {
@@ -630,56 +617,66 @@ impl<'a> AllocationIndex<'a> {
 }
 
 /// Deterministic first-declaration ownership of shared bytes.
+///
+/// Each allocation stores disjoint, non-adjacent claimed intervals as `start -> end`.
 struct Claimed {
-    ranges: BTreeMap<String, Vec<(u64, u64)>>,
+    ranges: BTreeMap<String, BTreeMap<u64, u64>>,
 }
 
 impl Claimed {
     fn new(allocations: &[WeightAllocationInput]) -> Self {
         let ranges = allocations
             .iter()
-            .map(|allocation| (allocation.name.clone(), Vec::new()))
+            .map(|allocation| (allocation.name.clone(), BTreeMap::new()))
             .collect();
         Self { ranges }
     }
 
     fn claim(&mut self, allocation: &str, start: u64, end: u64) -> Vec<(u64, u64)> {
+        if start >= end {
+            return Vec::new();
+        }
         let claimed = self.ranges.entry(allocation.to_string()).or_default();
         let mut pieces = Vec::new();
         let mut cursor = start;
-        for (taken_start, taken_end) in claimed.iter().copied() {
-            if taken_end <= cursor || taken_start >= end {
-                continue;
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut to_remove = Vec::new();
+
+        if let Some((&prev_start, &prev_end)) = claimed.range(..=start).next_back() {
+            if prev_end >= start {
+                merged_start = prev_start;
+                merged_end = merged_end.max(prev_end);
+                to_remove.push(prev_start);
+                cursor = cursor.max(prev_end);
+            }
+        }
+        for (&taken_start, &taken_end) in claimed.range(start..) {
+            if taken_start > end {
+                break;
             }
             if taken_start > cursor {
                 pieces.push((cursor, taken_start.min(end)));
             }
             cursor = cursor.max(taken_end);
-            if cursor >= end {
-                break;
-            }
+            merged_end = merged_end.max(taken_end);
+            to_remove.push(taken_start);
         }
         if cursor < end {
             pieces.push((cursor, end));
         }
-        for piece in &pieces {
-            claimed.push(*piece);
+        for key in to_remove {
+            claimed.remove(&key);
         }
-        claimed.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(claimed.len());
-        for (start, end) in claimed.drain(..) {
-            match merged.last_mut() {
-                Some(last) if last.1 == start => last.1 = end,
-                Some(last) if last.1 >= end => {}
-                _ => merged.push((start, end)),
-            }
-        }
-        *claimed = merged;
+        claimed.insert(merged_start, merged_end);
         pieces
     }
 
-    fn ranges(&self, allocation: &str) -> &[(u64, u64)] {
-        self.ranges.get(allocation).map(Vec::as_slice).unwrap_or(&[])
+    fn ranges(&self, allocation: &str) -> Vec<(u64, u64)> {
+        self.ranges
+            .get(allocation)
+            .map(|map| map.iter().map(|(&s, &e)| (s, e)).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -1215,5 +1212,20 @@ mod tests {
             vec![]
         ))
         .is_err());
+    }
+
+    #[test]
+    fn claimed_tracks_disjoint_and_overlapping_pieces_in_order() {
+        let mut claimed = Claimed::new(&[allocation("device-0", 0, 0x1000)]);
+        assert_eq!(claimed.claim("device-0", 10, 20), vec![(10, 20)]);
+        assert_eq!(claimed.claim("device-0", 30, 40), vec![(30, 40)]);
+        assert_eq!(
+            claimed.claim("device-0", 5, 45),
+            vec![(5, 10), (20, 30), (40, 45)]
+        );
+        assert_eq!(claimed.ranges("device-0"), vec![(5, 45)]);
+        assert_eq!(claimed.claim("device-0", 45, 60), vec![(45, 60)]);
+        assert_eq!(claimed.ranges("device-0"), vec![(5, 60)]);
+        assert!(claimed.claim("device-0", 10, 50).is_empty());
     }
 }

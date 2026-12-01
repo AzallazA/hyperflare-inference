@@ -569,6 +569,51 @@ fn map_groups(
             (group, allocations)
         })
         .collect();
+    let current_names: BTreeSet<&str> = current.views.iter().map(|view| view.name.as_str()).collect();
+    // Views present in the cached core but absent from the current export (for
+    // example speculative draft weights under `--no-mtp`) may be omitted without
+    // relaxing coverage validation for retained views. Protect any bytes also
+    // covered by a retained view (for example tied `embed_tokens`/`lm_head`).
+    let mut retained_by_allocation = BTreeMap::<&str, Vec<(u64, u64)>>::new();
+    let mut raw_omitted_by_allocation = BTreeMap::<&str, Vec<(u64, u64)>>::new();
+    for old in &prior.views {
+        if old.nbytes == 0 {
+            continue;
+        }
+        let Some(old_allocation) = previous.allocations.get(old.allocation as usize) else {
+            return Err(invalid("cached weight allocation is absent"));
+        };
+        let end = old
+            .offset
+            .checked_add(old.nbytes)
+            .ok_or_else(|| invalid("cached weight view extent overflow"))?;
+        let target = if current_names.contains(old.name.as_str()) {
+            &mut retained_by_allocation
+        } else {
+            &mut raw_omitted_by_allocation
+        };
+        target
+            .entry(old_allocation.name.as_str())
+            .or_default()
+            .push((old.offset, end));
+    }
+    for ranges in retained_by_allocation.values_mut() {
+        *ranges = super::reachability::merge_ranges(std::mem::take(ranges));
+    }
+    let mut omitted_by_allocation = BTreeMap::<&str, Vec<(u64, u64)>>::new();
+    for (allocation, ranges) in raw_omitted_by_allocation {
+        let retained = retained_by_allocation
+            .get(allocation)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut exclusively_omitted = Vec::new();
+        for (start, end) in super::reachability::merge_ranges(ranges) {
+            exclusively_omitted.extend(super::reachability::subtract_ranges(start, end, retained));
+        }
+        if !exclusively_omitted.is_empty() {
+            omitted_by_allocation.insert(allocation, exclusively_omitted);
+        }
+    }
     let mut result = BTreeMap::<String, WeightPayloadGroup>::new();
     for initializer in &previous.initializers {
         let Some(source) = initializer
@@ -582,52 +627,79 @@ fn map_groups(
             .slice
             .as_ref()
             .ok_or_else(|| invalid("cached weight initializer has no slice"))?;
+        let old_start = initializer.destination_offset;
+        let old_end = old_start
+            .checked_add(slice.nbytes)
+            .ok_or_else(|| invalid("cached weight initializer extent overflow"))?;
+        let excluded = omitted_by_allocation
+            .get(initializer.allocation.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let retained_pieces = super::reachability::subtract_ranges(old_start, old_end, excluded);
+        if retained_pieces.is_empty() {
+            continue;
+        }
         let Some((allocation, old_origin, origin)) = placements.get(&initializer.allocation) else {
             return Err(invalid(
                 "cached weight allocation has no matching declared views",
             ));
         };
-        let offset = i128::from(initializer.destination_offset) + i128::from(*origin)
-            - i128::from(*old_origin);
-        let offset = u64::try_from(offset)
-            .map_err(|_| invalid("reused weight offset is outside its allocation"))?;
-        let end = offset
-            .checked_add(slice.nbytes)
-            .ok_or_else(|| invalid("reused weight extent overflow"))?;
         let storage = if source.role == pwire::PayloadRole::TunedWeights as i32 {
             weight_payload::StorageClass::Tuned
         } else {
             weight_payload::StorageClass::Stable
         };
-        let group = coverage.iter().find(|(group, allocations)| group.storage == storage &&
-            allocations.get(allocation.as_str()).is_some_and(|ranges|
-                ranges.iter().any(|&(start, stop)| start <= offset && end <= stop)))
-            .map(|(group, _)| *group)
-            .ok_or_else(|| invalid(format!(
-                "rank {} cached {} weight initializer {}[{offset}..{end}] is not covered by one declared weight group; export with weights",
-                previous.rank, storage.as_str(), allocation,
-            )))?;
-        let resolved = result
-            .entry(group.name.clone())
-            .or_insert_with(|| WeightPayloadGroup {
-                name: group.name.clone(),
-                storage: group.storage.as_str().to_string(),
-                nbytes: 0,
-                spans: Vec::new(),
-                payload_id: slice.payload_id.clone(),
+        for (piece_old_start, piece_old_end) in retained_pieces {
+            let offset = i128::from(piece_old_start) + i128::from(*origin) - i128::from(*old_origin);
+            let offset = u64::try_from(offset)
+                .map_err(|_| invalid("reused weight offset is outside its allocation"))?;
+            let nbytes = piece_old_end - piece_old_start;
+            let end = offset
+                .checked_add(nbytes)
+                .ok_or_else(|| invalid("reused weight extent overflow"))?;
+            let group = coverage
+                .iter()
+                .find(|(group, allocations)| {
+                    group.storage == storage
+                        && allocations.get(allocation.as_str()).is_some_and(|ranges| {
+                            ranges.iter().any(|&(start, stop)| start <= offset && end <= stop)
+                        })
+                })
+                .map(|(group, _)| *group)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "rank {} cached {} weight initializer {}[{offset}..{end}] is not covered by one declared weight group; export with weights",
+                        previous.rank,
+                        storage.as_str(),
+                        allocation,
+                    ))
+                })?;
+            let source_offset = slice
+                .offset
+                .checked_add(piece_old_start - old_start)
+                .ok_or_else(|| invalid("reused weight source offset overflow"))?;
+            let resolved = result
+                .entry(group.name.clone())
+                .or_insert_with(|| WeightPayloadGroup {
+                    name: group.name.clone(),
+                    storage: group.storage.as_str().to_string(),
+                    nbytes: 0,
+                    spans: Vec::new(),
+                    payload_id: slice.payload_id.clone(),
+                });
+            if resolved.payload_id != slice.payload_id {
+                return Err(invalid(
+                    "cached weight group uses multiple payload objects; export with weights",
+                ));
+            }
+            resolved.nbytes = payloads.length(&slice.payload_id)?;
+            resolved.spans.push(WeightPayloadSourceSpan {
+                allocation: allocation.clone(),
+                destination_offset: offset,
+                source_offset,
+                nbytes,
             });
-        if resolved.payload_id != slice.payload_id {
-            return Err(invalid(
-                "cached weight group uses multiple payload objects; export with weights",
-            ));
         }
-        resolved.nbytes = payloads.length(&slice.payload_id)?;
-        resolved.spans.push(WeightPayloadSourceSpan {
-            allocation: allocation.clone(),
-            destination_offset: offset,
-            source_offset: slice.offset,
-            nbytes: slice.nbytes,
-        });
     }
     Ok(result.into_values().collect())
 }
@@ -769,5 +841,380 @@ mod tests {
                 "{metadata}"
             );
         }
+    }
+
+    #[test]
+    fn map_groups_skips_omitted_draft_weights_and_clips_coalesced_initializers() {
+        use super::super::{RankOutput, WeightPayloadSources, WeightPayloadView, weight_payload, wire};
+        use helios_core::core::schema::{Catalog, wire as pwire};
+
+        let base_id = vec![0x11u8; 32];
+        let draft_id = vec![0x22u8; 32];
+        let mut payloads = Catalog::new();
+        payloads
+            .insert_all(&[
+                pwire::PayloadDescriptor {
+                    id: base_id.clone(),
+                    nbytes: 512,
+                },
+                pwire::PayloadDescriptor {
+                    id: draft_id.clone(),
+                    nbytes: 256,
+                },
+            ])
+            .unwrap();
+
+        // Previous core had a shared arena holding base weights at [0..256) coalesced
+        // with draft weights at [256..512), plus a separate draft-only allocation.
+        let prior_catalog = pwire::PreparedWeightCatalog {
+            version: 1,
+            views: vec![
+                pwire::PreparedWeightView {
+                    name: "layers.0.w".into(),
+                    group: "layer-000".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 0,
+                    nbytes: 256,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                },
+                pwire::PreparedWeightView {
+                    name: "draft.0.w".into(),
+                    group: "draft".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 256,
+                    nbytes: 256,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                },
+                pwire::PreparedWeightView {
+                    name: "draft.1.w".into(),
+                    group: "draft".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 1,
+                    offset: 0,
+                    nbytes: 256,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                },
+            ],
+            unavailable: vec![],
+        };
+        let previous = pwire::RankBody {
+            rank: 0,
+            allocations: vec![
+                pwire::Allocation {
+                    name: "weights-0".into(),
+                    nbytes: 512,
+                    ..Default::default()
+                },
+                pwire::Allocation {
+                    name: "draft-only".into(),
+                    nbytes: 256,
+                    ..Default::default()
+                },
+            ],
+            initializers: vec![
+                // Coalesced across base [0..256) and dropped draft [256..512).
+                pwire::Initializer {
+                    allocation: "weights-0".into(),
+                    destination_offset: 0,
+                    source: Some(pwire::PayloadUse {
+                        slice: Some(pwire::PayloadSlice {
+                            payload_id: base_id.clone(),
+                            offset: 0,
+                            nbytes: 512,
+                        }),
+                        role: pwire::PayloadRole::Weights as i32,
+                    }),
+                },
+                // Separate draft-only allocation absent from `--no-mtp` export.
+                pwire::Initializer {
+                    allocation: "draft-only".into(),
+                    destination_offset: 0,
+                    source: Some(pwire::PayloadUse {
+                        slice: Some(pwire::PayloadSlice {
+                            payload_id: draft_id,
+                            offset: 0,
+                            nbytes: 256,
+                        }),
+                        role: pwire::PayloadRole::Weights as i32,
+                    }),
+                },
+            ],
+            prepared_weights: Some(prior_catalog),
+            ..Default::default()
+        };
+
+        // Target `--no-mtp` export declares only `layers.0.w` shifted by +64 bytes.
+        let mut output = RankOutput {
+            index: wire::ModelIndex::default(),
+            payload: vec![],
+            allocations: vec![],
+            module_globals: vec![],
+            external: vec![],
+            staging: None,
+            weight_payload: None,
+            hardware: None,
+            payload_leases: Default::default(),
+        };
+        output.index.ranks.push(wire::BundleIndex {
+            allocations: vec![wire::Allocation {
+                name: "new-weights".into(),
+                nbytes: 512,
+                ..Default::default()
+            }],
+            rebuild_weights: Some(wire::RebuildWeights {
+                version: 1,
+                tensors: vec![wire::RebuildTensor {
+                    name: "layers.0.w".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    storage: Some(wire::Reference {
+                        allocation: "new-weights".into(),
+                        offset: 64,
+                    }),
+                }],
+                unavailable: vec![],
+            }),
+            ..Default::default()
+        });
+        let catalog = weight_payload::WeightPayloadCatalog {
+            groups: vec![weight_payload::WeightGroupPayload {
+                name: "layer-000".into(),
+                storage: weight_payload::StorageClass::Stable,
+                nbytes: 256,
+                spans: vec![weight_payload::PayloadSpan {
+                    payload_offset: 0,
+                    allocation: "new-weights".into(),
+                    destination_offset: 64,
+                    nbytes: 256,
+                }],
+            }],
+            state: weight_payload::WeightGroupPayload {
+                name: "initial-state".into(),
+                storage: weight_payload::StorageClass::State,
+                nbytes: 0,
+                spans: vec![],
+            },
+            aliases: vec![],
+        };
+        let views = WeightPayloadSources {
+            views: vec![WeightPayloadView {
+                name: "layers.0.w".into(),
+                group: "layer-000".into(),
+                storage: "stable".into(),
+                sources: vec![],
+                packing: String::new(),
+                packing_parameters: None,
+                statistics_domain: String::new(),
+            }],
+            ..Default::default()
+        };
+
+        let groups = super::map_groups(&previous, &payloads, &output, &catalog, &views).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "layer-000");
+        assert_eq!(groups[0].payload_id, base_id);
+        assert_eq!(groups[0].spans.len(), 1);
+        assert_eq!(groups[0].spans[0].allocation, "new-weights");
+        assert_eq!(groups[0].spans[0].destination_offset, 64);
+        assert_eq!(groups[0].spans[0].source_offset, 0);
+        assert_eq!(groups[0].spans[0].nbytes, 256);
+    }
+
+    #[test]
+    fn map_groups_preserves_retained_initializer_when_omitted_view_aliases_it() {
+        use super::super::{
+            RankOutput, WeightPayloadSources, WeightPayloadView, weight_payload, wire,
+        };
+        use helios_core::core::schema::{Catalog, wire as pwire};
+
+        let embed_id = vec![0x33u8; 32];
+        let mut payloads = Catalog::new();
+        payloads
+            .insert_all(&[pwire::PayloadDescriptor {
+                id: embed_id.clone(),
+                nbytes: 512,
+            }])
+            .unwrap();
+        // Prior core has `embed_tokens` at [0, 256), a tied omitted draft view
+        // `mtp.embed_tokens` aliasing [0, 256), and a separate omitted draft
+        // projection `mtp.fc` at [256, 512) in the same coalesced initializer.
+        let prior_catalog = pwire::PreparedWeightCatalog {
+            version: 1,
+            views: vec![
+                pwire::PreparedWeightView {
+                    name: "embed_tokens".into(),
+                    group: "embed".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 0,
+                    nbytes: 256,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                },
+                pwire::PreparedWeightView {
+                    name: "mtp.embed_tokens".into(),
+                    group: "embed".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 0,
+                    nbytes: 256,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                },
+                pwire::PreparedWeightView {
+                    name: "mtp.fc".into(),
+                    group: "draft".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 256,
+                    nbytes: 256,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let previous = pwire::RankBody {
+            allocations: vec![pwire::Allocation {
+                name: "old-embed".into(),
+                nbytes: 512,
+                ..Default::default()
+            }],
+            initializers: vec![pwire::Initializer {
+                allocation: "old-embed".into(),
+                destination_offset: 0,
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: embed_id.clone(),
+                        offset: 0,
+                        nbytes: 512,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+            }],
+            prepared_weights: Some(prior_catalog),
+            ..Default::default()
+        };
+        let mut output = RankOutput {
+            index: wire::ModelIndex::default(),
+            payload: vec![],
+            allocations: vec![],
+            module_globals: vec![],
+            external: vec![],
+            staging: None,
+            weight_payload: None,
+            hardware: None,
+            payload_leases: Default::default(),
+        };
+        output.index.ranks.push(wire::BundleIndex {
+            allocations: vec![wire::Allocation {
+                name: "new-embed".into(),
+                nbytes: 256,
+                ..Default::default()
+            }],
+            rebuild_weights: Some(wire::RebuildWeights {
+                version: 1,
+                tensors: vec![wire::RebuildTensor {
+                    name: "embed_tokens".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    storage: Some(wire::Reference {
+                        allocation: "new-embed".into(),
+                        offset: 0,
+                    }),
+                }],
+                unavailable: vec![],
+            }),
+            ..Default::default()
+        });
+        let catalog = weight_payload::WeightPayloadCatalog {
+            groups: vec![weight_payload::WeightGroupPayload {
+                name: "embed".into(),
+                storage: weight_payload::StorageClass::Stable,
+                nbytes: 256,
+                spans: vec![weight_payload::PayloadSpan {
+                    payload_offset: 0,
+                    allocation: "new-embed".into(),
+                    destination_offset: 0,
+                    nbytes: 256,
+                }],
+            }],
+            state: weight_payload::WeightGroupPayload {
+                name: "initial-state".into(),
+                storage: weight_payload::StorageClass::State,
+                nbytes: 0,
+                spans: vec![],
+            },
+            aliases: vec![],
+        };
+        let views = WeightPayloadSources {
+            views: vec![WeightPayloadView {
+                name: "embed_tokens".into(),
+                group: "embed".into(),
+                storage: "stable".into(),
+                sources: vec![],
+                packing: String::new(),
+                packing_parameters: None,
+                statistics_domain: String::new(),
+            }],
+            ..Default::default()
+        };
+
+        let groups = super::map_groups(&previous, &payloads, &output, &catalog, &views).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "embed");
+        assert_eq!(groups[0].payload_id, embed_id);
+        assert_eq!(groups[0].spans.len(), 1);
+        assert_eq!(groups[0].spans[0].allocation, "new-embed");
+        assert_eq!(groups[0].spans[0].destination_offset, 0);
+        assert_eq!(groups[0].spans[0].source_offset, 0);
+        assert_eq!(groups[0].spans[0].nbytes, 256);
     }
 }

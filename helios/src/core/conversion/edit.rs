@@ -179,20 +179,16 @@ pub fn edit(request: &EditRequest<'_>) -> Result<()> {
         .iter()
         .map(|(index, body)| (*index, body.encode_to_vec()))
         .collect();
-    for (index, bytes) in &bodies {
-        core.deployments[*index as usize].body_digest = protection::sha256(bytes).to_vec();
-    }
-    let mut builder =
-        protection::EnvelopeBuilder::new(core.encode_to_vec(), public_key, core_id)?;
-    for (index, body) in bodies {
-        builder.deployment(index, body)?;
-    }
     let body_store = metadata.body_store();
-    for rank in &envelope.ranks {
-        let raw = protection::read_rank_body(rank, Some(body_store.as_ref()))?;
-        builder.rank(rank.deployment, rank.rank, raw.into_owned())?;
-    }
-    let signed = builder.sign_envelope(request.key)?;
+    let signed = protection::sign_rewritten_envelope(
+        &mut core,
+        bodies,
+        &envelope,
+        Some(body_store.as_ref()),
+        public_key,
+        core_id,
+        request.key,
+    )?;
     schema::validate_locations(&locations)?;
     let staging = unique_staging(request.output, "edit")?;
     fs::create_dir(&staging).map_err(|e| invalid(format!("create edit staging: {e}")))?;

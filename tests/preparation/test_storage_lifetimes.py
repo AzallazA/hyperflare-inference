@@ -35,7 +35,7 @@ def reference_reads_across_mutations(nodes, keys, mutations):
             for previous, pending in live.items():
                 if previous in fresh and last_use[previous] > index and pending & mutations[node]:
                     required.setdefault(previous, []).append(node)
-                    pending.clear()
+                    pending -= mutations[node]
         live = {value: pending for value, pending in live.items() if pending and last_use[value] > index}
         if (node.op == 'call_function' and isinstance(node.target, torch._ops.OpOverload)
                 and node.target.namespace == 'aten'):
@@ -134,17 +134,18 @@ def test_reads_precede_mutation_and_last_use_expiry():
     assert assert_matches_reference(graph, keys, {write: [source]}) == {}
 
 
-def test_snapshot_clears_all_pending_storage_dependencies():
+def test_snapshot_tracks_each_disjoint_pending_storage_dependency():
     graph = torch.fx.Graph()
     left, right = graph.placeholder('left'), graph.placeholder('right')
     saved = graph.call_function(torch.ops.aten.add.Tensor, (left, right))
     first = graph.call_function(torch.ops.aten.zero_.default, (left,))
     second = graph.call_function(torch.ops.aten.zero_.default, (right,))
+    third = graph.call_function(torch.ops.aten.zero_.default, (left,))
     consumed = graph.call_function(torch.ops.aten.sin.default, (saved,))
     graph.output(consumed)
-    keys = {left: 0, right: 1, saved: 2, first: 0, second: 1, consumed: 3}
-    actual = assert_matches_reference(graph, keys, {first: [left], second: [right]})
-    assert actual == {saved: [first]}
+    keys = {left: 0, right: 1, saved: 2, first: 0, second: 1, third: 0, consumed: 3}
+    actual = assert_matches_reference(graph, keys, {first: [left], second: [right], third: [left]})
+    assert actual == {saved: [first, second]}
 
 
 def test_mutation_reads_propagate_before_snapshot_clears():
@@ -621,4 +622,40 @@ def test_lower_storage_does_not_defer_copy_past_mutated_temporary():
     copy_nodes2 = [node for node in mod2.graph.nodes if node.target is torch.ops.aten.copy_.default]
     assert len(copy_nodes2) == 1
     assert copy_nodes2[0].args[1].target is torch.ops.aten.add.Tensor
+
+
+def test_reads_across_mutations_orders_against_all_disjoint_input_mutations():
+    # A computed value reading two distinct mutable storages must be ordered before
+    # both mutations; clearing all pending keys on the first mutation leaves the
+    # second mutation free to reorder ahead of the snapshot.
+    graph = torch.fx.Graph()
+    buf_a = graph.placeholder('buf_a')
+    buf_b = graph.placeholder('buf_b')
+    added = graph.call_function(torch.ops.aten.add.Tensor, (buf_a, buf_b))
+    write_a = graph.call_function(torch.ops.aten.zero_.default, (buf_a,))
+    write_b = graph.call_function(torch.ops.aten.zero_.default, (buf_b,))
+    out = graph.call_function(torch.ops.aten.mul.Tensor, (added, 2.0))
+    graph.output(out)
+    keys = {buf_a: 0, buf_b: 1, added: 2, write_a: 0, write_b: 1, out: 3}
+    result = assert_matches_reference(graph, keys, {write_a: [buf_a], write_b: [buf_b]})
+    assert result == {added: [write_a, write_b]}
+
+
+def test_storage_regions_align_per_group_without_exceeding_storage_length():
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    # A 5-byte backing storage with float32 at [0..4) and uint8 at [4..5) must keep
+    # the two views disjoint and never round the uint8 tail past storage.nbytes().
+    backing = torch.empty(5, dtype=torch.uint8)
+    f32_view = backing[:4].view(torch.float32)
+    u8_view = backing[4:5]
+
+    def forward():
+        return f32_view + 1.0, u8_view + 1
+
+    mod = make_fx(forward)()
+    compilation._lower_storage(mod)
+    storage_buffers = [buf for name, buf in mod.named_buffers() if name.startswith('_storage_')]
+    assert len(storage_buffers) == 2
+    assert sorted(buf.nbytes for buf in storage_buffers) == [1, 4]
 

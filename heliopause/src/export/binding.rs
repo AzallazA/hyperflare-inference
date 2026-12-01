@@ -352,38 +352,89 @@ pub(crate) fn execution(
                         "persistent worker graph must be distinct from serving and tuning graphs",
                     ));
                 }
+                let resolve_host_ref = |field: &str,
+                                        align_label: &str,
+                                        ref_obj: &serde_json::Map<String, serde_json::Value>,
+                                        nbytes: u64,
+                                        alignment: u64|
+                 -> super::Result<serde_json::Value> {
+                    let alloc_name = ref_obj
+                        .get("allocation")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            super::invalid(format!(
+                                "persistent worker {field} requires an allocation name"
+                            ))
+                        })?;
+                    let offset = match ref_obj.get("offset") {
+                        None => 0,
+                        Some(v) => v.as_u64().ok_or_else(|| {
+                            super::invalid(format!(
+                                "persistent worker {field} offset must be a nonnegative integer"
+                            ))
+                        })?,
+                    };
+                    let (resolved_alloc, resolved_off) =
+                        resolve_mapped_host(alloc_name, offset, nbytes)?;
+                    if resolved_off % alignment != 0 {
+                        return Err(super::invalid(format!(
+                            "persistent worker {align_label} offset must be {alignment}-byte aligned"
+                        )));
+                    }
+                    Ok(serde_json::json!({
+                        "allocation": resolved_alloc,
+                        "offset": resolved_off
+                    }))
+                };
                 let stop_flag = worker_obj
                     .get("stop_flag")
                     .and_then(|v| v.as_object())
                     .ok_or_else(|| {
                         super::invalid("persistent worker requires a stop_flag reference")
                     })?;
-                let stop_name = stop_flag
-                    .get("allocation")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        super::invalid("persistent worker stop_flag requires an allocation name")
-                    })?
-                    .to_owned();
-                let stop_off = match stop_flag.get("offset") {
-                    None => 0,
+                let resolved_stop = resolve_host_ref("stop_flag", "stop flag", stop_flag, 4, 4)?;
+                worker_obj.insert("stop_flag".into(), resolved_stop);
+                let metrics_val = worker_obj.get("metrics").filter(|v| !v.is_null()).cloned();
+                let metrics_count = match worker_obj.get("metrics_count").filter(|v| !v.is_null()) {
+                    None => 0u64,
                     Some(v) => v.as_u64().ok_or_else(|| {
                         super::invalid(
-                            "persistent worker stop_flag offset must be a nonnegative integer",
+                            "persistent worker metrics_count must be a nonnegative uint32",
                         )
                     })?,
                 };
-                let (stop_alloc, stop_final_off) = resolve_mapped_host(&stop_name, stop_off, 4)?;
-                if stop_final_off % 4 != 0 {
+                if metrics_count > u32::MAX as u64 {
                     return Err(super::invalid(
-                        "persistent worker stop flag offset must be 4-byte aligned",
+                        "persistent worker metrics_count must fit in uint32",
                     ));
                 }
-                worker_obj.insert(
-                    "stop_flag".into(),
-                    serde_json::json!({"allocation": stop_alloc, "offset": stop_final_off}),
-                );
+                match (metrics_val, metrics_count) {
+                    (None, 0) => {
+                        worker_obj.remove("metrics");
+                    }
+                    (Some(_), 0) => {
+                        return Err(super::invalid(
+                            "persistent worker metrics reference requires a positive metrics_count",
+                        ));
+                    }
+                    (None, _) => {
+                        return Err(super::invalid(
+                            "persistent worker metrics_count requires a metrics reference",
+                        ));
+                    }
+                    (Some(metrics_val), count) => {
+                        let metrics_obj = metrics_val.as_object().ok_or_else(|| {
+                            super::invalid("persistent worker metrics must be an object")
+                        })?;
+                        let metrics_bytes = count.checked_mul(8).ok_or_else(|| {
+                            super::invalid("persistent worker metrics size overflow")
+                        })?;
+                        let resolved_metrics =
+                            resolve_host_ref("metrics", "metrics", metrics_obj, metrics_bytes, 8)?;
+                        worker_obj.insert("metrics".into(), resolved_metrics);
+                    }
+                }
                 resolved.push(serde_json::Value::Object(worker_obj));
             }
             object.insert(
@@ -634,7 +685,9 @@ fn append_planes(
 pub(crate) struct NativeExportStage {
     directory: std::sync::Mutex<Option<tempfile::TempDir>>,
     cache: Option<std::path::PathBuf>,
-    leases: std::sync::Mutex<Vec<crate::core::cache::PayloadObject>>,
+    leases: std::sync::Mutex<
+        std::collections::BTreeMap<helios_core::core::PayloadId, crate::core::cache::PayloadObject>,
+    >,
     #[pyo3(get)]
     path: String,
 }
@@ -643,7 +696,9 @@ impl NativeExportStage {
     /// Retain payload object leases for the export's lifetime.
     ///
     /// A closed stage rejects retention instead of accepting leases it will drop
-    /// with its workspace, so the caller learns immediately.
+    /// with its workspace, so the caller learns immediately. Duplicate payload
+    /// identities across ranks share a single open lease to avoid exhausting
+    /// file descriptors.
     pub(crate) fn retain_payload_leases(
         &self,
         leases: crate::export::PayloadLeases,
@@ -662,7 +717,9 @@ impl NativeExportStage {
             .leases
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        held.extend(leases.0);
+        for object in leases.0 {
+            held.entry(object.id()).or_insert(object);
+        }
         drop(directory);
         Ok(())
     }
@@ -676,7 +733,7 @@ impl NativeExportStage {
                 Some(tempfile::tempdir().unwrap())
             }),
             cache,
-            leases: std::sync::Mutex::new(Vec::new()),
+            leases: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             path: String::new(),
         }
     }
@@ -710,45 +767,60 @@ impl NativeExportStage {
             path: directory.path().to_string_lossy().into_owned(),
             directory: std::sync::Mutex::new(Some(directory)),
             cache: cache.map(|path| path.to_path_buf()),
-            leases: std::sync::Mutex::new(Vec::new()),
+            leases: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         })
     }
     /// Reserve one rank's staged source path inside the live workspace.
     fn rank_path(&self, py: Python<'_>, rank: usize) -> PyResult<String> {
-        let directory = self
-            .directory
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let directory = directory
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("export stage is closed"))?;
+        let root = {
+            let directory = self
+                .directory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            directory
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("export stage is closed"))?
+                .path()
+                .to_path_buf()
+        };
         if !py
-            .detach(|| directory.path().try_exists())
+            .detach(|| root.try_exists())
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
         {
             return Err(PyRuntimeError::new_err("export stage is closed"));
         }
-        Ok(directory
-            .path()
+        Ok(root
             .join(format!("rank-{rank}.json"))
             .to_string_lossy()
             .into_owned())
     }
-    /// Lease every cache payload named by staged rank sources.
+    /// Lease every cache payload named by staged rank sources, returning the
+    /// number of newly acquired leases not already held by this stage.
     ///
     /// Python drops preparation leases when it closes the prepared model, so the
-    /// stage keeps its own leases until it is closed.
+    /// stage keeps its own deduplicated leases until it is closed.
     fn retain_sources(&self, py: Python<'_>, paths: Vec<std::path::PathBuf>) -> PyResult<usize> {
         let cache = self
             .cache
             .clone()
             .ok_or_else(|| PyRuntimeError::new_err("export stage has no core cache"))?;
+        let already_held: std::collections::BTreeSet<helios_core::core::PayloadId> = self
+            .leases
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .keys()
+            .copied()
+            .collect();
         let retained = py
             .detach(|| -> super::Result<Vec<crate::core::cache::PayloadObject>> {
                 let root = crate::core::cache::Root::open(&cache)?;
+                let mut seen = already_held;
                 let mut objects = Vec::new();
                 for path in paths {
                     for id in super::core::source_payload_ids(&path)? {
+                        if !seen.insert(id) {
+                            continue;
+                        }
                         let object = root
                             .payload(id)?
                             .ok_or_else(|| super::invalid(format!("staged source names missing payload {id}")))?;
@@ -1686,6 +1758,97 @@ mod asset_tests {
             let mut bad = super::super::wire::ModelIndex::default();
             assert!(super::serving_metadata(&mut bad, &base_server(invalid)).is_err());
         }
+    }
+
+    #[test]
+    fn persistent_worker_resolves_metrics_buffer_and_validates_alignment() {
+        let allocations = vec![super::super::Allocation {
+            name: "host-0".into(),
+            address: 0xc00_0000_0000,
+            nbytes: 4096,
+            alignment: 4096,
+            initialize: "zero".into(),
+            relocations: vec![],
+            preserve_address: true,
+            memory: "mapped_host".into(),
+            snapshot_spans: None,
+            sizing: None,
+        }];
+        let base_execution = |metrics: serde_json::Value, metrics_count: serde_json::Value| {
+            serde_json::json!({
+                "buffers": [
+                    {
+                        "name": "worker_stop",
+                        "dtype": "uint32",
+                        "shape": [1],
+                        "strides": [1],
+                        "nbytes": 4,
+                        "reference": {"allocation": "host-0", "offset": 64}
+                    },
+                    {
+                        "name": "worker_metrics",
+                        "dtype": "uint64",
+                        "shape": [8],
+                        "strides": [1],
+                        "nbytes": 64,
+                        "reference": {"allocation": "host-0", "offset": 128}
+                    }
+                ],
+                "graphs": [],
+                "persistent_workers": [{
+                    "worker_sm_count": 2,
+                    "graph": "worker_loop",
+                    "stop_flag": {"allocation": "worker_stop", "offset": 0},
+                    "metrics": metrics,
+                    "metrics_count": metrics_count
+                }]
+            })
+        };
+        let resolved = super::execution(
+            &base_execution(
+                serde_json::json!({"allocation": "worker_metrics", "offset": 16}),
+                serde_json::json!(4),
+            ),
+            &allocations,
+        )
+        .unwrap();
+        let worker = &resolved.persistent_workers[0];
+        let stop = worker.stop_flag.as_ref().unwrap();
+        assert_eq!(stop.allocation, "host-0");
+        assert_eq!(stop.offset, 64);
+        let metrics = worker.metrics.as_ref().unwrap();
+        assert_eq!(metrics.allocation, "host-0");
+        assert_eq!(metrics.offset, 144);
+        assert_eq!(worker.metrics_count, 4);
+
+        // Unaligned metrics offset, missing count, or count without metrics must fail.
+        assert!(
+            super::execution(
+                &base_execution(
+                    serde_json::json!({"allocation": "worker_metrics", "offset": 4}),
+                    serde_json::json!(2),
+                ),
+                &allocations,
+            )
+            .is_err()
+        );
+        assert!(
+            super::execution(
+                &base_execution(
+                    serde_json::json!({"allocation": "worker_metrics", "offset": 0}),
+                    serde_json::json!(0),
+                ),
+                &allocations,
+            )
+            .is_err()
+        );
+        assert!(
+            super::execution(
+                &base_execution(serde_json::Value::Null, serde_json::json!(2)),
+                &allocations,
+            )
+            .is_err()
+        );
     }
 }
 

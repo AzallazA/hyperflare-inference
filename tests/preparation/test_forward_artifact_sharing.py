@@ -61,6 +61,42 @@ def test_every_rank_receives_what_it_lacks_from_the_rank_that_compiled_it(tmp_pa
     assert results == {rank: expected for rank in range(3)}
 
 
+def _rank_distinct_roots(rank, world, store, cache_root, owned, outcome):
+    import torch.distributed as dist
+
+    from ignition.preparation.aot import _share_artifacts
+
+    try:
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world)
+        _share_artifacts(owned, dist.group.WORLD, tuple(range(world)), root=cache_root)
+        outcome.put((rank, {name: (cache_root / name).read_bytes() for name in ("a.bin", "b.bin")}))
+        dist.destroy_process_group()
+    except Exception as error:  # noqa: BLE001 - The parent reports every rank's failure.
+        outcome.put((rank, repr(error)))
+
+
+def test_share_artifacts_resolves_relative_paths_against_each_hosts_own_root(tmp_path):
+    context = multiprocessing.get_context("fork")
+    roots = [tmp_path / "alice_cache" / "forwards", tmp_path / "bob_cache" / "forwards"]
+    for root in roots:
+        root.mkdir(parents=True)
+    (roots[0] / "a.bin").write_bytes(b"host-a")
+    (roots[1] / "b.bin").write_bytes(b"host-b")
+    owned = [["a.bin"], ["b.bin"]]
+    outcome = context.Queue()
+    processes = [context.Process(target=_rank_distinct_roots,
+                                 args=(rank, 2, tmp_path / "store", roots[rank], owned, outcome))
+                 for rank in range(2)]
+    for process in processes:
+        process.start()
+    results = dict(outcome.get(timeout=60) for _ in processes)
+    for process in processes:
+        process.join(timeout=60)
+        assert process.exitcode == 0
+    expected = {"a.bin": b"host-a", "b.bin": b"host-b"}
+    assert results == {0: expected, 1: expected}
+
+
 def test_ranks_lend_missing_compilations_until_lending_finishes_no_sooner():
     from ignition.preparation.aot import _balance_compilations
 

@@ -1908,6 +1908,22 @@ fn with_allocation_commits<T>(
     })
 }
 
+fn pass_one_skip_numeric(
+    request: &CaptureRequest,
+    allocations: &[Allocation],
+) -> ExportResult<(bool, Vec<(u64, u64)>)> {
+    // Declared captures with a cache persist only semantic objects; the scan
+    // validates reachability outside numeric ranges and records sparse spans,
+    // while owner bytes are downloaded once through the live downloader later.
+    let cache_scan = request.weight_payload.is_some() && request.options.cache.is_some();
+    let skip_numeric = if cache_scan {
+        merge_ranges(request.numeric.clone())
+    } else {
+        super::weight_reuse::numeric_ranges(request, allocations)?
+    };
+    Ok((cache_scan, skip_numeric))
+}
+
 fn allocation_scan_ranges(
     allocation: &Allocation,
     reused_numeric: &[(u64, u64)],
@@ -3544,11 +3560,7 @@ pub(crate) fn capture_rank(
     let storage_download_start = downloader.downloaded;
     let mut scanned = 0u64;
     let mut stored_bytes = 0u64;
-    // Declared captures with a cache persist only semantic objects; the scan
-    // validates reachability and records sparse spans, and owner bytes are read
-    // through the live downloader later.
-    let cache_scan = request.weight_payload.is_some() && request.options.cache.is_some();
-    let reused_numeric = super::weight_reuse::numeric_ranges(request, &allocations)?;
+    let (cache_scan, skip_numeric) = pass_one_skip_numeric(request, &allocations)?;
     let budget = super::io::IoBudget::for_capture(local_ranks)?;
     let store = if cache_scan {
         None
@@ -3584,7 +3596,7 @@ pub(crate) fn capture_rank(
                     commits,
                     request.options.no_weights,
                     !cache_scan,
-                    &reused_numeric,
+                    &skip_numeric,
                     &storage_phase,
                     &mut scanned,
                 )?;
@@ -5642,5 +5654,48 @@ mod tests {
         assert_eq!(functions[5].module, "module-5");
         assert_eq!(dedup.deduped_modules, 3);
         assert_eq!(dedup.deduped_bytes, (3 * cubin_a.len()) as u64);
+    }
+
+    #[test]
+    fn cache_scan_skips_numeric_ranges_in_pass_one_without_dropping_data_spans() -> ExportResult<()>
+    {
+        let allocation: Allocation = serde_json::from_value(serde_json::json!({
+            "name": "weights",
+            "address": 0x10_0000u64,
+            "nbytes": 0x4000u64,
+            "memory": "device",
+            "initialize": "snapshot",
+            "preserve_address": true
+        }))?;
+        let mut request: CaptureRequest = serde_json::from_value(serde_json::json!({
+            "path": "/tmp/out.flare",
+            "context": 0,
+            "graphs": [],
+            "allocations": [],
+            "numeric": [[0x10_1000u64, 0x10_3000u64], [0x10_2800u64, 0x10_3800u64]],
+            "execution": null,
+            "server": null,
+            "rebuild_weights": null,
+            "weight_payload": {"views": []},
+            "core_data": null,
+            "options": {"cache": "/tmp/cache"}
+        }))?;
+        let (cache_scan, skip_numeric) = pass_one_skip_numeric(&request, &[allocation.clone()])?;
+        assert!(cache_scan);
+        assert_eq!(skip_numeric, vec![(0x10_1000, 0x10_3800)]);
+
+        let (read, reused) = allocation_scan_ranges(&allocation, &skip_numeric);
+        assert_eq!(read, vec![(0x0, 0x1000), (0x3800, 0x800)]);
+        assert_eq!(reused, vec![(0x1000, 0x2800)]);
+
+        // Without a cache, Pass 1 must scan the full allocation (no reuse_weights).
+        request.options.cache = None;
+        let (cache_scan, skip_numeric) = pass_one_skip_numeric(&request, &[allocation.clone()])?;
+        assert!(!cache_scan);
+        assert!(skip_numeric.is_empty());
+        let (read, reused) = allocation_scan_ranges(&allocation, &skip_numeric);
+        assert_eq!(read, vec![(0, 0x4000)]);
+        assert!(reused.is_empty());
+        Ok(())
     }
 }

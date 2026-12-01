@@ -92,7 +92,7 @@ struct Control {
 pub struct RankSupervisor {
     peers: Arc<Vec<OwnedFd>>,
     control: Arc<Mutex<Control>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 fn exited(peer: &OwnedFd) -> io::Result<bool> {
@@ -218,7 +218,7 @@ impl RankSupervisor {
         Ok(Self {
             peers,
             control,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
         })
     }
 
@@ -237,7 +237,7 @@ impl RankSupervisor {
         Ok(())
     }
 
-    pub fn finish_shutdown(&mut self) -> io::Result<()> {
+    pub fn finish_shutdown(&self) -> io::Result<()> {
         if self
             .control
             .lock()
@@ -270,9 +270,9 @@ impl RankSupervisor {
         abort_group(&self.peers, reason)
     }
 
-    fn stop(&mut self) {
+    fn stop(&self) {
         self.control.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
-        if let Some(thread) = self.thread.take() {
+        if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = thread.join();
         }
     }
@@ -280,7 +280,7 @@ impl RankSupervisor {
 
 impl Drop for RankSupervisor {
     fn drop(&mut self) {
-        if self.thread.is_some() {
+        if self.thread.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             terminate(&self.peers);
             self.stop();
         }

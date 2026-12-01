@@ -2306,7 +2306,16 @@ pub(crate) fn convert_prepared(
         .enumerate()
         .map(|(i, a)| (a.name.as_str(), i as u64))
         .collect();
-    let mut views = Vec::new();
+    let views_by_name: std::collections::HashMap<&str, &super::WeightPayloadView> = groups
+        .map(|groups| {
+            let mut map = std::collections::HashMap::with_capacity(groups.views.len());
+            for view in &groups.views {
+                map.entry(view.name.as_str()).or_insert(view);
+            }
+            map
+        })
+        .unwrap_or_default();
+    let mut views = Vec::with_capacity(catalog.tensors.len());
     for tensor in &catalog.tensors {
         let storage = tensor
             .storage
@@ -2330,16 +2339,11 @@ pub(crate) fn convert_prepared(
                 .and_then(|value| value.checked_mul(u64::from(tensor.element_bytes)))
                 .ok_or_else(|| invalid("prepared weight extent overflow"))?
         };
+        let recorded = views_by_name.get(tensor.name.as_str()).copied();
         // Prefer the declared semantic group for this view; retained-coverage
         // inference exists only for older captures without declarations.
-        let mut group = groups
-            .and_then(|groups| {
-                groups
-                    .views
-                    .iter()
-                    .find(|view| view.name == tensor.name)
-                    .map(|view| view.group.clone())
-            })
+        let mut group = recorded
+            .map(|view| view.group.clone())
             .unwrap_or_default();
         let declared_group = !group.is_empty();
         // Coverage remains the fallback that must not introduce equivalence:
@@ -2370,8 +2374,6 @@ pub(crate) fn convert_prepared(
                 _ => String::new(),
             };
         }
-        let recorded =
-            groups.and_then(|groups| groups.views.iter().find(|view| view.name == tensor.name));
         let (sources, packing, statistics_domain) =
             recorded.map(prepared_provenance).unwrap_or_default();
         views.push(pwire::PreparedWeightView {

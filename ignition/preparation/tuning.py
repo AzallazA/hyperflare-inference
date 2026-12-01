@@ -451,6 +451,7 @@ class RecordedPreparationSession(PreparationSession):
                 raise RuntimeError("full serving preparation requires enabled, uncancelled b12x tuning")
             requests = tuple(self._recorded_requests.values())
             partial_shards = False
+            shard_rank = None
             if self.tuning_replica is not None:
                 import torch.distributed as dist
                 from .tuning_replicas import ReplicaPreparation
@@ -472,12 +473,16 @@ class RecordedPreparationSession(PreparationSession):
                 # Candidate shards must cover the same local races on every rank.
                 self._sharded = self._coordinator.same_on_every_rank(
                     (torch.cuda.get_device_properties(self.device.ordinal).name, _local_tuning_catalog(requests)))
+                # Seed every host with rank zero's cached selections before tuning,
+                # whether the catalog is fully sharded or partially sharded, so
+                # independent host caches cannot diverge on warm retries.
+                if self._coordinator.spans_hosts:
+                    self._coordinator.share_selections(self._selection_cache())
                 if self._sharded:
-                    self.configure_tuning_shard(dist.get_rank(), self._coordinator.ranks)
+                    shard_rank = dist.get_rank()
+                    self.configure_tuning_shard(shard_rank, self._coordinator.ranks)
                 else:
                     partial_shards = True
-                    if self._coordinator.spans_hosts:
-                        self._coordinator.share_selections(self._selection_cache())
             scratch_arena = self._reserve_scratch(requests)
             if partial_shards:
                 device = self.device
@@ -535,14 +540,20 @@ class RecordedPreparationSession(PreparationSession):
             if self._stop.is_set():
                 raise RuntimeError("b12x tuning was cancelled before serving preparation completed")
             if (self._coordinator is not None and len(self._coordinator.ranks) > 1
-                    and not self._sharded and self._replica_coordinator is None):
+                    and self._replica_coordinator is None):
                 configs, changed = self._coordinator.reconcile_selections(requests)
                 if changed:
-                    for job in self._jobs(requests):
-                        plans = {plan for request in job for plan in _plans_of(request)}
-                        results.append(self._coordinator.prepare(self, job, progress=progress,
-                            autotune=self.autotune,
-                            selected_configs={plan: config for plan, config in configs.items() if plan in plans}))
+                    if self._sharded:
+                        self.configure_tuning_shard(0, (0,))
+                    try:
+                        for job in self._jobs(requests):
+                            plans = {plan for request in job for plan in _plans_of(request)}
+                            results.append(self._coordinator.prepare(self, job, progress=progress,
+                                autotune=self.autotune,
+                                selected_configs={plan: config for plan, config in configs.items() if plan in plans}))
+                    finally:
+                        if self._sharded:
+                            self.configure_tuning_shard(shard_rank, self._coordinator.ranks)
             selections = []
             coverage = {name: value for result in results for name, value in result.coverage.items()}
             for request in requests:

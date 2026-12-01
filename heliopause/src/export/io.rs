@@ -230,6 +230,7 @@ impl IoBudget {
         std::thread::scope(|scope| {
             let (sender, receiver) = std::sync::mpsc::sync_channel(self.depth);
             let reader = scope.spawn(move || -> Result<()> {
+                let mut ring = DirectRing::new();
                 let mut offset = 0;
                 while offset < source.length {
                     let mut buffers = vec![self.buffer()?];
@@ -258,7 +259,7 @@ impl IoBudget {
                         spans.push((lead, count));
                         offset += count as u64;
                     }
-                    transfer_batch(&file, &jobs, false)?;
+                    ring.transfer(&file, &jobs, false)?;
                     #[cfg(test)]
                     self.scan_bytes.fetch_add(
                         jobs.iter().map(|job| job.1 as u64).sum(),
@@ -375,6 +376,7 @@ impl IoBudget {
                 (filled_receiver, None)
             };
             let writer = scope.spawn(move || -> Result<()> {
+                let mut ring = DirectRing::new();
                 while let Ok(first) = receiver.recv() {
                     let mut blocks = vec![first];
                     while blocks.len() < 32 {
@@ -412,7 +414,7 @@ impl IoBudget {
                         }
                     }
                     if !jobs.is_empty() {
-                        transfer_batch(&direct, &jobs, true)?;
+                        ring.transfer(&direct, &jobs, true)?;
                     }
                 }
                 Ok(())
@@ -643,14 +645,14 @@ impl Source {
             let lead = position as usize % ALIGNMENT;
             let count = output.len().min(scratch.len() - ALIGNMENT);
             let padded = (lead + count).next_multiple_of(ALIGNMENT);
-            transfer_batch(
+            transfer_single_job(
                 &file,
-                &[(
+                (
                     scratch.as_mut_ptr(),
                     padded,
                     position - lead as u64,
                     lead + count,
-                )],
+                ),
                 false,
             )?;
             transferred += padded as u64;
@@ -674,7 +676,7 @@ impl Source {
         if self.direct_compatible(offset, output) {
             let file = self.direct_file()?;
             let bulk = output.len() / ALIGNMENT * ALIGNMENT;
-            transfer_batch(&file, &[(output.as_mut_ptr(), bulk, position, bulk)], false)?;
+            transfer_single_job(&file, (output.as_mut_ptr(), bulk, position, bulk), false)?;
             read_exact_at(&self.file, &mut output[bulk..], position + bulk as u64)
         } else {
             #[repr(align(4096))]
@@ -803,10 +805,132 @@ fn direct_reopen(file: &File, write: bool) -> Result<File> {
 }
 
 #[cfg(target_os = "linux")]
-fn transfer_batch(file: &File, jobs: &[(*mut u8, usize, u64, usize)], write: bool) -> Result<()> {
-    use io_uring::{IoUring, opcode, types};
+struct DirectRing {
+    ring: Option<io_uring::IoUring>,
+    entries: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectRing {
+    fn new() -> Self {
+        Self {
+            ring: None,
+            entries: 0,
+        }
+    }
+
+    fn transfer(
+        &mut self,
+        file: &File,
+        jobs: &[(*mut u8, usize, u64, usize)],
+        write: bool,
+    ) -> Result<()> {
+        if jobs.len() == 1 {
+            return transfer_single_direct(file, jobs[0], write);
+        }
+        let needed = (jobs.len().next_power_of_two() as u32).max(32);
+        if self.ring.is_none() || self.entries < needed {
+            self.ring = Some(io_uring::IoUring::new(needed)?);
+            self.entries = needed;
+        }
+        let ring = self.ring.as_mut().unwrap();
+        let result = transfer_batch_on_ring(ring, file, jobs, write);
+        if result.is_err() {
+            // Drop any ring left in an error state so a subsequent call never
+            // reuses stale SQ/CQ state.
+            self.ring = None;
+            self.entries = 0;
+        }
+        result
+    }
+}
+
+#[cfg(windows)]
+struct DirectRing;
+
+#[cfg(windows)]
+impl DirectRing {
+    fn new() -> Self {
+        Self
+    }
+
+    fn transfer(
+        &mut self,
+        file: &File,
+        jobs: &[(*mut u8, usize, u64, usize)],
+        write: bool,
+    ) -> Result<()> {
+        transfer_batch(file, jobs, write)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn transfer_single_direct(
+    file: &File,
+    (pointer, length, offset, required): (*mut u8, usize, u64, usize),
+    write: bool,
+) -> Result<()> {
     use std::os::fd::AsRawFd;
-    let mut ring = IoUring::new(jobs.len().next_power_of_two() as u32)?;
+    let mut done = 0usize;
+    while done < required {
+        let rc = unsafe {
+            if write {
+                libc::pwrite(
+                    file.as_raw_fd(),
+                    pointer.add(done).cast(),
+                    length - done,
+                    (offset + done as u64) as libc::off_t,
+                )
+            } else {
+                libc::pread(
+                    file.as_raw_fd(),
+                    pointer.add(done).cast(),
+                    length - done,
+                    (offset + done as u64) as libc::off_t,
+                )
+            }
+        };
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if rc == 0 {
+            return Err("zero-length direct export write".into());
+        }
+        done += rc as usize;
+        if done >= required && done <= length {
+            return Ok(());
+        }
+        if done > length || done % ALIGNMENT != 0 {
+            return Err("unaligned partial direct export write".into());
+        }
+    }
+    Ok(())
+}
+
+fn transfer_single_job(file: &File, job: (*mut u8, usize, u64, usize), write: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        transfer_single_direct(file, job, write)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        transfer_batch(file, &[job], write)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn transfer_batch_on_ring(
+    ring: &mut io_uring::IoUring,
+    file: &File,
+    jobs: &[(*mut u8, usize, u64, usize)],
+    write: bool,
+) -> Result<()> {
+    use io_uring::{opcode, types};
+    use std::os::fd::AsRawFd;
     let mut done = vec![0usize; jobs.len()];
     for (i, &(pointer, length, offset, _)) in jobs.iter().enumerate() {
         let entry = if write {

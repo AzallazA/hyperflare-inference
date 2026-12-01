@@ -151,6 +151,7 @@ def _storage_regions(nodes, keys):
     """Partition persistent storage only where every traced tensor view is disjoint."""
     persistent = {keys[node] for node in nodes if node.op == 'get_attr' and node in keys}
     ranges = {}
+    limits = {}
     for node, key in keys.items():
         if key not in persistent:
             continue
@@ -158,18 +159,37 @@ def _storage_regions(nodes, keys):
         begin = int(value.storage_offset()) * value.element_size()
         span = 0 if not value.numel() else 1 + sum(
             (int(size) - 1) * int(stride) for size, stride in zip(value.shape, value.stride()))
-        ranges.setdefault(key, []).append((begin, begin + span * value.element_size(), node))
+        end = begin + span * value.element_size()
+        ranges.setdefault(key, []).append((begin, end, node))
+        storage_nbytes = int(value.untyped_storage().nbytes())
+        limits[key] = max(limits.get(key, 0), storage_nbytes, end)
     regions = {}
     for key, spans in ranges.items():
-        alignment = max(node.meta['val'].element_size() for _, _, node in spans)
+        storage_nbytes = limits[key]
         groups = []
         for begin, end, node in sorted(spans, key=lambda item: (item[0], item[1])):
-            begin, end = begin // alignment * alignment, (end + alignment - 1) // alignment * alignment
             if groups and begin < groups[-1][1]:
                 groups[-1][1] = max(groups[-1][1], end)
                 groups[-1][2].append(node)
             else:
                 groups.append([begin, end, [node]])
+        # Align each group to its own widest element size, clamping to storage_nbytes
+        # and merging adjacent groups whose aligned extents overlap.
+        while True:
+            aligned = []
+            for begin, end, members in groups:
+                alignment = max(node.meta['val'].element_size() for node in members)
+                a_begin = begin // alignment * alignment
+                a_end = min(storage_nbytes, (end + alignment - 1) // alignment * alignment)
+                if aligned and a_begin < aligned[-1][1]:
+                    aligned[-1][1] = max(aligned[-1][1], a_end)
+                    aligned[-1][2].extend(members)
+                else:
+                    aligned.append([a_begin, a_end, list(members)])
+            if len(aligned) == len(groups):
+                groups = aligned
+                break
+            groups = aligned
         for index, (begin, end, members) in enumerate(groups):
             region = (key, index)
             regions[region] = (begin, end)
@@ -657,8 +677,13 @@ def _lower_storage(module):
         shape = tuple(map(int, value.shape))
         stride = tuple(map(int, value.stride()))
         offset = int(value.storage_offset()) - regions[key_for(node)][0] // value.element_size()
+        region_bytes = regions[key_for(node)][1] - regions[key_for(node)][0]
+        base_node = bases[key_for(node)]
         with graph.inserting_before(node):
-            typed = graph.call_function(torch.ops.aten.view.dtype, (bases[key_for(node)], value.dtype))
+            if len(dtypes[key_for(node)]) > 1 and region_bytes % value.element_size() != 0:
+                usable = region_bytes // value.element_size() * value.element_size()
+                base_node = graph.call_function(torch.ops.aten.slice.Tensor, (base_node, 0, 0, usable))
+            typed = graph.call_function(torch.ops.aten.view.dtype, (base_node, value.dtype))
             if value.is_contiguous():
                 sliced = graph.call_function(torch.ops.aten.slice.Tensor,
                     (typed, 0, offset, offset + math.prod(shape)))
@@ -738,9 +763,16 @@ def _reads_across_mutations(nodes, keys, mutations):
             for previous in affected:
                 if last_use[previous] > index:
                     required.setdefault(previous, []).append(node)
-                    pending = live.pop(previous)
-                    forget(previous, pending)
-                    pending.clear()
+                    pending = live[previous]
+                    cleared = pending & mutations[node]
+                    pending -= cleared
+                    for key in cleared:
+                        values = fresh_by_storage[key]
+                        values.remove(previous)
+                        if not values:
+                            del fresh_by_storage[key]
+                    if not pending:
+                        del live[previous]
         for value in expires[index]:
             pending = live.pop(value, None)
             if pending:

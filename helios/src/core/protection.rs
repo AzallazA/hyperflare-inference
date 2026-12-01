@@ -1501,6 +1501,58 @@ impl EnvelopeBuilder {
     }
 }
 
+/// Rebuild and sign a core envelope after updating `core` and deployment bodies,
+/// preserving every rank body from `envelope` whether stored inline or in `body_store`.
+pub fn sign_rewritten_envelope(
+    core: &mut wire::CoreBody,
+    deployments: Vec<(u32, Vec<u8>)>,
+    envelope: &wire::ProtectedCore,
+    body_store: Option<&dyn BodyStore>,
+    public_key: [u8; 32],
+    core_id: [u8; 32],
+    key: &signature::Ed25519KeyPair,
+) -> Result<SignedEnvelope> {
+    sign_rewritten_envelope_with_limit(
+        core,
+        deployments,
+        envelope,
+        body_store,
+        public_key,
+        core_id,
+        key,
+        schema::MAX_ENVELOPE,
+    )
+}
+
+pub(crate) fn sign_rewritten_envelope_with_limit(
+    core: &mut wire::CoreBody,
+    deployments: Vec<(u32, Vec<u8>)>,
+    envelope: &wire::ProtectedCore,
+    body_store: Option<&dyn BodyStore>,
+    public_key: [u8; 32],
+    core_id: [u8; 32],
+    key: &signature::Ed25519KeyPair,
+    inline_limit: usize,
+) -> Result<SignedEnvelope> {
+    for (index, bytes) in &deployments {
+        let entry = core
+            .deployments
+            .get_mut(*index as usize)
+            .ok_or_else(|| invalid("deployment index out of range in core body"))?;
+        entry.body_digest = sha256(bytes).to_vec();
+    }
+    let mut builder = EnvelopeBuilder::new(core.encode_to_vec(), public_key, core_id)?
+        .with_inline_limit(inline_limit);
+    for (index, body) in deployments {
+        builder.deployment(index, body)?;
+    }
+    for rank in &envelope.ranks {
+        let raw = read_rank_body(rank, body_store)?;
+        builder.rank(rank.deployment, rank.rank, raw.into_owned())?;
+    }
+    builder.sign_envelope(key)
+}
+
 /// Compression metadata for one executable resource.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompressedResource {

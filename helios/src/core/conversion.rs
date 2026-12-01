@@ -2177,29 +2177,55 @@ fn inject_dependency_descriptors(
     public_key: [u8; 32],
     recipes: &[derivation::Derivation],
 ) -> Result<()> {
-    use crate::core::protection::EnvelopeBuilder;
+    inject_dependency_descriptors_with_limit(
+        staging,
+        key,
+        core_id,
+        public_key,
+        recipes,
+        schema::MAX_ENVELOPE,
+    )
+}
+
+fn inject_dependency_descriptors_with_limit(
+    staging: &Path,
+    key: &ring::signature::Ed25519KeyPair,
+    core_id: [u8; 32],
+    public_key: [u8; 32],
+    recipes: &[derivation::Derivation],
+    inline_limit: usize,
+) -> Result<()> {
     let metadata = Metadata::open(staging)?;
     let envelope = protection::envelope(&metadata.envelope)?;
+    let body_store = metadata.body_store();
     let mut core = wire::CoreBody::decode(envelope.core_body.as_slice())
         .map_err(|e| invalid(format!("invalid core body: {e}")))?;
     let mut catalog = schema::validate_core(&core)?;
-    // Source descriptors may live in any deployment or rank body. Build the complete published
-    // catalog first so dependency injection cannot depend on body ordering.
-    for signed in &envelope.deployments {
-        let body = wire::DeploymentBody::decode(signed.body.as_slice())
+    // Source descriptors may live in any deployment or rank body. Decode and
+    // index every body once (resolving externalized bodies via `body_store`) so
+    // dependency injection cannot depend on body ordering or inline storage.
+    let mut deployments: Vec<(u32, wire::DeploymentBody)> =
+        Vec::with_capacity(envelope.deployments.len());
+    for (position, signed) in envelope.deployments.iter().enumerate() {
+        let raw = protection::read_deployment_body(signed, Some(body_store.as_ref()))?;
+        let body = wire::DeploymentBody::decode(raw.as_ref())
             .map_err(|e| invalid(format!("invalid deployment body: {e}")))?;
         catalog.insert_all(&body.payloads)?;
+        deployments.push((position as u32, body));
     }
+    let mut ranks_by_deployment: BTreeMap<u32, Vec<wire::RankBody>> = BTreeMap::new();
     for rank in &envelope.ranks {
-        let body = crate::core::schema::wire::RankBody::decode(rank.body.as_slice())
+        let raw = protection::read_rank_body(rank, Some(body_store.as_ref()))?;
+        let body = crate::core::schema::wire::RankBody::decode(raw.as_ref())
             .map_err(|e| invalid(format!("invalid rank body: {e}")))?;
         catalog.insert_all(&body.payloads)?;
+        ranks_by_deployment
+            .entry(rank.deployment)
+            .or_default()
+            .push(body);
     }
-    let mut bodies: Vec<(u32, Vec<u8>)> = Vec::new();
-    for (position, signed) in envelope.deployments.iter().enumerate() {
-        let mut body = wire::DeploymentBody::decode(signed.body.as_slice())
-            .map_err(|e| invalid(format!("invalid deployment body: {e}")))?;
-        catalog.insert_all(&body.payloads)?;
+    let mut bodies: Vec<(u32, Vec<u8>)> = Vec::with_capacity(deployments.len());
+    for (position, mut body) in deployments {
         if let Some(engram) = &body.engram {
             for id in engram_payload_ids(engram) {
                 if body.payloads.iter().any(|descriptor| descriptor.id == id) {
@@ -2218,10 +2244,10 @@ fn inject_dependency_descriptors(
                 by_target.insert(recipe.target, recipe);
             }
             let mut targets: BTreeSet<Vec<u8>> = body.payloads.iter().map(|d| d.id.clone()).collect();
-            for rank in envelope.ranks.iter().filter(|rank| rank.deployment == position as u32) {
-                let rank_body = crate::core::schema::wire::RankBody::decode(rank.body.as_slice())
-                    .map_err(|e| invalid(format!("invalid rank body: {e}")))?;
-                targets.extend(rank_body.payloads.iter().map(|d| d.id.clone()));
+            if let Some(ranks) = ranks_by_deployment.get(&position) {
+                for rank_body in ranks {
+                    targets.extend(rank_body.payloads.iter().map(|d| d.id.clone()));
+                }
             }
             let mut pending: Vec<Vec<u8>> = targets.into_iter().collect();
             let mut present: BTreeSet<Vec<u8>> = body.payloads.iter().map(|d| d.id.clone()).collect();
@@ -2240,21 +2266,18 @@ fn inject_dependency_descriptors(
         }
         schema::validate_deployment(&body, &mut catalog)?;
         let encoded = wire::DeploymentBody::encode_to_vec(&body);
-        core.deployments[position].body_digest = protection::sha256(&encoded).to_vec();
-        bodies.push((position as u32, encoded));
+        bodies.push((position, encoded));
     }
-    let mut builder = EnvelopeBuilder::new(
-        wire::CoreBody::encode_to_vec(&core),
+    let signed = protection::sign_rewritten_envelope_with_limit(
+        &mut core,
+        bodies,
+        &envelope,
+        Some(body_store.as_ref()),
         public_key,
         core_id,
+        key,
+        inline_limit,
     )?;
-    for (index, body) in &bodies {
-        builder.deployment(*index, body.clone())?;
-    }
-    for rank in &envelope.ranks {
-        builder.rank(rank.deployment, rank.rank, rank.body.clone())?;
-    }
-    let manifest = builder.sign(key)?;
     let primary = staging.join("model.safetensors");
     let temporary = unique_staging(&primary, "manifest")?;
     let file = OpenOptions::new()
@@ -2265,17 +2288,26 @@ fn inject_dependency_descriptors(
     let guard = TempFile::new(&temporary);
     let mut writer = Writer::new(file, metadata.primary().format())?;
     for name in metadata.primary().tensor_names() {
-        if name.starts_with(container::ALIGNMENT_PREFIX) {
-            continue;
-        }
-        if name == reader::MANIFEST {
-            writer.add(name, manifest.len() as u64, Source::Bytes(manifest.clone()))?;
+        if name.starts_with(container::ALIGNMENT_PREFIX)
+            || name.starts_with(reader::EXTERNAL_BODY_PREFIX)
+            || name == reader::MANIFEST
+        {
             continue;
         }
         let slice = metadata.primary().tensor(name)?;
         writer.add(name, slice.len(), Source::Slice(slice))?;
     }
+    writer.add(
+        reader::MANIFEST,
+        signed.manifest.len() as u64,
+        Source::Bytes(signed.manifest),
+    )?;
+    for (sha256, bytes) in signed.external_bodies {
+        let name = reader::external_body_tensor(&sha256);
+        writer.add(&name, bytes.len() as u64, Source::Bytes(bytes))?;
+    }
     writer.finish()?;
+    drop(metadata);
     container::sync_file(&temporary)
         .map_err(|e| invalid(format!("sync rewritten manifest: {e}")))?;
     fs::rename(&temporary, &primary)
@@ -9574,5 +9606,99 @@ mod tests {
             error.to_string(),
             "source deployments disagree on checkpoint or preparation semantics"
         );
+    }
+
+    #[test]
+    fn inject_dependency_descriptors_and_promote_handle_externalized_bodies() {
+        let scratch = Scratch::new("external-body-combine");
+        let rng = SystemRandom::new();
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let bytes = vec![0x42u8; 4096];
+        let source = publish_source_full(
+            &scratch,
+            "src-inline",
+            1,
+            &[bytes.as_slice()],
+            &[bytes.as_slice()],
+            &key,
+            &publisher,
+            "model",
+            EngramFixture::None,
+            None,
+            None,
+            false,
+        );
+        // First rewrite with a 1-byte inline limit to externalize both deployment
+        // and rank bodies into `flare.body.<sha256>` tensors, then run a second
+        // pass whose input envelope already has empty inline bodies.
+        let metadata = Metadata::open(&source).unwrap();
+        let envelope = protect::envelope(&metadata.envelope).unwrap();
+        let core_id: [u8; 32] = envelope.core_id.as_slice().try_into().unwrap();
+        drop(metadata);
+
+        inject_dependency_descriptors_with_limit(&source, &key, core_id, public_key, &[], 1)
+            .unwrap();
+        let spilled = Metadata::open(&source).unwrap();
+        let spilled_env = protect::envelope(&spilled.envelope).unwrap();
+        assert!(spilled_env.deployments[0].body.is_empty());
+        assert!(spilled_env.deployments[0].external_body.is_some());
+        assert!(spilled_env.ranks[0].body.is_empty());
+        assert!(spilled_env.ranks[0].external_body.is_some());
+        assert!(
+            spilled
+                .primary()
+                .tensor_names()
+                .any(|name| name.starts_with(reader::EXTERNAL_BODY_PREFIX))
+        );
+        drop(spilled);
+
+        // Re-running inject_dependency_descriptors on an already-externalized core
+        // must read bodies via `body_store` and emit valid external bodies.
+        inject_dependency_descriptors_with_limit(&source, &key, core_id, public_key, &[], 1)
+            .unwrap();
+        let re_spilled = Metadata::open(&source).unwrap();
+        let verified = protect::verify_metadata(
+            &re_spilled,
+            std::slice::from_ref(&publisher),
+            protect::Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(verified.ranks().len(), 1);
+        drop(re_spilled);
+
+        // Promoting an external-body core through `promote` -> `combine` succeeds.
+        let promoted = scratch.join("promoted");
+        promote(
+            &source,
+            &promoted,
+            std::slice::from_ref(&publisher),
+            "example",
+            "example",
+            None,
+            &key,
+        )
+        .unwrap();
+        let verified_promoted = Metadata::open(&promoted).unwrap();
+        let authorized = protect::verify_metadata(
+            &verified_promoted,
+            std::slice::from_ref(&publisher),
+            protect::Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(authorized.ranks().len(), 1);
     }
 }

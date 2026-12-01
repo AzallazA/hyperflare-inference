@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 
 use super::{RankOutput, Result, invalid};
 
-const BLOCK_BYTES: usize = 4 << 20;
+// Wire frame size (4 MiB), half of the 8 MiB `super::io::BLOCK` disk read batch.
+const BLOCK_BYTES: usize = super::io::BLOCK / 2;
 const METADATA_BYTES: usize = 256 << 20;
 const PROTOCOL: u32 = 2;
 const EXPORT_IDLE_TIMEOUT_MS: i32 = 2 * 60 * 60 * 1000;
@@ -590,30 +591,23 @@ pub(crate) fn send_rank(
         "{} files, {hashed_bytes} bytes hashed",
         files.len()
     ));
-    // Cache-backed declared payloads: one leased object per declared group.
+    // Cache-backed declared payloads: one leased content-addressed object per
+    // declared group. The object's payload identity (`hex`) is already verified
+    // by the cache and re-verified on installation by `install_payload_object`,
+    // so re-hashing the container file here is redundant.
     let objects = cache_payload_sources(&output)?;
     for (path, hex, _length) in &objects {
         if files.contains_key(path) {
             continue;
         }
         let _transaction = FileTransaction::acquire(FileDirection::Send, 3)?;
-        let file = Arc::new(super::io::open_read(path)?);
+        let file = super::io::open_read(path)?;
         let before = super::io::Identity::of(&file)?;
-        let mut digest = Sha256::new();
-        let source = super::io::Source::from_file(file.clone(), 0, file.metadata()?.len())?;
-        budget.scan(&source, |bytes| {
-            digest.update(bytes);
-            hashed_bytes += bytes.len() as u64;
-            Ok(())
-        })?;
-        if super::io::Identity::of(&file)? != before {
-            return Err(invalid("cached payload object changed during metadata scan"));
-        }
         files.insert(
             path.clone(),
             Source {
-                size: file.metadata()?.len(),
-                sha256: format!("{:x}", digest.finalize()),
+                size: before.size,
+                sha256: hex.clone(),
                 blob: false,
                 payload: Some(hex.clone()),
             },
@@ -654,7 +648,7 @@ pub(crate) fn send_rank(
             let size = files[name].size;
             let mut offset = 0;
             while offset < size {
-                let length = (size - offset).min(BLOCK_BYTES as u64) as usize;
+                let batch = (size - offset).min(super::io::BLOCK as u64) as usize;
                 {
                     let _transaction = FileTransaction::acquire(FileDirection::Send, 3)?;
                     let source = Arc::new(super::io::open_read(name)?);
@@ -662,17 +656,22 @@ pub(crate) fn send_rank(
                         return Err(invalid("rank export source changed before transfer"));
                     }
                     let pinned = super::io::Source::from_file(source.clone(), 0, size)?;
-                    pinned.read_at(offset, &mut buffer.bytes_mut()[..length])?;
+                    pinned.read_at(offset, &mut buffer.bytes_mut()[..batch])?;
                     if super::io::Identity::of(&source)? != identities[name] {
                         return Err(invalid("rank export source changed during transfer"));
                     }
                 }
-                channel.send(
-                    json!({"kind":"export-data", "name":name, "offset":offset}),
-                    &buffer.bytes()[..length],
-                )?;
-                offset += length as u64;
-                phase.advance_bytes(length as u64);
+                let mut sent = 0;
+                while sent < batch {
+                    let length = (batch - sent).min(BLOCK_BYTES);
+                    channel.send(
+                        json!({"kind":"export-data", "name":name, "offset":offset + sent as u64}),
+                        &buffer.bytes()[sent..sent + length],
+                    )?;
+                    sent += length;
+                    phase.advance_bytes(length as u64);
+                }
+                offset += batch as u64;
             }
         }
         completion(channel, &names, &files, true)
@@ -1010,7 +1009,7 @@ fn receive_rank(
             let (file, partial) =
                 super::archive::temporary(target.parent().unwrap(), ".rank-blob-")?;
             let result = (|| -> Result<()> {
-                let mut digest = Sha256::new();
+                let mut digest = info.payload.is_none().then(Sha256::new);
                 budget.write(&file, 0, info.size, |position, bytes| {
                     let mut filled = 0;
                     while filled < bytes.len() {
@@ -1026,14 +1025,18 @@ fn receive_rank(
                         {
                             return Err(invalid("rank export payload range differs"));
                         }
-                        digest.update(payload);
+                        if let Some(digest) = digest.as_mut() {
+                            digest.update(payload);
+                        }
                         filled += length;
                         phase.advance_bytes(length as u64);
                         aggregate.advance(length as u64);
                     }
                     Ok(())
                 })?;
-                if format!("{:x}", digest.finalize()) != info.sha256 {
+                if let Some(digest) = digest
+                    && format!("{:x}", digest.finalize()) != info.sha256
+                {
                     return Err(invalid("rank payload digest mismatch"));
                 }
                 file.sync_all()?;
