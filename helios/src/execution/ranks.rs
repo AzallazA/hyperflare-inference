@@ -284,7 +284,7 @@ mod tests {
         let c_worker = Arc::clone(&offload_completed);
         let offload = thread::spawn(move || {
             for _ in 0..6 {
-                let (_guard, _) = g_worker.enter_offload_batch();
+                let _guard = g_worker.enter_offload_batch();
                 c_worker.fetch_add(1, Ordering::Relaxed);
                 thread::sleep(Duration::from_millis(1));
             }
