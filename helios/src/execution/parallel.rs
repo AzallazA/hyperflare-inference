@@ -449,7 +449,28 @@ impl Drop for TensorParallelExecutor {
     }
 }
 
-pub(super) fn agree(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()> {
+fn slot_diagnostic(root: &FrameCompletion, peer: &FrameCompletion, slot: usize) -> String {
+    let a = &root.records[slot];
+    let b = &peer.records[slot];
+    let format_opt_i64 = |v: Option<i64>| match v {
+        Some(n) => n.to_string(),
+        None => "none".to_string(),
+    };
+    let format_surv_len = |rows: &Option<Vec<Vec<f32>>>| match rows.as_ref().and_then(|r| r.get(slot)) {
+        Some(row) => row.iter().filter(|&&v| v != -1.0).count().to_string(),
+        None => "none".to_string(),
+    };
+    let root_offered = format_opt_i64(a.vector.as_ref().map(|v| v.offered_drafts));
+    let peer_offered = format_opt_i64(b.vector.as_ref().map(|v| v.offered_drafts));
+    let root_surv_len = format_surv_len(&root.speculative_survival);
+    let peer_surv_len = format_surv_len(&peer.speculative_survival);
+    format!(
+        "slot={slot}, root_status={}, peer_status={}, root_err={}, peer_err={}, root_offered={root_offered}, peer_offered={peer_offered}, root_surv_len={root_surv_len}, peer_surv_len={peer_surv_len}",
+        a.status, b.status, a.error_code, b.error_code,
+    )
+}
+
+fn agree_inner(root: &FrameCompletion, peer: &FrameCompletion, speculative: bool) -> Result<()> {
     if root.fence != peer.fence || root.graph_index != peer.graph_index {
         return Err(invalid("rank completion identity differs"));
     }
@@ -483,18 +504,10 @@ pub(super) fn agree(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()
         }
         _ => return Err(invalid("tensor-parallel proposal confidence presence differs")),
     }
-    match (&root.speculative_survival, &peer.speculative_survival) {
-        (None, None) => {}
-        (Some(root_values), Some(peer_values)) => {
-            super::validate_speculative_survival(root_values, &root.records)?;
-            super::validate_speculative_survival(peer_values, &peer.records)?;
-            if root_values.iter().flatten().zip(peer_values.iter().flatten())
-                .any(|(a, b)| (*a == -1.0) != (*b == -1.0)) {
-                return Err(invalid("tensor-parallel speculative survival observation extents differ"));
-            }
-        }
-        _ => return Err(invalid("tensor-parallel speculative survival presence differs")),
-    }
+    // Check completion records (status, error_code, epochs, consumption, and for
+    // speculative graphs offered_drafts/tokens/vector) BEFORE speculative_survival
+    // extents so a per-rank error or state divergence reports the root cause directly
+    // instead of a secondary survival-extent mismatch.
     for (lane, (a, b)) in root.records.iter().zip(peer.records.iter()).enumerate() {
         if a.generation != b.generation
             || a.submission_sequence != b.submission_sequence
@@ -503,12 +516,51 @@ pub(super) fn agree(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()
             || !(a.status == b.status || a.status == 2 && b.status == 1)
         {
             return Err(invalid(format!(
-                "tensor-parallel request epochs, consumption, or status differ at graph {}, fence {}, lane {lane}: root {a:?}, peer {b:?}",
-                root.graph_index, root.fence.0,
+                "tensor-parallel request epochs, consumption, or status differ at graph {}, fence {}, lane {lane} ({}): root {a:?}, peer {b:?}",
+                root.graph_index, root.fence.0, slot_diagnostic(root, peer, lane),
             )));
         }
     }
+    if speculative {
+        for (lane, (a, b)) in root.records.iter().zip(peer.records.iter()).enumerate() {
+            // Inactive token/vector payload is undefined. Retain the base
+            // transport agreement above, and compare only committed active values.
+            if a.status == 0 && b.status == 0 { continue; }
+            if a.generation != b.generation || a.submission_sequence != b.submission_sequence
+                || a.consumed_tokens != b.consumed_tokens || a.generated_tokens != b.generated_tokens
+                || a.token_id != b.token_id || a.status != b.status || a.error_code != b.error_code
+                || a.reserved != b.reserved || a.vector != b.vector {
+                return Err(invalid(format!(
+                    "speculative rank completion prefixes or committed state differ at graph {}, fence {}, lane {lane} ({}): root {a:?}, peer {b:?}",
+                    root.graph_index, root.fence.0, slot_diagnostic(root, peer, lane),
+                )));
+            }
+        }
+    }
+    match (&root.speculative_survival, &peer.speculative_survival) {
+        (None, None) => {}
+        (Some(root_values), Some(peer_values)) => {
+            super::validate_speculative_survival(root_values, &root.records)?;
+            super::validate_speculative_survival(peer_values, &peer.records)?;
+            for (slot, (root_row, peer_row)) in root_values.iter().zip(peer_values.iter()).enumerate() {
+                if let Some((depth, (&a, &b))) = root_row.iter().zip(peer_row.iter())
+                    .enumerate()
+                    .find(|(_, (a, b))| (**a == -1.0) != (**b == -1.0))
+                {
+                    return Err(invalid(format!(
+                        "tensor-parallel speculative survival observation extents differ at graph {}, fence {}, lane {slot}, depth {depth} ({}): root_val={a:?}, peer_val={b:?}",
+                        root.graph_index, root.fence.0, slot_diagnostic(root, peer, slot),
+                    )));
+                }
+            }
+        }
+        _ => return Err(invalid("tensor-parallel speculative survival presence differs")),
+    }
     Ok(())
+}
+
+pub(super) fn agree(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()> {
+    agree_inner(root, peer, false)
 }
 
 pub(super) fn uses_speculative_agreement(graph: &super::GraphDescriptor) -> bool {
@@ -517,19 +569,7 @@ pub(super) fn uses_speculative_agreement(graph: &super::GraphDescriptor) -> bool
 }
 
 pub(super) fn agree_speculative(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()> {
-    agree(root, peer)?;
-    for (a, b) in root.records.iter().zip(peer.records.iter()) {
-        // Inactive token/vector payload is undefined. Retain the base
-        // transport agreement above, and compare only committed active values.
-        if a.status == 0 && b.status == 0 { continue; }
-        if a.generation != b.generation || a.submission_sequence != b.submission_sequence
-            || a.consumed_tokens != b.consumed_tokens || a.generated_tokens != b.generated_tokens
-            || a.token_id != b.token_id || a.status != b.status || a.error_code != b.error_code
-            || a.reserved != b.reserved || a.vector != b.vector {
-            return Err(invalid("speculative rank completion prefixes or committed state differ"));
-        }
-    }
-    Ok(())
+    agree_inner(root, peer, true)
 }
 
 fn startup_message(channel: &mut Channel, executor: &mut GraphExecutor, expected: u8) -> Result<Option<Vec<u8>>> {

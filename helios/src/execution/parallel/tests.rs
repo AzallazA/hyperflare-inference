@@ -441,6 +441,56 @@ fn speculative_survival_is_optional_and_validated_per_rank_without_numeric_conse
 }
 
 #[test]
+fn records_agreement_precedes_speculative_survival_extents_with_per_slot_diagnostics() {
+    let make = || {
+        let mut fc = completed(1);
+        for record in fc.records.iter_mut() {
+            record.vector = Some(crate::execution::TokenVector {
+                emitted_count: 1, offered_drafts: 3, accepted_drafts: 0, verification_width: 4,
+                tokens: vec![-1; 16],
+                ..Default::default()
+            });
+        }
+        let mut surv = vec![vec![-1.; 15]; 4];
+        surv.fill(vec![0.75, 0.5, 0.25, -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1.]);
+        fc.speculative_survival = Some(surv);
+        fc
+    };
+    let root = make();
+
+    // Case 1: peer rank fails on slot 2 with status=3 (ERROR), error_code=7, offered_drafts=0, surv_len=0.
+    let mut peer = make();
+    peer.records[2].status = 3;
+    peer.records[2].error_code = 7;
+    peer.records[2].vector.as_mut().unwrap().emitted_count = 0;
+    peer.records[2].vector.as_mut().unwrap().offered_drafts = 0;
+    peer.speculative_survival.as_mut().unwrap()[2] = vec![-1.; 15];
+    for error in [
+        agree(&root, &peer).unwrap_err().to_string(),
+        agree_speculative(&root, &peer).unwrap_err().to_string(),
+    ] {
+        assert!(!error.contains("survival observation extents"), "{error}");
+        assert!(error.contains("slot=2, root_status=1, peer_status=3, root_err=0, peer_err=7, root_offered=3, peer_offered=0, root_surv_len=3, peer_surv_len=0"), "{error}");
+    }
+
+    // Case 2: status/error_code match, but offered_drafts & survival extent differ on slot 1.
+    let mut peer = make();
+    peer.records[1].vector.as_mut().unwrap().offered_drafts = 2;
+    peer.speculative_survival.as_mut().unwrap()[1] = vec![0.75, 0.5, -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1.];
+    let error = agree_speculative(&root, &peer).unwrap_err().to_string();
+    assert!(error.contains("speculative rank completion prefixes or committed state differ"), "{error}");
+    assert!(error.contains("slot=1, root_status=1, peer_status=1, root_err=0, peer_err=0, root_offered=3, peer_offered=2, root_surv_len=3, peer_surv_len=2"), "{error}");
+
+    // Case 3: records match completely, only survival extents differ on slot 3.
+    let mut peer = make();
+    peer.speculative_survival.as_mut().unwrap()[3] = vec![0.75, 0.5, -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1., -1.];
+    let error = agree_speculative(&root, &peer).unwrap_err().to_string();
+    assert!(error.contains("speculative survival observation extents differ"), "{error}");
+    assert!(error.contains("lane 3, depth 2"), "{error}");
+    assert!(error.contains("slot=3, root_status=1, peer_status=1, root_err=0, peer_err=0, root_offered=3, peer_offered=3, root_surv_len=3, peer_surv_len=2"), "{error}");
+}
+
+#[test]
 fn rank_timing_rejects_truncation_and_preserves_zero_duration() {
     for gpu in [None, Some(0), Some(731)] {
         let mut root = completed(1);
