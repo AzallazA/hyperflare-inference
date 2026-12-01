@@ -1028,6 +1028,7 @@ struct Resources {
     engram: Option<crate::engram::Transfers>,
     input_copies: InputCopyBatches,
     park_mode: ParkMode,
+    lazy_graphs: super::LazyGraphCache<usize>,
 }
 
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
@@ -1195,6 +1196,11 @@ impl GraphExecutor {
             .clone()
             .map(|binding| crate::engram::Transfers::new(binding, &manifest))
             .transpose()?;
+        let lazy_slots = if manifest.lazy_graphs.iter().any(Option::is_some) {
+            super::lazy_prefill_cache_slots()
+        } else {
+            0
+        };
         Ok(Self {
             manifest,
             copy_logprobs: true,
@@ -1205,6 +1211,7 @@ impl GraphExecutor {
                 engram,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 park_mode,
+                lazy_graphs: super::LazyGraphCache::new(lazy_slots),
             }),
             resolved_uploads: Vec::with_capacity(upload_capacity),
             startup_next: 0,
@@ -1604,7 +1611,34 @@ impl GraphExecutor {
             queued,
         });
         self.next_sequence += 1;
+        let lazy_template = self
+            .manifest
+            .lazy_graphs
+            .get(graph_index)
+            .copied()
+            .flatten();
+        let completed_fence = self.completed;
         let mut operation = || -> Result<()> {
+            // Resolve any deferred prefill/vision executable before recording `started`
+            // so one-time cold upload stays outside GPU graph duration timing and any
+            // instantiation error aborts before mutating cache pages or engram state.
+            let graph_handle = if let Some(template) = lazy_template {
+                let model = &resources.model;
+                resources.lazy_graphs.resolve(
+                    graph_index,
+                    fence,
+                    completed_fence,
+                    // SAFETY: The template handle is validated by the manifest and owned by
+                    // `NativeResources` for the entire lifetime of `GraphExecutor`.
+                    || unsafe { model.instantiate_and_upload_graph(template.template, template.flags) },
+                    || model.synchronize(),
+                    // SAFETY: `LazyGraphCache::resolve` guarantees the evicted executable's
+                    // last fence is `<= completed_fence` (or synchronized `model` above).
+                    |exec| unsafe { model.destroy_graph_exec(exec) },
+                )?
+            } else {
+                graph.handle
+            };
             // Validated destinations are disjoint, so copies within a batch do
             // not depend on each other. Omitted input ranges remain untouched.
             resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
@@ -1626,7 +1660,7 @@ impl GraphExecutor {
                     engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started)?;
                 }
             }
-            resources.model.launch(graph.handle)?;
+            resources.model.launch(graph_handle)?;
             resources.model.record(&frame.produced)?;
             resources.copy.wait(&frame.produced)?;
             let address = self.manifest.buffer("completion_records")?.address
@@ -1886,7 +1920,7 @@ impl GraphExecutor {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();
         }
-        let resources = self.resources.take().unwrap();
+        let mut resources = self.resources.take().unwrap();
         if let Some(engram) = &resources.engram {
             engram.cancel();
         }
@@ -1912,6 +1946,12 @@ impl GraphExecutor {
             .or(worker.err())
             .or(self.poison.take());
         if drained {
+            let model = &resources.model;
+            resources.lazy_graphs.clear(|exec| {
+                // SAFETY: Both streams just synchronized (`drained == true`) and
+                // `NativeResources` outlives `GraphExecutor`.
+                let _ = unsafe { model.destroy_graph_exec(exec) };
+            });
             drop(resources);
         } else {
             std::mem::forget(resources);

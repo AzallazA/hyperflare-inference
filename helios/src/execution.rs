@@ -6,6 +6,7 @@
 
 //! Fixed-capacity graph execution over two pinned transport frames.
 
+mod lazy_graphs;
 mod manifest;
 mod parallel;
 mod rank_stream;
@@ -35,6 +36,15 @@ pub use worker::{ExecutionWorker, OwnedUpload};
 #[cfg(test)]
 mod tests;
 
+pub use lazy_graphs::{
+    DEFAULT_LAZY_PREFILL_CACHE_SLOTS, LAZY_PREFILL_CACHE_SLOTS_ENV, LAZY_PREFILL_GRAPHS_ENV,
+    LazyGraphTemplate, MAX_LAZY_PREFILL_CACHE_SLOTS, MIN_LAZY_PREFILL_CACHE_SLOTS,
+};
+#[cfg_attr(not(feature = "runtime-core"), allow(unused_imports))]
+pub(crate) use lazy_graphs::{
+    LazyGraphCache, is_lazy_graph_kind, lazy_graph_reserve_bytes, lazy_prefill_cache_slots,
+    lazy_prefill_graphs_enabled,
+};
 pub use manifest::{
     ABI_VERSION, BufferDescriptor, CollectiveHealth, Dtype, ExecutionManifest,
     GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind, PersistentWorkerControl,

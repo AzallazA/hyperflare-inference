@@ -329,6 +329,7 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         buffers,
         graphs,
         peer_copy_graphs: Vec::new(),
+        lazy_graphs: Vec::new(),
         tuning_graphs,
         persistent_workers,
     })

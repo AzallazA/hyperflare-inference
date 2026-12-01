@@ -1088,6 +1088,12 @@ impl NativeModel {
             .checked_add(input_window)
             .and_then(|bytes| bytes.checked_add(source_window))
             .ok_or_else(|| invalid("CPU image input windows overflow host memory"))?;
+        let integrated_lazy_reserve = self
+            .ranks
+            .iter()
+            .filter(|r| r.integrated)
+            .map(NativeResources::lazy_graph_reserve_bytes)
+            .fold(0u64, u64::saturating_add);
         let mut available = Vec::new();
         let mut loaded_bytes = Vec::new();
         for (index, (rank, core)) in self.ranks.iter().zip(cores.iter()).enumerate() {
@@ -1120,7 +1126,8 @@ impl NativeModel {
                     fixed.max(initial[index].free.saturating_sub(memory.free)),
                     offload_bytes
                         .saturating_mul(integrated)
-                        .saturating_add(host_future),
+                        .saturating_add(host_future)
+                        .saturating_add(integrated_lazy_reserve),
                     integrated,
                 )
             } else {
@@ -1128,7 +1135,7 @@ impl NativeModel {
                     observations[index],
                     fixed_bytes(core, false)?
                         .max(initial[index].free.saturating_sub(observations[index].free)),
-                    offload_bytes,
+                    offload_bytes.saturating_add(rank.lazy_graph_reserve_bytes()),
                     1,
                 )
             };

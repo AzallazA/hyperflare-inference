@@ -1090,7 +1090,22 @@ impl NativeModel {
                 .iter()
                 .any(NativeResources::has_any_peer_copy_graphs)
                 .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
-            phase.finish(format!("concurrency {active}"));
+            let lazy_count = model.ranks.first().map_or(0, NativeResources::lazy_graph_count);
+            if lazy_count > 0 {
+                let slots = crate::execution::lazy_prefill_cache_slots();
+                let reserve_mib = model
+                    .ranks
+                    .iter()
+                    .map(NativeResources::lazy_graph_reserve_bytes)
+                    .max()
+                    .unwrap_or(0)
+                    .div_ceil(1 << 20);
+                phase.finish(format!(
+                    "concurrency {active} · {lazy_count} lazy graphs ({slots} cached, {reserve_mib} MiB reserve)"
+                ));
+            } else {
+                phase.finish(format!("concurrency {active}"));
+            }
             if has_engram {
                 let phase = progress.phase("Prepare embedding tables", None);
                 let loaded_groups = engram_loader.finish()?;

@@ -204,6 +204,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         buffers,
         graphs: vec![graph],
         peer_copy_graphs: vec![],
+        lazy_graphs: vec![],
     }
 }
 
@@ -1401,4 +1402,28 @@ fn persistent_worker_manifest_validation_enforces_handles_alignment_and_cardinal
             "expected persistent worker manifest mutation {mutation} to fail"
         );
     }
+}
+
+#[test]
+fn lazy_graphs_manifest_validation_checks_length_and_template_handles() {
+    let mut valid = manifest();
+    let handle = valid.graphs[0].handle;
+    valid.lazy_graphs = vec![Some(super::LazyGraphTemplate {
+        template: handle,
+        flags: 0,
+        node_count: 1024,
+    })];
+    valid.validate().unwrap();
+
+    let mut wrong_len = valid.clone();
+    wrong_len.lazy_graphs.push(None);
+    assert!(wrong_len.validate().is_err());
+
+    let mut zero_tpl = valid.clone();
+    zero_tpl.lazy_graphs[0].as_mut().unwrap().template = 0;
+    assert!(zero_tpl.validate().is_err());
+
+    let mut mismatched = valid.clone();
+    mismatched.lazy_graphs[0].as_mut().unwrap().template = handle + 1;
+    assert!(mismatched.validate().is_err());
 }

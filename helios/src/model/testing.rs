@@ -396,6 +396,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         buffers,
         graphs,
         peer_copy_graphs: vec![],
+        lazy_graphs: vec![],
         cache: None,
         collectives: None,
         engram: None,

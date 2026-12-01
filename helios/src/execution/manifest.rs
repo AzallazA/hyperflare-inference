@@ -445,6 +445,11 @@ pub struct ExecutionManifest {
     /// one `Node::Copy` endpoint in peer memory (`Memory::Peer`). Empty when not
     /// populated (e.g. non-core manifests); absent entries default to `false`.
     pub peer_copy_graphs: Vec<bool>,
+    /// Optional per-graph CUDA `CUgraph` templates deferred for on-demand instantiation
+    /// and upload in [`crate::execution::GraphExecutor`]. Empty when all graphs are eagerly
+    /// instantiated; when populated, length matches `graphs` and `Some(tpl)` identifies a
+    /// deferred graph whose `GraphDescriptor::handle` carries `tpl.template`.
+    pub lazy_graphs: Vec<Option<super::LazyGraphTemplate>>,
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
     /// Optional dedicated persistent worker graphs launched once after startup tuning.
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
@@ -848,6 +853,30 @@ impl ExecutionManifest {
                 ExecutionError::Manifest,
                 "peer_copy_graphs length must match graphs when populated",
             ));
+        }
+        if !self.lazy_graphs.is_empty() {
+            if self.lazy_graphs.len() != self.graphs.len() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "lazy_graphs length must match graphs when populated",
+                ));
+            }
+            for (graph, entry) in self.graphs.iter().zip(&self.lazy_graphs) {
+                if let Some(template) = entry {
+                    if template.template == 0 {
+                        return Err(Error::execution(
+                            ExecutionError::Manifest,
+                            "lazy graph template handle must be nonzero",
+                        ));
+                    }
+                    if template.template != graph.handle {
+                        return Err(Error::execution(
+                            ExecutionError::Manifest,
+                            "lazy graph descriptor handle must match its template handle",
+                        ));
+                    }
+                }
+            }
         }
         let mut names = HashSet::new();
         let mut host_spans = HashMap::<&str, (usize, usize)>::new();

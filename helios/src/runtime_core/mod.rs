@@ -181,6 +181,7 @@ pub struct NativeResources {
     functions: HashMap<usize, Handle>,
     templates: Vec<Handle>,
     executables: Vec<Handle>,
+    lazy_templates: Vec<Option<crate::execution::LazyGraphTemplate>>,
     names: Vec<String>,
     peer_copy_graphs: Vec<bool>,
     reservations: Vec<(u64, usize)>,
@@ -482,6 +483,7 @@ impl NativeResources {
                 functions: HashMap::new(),
                 templates: vec![],
                 executables: vec![],
+                lazy_templates: vec![],
                 names: vec![],
                 peer_copy_graphs: vec![],
                 reservations: vec![],
@@ -1001,6 +1003,36 @@ impl NativeResources {
                 .as_ref()
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
+            let deferred_names: std::collections::HashSet<&str> =
+                if crate::execution::lazy_prefill_graphs_enabled() {
+                    core.execution
+                        .as_ref()
+                        .map(|execution| {
+                            let excluded: std::collections::HashSet<&str> = execution
+                                .tuning_graphs
+                                .iter()
+                                .map(|g| g.name.as_str())
+                                .chain(
+                                    execution
+                                        .persistent_workers
+                                        .iter()
+                                        .map(|w| w.graph.as_str()),
+                                )
+                                .collect();
+                            execution
+                                .graphs
+                                .iter()
+                                .filter(|g| {
+                                    crate::execution::is_lazy_graph_kind(&g.kind)
+                                        && !excluded.contains(g.name.as_str())
+                                })
+                                .map(|g| g.name.as_str())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    std::collections::HashSet::new()
+                };
             for graph in &core.graphs {
                 let (graph_context, upload_stream, partition_sms) =
                     if let Some(partition) = self.green_partition.as_ref() {
@@ -1337,12 +1369,27 @@ impl NativeResources {
                 }
                 dependencies.finish()?;
                 records.finish()?;
+                if deferred_names.contains(graph.name.as_str()) {
+                    // Retain the validated CUgraph template (already pushed to `self.templates`)
+                    // and defer instantiation + upload until first launch inside `GraphExecutor`.
+                    self.executables.push(null_mut());
+                    self.lazy_templates.push(Some(crate::execution::LazyGraphTemplate {
+                        template: handle as usize,
+                        flags: graph.flags,
+                        node_count: graph.node_count,
+                    }));
+                    self.names.push(graph.name.clone());
+                    self.peer_copy_graphs.push(has_peer_copies);
+                    phase.advance(1);
+                    continue;
+                }
                 let mut executable = null_mut();
                 driver.check(
                     "cuGraphInstantiateWithFlags",
                     (driver.graph_instantiate)(&mut executable, handle, graph.flags),
                 )?;
                 self.executables.push(executable);
+                self.lazy_templates.push(None);
                 self.names.push(graph.name.clone());
                 self.peer_copy_graphs.push(has_peer_copies);
                 driver.check(
@@ -1455,6 +1502,23 @@ impl NativeResources {
 
     pub(super) fn has_any_peer_copy_graphs(&self) -> bool {
         self.peer_copy_graphs.iter().any(|&has_peer| has_peer)
+    }
+
+    pub(super) fn lazy_graph_count(&self) -> usize {
+        self.lazy_templates.iter().filter(|entry| entry.is_some()).count()
+    }
+
+    pub(super) fn lazy_graph_reserve_bytes(&self) -> u64 {
+        let deferred_nodes: Vec<usize> = self
+            .lazy_templates
+            .iter()
+            .flatten()
+            .map(|entry| entry.node_count)
+            .collect();
+        crate::execution::lazy_graph_reserve_bytes(
+            &deferred_nodes,
+            crate::execution::lazy_prefill_cache_slots(),
+        )
     }
 
     unsafe fn clamp_cooperative_launch(
@@ -1664,8 +1728,11 @@ impl NativeResources {
                 partition.destroy_streams(&self.driver);
             }
             for executable in self.executables.drain(..).rev() {
-                (self.driver.executable_destroy)(executable);
+                if !executable.is_null() {
+                    (self.driver.executable_destroy)(executable);
+                }
             }
+            self.lazy_templates.clear();
             for graph in self.templates.drain(..).rev() {
                 (self.driver.graph_destroy)(graph);
             }
