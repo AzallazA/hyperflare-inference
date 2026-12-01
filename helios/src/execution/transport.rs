@@ -1462,8 +1462,7 @@ impl GraphExecutor {
         let fence = self.next_fence()?;
         validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
         validate_cleared_pages(&self.manifest, cleared_pages)?;
-        if !self.can_submit(grammar || !matches!(self.manifest.graphs[graph].kind,
-            GraphKind::Decode | GraphKind::Speculative)) {
+        if !self.can_submit(grammar || !self.manifest.graphs[graph].kind.pipelines()) {
             return Ok(None);
         }
         if crate::engram::consumes(self.manifest.graphs[graph].kind) {
@@ -1541,8 +1540,7 @@ impl GraphExecutor {
             self.manifest.graphs.get(graph_index).ok_or_else(|| {
                 Error::execution(ExecutionError::State, "graph index out of range")
             })?;
-        let grammar_constrained = grammar_constrained
-            || !matches!(graph.kind, GraphKind::Decode | GraphKind::Speculative);
+        let grammar_constrained = grammar_constrained || !graph.kind.pipelines();
         let mut resolved = validate_uploads(
             &self.manifest,
             graph_index,

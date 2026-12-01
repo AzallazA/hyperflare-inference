@@ -8,8 +8,8 @@
 use super::{policy::{Candidate, bits}, utility::LaneValue, *};
 
 impl RequestScheduler {
-    pub(super) fn optimistic_tokens(&self, request: &LiveRequest, width: usize) -> f64 {
-        f64::from(width != 0) + self.speculative_curve(request, true)[..width.saturating_sub(1)].iter().sum::<f64>()
+    pub(super) fn optimistic_tokens(&self, request: &LiveRequest, batch: usize, width: usize) -> f64 {
+        super::rounds::forecast_tokens(&self.powered_curve(request, batch, true), width)
     }
 
     pub(super) fn acceptance_probe(&self, ordinary: Candidate,

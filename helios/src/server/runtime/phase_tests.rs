@@ -1313,7 +1313,14 @@ fn worker_observes_prefill_decode_and_prerequisite_timings() {
         ];
         frame.timing.wall_ns = 350;
         worker.complete(kind, frame).unwrap();
-        assert_eq!(worker.scheduler.estimated_duration_ns(&step), Some(600));
+        if kind == GraphKind::Prefill {
+            // The 13-token tail (200 ns) inside capacity 64 (seeded 1000 ns at full fill)
+            // fits its own fill-ratio regime instead of averaging into the full-chunk cost.
+            let est = worker.scheduler.estimated_duration_ns(&step).unwrap();
+            assert!((195..=210).contains(&est), "partial prefill estimate={est}");
+        } else {
+            assert_eq!(worker.scheduler.estimated_duration_ns(&step), Some(600));
+        }
         let metrics = fixture.metrics.snapshot(false);
         assert_eq!(metrics.verification_drafts, 0);
         assert_eq!(

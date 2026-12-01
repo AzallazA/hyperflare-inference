@@ -7,7 +7,6 @@
 use std::{fmt::Write as _, time::Duration};
 
 use super::{ExecutionManifest, Fence, FrameCompletion, Result, VecDeque, invalid};
-use crate::execution::GraphKind;
 
 pub(crate) trait PendingFrame {
     fn fence(&self) -> Fence;
@@ -29,11 +28,7 @@ pub(crate) fn can_submit_pending<P: PendingFrame>(
         && pending.back().is_none_or(|frame| frame.committed())
         && (!barrier || pending.is_empty())
         && !pending.iter().any(|frame| {
-            frame.grammar()
-                || !matches!(
-                    manifest.graphs[frame.graph()].kind,
-                    GraphKind::Decode | GraphKind::Speculative
-                )
+            frame.grammar() || !manifest.graphs[frame.graph()].kind.pipelines()
         })
 }
 

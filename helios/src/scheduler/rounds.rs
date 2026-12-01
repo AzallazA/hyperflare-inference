@@ -10,7 +10,7 @@ use super::{policy::{Candidate, bits}, utility::{LaneValue, ValueRate, best_coho
 const POPULATION_WEIGHT: f32 = 1.0 / 64.0;
 const CALIBRATION_PRIOR_WEIGHT: f64 = 4.0;
 const POPULATION_CALIBRATION_MAX_WEIGHT: f64 = 64.0;
-const CALIBRATION_FACTOR_MAX: f64 = 2.0;
+const CALIBRATION_FACTOR_MAX: f64 = 4.0;
 const REQUEST_CALIBRATION_PRIOR_WEIGHT: f64 = 2.0;
 const REQUEST_CALIBRATION_MAX_WEIGHT: f64 = 32.0;
 const REQUEST_CALIBRATION_HALF_LIFE: f64 = 128.0;
@@ -24,19 +24,26 @@ struct DepthCalibration {
     realized: f64,
     predicted: f64,
     weight: f64,
+    observed: bool,
 }
 
 impl DepthCalibration {
     fn new(prior: f64) -> Self {
-        Self { realized: prior, predicted: prior, weight: CALIBRATION_PRIOR_WEIGHT }
+        Self { realized: prior, predicted: prior, weight: CALIBRATION_PRIOR_WEIGHT, observed: false }
     }
 
-    fn observe(&mut self, realized: f64, predicted: f64) {
+    fn observe_weighted(&mut self, realized: f64, predicted: f64, sample_weight: f64) {
         debug_assert!(realized.is_finite() && (0.0..=1.0).contains(&realized));
         debug_assert!(predicted.is_finite() && (0.0..=1.0).contains(&predicted));
-        self.weight = (self.weight + 1.0).min(POPULATION_CALIBRATION_MAX_WEIGHT);
-        self.realized += (realized - self.realized) / self.weight;
-        self.predicted += (predicted - self.predicted) / self.weight;
+        debug_assert!(sample_weight.is_finite() && (0.0..=1.0).contains(&sample_weight));
+        if sample_weight <= 1e-6 {
+            return;
+        }
+        self.weight = (self.weight + sample_weight).min(POPULATION_CALIBRATION_MAX_WEIGHT);
+        let alpha = sample_weight / self.weight;
+        self.realized += alpha * (realized - self.realized);
+        self.predicted += alpha * (predicted - self.predicted);
+        self.observed = true;
     }
 
     fn factor(self) -> f64 {
@@ -48,7 +55,7 @@ impl DepthCalibration {
     }
 }
 
-/// Request-local aged per-depth verification calibration shrunk toward the global prior.
+/// Request-local aged per-step verification calibration shrunk toward the global prior.
 #[derive(Clone, Copy)]
 struct RequestCalibration {
     realized: f64,
@@ -75,30 +82,35 @@ impl RequestCalibration {
         base * Self::decay(generated, self.observed_at)
     }
 
-    fn factor(self, global: DepthCalibration) -> f64 {
+    fn local_factor(self) -> Option<f64> {
         if self.weight == 0.0 {
-            global.factor()
+            None
         } else if self.predicted > 1e-6 {
-            (self.realized / self.predicted).clamp(0.0, CALIBRATION_FACTOR_MAX)
+            Some((self.realized / self.predicted).clamp(0.0, CALIBRATION_FACTOR_MAX))
         } else {
-            1.0
+            Some(1.0)
         }
     }
 
-    fn observe(&mut self, realized: f64, predicted: f64, generated: u32, global: DepthCalibration) {
+    fn observe(&mut self, realized: f64, predicted: f64, sample_weight: f64, generated: u32, prior_factor: f64) {
         debug_assert!(realized.is_finite() && (0.0..=1.0).contains(&realized));
         debug_assert!(predicted.is_finite() && (0.0..=1.0).contains(&predicted));
+        debug_assert!(sample_weight.is_finite() && (0.0..=1.0).contains(&sample_weight));
+        if sample_weight <= 1e-6 {
+            return;
+        }
         let aged = if self.weight == 0.0 {
             let anchor = predicted.max(REQUEST_CALIBRATION_ANCHOR_FLOOR);
             self.predicted = anchor;
-            self.realized = (anchor * global.factor()).clamp(0.0, 1.0);
+            self.realized = (anchor * prior_factor).clamp(0.0, 1.0);
             REQUEST_CALIBRATION_PRIOR_WEIGHT * Self::decay(generated, self.observed_at)
         } else {
             self.weight_at(generated)
         };
-        self.weight = (aged + 1.0).min(REQUEST_CALIBRATION_MAX_WEIGHT);
-        self.realized += (realized - self.realized) / self.weight;
-        self.predicted += (predicted - self.predicted) / self.weight;
+        self.weight = (aged + sample_weight).min(REQUEST_CALIBRATION_MAX_WEIGHT);
+        let alpha = sample_weight / self.weight;
+        self.realized += alpha * (realized - self.realized);
+        self.predicted += alpha * (predicted - self.predicted);
         self.observed_at = generated;
     }
 }
@@ -275,19 +287,38 @@ impl Forecast {
         }
     }
 
+    fn prior_calibration_factor(&self, depth: usize, global: &[DepthCalibration]) -> f64 {
+        if let Some(entry) = global.get(depth).filter(|entry| entry.observed) {
+            return entry.factor();
+        }
+        // Unobserved deeper prefixes inherit the deepest verified step's calibration
+        // rather than defaulting to unity, preventing upward drift when shallow shapes run.
+        for prev in (0..depth).rev() {
+            if let Some(factor) = self.calibration.get(prev).and_then(|entry| entry.local_factor()) {
+                return factor;
+            }
+            if let Some(entry) = global.get(prev).filter(|entry| entry.observed) {
+                return entry.factor();
+            }
+        }
+        global.get(depth).map_or(1.0, |entry| entry.factor())
+    }
+
     fn calibration_factor(&self, depth: usize, global: &[DepthCalibration]) -> f64 {
-        let global_entry = global.get(depth).copied().unwrap_or(DepthCalibration::new(1.0));
-        self.calibration.get(depth).map_or_else(|| global_entry.factor(), |entry| entry.factor(global_entry))
+        if let Some(factor) = self.calibration.get(depth).and_then(|entry| entry.local_factor()) {
+            return factor;
+        }
+        self.prior_calibration_factor(depth, global)
     }
 
     fn calibration_information(&self, depth: usize, generated: u32) -> f64 {
         self.calibration.get(depth).map_or(REQUEST_CALIBRATION_PRIOR_WEIGHT, |entry| entry.information_at(generated))
     }
 
-    fn observe_calibration(&mut self, depth: usize, realized: f64, predicted: f64, generated: u32, global: &[DepthCalibration]) {
+    fn observe_calibration(&mut self, depth: usize, realized: f64, predicted: f64, sample_weight: f64, generated: u32, global: &[DepthCalibration]) {
+        let prior = self.prior_calibration_factor(depth, global);
         if let Some(entry) = self.calibration.get_mut(depth) {
-            let global_entry = global.get(depth).copied().unwrap_or(DepthCalibration::new(1.0));
-            entry.observe(realized, predicted, generated, global_entry);
+            entry.observe(realized, predicted, sample_weight, generated, prior);
         }
     }
 }
@@ -303,7 +334,7 @@ impl Forecasts {
     pub(super) fn new(token_capacity: usize) -> Self {
         let population: Vec<f32> = (0..token_capacity - 1)
             .map(|i| 0.5f32.powi(i as i32 + 1)).collect();
-        let calibration = population.iter().map(|&p| DepthCalibration::new(f64::from(p))).collect();
+        let calibration = vec![DepthCalibration::new(0.5); token_capacity - 1];
         Self {
             requests: std::array::from_fn(|_| None),
             population,
@@ -318,15 +349,28 @@ impl Forecasts {
         self.population[depth] += POPULATION_WEIGHT * (prefix - self.population[depth]);
     }
 
-    /// Calibrates raw GPU prefix confidence against realized verification outcomes at `depth`.
+    /// Calibrates raw per-step GPU confidence against realized conditional survival at `depth`.
+    #[cfg(test)]
     pub(super) fn observe_calibration(&mut self, depth: usize, realized: f64, predicted: f64) {
+        self.observe_calibration_weighted(depth, realized, predicted, 1.0);
+    }
+
+    pub(super) fn observe_calibration_weighted(&mut self, depth: usize, realized: f64, predicted: f64, sample_weight: f64) {
         if let Some(entry) = self.calibration.get_mut(depth) {
-            entry.observe(realized, predicted);
+            entry.observe_weighted(realized, predicted, sample_weight);
         }
     }
 
     #[cfg(test)]
     pub(super) fn calibration_factor(&self, depth: usize) -> f64 {
+        if let Some(entry) = self.calibration.get(depth).filter(|entry| entry.observed) {
+            return entry.factor();
+        }
+        for prev in (0..depth).rev() {
+            if let Some(entry) = self.calibration.get(prev).filter(|entry| entry.observed) {
+                return entry.factor();
+            }
+        }
         self.calibration.get(depth).map_or(1.0, |entry| entry.factor())
     }
 
@@ -404,9 +448,11 @@ impl RequestScheduler {
             let forecast = self.forecasts.requests[request.handle.slot as usize].as_ref()
                 .filter(|forecast| forecast.request == request.handle)
                 .cloned().unwrap_or_else(|| Forecast::new(request.handle, &self.forecasts.population, request.generated_tokens));
+            let mut cumulative_factor = 1.0f64;
             let mut bound = 1.0f64;
             forecast.prefixes.iter().enumerate().map(|(depth, estimate)| {
-                let calibrated = estimate.mean() * forecast.calibration_factor(depth, &self.forecasts.calibration);
+                cumulative_factor *= forecast.calibration_factor(depth, &self.forecasts.calibration);
+                let calibrated = estimate.mean() * cumulative_factor;
                 let value = if optimistic {
                     let info = estimate.weight_at(request.generated_tokens)
                         .min(forecast.calibration_information(depth, request.generated_tokens));
@@ -558,7 +604,7 @@ impl RequestScheduler {
         // A model that does not report GPU confidence feeds the population from host estimates instead.
         let gpu_confidence = self.gpu_confidence();
         let mut round_cal = if gpu_confidence {
-            vec![(0.0f64, 0.0f64, 0usize); self.forecasts.calibration.len()]
+            vec![(0.0f64, 0.0f64, 0.0f64, 0usize); self.forecasts.calibration.len()]
         } else {
             Vec::new()
         };
@@ -582,8 +628,12 @@ impl RequestScheduler {
                 .unwrap_or_else(|| Forecast::new(lane.request, &self.forecasts.population, generated));
             let depth_limit = lane.tokens.saturating_sub(1).min(step.draft_tokens);
             let cal_factors = if gpu_confidence && depth_limit >= 1 {
+                let mut cumulative_factor = 1.0f64;
                 (0..depth_limit)
-                    .map(|depth| forecast.calibration_factor(depth, &self.forecasts.calibration))
+                    .map(|depth| {
+                        cumulative_factor *= forecast.calibration_factor(depth, &self.forecasts.calibration);
+                        cumulative_factor
+                    })
                     .collect::<Vec<_>>()
             } else {
                 Vec::new()
@@ -603,12 +653,13 @@ impl RequestScheduler {
             } else {
                 Vec::new()
             };
-            let mut predicted_prefixes = Vec::with_capacity(depth_limit);
+            let mut step_confidences = Vec::with_capacity(depth_limit);
             let mut prefix = 1.0f32;
             let mut actual_bound = 1.0f64;
             for depth in 0..depth_limit {
-                prefix *= confidence[row][depth];
-                predicted_prefixes.push(prefix);
+                let step_c = confidence[row][depth];
+                step_confidences.push(step_c);
+                prefix *= step_c;
                 if !host_pred.is_empty() {
                     let calibrated = f64::from(prefix) * cal_factors[depth];
                     actual_bound = actual_bound.min(calibrated.clamp(0.0, 1.0));
@@ -621,28 +672,42 @@ impl RequestScheduler {
                 self.forecasts.observe_surplus(actual_cal, std::mem::take(&mut host_pred));
             }
             if gpu_confidence {
+                let mut prev_realized = 1.0f64;
                 for &(_, depth, realized) in row_realized {
-                    if let Some(&predicted) = predicted_prefixes.get(depth) {
-                        let pred = f64::from(predicted);
-                        forecast.observe_calibration(depth, realized, pred, generated, &self.forecasts.calibration);
-                        if let Some(acc) = round_cal.get_mut(depth) {
-                            acc.0 += realized;
-                            acc.1 += pred;
-                            acc.2 += 1;
+                    if let Some(&step_c) = step_confidences.get(depth) {
+                        let sample_weight = prev_realized.clamp(0.0, 1.0);
+                        if sample_weight > 1e-6 {
+                            let cond_realized = (realized / sample_weight).clamp(0.0, 1.0);
+                            let cond_pred = f64::from(step_c).clamp(0.0, 1.0);
+                            forecast.observe_calibration(
+                                depth, cond_realized, cond_pred, sample_weight, generated, &self.forecasts.calibration,
+                            );
+                            if let Some(acc) = round_cal.get_mut(depth) {
+                                acc.0 += sample_weight * cond_realized;
+                                acc.1 += sample_weight * cond_pred;
+                                acc.2 += sample_weight;
+                                acc.3 += 1;
+                            }
                         }
+                        prev_realized = realized;
                     }
                 }
             }
             self.forecasts.requests[lane.request.slot as usize] = Some(forecast);
         }
         // Update the global calibration prior once per completed round using the round's
-        // mean realized and predicted survival across contributing lanes, so a single
-        // correlated large-batch dip cannot overwrite the population prior in one step.
+        // survival-weighted conditional realized and predicted probabilities across contributing
+        // lanes, so a single correlated large-batch dip cannot overwrite the prior in one step.
         if gpu_confidence {
-            for (depth, (sum_real, sum_pred, count)) in round_cal.into_iter().enumerate() {
-                if count > 0 {
-                    let denom = count as f64;
-                    self.forecasts.observe_calibration(depth, sum_real / denom, sum_pred / denom);
+            for (depth, (sum_real, sum_pred, sum_w, count)) in round_cal.into_iter().enumerate() {
+                if count > 0 && sum_w > 1e-6 {
+                    let round_w = (sum_w / count as f64).clamp(0.0, 1.0);
+                    self.forecasts.observe_calibration_weighted(
+                        depth,
+                        (sum_real / sum_w).clamp(0.0, 1.0),
+                        (sum_pred / sum_w).clamp(0.0, 1.0),
+                        round_w,
+                    );
                 }
             }
         }

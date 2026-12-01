@@ -848,7 +848,7 @@ fn pipelined_frames_use_ordered_completion_deltas_and_one_delivery_per_frame() {
     let mut s = engine(1, false);
     let h = add(&mut s, 1, 65, 32);
     ready(&mut s, &[h]);
-    let (token_rate, delivery_rate) = s.service_rates(s.request(h).unwrap());
+    let (token_rate, _) = s.service_rates(s.request(h).unwrap());
     let first = s.plan().unwrap();
     let a = Fence(s.submitted.0 + 1);
     s.commit(&first, a).unwrap();
@@ -860,12 +860,7 @@ fn pipelined_frames_use_ordered_completion_deltas_and_one_delivery_per_frame() {
     let mut deliveries = before.service.deliveries.unwrap();
     for (plan, fence, ms) in [(&first, a, 2), (&second, b, 3)] {
         tokens.observe(ms as f64, 1.0, token_rate.unwrap(), s.policy.adaptation_ms);
-        deliveries.observe(
-            ms as f64,
-            1.0,
-            delivery_rate.unwrap(),
-            s.policy.adaptation_ms,
-        );
+        deliveries.observe(ms as f64, ms as f64, 1.0, s.policy.adaptation_ms);
         complete_timed(&mut s, plan, fence, 0, true, gpu_time(ms * MS));
         let after = s.request(h).unwrap().accounting;
         price_close(after.service.tokens.unwrap(), tokens);
@@ -883,7 +878,7 @@ fn speculative_token_volume_and_visible_burst_service_have_separate_prices() {
     s.fixed_speculative_width(Some(8)).unwrap();
     let h = add(&mut s, 1, 65, 64);
     ready(&mut s, &[h]);
-    let (token_rate, delivery_rate) = s.service_rates(s.request(h).unwrap());
+    let (token_rate, _) = s.service_rates(s.request(h).unwrap());
     let plan = s.plan().unwrap();
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&plan, fence).unwrap();
@@ -891,7 +886,7 @@ fn speculative_token_volume_and_visible_burst_service_have_separate_prices() {
     let mut token_price = before.tokens.unwrap();
     token_price.observe(30.0, 8.0, token_rate.unwrap(), s.policy.adaptation_ms);
     let mut hidden_price = before.deliveries.unwrap();
-    hidden_price.observe(30.0, 0.0, delivery_rate.unwrap(), s.policy.adaptation_ms);
+    hidden_price.observe(30.0, 0.0, 1.0, s.policy.adaptation_ms);
     complete_timed(&mut s, &plan, fence, 7, false, gpu_time(30 * MS));
     price_close(
         s.request(h).unwrap().accounting.service.tokens.unwrap(),
@@ -902,7 +897,7 @@ fn speculative_token_volume_and_visible_burst_service_have_separate_prices() {
         hidden_price,
     );
     let mut published_price = before.deliveries.unwrap();
-    published_price.observe(30.0, 1.0, delivery_rate.unwrap(), s.policy.adaptation_ms);
+    published_price.observe(30.0, 30.0, 1.0, s.policy.adaptation_ms);
     for _ in 0..8 {
         s.published_output(h, fence).unwrap();
         price_close(
@@ -1126,7 +1121,7 @@ fn first_published_output_initializes_delivery_history_and_preserves_token_price
     complete_timed(&mut s, &prefill, a, 0, true, gpu_time(3 * MS));
     let service = s.request(h).unwrap().accounting.service;
     price_close(service.tokens.unwrap(), tokens);
-    let deliveries = utility::ServicePrice::initial(1.0 / 3.0);
+    let deliveries = utility::ServicePrice::initial(1.0);
     price_close(service.deliveries.unwrap(), deliveries);
     let snapshot = s.plan().unwrap();
     assert_eq!(snapshot.kind, GraphKind::Snapshot);
@@ -1429,22 +1424,69 @@ fn long_prefill_and_low_acceptance_decode_both_make_progress() {
 }
 
 #[test]
-fn prefill_frames_drain_even_when_the_next_request_is_independent() {
+fn nonterminal_prefill_frames_pipeline_two_deep_and_terminal_chunks_drain() {
     let mut s = interactive_engine(2, false);
-    add(&mut s, 1, 32768, 128);
-    add(&mut s, 2, 32768, 128);
+    let h1 = add(&mut s, 1, 32768, 128);
+    let h2 = add(&mut s, 2, 32768, 128);
     step(&mut s, 0);
     let first = s.plan().unwrap();
     assert_eq!((first.kind, first.token_capacity), (GraphKind::Prefill, 4096));
-    let fence = Fence(s.submitted.0 + 1);
-    s.commit(&first, fence).unwrap();
-    assert!(s.plan().is_none());
+    assert!(!s.plan_requires_feedback(&first));
+    let fence1 = Fence(s.submitted.0 + 1);
+    s.commit(&first, fence1).unwrap();
     assert!(first.estimated_duration_ns() > 10 * MS);
-    complete(&mut s, &first, fence, 0, false);
+
+    // Second nonterminal prefill pipelines into the second execution frame without draining.
     let second = s.plan().unwrap();
     assert_eq!((second.kind, second.token_capacity), (GraphKind::Prefill, 4096));
-    s.commit(&second, Fence(fence.0 + 1)).unwrap();
+    assert!(!s.plan_requires_feedback(&second));
+    if second.lanes[0].request == first.lanes[0].request {
+        assert_eq!(second.lanes[0].start_position, 4096);
+    }
+    let fence2 = Fence(fence1.0 + 1);
+    s.commit(&second, fence2).unwrap();
+    // Window of 2 frames is now full.
     assert!(s.plan().is_none());
+
+    // Completing frame 1 frees a slot immediately while frame 2 remains in flight.
+    complete(&mut s, &first, fence1, 0, false);
+    let third = s.plan().unwrap();
+    assert_eq!((third.kind, third.token_capacity), (GraphKind::Prefill, 4096));
+    complete(&mut s, &second, fence2, 0, false);
+    assert!(s.request(h1).is_ok() && s.request(h2).is_ok());
+
+    // A terminal prefill chunk reaching prompt_tokens still drains as a feedback barrier.
+    let mut term = interactive_engine(2, false);
+    let short = add(&mut term, 1, 4096, 128);
+    add(&mut term, 2, 32768, 128);
+    initialize(&mut term, short);
+    let terminal = term.plan().unwrap();
+    assert_eq!((terminal.kind, terminal.token_capacity), (GraphKind::Prefill, 4096));
+    assert_eq!(terminal.lanes[0].tokens, 4096);
+    assert!(term.plan_requires_feedback(&terminal));
+    let tfence = Fence(term.submitted.0 + 1);
+    term.commit(&terminal, tfence).unwrap();
+    assert!(term.plan().is_none());
+
+    // Single-request pipelining across consecutive nonterminal chunks + mid-flight cancellation.
+    let mut single = interactive_engine(1, false);
+    let solo = add(&mut single, 1, 16384, 64);
+    initialize(&mut single, solo);
+    let p1 = single.plan().unwrap();
+    assert_eq!((p1.kind, p1.lanes[0].start_position, p1.lanes[0].tokens), (GraphKind::Prefill, 0, 4096));
+    assert!(!single.plan_requires_feedback(&p1));
+    let f1 = Fence(single.submitted.0 + 1);
+    single.commit(&p1, f1).unwrap();
+    let p2 = single.plan().unwrap();
+    assert_eq!((p2.kind, p2.lanes[0].start_position, p2.lanes[0].tokens), (GraphKind::Prefill, 4096, 4096));
+    assert!(!single.plan_requires_feedback(&p2));
+    let f2 = Fence(f1.0 + 1);
+    single.commit(&p2, f2).unwrap();
+    assert!(single.plan().is_none());
+    single.cancel(solo).unwrap();
+    complete(&mut single, &p1, f1, 0, false);
+    complete(&mut single, &p2, f2, 0, false);
+    single.assert_idle().unwrap();
 }
 
 #[test]
@@ -1593,15 +1635,44 @@ fn delivery_reference_uses_batch_throughput_and_excludes_prefill_only_requests()
                 .and_then(|s| s.request.as_ref())
                 .and_then(|r| s.service_rates(r).1)
         });
-        s.delivery_reference_intervals(&rates)
+        s.delivery_references(&rates)
     };
-    assert_eq!(references(&s)[handles[0].slot as usize], Some(17.0));
+    // Both decoders fit in a single batch (b = 2, K = 2): zero excluded wait and full served share.
+    assert_eq!(
+        references(&s)[handles[0].slot as usize],
+        Some(service::DeliveryReference {
+            excluded_wait_ms: 0.0,
+            served_share: 1.0,
+        })
+    );
     for id in 3..=16 {
         add(&mut s, id, 32768, 128);
     }
-    assert_eq!(references(&s)[handles[0].slot as usize], Some(17.0));
+    // Prefill-only requests do not enter the delivery-bearing set K.
+    assert_eq!(
+        references(&s)[handles[0].slot as usize],
+        Some(service::DeliveryReference {
+            excluded_wait_ms: 0.0,
+            served_share: 1.0,
+        })
+    );
+    // When batch-1 has lower per-delivery cost than batch-2, b = 1 < K = 2 gives positive excluded wait.
+    set_cost(&mut s, GraphKind::Speculative, 1, 1, 4 * MS);
+    assert_eq!(
+        references(&s)[handles[0].slot as usize],
+        Some(service::DeliveryReference {
+            excluded_wait_ms: 4.0,
+            served_share: 0.5,
+        })
+    );
     set_cost(&mut s, GraphKind::Speculative, 16, 1, MS);
-    assert_eq!(references(&s)[handles[0].slot as usize], Some(1.0));
+    assert_eq!(
+        references(&s)[handles[0].slot as usize],
+        Some(service::DeliveryReference {
+            excluded_wait_ms: 0.0,
+            served_share: 1.0,
+        })
+    );
     let retained = references(&s);
     s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
     assert_eq!(references(&s), retained);
@@ -1610,12 +1681,22 @@ fn delivery_reference_uses_batch_throughput_and_excludes_prefill_only_requests()
 #[test]
 fn snapshot_enabling_a_shared_decode_batch_competes_by_the_complete_sequence_cost() {
     let mut s = interactive_engine(16, true);
-    let handles: Vec<_> = (1..=16).map(|id| add(&mut s, id, 64, 4096)).collect();
+    let mut handles: Vec<_> = (1..=15).map(|id| add(&mut s, id, 64, 4096)).collect();
     for &h in &handles {
         for _ in 0..128 {
             s.request_mut(h).unwrap().acceptance.observe(0, 7, 7, true, None);
         }
     }
+    ready(&mut s, &handles);
+    let sixteenth = add(&mut s, 16, 64, 4096);
+    for _ in 0..128 {
+        s.request_mut(sixteenth)
+            .unwrap()
+            .acceptance
+            .observe(0, 7, 7, true, None);
+    }
+    handles.push(sixteenth);
+    let mut reached = false;
     for _ in 0..200 {
         let decoding = handles
             .iter()
@@ -1626,10 +1707,12 @@ fn snapshot_enabling_a_shared_decode_batch_competes_by_the_complete_sequence_cos
             .filter(|h| s.request(**h).unwrap().phase == RequestPhase::Snapshot)
             .count();
         if decoding == 15 && copying == 1 {
+            reached = true;
             break;
         }
         step(&mut s, 7);
     }
+    assert!(reached, "expected 15 decoding and 1 copying request");
     let plan = s.plan().unwrap();
     assert_eq!(plan.kind, GraphKind::Snapshot);
     assert_eq!(plan.lanes.len(), 1);
@@ -1838,6 +1921,7 @@ fn throughput_only(s: &mut RequestScheduler) {
         token_fairness: 0.0,
         delivery_fairness: 0.0,
         decode_age_price: 0.0,
+        coalescing_horizon_tokens: 0.0,
         ..Default::default()
     })
     .unwrap();
@@ -5262,6 +5346,65 @@ fn gpu_confidence_calibration_isolates_two_lane_observations() {
 }
 
 #[test]
+fn gpu_confidence_per_step_calibration_recovers_underconfident_and_unobserved_depths() {
+    // Case 1: Underconfident per-step proxy (e.g. Simpson index 0.45 vs true conditional 0.80).
+    // Cumulative ratio at depth 4 is (0.80/0.45)^5 = 17.8, which a cumulative 2x clamp would crush.
+    let mut scheduler = joined_round_engine(crate::execution::PrefixAllocation::Gpu);
+    let handle = add(&mut scheduler, 1, 64, 1024);
+    ready(&mut scheduler, &[handle]);
+    let slots = scheduler.limits.request_capacity();
+    for _ in 0..32 {
+        let plan = scheduler.plan().unwrap();
+        let fence = Fence(scheduler.submitted.0 + 1);
+        scheduler.commit(&plan, fence).unwrap();
+        let mut records = completion_records(&scheduler, &plan, fence, 1);
+        let offered = plan.lanes[0].tokens.saturating_sub(1).min(plan.packed_token_capacity.saturating_sub(1));
+        records[handle.slot as usize].vector.as_mut().unwrap().offered_drafts = offered as i64;
+        let confidence = vec![vec![0.45f32; 15]; plan.batch_capacity];
+        let mut surv = vec![vec![-1.0f32; 15]; slots];
+        let mut prefix = 1.0f32;
+        for d in 0..offered {
+            prefix *= 0.80;
+            surv[handle.slot as usize][d] = prefix;
+        }
+        scheduler
+            .complete_packed_round_with_survival(fence, &records, gpu_time(MS), &confidence, Some(&surv))
+            .unwrap();
+    }
+    let curve = scheduler.speculative_curve(scheduler.request(handle).unwrap(), false);
+    assert!(curve[0] > 0.72, "depth 0 should calibrate up to ~0.80, got {:?}", &curve[..5]);
+    assert!(curve[3] > 0.32, "depth 3 should calibrate up to ~0.41 without cumulative clamp collapse, got {:?}", &curve[..5]);
+
+    // Case 2: Overconfident drafter verified only through depth 1 (offered=2). Unobserved deeper
+    // steps inherit the deepest verified per-step factor instead of defaulting to unity.
+    let mut shallow = joined_round_engine(crate::execution::PrefixAllocation::Gpu);
+    let req = add(&mut shallow, 1, 64, 1024);
+    ready(&mut shallow, &[req]);
+    for _ in 0..32 {
+        let plan = shallow.plan().unwrap();
+        let fence = Fence(shallow.submitted.0 + 1);
+        shallow.commit(&plan, fence).unwrap();
+        let mut records = completion_records(&shallow, &plan, fence, 1);
+        let offered = plan.lanes[0].tokens.saturating_sub(1).min(2);
+        records[req.slot as usize].vector.as_mut().unwrap().offered_drafts = offered as i64;
+        let confidence = vec![vec![0.85f32; 15]; plan.batch_capacity];
+        let mut surv = vec![vec![-1.0f32; 15]; slots];
+        let mut prefix = 1.0f32;
+        for d in 0..offered {
+            prefix *= 0.55;
+            surv[req.slot as usize][d] = prefix;
+        }
+        shallow
+            .complete_packed_round_with_survival(fence, &records, gpu_time(MS), &confidence, Some(&surv))
+            .unwrap();
+    }
+    let shallow_curve = shallow.speculative_curve(shallow.request(req).unwrap(), false);
+    assert!(shallow_curve[1] < 0.36, "verified depth 1 should be ~0.30, got {:?}", &shallow_curve[..5]);
+    assert!(shallow_curve[2] < 0.22, "unobserved depth 2 must inherit per-step calibration (~0.17), got {:?}", &shallow_curve[..5]);
+    assert!(shallow_curve[3] < 0.14, "unobserved depth 3 must inherit per-step calibration (~0.09), got {:?}", &shallow_curve[..5]);
+}
+
+#[test]
 fn gpu_allocation_surplus_invariants_and_within_request_variance() {
     // 1. Pure between-request heterogeneity (zero step-to-step variance): actual == forecast => factor == 1.0.
     let mut forecasts = rounds::Forecasts::new(8);
@@ -6950,7 +7093,7 @@ fn width_one_collapse_probes_width_two_when_funded_recovers_and_respects_budget(
     {
         let (mut s, handle) = make_collapsed();
         let req = s.request(handle).unwrap();
-        let ucb_w2 = s.optimistic_tokens(req, 2);
+        let ucb_w2 = s.optimistic_tokens(req, 1, 2);
         assert!(
             ucb_w2 / 13.0 < 1.0 / 10.0,
             "precondition: stale weight must keep W=2 UCB rate ({}) below W=1 rate (0.1)",
@@ -7036,4 +7179,283 @@ fn width_one_collapse_probes_width_two_when_funded_recovers_and_respects_budget(
         assert!(probe_count >= 2, "expected repeated funded probes under persistent W=1");
         assert!(probe_count <= 5, "unexpectedly frequent probes under 1% budget: {probe_count}");
     }
+}
+
+#[test]
+fn balanced_unexcluded_decoders_maximize_throughput_without_delivery_or_age_penalty() {
+    // Without excluded decoders, served-time delivery fairness (+q_i) and excluded-only
+    // waiting age (sigma_i = 0, zero excluded wait) add no T-dependent penalty against
+    // deeper speculation that yields higher tok/s (P=6: 2.75/38ms = 72.4 tok/s vs P=3: 2.15/31ms = 69.4 tok/s).
+    let mut s = interactive_engine(4, true);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 22 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 3, 31 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 8, 38 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 4, 3, 34 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 4, 8, 41 * MS);
+
+    let add_decoder = |s: &mut RequestScheduler, id: u32| {
+        let h = add(s, id, 64, 512);
+        let now = s.now_ns;
+        let r = s.request_mut(h).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = 64;
+        r.scheduled_consumed = 64;
+        r.generated_tokens = 1;
+        r.accounting.last_output_ns = Some(now);
+        // Survival ~ [0.70, 0.45, 0.25, 0.20, 0.15, 0.0, 0.0] -> E(3)=2.15, E(8)=2.75.
+        for _ in 0..64 {
+            r.acceptance
+                .observe(0, 7, 1, true, Some(&[0.70, 0.45, 0.25, 0.20, 0.15, 0.0, 0.0]));
+        }
+        h
+    };
+
+    // 1) Solo decoder: delivery fairness and age price remain active in lane_values,
+    //    sigma_i = 0, and balanced policy picks max-tok/s width 8.
+    let h1 = add_decoder(&mut s, 1);
+    let (values, age_price, _) = s.lane_values(0);
+    assert!(values[h1.slot as usize].delivery > 0.0);
+    assert!(age_price > 0.0);
+    assert_eq!(values[h1.slot as usize].reference_delivery_ms, 0.0);
+    let solo_plan = s.plan().unwrap();
+    assert_eq!(solo_plan.kind, GraphKind::Speculative);
+    assert_eq!(solo_plan.token_capacity, 8);
+
+    // 2) Full uncontended batch (B=4 decoders all served by batch=4 graph):
+    //    zero excluded decoders -> sigma_i = 0, and balanced policy STILL picks max-tok/s width 8.
+    let _h2 = add_decoder(&mut s, 2);
+    let _h3 = add_decoder(&mut s, 3);
+    let _h4 = add_decoder(&mut s, 4);
+    let batch_plan = s.plan().unwrap();
+    assert_eq!(batch_plan.kind, GraphKind::Speculative);
+    assert_eq!(batch_plan.batch_capacity, 4);
+    assert_eq!(batch_plan.token_capacity, 8);
+}
+
+#[test]
+fn oversubscribed_decoders_incur_excluded_wait_and_protect_skipped_lanes() {
+    // With 8 active decoders and max batch 4, 4 decoders are genuinely excluded each round.
+    // The reference excluded wait is sigma_i = (8 - 4) * (T_ref / 4) > 0, and skipped
+    // decoders accumulate higher delivery prices and waiting ages than served decoders.
+    let mut s = interactive_engine(8, true);
+    set_cost(&mut s, GraphKind::Speculative, 4, 1, 20 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 4, 8, 40 * MS);
+    // Disable larger batch shapes so K = 8 genuinely exceeds max batch capacity 4.
+    s.speculative_catalog.retain(|&(batch, _)| batch <= 4);
+
+    let handles: Vec<_> = (1..=8)
+        .map(|id| {
+            let h = add(&mut s, id, 64, 512);
+            let now = s.now_ns;
+            let r = s.request_mut(h).unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 64;
+            r.scheduled_consumed = 64;
+            r.generated_tokens = 1;
+            r.accounting.last_output_ns = Some(now);
+            h
+        })
+        .collect();
+
+    let (values, _, _) = s.lane_values(0);
+    // Best per-delivery graph is batch=4, T=20ms -> sigma_i = (8 - 4) * (20 / 4) = 20ms.
+    assert!((values[handles[0].slot as usize].reference_delivery_ms - 20.0).abs() < 1e-9);
+
+    // Execute one round serving 4 decoders; the 4 excluded decoders must be selected next.
+    let first = s.plan().unwrap();
+    assert_eq!(first.lanes.len(), 4);
+    let served_first: Vec<_> = first.lanes.iter().map(|l| l.request).collect();
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&first, fence).unwrap();
+    s.advance_to(s.now_ns + 40 * MS).unwrap();
+    complete_timed(&mut s, &first, fence, 0, true, gpu_time(40 * MS));
+
+    let second = s.plan().unwrap();
+    assert_eq!(second.lanes.len(), 4);
+    for lane in &second.lanes {
+        assert!(
+            !served_first.contains(&lane.request),
+            "skipped decoder must be prioritized ahead of just-served cohort"
+        );
+    }
+}
+
+#[test]
+fn simultaneous_burst_coalesces_prefills_into_full_decode_batches() {
+    assert!(engine(2, false)
+        .configure_policy(PolicyConfig {
+            coalescing_horizon_tokens: -1.0,
+            ..Default::default()
+        })
+        .is_err());
+
+    let run_burst = |coalescing_horizon_tokens: f64| {
+        let mut s = interactive_engine(8, false);
+        s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+        s.configure_policy(PolicyConfig {
+            coalescing_horizon_tokens,
+            ..Default::default()
+        })
+        .unwrap();
+        set_cost(&mut s, GraphKind::Prefill, 1, 512, 144 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 1024, 280 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 2048, 550 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 4096, 1080 * MS);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 27 * MS);
+        set_cost(&mut s, GraphKind::Decode, 2, 1, 30 * MS);
+        set_cost(&mut s, GraphKind::Decode, 4, 1, 37 * MS);
+        set_cost(&mut s, GraphKind::Decode, 8, 1, 48_500_000);
+        let handles: Vec<_> = (1..=4).map(|id| add(&mut s, id, 512, 128)).collect();
+        let mut sub_batch_decodes = 0usize;
+        let mut full_batch_decodes = 0usize;
+        for _ in 0..400 {
+            if handles.iter().all(|h| s.request(*h).is_err()) {
+                break;
+            }
+            let plan = step(&mut s, 0);
+            if plan.kind == GraphKind::Decode {
+                if plan.lanes.len() == 4 {
+                    full_batch_decodes += 1;
+                } else {
+                    sub_batch_decodes += 1;
+                }
+            }
+        }
+        (sub_batch_decodes, full_batch_decodes, s.now_ns)
+    };
+
+    let (base_sub, _, base_ns) = run_burst(0.0);
+    let (coal_sub, coal_full, coal_ns) = run_burst(PolicyConfig::default().coalescing_horizon_tokens);
+    assert!(
+        base_sub > coal_sub && coal_sub == 0,
+        "expected coalescing to eliminate sub-batch decode fragmentation: base_sub={base_sub}, coal_sub={coal_sub}"
+    );
+    assert!(coal_full >= 120, "expected full B=4 decode rounds, got {coal_full}");
+    assert!(coal_ns < base_ns, "coalesced burst makespan {coal_ns} should beat baseline {base_ns}");
+}
+
+#[test]
+fn short_prefill_tails_do_not_poison_full_chunk_graph_selection() {
+    let mut s = interactive_engine(2, false);
+    s.prefill_graphs(&[128, 3584, 4096]).unwrap();
+    let observe_prefill = |s: &mut RequestScheduler, cap: usize, work: usize, ns: u64| {
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position: 0,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+        s.observe_execution(&step, gpu_time(ns));
+    };
+    observe_prefill(&mut s, 128, 128, 900 * MS);
+    observe_prefill(&mut s, 3584, 3584, 7_810 * MS);
+    observe_prefill(&mut s, 4096, 4096, 1_760 * MS);
+    // Repeated 128-token tails running in the 3584 graph at 1.51 s must not trick the
+    // scheduler into choosing 3584 over 4096 for a full 16K prefill.
+    for _ in 0..20 {
+        observe_prefill(&mut s, 3584, 128, 1_510 * MS);
+    }
+    let handle = add(&mut s, 1, 16_384, 32);
+    initialize(&mut s, handle);
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Prefill);
+    assert_eq!(plan.token_capacity, 4096);
+    assert_eq!(plan.lanes[0].tokens, 4096);
+}
+
+#[test]
+fn unmeasured_terminal_prefill_discovery_uses_terminal_catalog_and_mixed_respects_alpha() {
+    // Unmeasured TerminalPrefill(4096) with prefill catalog [64, 512, 4096] must still
+    // be discovered when a 512-token prompt requires terminal completion.
+    let mut s = interactive_engine(2, false);
+    s.prefill_graphs(&[64, 512, 4096]).unwrap();
+    s.terminal_prefill_graphs(&[4096]).unwrap();
+    let mut graphs = super::tests::duration_graphs(2);
+    graphs.retain(|g| !g.kind.is_prefill() || matches!(g.token_capacity, 64 | 512 | 4096));
+    graphs.push(crate::execution::GraphDescriptor {
+        name: "terminal-4096".into(),
+        kind: GraphKind::TerminalPrefill,
+        sampling_mode: SamplingMode::General,
+        confidence_width: 0,
+        draft_tokens: 0,
+        handle: 99,
+        batch_capacity: 1,
+        token_capacity: 4096,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+    });
+    for g in &mut graphs {
+        if g.kind == GraphKind::TerminalPrefill {
+            g.estimated_duration_ns = 0;
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    // 1024 > 512 (the largest non-terminal capacity), so completion requires TerminalPrefill(4096);
+    // even when deferred_prefill forces a 512-token tail onto TerminalPrefill(4096), discovery must
+    // use terminal_prefill_catalog rather than prefill_catalog.
+    let handle = add(&mut s, 1, 512, 32);
+    s.request_mut(handle).unwrap().deferred_prefill = true;
+    initialize(&mut s, handle);
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+    assert_eq!(plan.token_capacity, 4096);
+
+    // Mixed service_rates and optimistic_tokens must apply adaptive_verification_alpha.
+    let mut m = mixed_engine(2, true, &[(2, 8, 512, 10 * MS)]);
+    m.configure_policy(PolicyConfig {
+        adaptive_verification_alpha: 2.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let d = add(&mut m, 1, 64, 1024);
+    ready(&mut m, &[d]);
+    for _ in 0..32 {
+        m.request_mut(d).unwrap().acceptance.observe(0, 7, 3, true, None);
+    }
+    let req = m.request(d).unwrap();
+    let opt = m.optimistic_tokens(req, 1, 8);
+    let expected_opt = super::rounds::forecast_tokens(&m.powered_curve(req, 1, true), 8);
+    assert!((opt - expected_opt).abs() < 1e-12, "opt={opt} != expected={expected_opt}");
+}
+
+#[test]
+fn interactive_policy_preserves_ttft_guard_and_two_frame_prefill_pipelining() {
+    let mut s = engine(4, false);
+    s.configure_policy(PolicyConfig::interactive()).unwrap();
+    assert_eq!(s.policy.ttft_target_ms, 50.0);
+    assert_eq!(s.policy.ttft_order, TtftOrder::Oldest);
+    assert_eq!(s.policy.coalescing_horizon_tokens, 64.0);
+    set_cost(&mut s, GraphKind::Prefill, 1, 64, 4 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 128, 5 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 256, 7 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 10 * MS);
+
+    let h = add(&mut s, 1, 2048, 16);
+    initialize(&mut s, h);
+    s.advance_to(s.now_ns + 60 * MS).unwrap();
+
+    // First nonterminal Prefill(512) submits without requiring feedback.
+    let p1 = s.plan().unwrap();
+    assert_eq!((p1.kind, p1.token_capacity, p1.lanes[0].tokens), (GraphKind::Prefill, 512, 512));
+    assert!(!s.plan_requires_feedback(&p1));
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&p1, f1).unwrap();
+
+    // Second nonterminal Prefill(512) pipelines immediately while frame 1 is still in flight.
+    let p2 = s.plan().unwrap();
+    assert_eq!((p2.kind, p2.token_capacity, p2.lanes[0].tokens), (GraphKind::Prefill, 512, 512));
+    assert_eq!(p2.lanes[0].start_position, 512);
+    assert!(!s.plan_requires_feedback(&p2));
+    assert_eq!(s.ttft_remaining_chunks(s.request(h).unwrap()), 3);
 }

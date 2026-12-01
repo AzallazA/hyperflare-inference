@@ -230,4 +230,113 @@ mod tests {
             "unexpected validation error: {err}"
         );
     }
+
+    #[test]
+    fn pipelined_nonterminal_prefill_peer_graphs_coordinate_gate_without_deadlock_or_starvation() {
+        use std::collections::VecDeque;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use std::thread;
+        use std::time::Duration;
+
+        use crate::execution::{
+            GraphKind,
+            threaded::protocol::{PendingFrame, can_submit_pending},
+        };
+        use crate::offload::CopyEngineGate;
+
+        struct StubPending {
+            fence: Fence,
+            graph: usize,
+            grammar: bool,
+            ready: Vec<bool>,
+            completions: Vec<Option<FrameCompletion>>,
+        }
+        impl PendingFrame for StubPending {
+            fn fence(&self) -> Fence { self.fence }
+            fn graph(&self) -> usize { self.graph }
+            fn grammar(&self) -> bool { self.grammar }
+            fn committed(&self) -> bool { true }
+            fn ready(&self) -> &[bool] { &self.ready }
+            fn ready_mut(&mut self) -> &mut [bool] { &mut self.ready }
+            fn completions(&self) -> &[Option<FrameCompletion>] { &self.completions }
+            fn completions_mut(&mut self) -> &mut [Option<FrameCompletion>] { &mut self.completions }
+        }
+
+        // Graph 0 = nonterminal Prefill (pipelines = true, peer copies = true)
+        // Graph 1 = TerminalPrefill (pipelines = false, peer copies = true)
+        let mut m = manifest();
+        m.graphs[0].kind = GraphKind::Prefill;
+        let mut term = m.graphs[0].clone();
+        term.name = "terminal-prefill".into();
+        term.kind = GraphKind::TerminalPrefill;
+        m.graphs.push(term);
+        m.peer_copy_graphs = vec![true, true];
+
+        let gate = Arc::new(CopyEngineGate::new());
+        let offload_completed = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let g_worker = Arc::clone(&gate);
+        let s_worker = Arc::clone(&stop);
+        let c_worker = Arc::clone(&offload_completed);
+        let offload = thread::spawn(move || {
+            for _ in 0..6 {
+                let (_guard, _) = g_worker.enter_offload_batch();
+                c_worker.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(1));
+            }
+            s_worker.store(true, Ordering::Release);
+        });
+
+        let mut leases = PeerGraphLeases::new(Some(Arc::clone(&gate)), m.peer_copy_graphs.clone());
+        let mut pending: VecDeque<StubPending> = VecDeque::new();
+        let mut next_fence = 1u64;
+        let mut pipelined_pairs = 0usize;
+
+        for round in 0..40 {
+            let terminal = round % 7 == 6;
+            let graph = usize::from(terminal);
+            let barrier = !m.graphs[graph].kind.pipelines();
+            // Mirror RankExecutor::can_submit: drain when offload earned a turn OR on TerminalPrefill barrier.
+            while !(!leases.should_drain_for_offload() && can_submit_pending(&pending, barrier, &m)) {
+                let done = pending.pop_front().expect("drained empty queue while blocked");
+                leases.release_through(done.fence);
+            }
+            let guard = leases.enter(graph).unwrap();
+            let fence = Fence(next_fence);
+            next_fence += 1;
+            leases.track(Some(fence), guard);
+            pending.push_back(StubPending {
+                fence,
+                graph,
+                grammar: barrier,
+                ready: vec![],
+                completions: vec![],
+            });
+            if pending.len() == 2 {
+                pipelined_pairs += 1;
+            }
+            if terminal {
+                // TerminalPrefill must drain to empty before next submission.
+                assert!(!can_submit_pending(&pending, false, &m));
+                while let Some(done) = pending.pop_front() {
+                    leases.release_through(done.fence);
+                }
+            } else if pending.len() == 2 && !stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+                let done = pending.pop_front().unwrap();
+                leases.release_through(done.fence);
+            }
+        }
+        while let Some(done) = pending.pop_front() {
+            leases.release_through(done.fence);
+        }
+        leases.clear();
+        offload.join().unwrap();
+        assert!(pipelined_pairs >= 4, "expected 2-frame pipelined Prefill submissions");
+        assert_eq!(offload_completed.load(Ordering::Acquire), 6);
+    }
 }

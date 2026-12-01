@@ -47,4 +47,9 @@ def workloads() -> dict[str, list[Request]]:
         "short_arrival": [prefill("long"), prefill("short", 64, arrival_ms=1)],
         "short_decode": [decode("long", output=2048), decode("short", output=3)],
         "continuous_decode": [prefill("p"), decode("d", output=4096)],
+        "burst_four": [Request(f"b{i}", 4096, 256) for i in range(4)],
+        "burst_eight": [Request(f"b{i}", 4096, 256) for i in range(8)],
+        "burst_eight_8k": [Request(f"b{i}", 8192, 256) for i in range(8)],
+        "burst_four_low": [Request(f"b{i}", 4096, 256, acceptance=(0.0,) * 7) for i in range(4)],
+        "burst_eight_low": [Request(f"b{i}", 4096, 256, acceptance=(0.0,) * 7) for i in range(8)],
     }

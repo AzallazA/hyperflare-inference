@@ -921,9 +921,16 @@ impl ThreadedExecutor {
             self.poison = Some(error.clone());
             return Err(error);
         }
-        let barrier = grammar || !matches!(self.local.manifest().graphs.get(graph).map(|g| g.kind),
-            Some(super::GraphKind::Decode | super::GraphKind::Speculative));
-        if !self.can_submit(barrier) { return Ok(None); }
+        let barrier = grammar
+            || !self
+                .local
+                .manifest()
+                .graphs
+                .get(graph)
+                .is_some_and(|g| g.kind.pipelines());
+        if !self.can_submit(barrier) {
+            return Ok(None);
+        }
         let Some(fence) = self.local.validate_submission(graph, uploads, cleared_pages, grammar)? else {
             return Ok(None);
         };

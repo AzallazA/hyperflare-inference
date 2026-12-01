@@ -176,16 +176,37 @@ def test_normalizer_changes_preserve_the_marginal_service_price(history):
 def test_delivery_reference_and_initial_price_use_feasible_batch_service(count):
     graphs = catalog()
     streams = [View(f"d{i}", 0, 4096, (1.0,) * 7) for i in range(count)]
-    expected = min(count * g.duration_ms / min(count, g.decode_capacity)
-                   for g in graphs if g.decode_capacity)
+    per_delivery_ms, neg_served = min(
+        (g.duration_ms / min(count, g.decode_capacity), -min(count, g.decode_capacity))
+        for g in graphs if g.decode_capacity)
+    served = -neg_served
+    expected_wait = (count - served) * per_delivery_ms
+    expected_share = served / count
     for extra_prefills in (0, 7):
         policy = scheduler(age=0.1)
         policy.prepare(streams + [View(f"p{i}", 32768, 4096, ())
                                   for i in range(extra_prefills)], graphs)
         assert len(policy.ages) == count
         for stream in streams:
-            assert policy.ages[stream.name][1] == pytest.approx(expected)
-            assert policy.prices[stream.name].deliveries.value(1, 0) == pytest.approx(4 * expected)
+            assert policy.ages[stream.name][1] == pytest.approx(expected_wait)
+            assert policy.prices[stream.name].deliveries.value(1, 0) == pytest.approx(4 / expected_share)
+
+
+def test_unexcluded_decoders_pick_peak_throughput_speculation_depth():
+    graphs = (
+        Graph("d1_w3", 31, decode_capacity=1, width=3),
+        Graph("d1_w6", 38, decode_capacity=1, width=6),
+        Graph("d4_w3", 34, decode_capacity=4, width=3),
+        Graph("d4_w6", 41, decode_capacity=4, width=6),
+    )
+    # Conditional per-step acceptance giving cumulative survival [0.70, 0.45, 0.25, 0.20, 0.15]:
+    # E(3)=2.15 (69.4 tok/s at 31ms), E(6)=2.75 (72.4 tok/s at 38ms).
+    acceptance = (0.70, 0.45 / 0.70, 0.25 / 0.45, 0.20 / 0.25, 0.15 / 0.20)
+    policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    solo = [View("d0", 0, 512, acceptance)]
+    assert policy.choose(solo, graphs, 0).graph.name == "d1_w6"
+    batch = [View(f"d{i}", 0, 512, acceptance) for i in range(4)]
+    assert policy.choose(batch, graphs, 0).graph.name == "d4_w6"
 
 
 @pytest.mark.parametrize("count", [5, 16])
@@ -309,17 +330,24 @@ def test_age_continuation_satisfies_the_reference_poisson_equation():
     values = (3., 7., 11.)
     cost = (0.2, 0.7)
     mean = sum(p * t for p, t in zip(probabilities, durations))
-    second = sum(p * t * t for p, t in zip(probabilities, durations))
-    references = [mean / sum(p * s[i] for p, s in zip(probabilities, served)) for i in range(2)]
+    references = [
+        sum(p * t for p, t, s in zip(probabilities, durations, served) if not s[i])
+        / sum(p for p, s in zip(probabilities, served) if s[i])
+        for i in range(2)
+    ]
     expected_rate = sum(p * v for p, v in zip(probabilities, values)) / mean
-    expected_rate -= sum(c * (second / (2 * mean) + ref / mean * sum(
-        p * t for p, t, s in zip(probabilities, durations, served) if not s[i]))
-        for i, (c, ref) in enumerate(zip(cost, references)))
+    expected_rate -= sum(
+        c * sum(p * (t * t / 2 + ref * t) for p, t, s in zip(probabilities, durations, served) if not s[i]) / mean
+        for i, (c, ref) in enumerate(zip(cost, references))
+    )
     for ages in ((0., 0.), (0., 1000.), (53., 7.)):
         before = -sum(c * ref * age for c, ref, age in zip(cost, references, ages))
         reward = 0
         for p, t, s, v in zip(probabilities, durations, served, values):
-            immediate = v - sum(c * (age * t + t * t / 2) for c, age in zip(cost, ages))
+            immediate = v - sum(
+                c * (age * t + t * t / 2)
+                for c, age, selected in zip(cost, ages, s) if not selected
+            )
             after = -sum(c * ref * (0 if selected else age + t)
                          for c, ref, age, selected in zip(cost, references, ages, s))
             reward += p * (immediate + after - before)
@@ -330,3 +358,62 @@ def test_age_continuation_satisfies_the_reference_poisson_equation():
 def test_invalid_preferences_are_rejected(config):
     with pytest.raises(ValueError):
         UtilityConfig(*config)
+
+
+def test_simultaneous_burst_coalesces_prefills_into_full_decode_batches():
+    # Simultaneous B=8 burst on the synthetic catalog must coalesce prefills into
+    # higher-utilization decode batches and reduce max TTFT and sub-batch rounds.
+    base_policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service", 0.0))
+    coal_policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    base = run(workloads()["burst_eight"], catalog(), Value(64), scheduler=base_policy, horizon_ms=15000)
+    coal = run(workloads()["burst_eight"], catalog(), Value(64), scheduler=coal_policy, horizon_ms=15000)
+    assert coal.summary["unfinished"] == 0
+    base_ttft = max(row["ttft_ms"] for row in base.requests)
+    coal_ttft = max(row["ttft_ms"] for row in coal.requests)
+    assert coal_ttft < base_ttft * 0.85, f"expected >=15% max TTFT reduction: {coal_ttft} vs {base_ttft}"
+    assert coal.trace[-1]["end_ms"] < base.trace[-1]["end_ms"] * 0.95
+    base_sub = sum(len(event["lanes"]) < 8 for event in base.trace if event["decode_capacity"])
+    coal_sub = sum(len(event["lanes"]) < 8 for event in coal.trace if event["decode_capacity"])
+    assert coal_sub <= base_sub // 2, f"coal_sub={coal_sub}, base_sub={base_sub}"
+    # Under low speculative acceptance, coalescing also reduces max TTFT and sub-batch rounds.
+    low_base_policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service", 0.0))
+    low_coal_policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    low_base = run(workloads()["burst_eight_low"], catalog(), Value(64), scheduler=low_base_policy, horizon_ms=15000)
+    low_coal = run(workloads()["burst_eight_low"], catalog(), Value(64), scheduler=low_coal_policy, horizon_ms=15000)
+    assert low_coal.summary["unfinished"] == 0
+    assert max(row["ttft_ms"] for row in low_coal.requests) < max(row["ttft_ms"] for row in low_base.requests)
+    low_base_sub = sum(len(event["lanes"]) < 8 for event in low_base.trace if event["decode_capacity"])
+    low_coal_sub = sum(len(event["lanes"]) < 8 for event in low_coal.trace if event["decode_capacity"])
+    assert low_coal_sub < low_base_sub, f"low_coal_sub={low_coal_sub}, low_base_sub={low_base_sub}"
+
+
+def test_coalescing_surplus_vanishes_at_saturated_batch_and_single_token_budget():
+    graphs = (
+        Graph("prefill-512", 10.0, prefill_capacity=512),
+        Graph("decode-b4", 20.0, decode_capacity=4),
+        Graph("decode-b8", 45.0, decode_capacity=8),
+    )
+    decoders = [View(f"d{i}", 0, 256, ()) for i in range(4)]
+    # Saturated batch (4/20 > 5/45) with a single queued prefill yields zero coalescing bonus.
+    policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    policy.prepare([*decoders, View("p0", 512, 256, ())], graphs)
+    assert not policy._coalesce_token
+
+    # Single-token output budget finishes on prefill and never enters decode, so bonus is zero.
+    graphs_growing = (
+        Graph("prefill-512", 10.0, prefill_capacity=512),
+        Graph("decode-b1", 20.0, decode_capacity=1),
+        Graph("decode-b2", 22.0, decode_capacity=2),
+    )
+    policy.prepare([View("d0", 0, 256, ()), View("p0", 512, 1, ())], graphs_growing)
+    assert not policy._coalesce_token
+
+    # With 4 queued prefills and a faster B=8 bucket (8/32 > 4/20), multi-step K->K+m activates.
+    graphs_jump = (
+        Graph("prefill-512", 10.0, prefill_capacity=512),
+        Graph("decode-b4", 20.0, decode_capacity=4),
+        Graph("decode-b8", 32.0, decode_capacity=8),
+    )
+    prefills = [View(f"p{i}", 512, 256, ()) for i in range(4)]
+    policy.prepare([*decoders, *prefills], graphs_jump)
+    assert all(policy._coalesce_token.get(p.name, 0.0) > 0.0 for p in prefills)

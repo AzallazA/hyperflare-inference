@@ -6,8 +6,10 @@
 from dataclasses import dataclass, replace
 from math import exp, expm1, isfinite, log, log1p
 
-from .model import Action, Graph, Lane, Value, View
+from .model import Action, Graph, Lane, Value, View, expected_output
 from .scheduler import candidates
+
+COALESCING_HORIZON_TOKENS = 64.0
 
 
 @dataclass(frozen=True)
@@ -17,9 +19,15 @@ class UtilityConfig:
     adaptation_ms: float
     age_price: float = 0.0
     rate_history: str = "exponential"
+    coalescing_horizon_tokens: float = COALESCING_HORIZON_TOKENS
 
     def __post_init__(self):
-        if any(not isfinite(v) or v < 0 for v in (self.token_fairness, self.delivery_fairness, self.age_price)):
+        if any(not isfinite(v) or v < 0 for v in (
+            self.token_fairness,
+            self.delivery_fairness,
+            self.age_price,
+            self.coalescing_horizon_tokens,
+        )):
             raise ValueError("fairness values must be finite and nonnegative")
         if not isfinite(self.adaptation_ms) or self.adaptation_ms <= 0:
             raise ValueError("price adaptation time must be positive and finite")
@@ -118,6 +126,8 @@ class UtilityScheduler:
         self._references: dict[str, float] = {}
         self._token_normalizers: set[str] = set()
         self._delivery_normalizers: set[str] = set()
+        self._coalesce_token: dict[str, float] = {}
+        self._initial_prefill: dict[str, int] = {}
         self._mask_unknown_prices = False
 
     def prepare(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0,
@@ -129,12 +139,20 @@ class UtilityScheduler:
         self._references = {name: ref for name, ref in self._references.items() if name in names}
         self._token_normalizers.clear()
         self._delivery_normalizers.clear()
+        self._coalesce_token.clear()
+        self._initial_prefill = {name: total for name, total in self._initial_prefill.items() if name in names}
+        for view in views:
+            if view.remaining_prefill > 0 and view.name not in self._initial_prefill:
+                self._initial_prefill[view.name] = view.remaining_prefill
         self._mask_unknown_prices = mask_unknown_prices
         self.ages.clear()
         measured = catalog if known_graphs is None else tuple(g for g in catalog if g.name in known_graphs)
         decoding = sum(not view.remaining_prefill for view in views)
-        reference_ms = min((decoding * graph.duration_ms / min(decoding, graph.decode_capacity)
-                            for graph in measured if decoding and graph.decode_capacity), default=0.0)
+        reference = min(
+            ((graph.duration_ms / min(decoding, graph.decode_capacity), -min(decoding, graph.decode_capacity))
+             for graph in measured if decoding and graph.decode_capacity),
+            default=None,
+        )
         for view in views:
             actions = candidates([view], catalog, self.value)
             if not actions:
@@ -142,7 +160,7 @@ class UtilityScheduler:
             observed = [a for a in actions if known_graphs is None or a.graph.name in known_graphs]
             token_rate = max(((a.lanes[0].prefill + a.lanes[0].expected_output) / a.graph.duration_ms
                               for a in observed), default=0.0)
-            delivery_rate = max((1 / a.graph.duration_ms for a in observed), default=0.0) if not view.remaining_prefill else 0
+            has_delivery = (not view.remaining_prefill and any(a.graph.duration_ms > 0 for a in observed))
             if view.name not in self.prices:
                 self.prices[view.name] = RequestPrices(None, None, view.weight)
             prices = self.prices[view.name]
@@ -152,33 +170,85 @@ class UtilityScheduler:
                     prices.tokens = ServicePrice.initial(
                         self.config.token_fairness * view.weight, token_rate, len(views))
                 prices.tokens.rebase(token_rate)
-            if delivery_rate:
+            if has_delivery and reference is not None:
+                per_delivery_ms, neg_served = reference
+                served = -neg_served
+                served_share = served / decoding
+                excluded_wait_ms = (decoding - served) * per_delivery_ms
                 self._delivery_normalizers.add(view.name)
                 if prices.deliveries is None:
                     prices.deliveries = ServicePrice.initial(
-                        self.config.delivery_fairness * view.weight, delivery_rate, 1)
-                    prices.deliveries.log_fraction = -log(reference_ms * delivery_rate)
-                prices.deliveries.rebase(delivery_rate)
-                self._references[view.name] = reference_ms
-            reference = self._references.get(view.name)
-            if not view.remaining_prefill and reference is not None and (
-                    delivery_rate or not mask_unknown_prices):
+                        self.config.delivery_fairness * view.weight, 1.0, 1)
+                    prices.deliveries.log_fraction = log(served_share)
+                self._references[view.name] = excluded_wait_ms
+            reference_wait = self._references.get(view.name)
+            if not view.remaining_prefill and reference_wait is not None and (
+                    has_delivery or not mask_unknown_prices):
                 self.ages[view.name] = (now_ms - view.last_service_ms,
-                                       reference, view.weight)
+                                       reference_wait, view.weight)
+        raw_coalesce: dict[str, float] = {}
+        decoders = [v for v in views if not v.remaining_prefill]
+        prefillers = [v for v in views if v.remaining_prefill and v.output_budget > 1]
+        if decoders and prefillers and self.config.coalescing_horizon_tokens > 0:
+            decode_graphs = [g for g in measured if g.decode_capacity > 0 and not g.prefill_capacity]
+            k = len(decoders)
+            q = len(prefillers)
+            if decode_graphs:
+                def best_decode_rate(n_streams: int) -> float:
+                    best = 0.0
+                    for graph in decode_graphs:
+                        served = min(n_streams, graph.decode_capacity)
+                        mean_out = sum(
+                            min(v.output_budget, expected_output(v.acceptance, graph.width))
+                            for v in decoders
+                        ) / k
+                        best = max(best, served * mean_out / graph.duration_ms)
+                    return best
+
+                base_rate = best_decode_rate(k)
+                best_surplus_per_horizon = 0.0
+                if base_rate > 0:
+                    for added in range(1, q + 1):
+                        next_rate = best_decode_rate(k + added)
+                        if next_rate > base_rate:
+                            multiplier = ((k + added) / added) * (1.0 - base_rate / next_rate)
+                            best_surplus_per_horizon = max(
+                                best_surplus_per_horizon, self.value.decode_value * multiplier
+                            )
+                if best_surplus_per_horizon > 0:
+                    peer_budget = min(v.output_budget for v in decoders)
+                    for view in prefillers:
+                        horizon = min(
+                            self.config.coalescing_horizon_tokens,
+                            float(view.output_budget - 1),
+                            float(peer_budget),
+                        )
+                        if horizon > 0:
+                            initial_prefill = max(
+                                self._initial_prefill.get(view.name, view.remaining_prefill),
+                                view.remaining_prefill,
+                            )
+                            raw_coalesce[view.name] = (
+                                view.weight * best_surplus_per_horizon * horizon
+                                / initial_prefill
+                            )
         self.log_scale = max([0.0, log(self.value.decode_value),
                              log(self.config.age_price) if self.config.age_price else float("-inf"),
+                             *(log(value) for value in raw_coalesce.values() if value > 0),
                              *(price.log_price - log(price.maximum_rate)
                                     for row in self.prices.values()
                                     for price in (row.tokens, row.deliveries) if price is not None)])
+        if raw_coalesce:
+            unit = exp(-self.log_scale)
+            self._coalesce_token = {name: unit * value for name, value in raw_coalesce.items()}
 
     def lane_value(self, lane: Lane) -> float:
         prices = self.prices[lane.name]
         work = exp(-self.log_scale) * lane.useful_work(self.value)
+        if lane.prefill and lane.name in self._coalesce_token:
+            work += self._coalesce_token[lane.name] * lane.prefill
         if prices.tokens is not None and (not self._mask_unknown_prices or lane.name in self._token_normalizers):
             work += prices.tokens.value(lane.prefill + lane.expected_output, self.log_scale)
-        if prices.deliveries is not None and lane.expected_output > 0 and (
-                not self._mask_unknown_prices or lane.name in self._delivery_normalizers):
-            work += prices.deliveries.value(1, self.log_scale)
         return work
 
     def score(self, action: Action, *, preceding_ms: float = 0.0) -> float:
@@ -187,17 +257,23 @@ class UtilityScheduler:
             raise ValueError("prerequisite duration must be finite and nonnegative")
         duration = preceding_ms + action.graph.duration_ms
         graph = replace(action.graph, duration_ms=duration)
-        reward = sum(self.action_lane_value(lane, graph) for lane in action.lanes)
+        reward = sum(self.action_lane_value(lane, graph, preceding_ms=preceding_ms) for lane in action.lanes)
         reward -= (exp(-self.log_scale) * self.config.age_price * duration * duration / 2
                    * sum(w for _, _, w in self.ages.values()))
         return reward / duration
 
-    def action_lane_value(self, lane: Lane, graph: Graph) -> float:
+    def action_lane_value(self, lane: Lane, graph: Graph, *, preceding_ms: float = 0.0) -> float:
         reward = self.lane_value(lane)
+        horizon = graph.duration_ms
+        service = max(0.0, horizon - preceding_ms)
+        prices = self.prices[lane.name]
+        if prices.deliveries is not None and lane.expected_output > 0 and service > 0 and (
+                not self._mask_unknown_prices or lane.name in self._delivery_normalizers):
+            reward += prices.deliveries.value(service, self.log_scale)
         if lane.name in self.ages and lane.expected_output > 0:
-            age, reference, weight = self.ages[lane.name]
-            reward += (exp(-self.log_scale) * self.config.age_price * weight * reference
-                       * (age + graph.duration_ms))
+            age, excluded_wait, weight = self.ages[lane.name]
+            reward += exp(-self.log_scale) * self.config.age_price * weight * (
+                excluded_wait * (age + horizon) + service * (age + (horizon + preceding_ms) / 2))
         return reward
 
     def choose(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0) -> Action:
@@ -219,8 +295,9 @@ class UtilityScheduler:
                                       self.config.adaptation_ms,
                                       history=self.config.rate_history)
             if prices.deliveries is not None and (not self._mask_unknown_prices or name in self._delivery_normalizers):
-                prices.deliveries.observe(duration_ms, float(output > 0), self.config.adaptation_ms,
+                prices.deliveries.observe(duration_ms, duration_ms if output > 0 else 0.0,
+                                          self.config.adaptation_ms,
                                           history=self.config.rate_history)
             elif output and prices.deliveries is None:
                 prices.deliveries = ServicePrice.initial(
-                    self.config.delivery_fairness * prices.weight, 1 / duration_ms, 1)
+                    self.config.delivery_fairness * prices.weight, 1.0, 1)

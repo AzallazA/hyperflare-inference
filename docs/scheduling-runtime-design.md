@@ -110,29 +110,43 @@ When pricing candidate shapes on a GPU-confidence model, the stored per-request
 confidence forecast is adjusted by two online corrections derived solely from
 completed rounds:
 
-1. **Hierarchical per-request, per-depth drafter calibration (`RequestCalibration`
-   + `DepthCalibration`):** A slow round-level global prior `DepthCalibration`
-   (`clamp(realized / predicted, 0.0, 2.0)`, defaulting to `1.0` when
-   `predicted <= 1e-6`, initialized at `realized == predicted == 0.5^d` with
-   prior weight `4.0`, updated **once per completed round** from the mean
-   realized and predicted survival across contributing lanes with EWMA cap
-   `64.0`) provides instant model-wide protection for brand-new requests (e.g.,
-   if a drafter breaks globally) while preventing a single correlated
+1. **Hierarchical per-request, per-step drafter calibration (`RequestCalibration`
+   + `DepthCalibration`):** Calibration models the per-step conditional ratio
+   `clamp(realized / predicted, 0.0, 4.0)` (`CALIBRATION_FACTOR_MAX = 4.0`,
+   defaulting to `1.0` when `predicted <= 1e-6`) from offered, determined prefix
+   outcomes computed once in `complete_inner` (Rao-Blackwellized with
+   `completion_speculative_survival` when reported, else binary
+   acceptance/rejection). For each lane at depth `d`, let `w_d` be the preceding
+   depth's realized prefix survival clamped to `[0, 1]` (with `w_0 = 1.0`). When
+   `w_d > 1e-6`, the conditional realized step probability
+   `clamp(realized_d / w_d, 0.0, 1.0)` and raw per-step GPU confidence
+   `clamp(step_c_d, 0.0, 1.0)` supply an observation of weight `w_d`. A slow
+   round-level global prior `DepthCalibration` (initialized at
+   `realized == predicted == 0.5` with prior weight `4.0` and marked unobserved,
+   updated **once per completed round** from the contributing lanes'
+   survival-weighted conditional means with round weight
+   `clamp(sum(w_d) / count, 0.0, 1.0)` and EWMA cap `64.0`) provides immediate
+   model-wide protection for new requests while preventing a single correlated
    large-batch dip from overwriting the prior in one step. Each live request
-   maintains its own aged per-depth `RequestCalibration` (seeded
-   scale-invariantly at `anchor = max(predicted, 0.05)` with prior weight `2.0`
-   from the live global factor on its first observation at that depth, EWMA cap
-   `32.0`, 128-token half-life aging matching `PrefixEstimate`) so sequential
-   workloads, context lengths, and heterogeneous concurrent lanes do not bleed
-   calibration across requests, and censored unobserved depths decay their prior
-   weight so a single funded acceptance probe can escape stale priors. Updates
-   use the exact offered, determined prefix outcomes computed once in
-   `complete_inner` (Rao-Blackwellized with `completion_speculative_survival`
-   when reported, else binary acceptance/rejection). Pricing multiplies each
-   depth's stored mean by the request's calibration factor, adds the Hoeffding
-   optimistic margin using the minimum aged weight of the confidence forecast
-   and verification calibration during funded acceptance learning, clamps to
-   `[0, 1]`, and enforces nonincreasing prefix survival across depths.
+   maintains its own aged per-step `RequestCalibration` (seeded
+   scale-invariantly at `anchor = max(cond_pred, 0.05)` and
+   `realized = clamp(anchor * prior_factor, 0.0, 1.0)` with decayed prior weight
+   `2.0` on its first observation at that depth, updated with sample weight
+   `w_d`, EWMA cap `32.0`, and 128-token half-life aging matching
+   `PrefixEstimate`) so sequential workloads, context lengths, and heterogeneous
+   concurrent lanes do not bleed calibration across requests, and unobserved
+   depths decay their prior weight so a single funded acceptance probe can
+   escape stale priors. When a depth has no request-local observation, its
+   per-step factor (and first-observation seed `prior_factor`) uses the global
+   `DepthCalibration` at that depth if observed; otherwise it inherits the
+   deepest observed shallower depth (`prev` from `depth - 1` down to `0`,
+   preferring the request's local factor over the global factor at each depth),
+   defaulting to `1.0` when no shallower depth has been observed. Pricing
+   multiplies each depth's stored cumulative prefix mean by the cumulative
+   product of per-step calibration factors across `0..=depth`, adds the
+   Hoeffding optimistic margin using the minimum aged weight of the confidence
+   forecast and verification calibration during funded acceptance learning,
+   clamps to `[0, 1]`, and enforces nonincreasing prefix survival across depths.
 2. **Cross-lane order-statistic allocation surplus (`SurplusHistory`):** Inside
    a packed GPU-allocated round (`B >= 2`, `P < B * W`, `depth >= 1`), the
    device allocator observes fresh per-step confidences across all active lanes
@@ -194,6 +208,20 @@ prefill token: 1 + f/x
 output token: beta + f/x
 output delivery: g/z
 ```
+
+When active decoders are under-batched relative to the measured decode or
+speculative catalog and queued prefills can enter decode (`max_new_tokens > 1`,
+not `prompt_logprobs`), each queued prefiller's per-token prefill price receives
+an additional coalescing continuation term pricing the multi-step `K -> K + m`
+decode-batch throughput surplus over a bounded per-stream decode horizon
+(`coalescing_horizon_tokens`, default `64.0`, clamped to each prefiller's
+post-prefill output budget and the active decoders' minimum remaining budget),
+amortized uniformly across the prefiller's uncached prompt tokens so total
+credit sums to 1× regardless of chunking and chunk sizing stays smooth under
+active decoder waiting age. The surplus is valued at intrinsic
+`output_token_value`, avoiding amplification of low-rate fairness prices, and
+vanishes when active decode capacity is already saturated or when a queued
+prefiller cannot enter decode (`max_new_tokens == 1`).
 
 Only decoding requests have a delivery coordinate or output-age cost. Normalized
 service prices follow the entropy-dual update in `scheduling-utility.md`. When a
@@ -389,16 +417,32 @@ Every selected complete speculative program enters the cost catalog with its
 actual B/D/W/P. A smaller captured producer is a distinct physical program;
 metadata must not relabel it as a deeper producer.
 
-The first positive device observation sets the estimate. Further valid samples
-while fresh use the median of the last nine replay observations, averaging the
-middle pair when fewer than nine samples give an even count. An entry becomes stale after 30 seconds
+The first positive device observation sets the estimate. For non-prefill
+graphs, further valid samples while fresh use the median of the last nine
+replay observations, averaging the middle pair when fewer than nine samples give
+an even count. For pure prefill graphs (`PREFILL`, `TERMINAL_PREFILL`, and
+`SCORED_PREFILL`), samples are stratified across six fill-ratio and KV-context
+depth buckets (`u <= 0.5` vs `u > 0.5` crossed with `< 4096`, `4096..32768`,
+and `>= 32768` starting tokens), each retaining a nine-sample rolling median.
+Predictions fit a three-parameter nonnegative linear model
+`theta_0 + theta_1 * u + theta_2 * u * (start_position / 4096)` by exact
+relative-error-weighted nonnegative least squares over populated stratum
+medians; when only a narrow fill regime (spread `< 0.15`) has been observed,
+queries above `u_max` apply a bounded constant-throughput upward floor
+`t_at_umax * min(u / u_max, 4)` to the base term (before adding `theta_2 * h`)
+so partial fills cannot discount full-chunk cost estimates or lock out a large
+capacity after TTL reset. When a smaller prefill capacity has no deep-context observations
+(`start_position >= 4096`), it borrows the per-token KV-context slope
+`theta_2 / peer_capacity` from the largest fresh strictly larger peer of the
+same graph kind so deep prompts do not drift down onto stale shallow smaller
+capacities. An entry becomes stale after 30 seconds
 without a valid observation. Its measured cost remains available for selection
 and service-rate normalization. The first valid observation of a stale entry
-replaces its estimate directly; elapsed time alone never makes a measured graph
-unknown. When multiple packed speculative shapes cover a `(batch, width)` lookup
-for service-rate normalization or continuation pricing, Helios takes the minimum
-positive measured duration across matching shapes and returns zero only when
-every matching shape is unmeasured.
+replaces its estimate directly (clearing all prefill strata); elapsed time alone
+never makes a measured graph unknown. When multiple packed speculative shapes
+cover a `(batch, width)` lookup for service-rate normalization or continuation
+pricing, Helios takes the minimum positive measured duration across matching
+shapes and returns zero only when every matching shape is unmeasured.
 
 The raw device observation is the maximum positive rank-local CUDA replay interval.
 When the prepared graphs expose frame-owned readiness timestamps, the cost sample
@@ -545,13 +589,15 @@ resource availability, and feedback dependencies without rerunning selection.
 Cancellation stops further selection immediately; pages and state slots remain
 owned through their last submitted fence.
 
-The transport has two frame slots. Only ordinary decode and complete speculative
-generation may occupy both. Prefill, scored prefill, mixed execution, resume,
-vision, and state operations drain the window. Unknown or stale costs, grammar,
-copy-only proposals, host-fed pending tokens or committed cursors, history
-inputs, and phase transitions also require completion feedback. Dependency
-checks apply to the actual selected program. A finishing prefill exposes its
-decoder and checkpoint operation only after completion.
+The transport has two frame slots. Ordinary decode, complete speculative
+generation, and consecutive nonterminal `PREFILL` chunks may occupy both when
+they neither reach prompt completion or a conditioned-window limit nor arm or
+land on a checkpoint cut. Terminal prefill (`TERMINAL_PREFILL`), scored prefill,
+mixed execution, resume, vision, and state operations drain the window. Unknown
+or stale costs, grammar, copy-only proposals, host-fed pending tokens or
+committed cursors, history inputs, and phase transitions also require completion
+feedback. Dependency checks apply to the actual selected program. A finishing
+prefill exposes its decoder and checkpoint operation only after completion.
 
 Checkpoint retention uses the exact token endpoints supplied by the native
 frontend. Zero snapshot capacity disables all checkpoint cuts. Otherwise, the last
@@ -635,6 +681,7 @@ Defaults specify these preferences:
 | `adaptation_ms` | 100 | Service-price adaptation time |
 | `estimate_ttl_ns` | 30,000,000,000 | Timing freshness interval |
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates in speculative selection scores |
+| `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
 
 These weights express a throughput/cadence tradeoff. They are not graph timing
 measurements or latency guarantees. Setting fairness or age coefficients to zero

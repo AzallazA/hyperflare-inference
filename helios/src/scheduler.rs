@@ -919,9 +919,24 @@ impl RequestScheduler {
             .unwrap_or(0)
     }
 
+    pub(super) fn prefill_cursor(request: &LiveRequest) -> usize {
+        request.scheduled_consumed.max(request.consumed_tokens) as usize
+    }
+
     pub(super) fn resolve_prefill_kind(
         &self,
         request: &LiveRequest,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+    ) -> GraphKind {
+        self.resolve_prefill_kind_from(request, Self::prefill_cursor(request), capacity, work, cut)
+    }
+
+    pub(super) fn resolve_prefill_kind_from(
+        &self,
+        request: &LiveRequest,
+        start: usize,
         capacity: usize,
         work: usize,
         cut: Option<usize>,
@@ -933,7 +948,7 @@ impl RequestScheduler {
             .unwrap_or(request.prompt_tokens)
             .min(request.prefill_limit())
             .min(request.prompt_tokens);
-        let end = (request.consumed_tokens as usize).saturating_add(work);
+        let end = start.saturating_add(work);
         let window = self.terminal_prefill_window();
         let needs_terminal =
             end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
@@ -956,6 +971,15 @@ impl RequestScheduler {
         request: &LiveRequest,
         cut: Option<usize>,
     ) -> bool {
+        self.prefill_requires_terminal_completion_from(request, Self::prefill_cursor(request), cut)
+    }
+
+    pub(super) fn prefill_requires_terminal_completion_from(
+        &self,
+        request: &LiveRequest,
+        start: usize,
+        cut: Option<usize>,
+    ) -> bool {
         if request.prompt_logprobs || self.terminal_prefill_catalog.is_empty() {
             return false;
         }
@@ -963,7 +987,7 @@ impl RequestScheduler {
             .unwrap_or(request.prompt_tokens)
             .min(request.prefill_limit())
             .min(request.prompt_tokens);
-        let remaining = next_stop.saturating_sub(request.consumed_tokens as usize);
+        let remaining = next_stop.saturating_sub(start);
         if remaining == 0 {
             return false;
         }
@@ -971,12 +995,12 @@ impl RequestScheduler {
             let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {
                 return false;
             };
-            return self.prefill_work_through(request, max_terminal, cut) >= remaining;
+            return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;
         }
         let Some(&max_capacity) = self.prefill_catalog.last() else {
             return false;
         };
-        if self.prefill_work_through(request, max_capacity, cut) < remaining {
+        if self.prefill_work_from(request, start, max_capacity, cut) < remaining {
             return false;
         }
         let Some(&smallest_fit) = self.prefill_catalog.iter().find(|&&cap| cap >= remaining) else {
@@ -1150,10 +1174,35 @@ impl RequestScheduler {
         Ok(())
     }
 
+    fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
+        if plan
+            .checkpoint_plans
+            .iter()
+            .any(checkpoints::CapturePlan::requires_feedback)
+        {
+            return true;
+        }
+        plan.lanes.iter().any(|lane| {
+            let Ok(request) = self.request(lane.request) else {
+                return true;
+            };
+            let end = lane.start_position.saturating_add(lane.tokens as u64);
+            request.prompt_logprobs
+                || request.checkpoint_capture.is_some()
+                || end >= request.prompt_tokens as u64
+                || end >= request.prefill_limit() as u64
+        })
+    }
+
     pub fn plan_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
         let geometry = (plan.kind, plan.batch_capacity, plan.draft_tokens, plan.token_capacity,
             plan.packed_token_capacity, plan.prefill_capacity());
-        plan.requires_feedback || !matches!(plan.kind, GraphKind::Decode | GraphKind::Speculative)
+        let kind_requires_feedback = match plan.kind {
+            GraphKind::Prefill => self.prefill_step_requires_feedback(plan),
+            kind => !kind.pipelines(),
+        };
+        plan.requires_feedback
+            || kind_requires_feedback
             || self.capabilities.completion_inputs.iter().any(|(key, inputs)| *key == geometry && !inputs.is_empty())
             || plan.lanes.iter().any(|lane| self.request(lane.request).is_ok_and(|request|
                 request.grammar_constrained))

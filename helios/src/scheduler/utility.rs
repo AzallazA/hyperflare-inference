@@ -74,6 +74,8 @@ impl ServicePrice {
 }
 
 /// Values share one positive scaling factor across all candidates in a plan.
+/// `delivery` is a served-time fairness price (value per served millisecond);
+/// `reference_delivery_ms` is the expected excluded wait per served round `sigma_i`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct LaneValue {
     pub prefill_token: f64,
@@ -91,9 +93,29 @@ impl LaneValue {
     }
 
     pub fn decode(&self, expected_output: f64, duration_ms: f64) -> f64 {
-        self.output_token * expected_output
-            + self.delivery
-            + self.age_price * self.reference_delivery_ms * (self.age_ms + duration_ms)
+        self.decode_within(expected_output, 0.0, duration_ms)
+    }
+
+    /// Decode value when the lane waits during `[0, preceding_ms]` and is served
+    /// during `[preceding_ms, horizon_ms]`.
+    pub fn decode_within(
+        &self,
+        expected_output: f64,
+        preceding_ms: f64,
+        horizon_ms: f64,
+    ) -> f64 {
+        debug_assert!(horizon_ms == 0.0 || preceding_ms <= horizon_ms);
+        let service_ms = (horizon_ms - preceding_ms).max(0.0);
+        let mut value = self.output_token * expected_output
+            + self.delivery * service_ms
+            + self.age_price * self.reference_delivery_ms * (self.age_ms + horizon_ms);
+        if service_ms > 0.0 {
+            // Only excluded lanes pay waiting age; serving removes waiting during service_ms.
+            value += self.age_price
+                * service_ms
+                * (self.age_ms + (horizon_ms + preceding_ms) / 2.0);
+        }
+        value
     }
 
     pub fn finish(&self, completion_ms: f64, horizon_ms: f64) -> f64 {
@@ -101,10 +123,8 @@ impl LaneValue {
         let mut value = self.terminal
             + self.age_price * self.reference_delivery_ms * (self.age_ms + horizon_ms);
         if horizon_ms > 0.0 {
-            // A terminal delivery stops its age clock before the sequence ends.
-            value += self.age_price
-                * (horizon_ms - completion_ms)
-                * (self.age_ms + (horizon_ms + completion_ms) / 2.0);
+            // A selected terminal row is being retired and then absent, so it is never excluded.
+            value += self.age_price * horizon_ms * (self.age_ms + horizon_ms / 2.0);
         }
         value
     }
@@ -332,18 +352,32 @@ mod tests {
             reference_delivery_ms: 27.0,
             ..Default::default()
         };
+        let excluded = LaneValue {
+            age_price: 0.4,
+            age_ms: 17.0,
+            reference_delivery_ms: 19.0,
+            ..Default::default()
+        };
         let total = 6.0;
-        for finish in [1.0, 3.0, 6.0] {
-            let value = terminal.finish(finish, total) + continuing.decode(8.0, total);
-            let selected = ValueRate::new(6_000_000, value, 0.5).score;
-            let mut reward = 256.0 + 6.0 + 8.0 * 64.0;
+        let total_age_price = terminal.age_price + continuing.age_price + excluded.age_price;
+        for finish in [0.0, 1.0, 3.0, 6.0] {
+            let value =
+                terminal.finish(finish, total) + continuing.decode_within(8.0, finish, total);
+            let selected = ValueRate::new(6_000_000, value, total_age_price).score;
+            let mut reward = 256.0 + 6.0 * (total - finish) + 8.0 * 64.0;
             let mut potential = 0.0;
-            let mut common = 0.0;
-            for (lane, until) in [(terminal, finish), (continuing, total)] {
-                reward -= lane.age_price * (lane.age_ms * until + until * until / 2.0);
-                potential += lane.age_price * lane.reference_delivery_ms * lane.age_ms;
-                common += lane.age_price * (lane.age_ms + lane.reference_delivery_ms);
-            }
+            // Selected terminal lane is never excluded; continuing lane waits only during [0, finish].
+            potential += terminal.age_price * terminal.reference_delivery_ms * terminal.age_ms;
+            reward -= continuing.age_price * (continuing.age_ms * finish + finish * finish / 2.0);
+            potential +=
+                continuing.age_price * continuing.reference_delivery_ms * continuing.age_ms;
+            // Excluded lane waits for the full horizon and advances its continuation age by total.
+            reward -= excluded.age_price * (excluded.age_ms * total + total * total / 2.0);
+            potential -= excluded.age_price * excluded.reference_delivery_ms * total;
+            let common: f64 = [terminal, continuing, excluded]
+                .into_iter()
+                .map(|lane| lane.age_price * (lane.age_ms + lane.reference_delivery_ms))
+                .sum();
             assert!((selected - (reward + potential) / total - common).abs() < 1e-12);
         }
     }

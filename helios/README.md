@@ -478,8 +478,9 @@ delivery price initializes from its reference delivery interval. See
 `PolicyConfig` holds value coefficients, not time limits. Its defaults are an
 output-token value of 64 prompt-token units, token fairness 16, delivery
 fairness 4, decode-age price 0.1, terminal value 256, terminal-age price 1, a
-100 ms service-price adaptation time, a 30-second timing freshness interval, and
-adaptive-verification exponent 1. No millisecond cap applies to a frame or to
+100 ms service-price adaptation time, a 30-second timing freshness interval,
+adaptive-verification exponent 1, and a 64-token decode-batch coalescing
+horizon. No millisecond cap applies to a frame or to
 the queued frames together. When the oldest queued graph runs past its expected
 finish, further queueing stops until its completion arrives. The coefficients
 are preferences, not latency bounds. Mixed prefill/generation graphs are

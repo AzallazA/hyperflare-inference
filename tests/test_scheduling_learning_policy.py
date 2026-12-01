@@ -209,8 +209,8 @@ def test_invalid_gpu_sample_still_accounts_for_published_decode_service(policy):
     decision = s.choose([view(remaining=0)], 0)
     expected_token = replace(s.utility.prices["p"].tokens)
     expected_delivery = replace(s.utility.prices["p"].deliveries)
-    for price in (expected_token, expected_delivery):
-        price.observe(100, 1, UTILITY.adaptation_ms, history="service")
+    expected_token.observe(100, 1, UTILITY.adaptation_ms, history="service")
+    expected_delivery.observe(100, 100, UTILITY.adaptation_ms, history="service")
     finish(s, decision, 100, valid=False)
     prices = s.utility.prices["p"]
     assert prices.tokens.log_fraction == pytest.approx(expected_token.log_fraction)
@@ -347,7 +347,7 @@ def test_all_cohorts_reuse_one_sample_and_freeze_observed_fairness(monkeypatch):
     decision = s.choose(views, 0)
     assert calls == {"one": 1, "two": 1}
     assert s.utility.prices["d0"].tokens.maximum_rate == pytest.approx(0.1)
-    assert s.utility.ages["d0"][1] == pytest.approx(15)
+    assert s.utility.ages["d0"][1] == pytest.approx(0.0)
     assert decision.metadata["sampled_costs_ms"] == {"one": 0.01, "two": 1000}
 
 

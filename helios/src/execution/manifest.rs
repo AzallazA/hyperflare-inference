@@ -86,6 +86,10 @@ impl GraphKind {
         matches!(self, Self::Prefill | Self::TerminalPrefill | Self::ScoredPrefill)
     }
 
+    pub fn pipelines(self) -> bool {
+        matches!(self, Self::Decode | Self::Speculative | Self::Prefill)
+    }
+
     pub fn samples(self) -> bool {
         self.is_text_forward()
     }
