@@ -3,9 +3,21 @@
 
 """Share preparation operands while functional forwards allocate their own values."""
 
+from contextlib import nullcontext
 from math import prod
 
 import torch
+
+
+_POOL = ("declaration_tensor.pool",)
+_POOL_EXCLUDE = ("declaration_tensor.pool_exclude",)
+
+
+def set_declaration_pool(examples, pool, *, exclude_prefixes=()):
+    """Route subsequent declaration_tensor allocations into a ScratchPool (except excluded prefixes)."""
+    if examples is not None and pool is not None:
+        examples[_POOL] = pool
+        examples[_POOL_EXCLUDE] = tuple(exclude_prefixes)
 
 
 def declaration_tensor(examples, role, shape, dtype, device):
@@ -21,7 +33,12 @@ def declaration_tensor(examples, role, shape, dtype, device):
         storage = examples.get(storage_key)
         elements = prod(shape)
         if storage is None or storage.numel() < elements:
-            storage = examples[storage_key] = torch.zeros(shape, dtype=dtype, device=device)
+            pool = examples.get(_POOL)
+            excluded = examples.get(_POOL_EXCLUDE, ())
+            use_pool = pool is not None and not any(role.startswith(p) for p in excluded)
+            ctx = pool if use_pool else nullcontext()
+            with ctx:
+                storage = examples[storage_key] = torch.zeros(shape, dtype=dtype, device=device)
             # A superseded storage stays alive through the views earlier declarations hold (until the examples are
             # released), so callers build the largest shape of a role first; declaration_summary reports misses.
             stats = examples.setdefault(_ALLOCATIONS, {})

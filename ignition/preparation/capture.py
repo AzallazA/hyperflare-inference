@@ -214,6 +214,9 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
         ordered_names = _capture_order(names, compiled, coordinator)
         retired = False
         with phase(progress, label, total=len(names)) as stage:
+            # Guard against cyclic Python references holding a previous graph's Inductor pool0
+            # across generations under @_defer_full_collection() + retire_after_capture(gen=0).
+            capture_baseline = torch.cuda.memory_allocated(device)
             for name in ordered_names:
                 function = compiled.get(name, functions[name])
                 if isinstance(function, DeferredCompiledForward):
@@ -269,6 +272,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     cached = " (compiled cache hit)" if name in compiled and compiled[name].cache_hit else ""
                     progress(f"captured {name} in {monotonic() - started:.2f}s{cached}")
                 del function
+                if torch.cuda.memory_allocated(device) > capture_baseline + (64 << 20):
+                    release_unused()
     if retired:
         release_unused()
     torch.cuda.synchronize(device)
