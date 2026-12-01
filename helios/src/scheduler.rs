@@ -907,6 +907,12 @@ impl RequestScheduler {
         kind == GraphKind::Prefill && self.terminal_prefill_catalog.binary_search(&capacity).is_ok()
     }
 
+    /// Maximum SWA suffix dependency window (`PreparedDecoderSuffix(window=128)`):
+    /// a non-terminal prefill chunk must leave strictly more than 128 tokens before the
+    /// next stop so the following full-suffix prefill chunk establishes a fresh SWA boundary
+    /// via `replay_start` without reading prior chunk SWA KV.
+    const SUFFIX_REPLAY_WINDOW: usize = 128;
+
     pub(super) fn terminal_prefill_window(&self) -> usize {
         if self.terminal_prefill_catalog.is_empty() {
             return 0;
@@ -917,6 +923,30 @@ impl RequestScheduler {
             .filter(|capacity| self.terminal_prefill_catalog.binary_search(capacity).is_err())
             .max()
             .unwrap_or(0)
+            .min(Self::SUFFIX_REPLAY_WINDOW)
+    }
+
+    /// True when executing `(kind, capacity, work)` runs the full decoder suffix with a
+    /// self-contained SWA boundary, clearing `deferred_prefill` on completion.
+    ///
+    /// `GraphKind::TerminalPrefill` always clears deferred state. A regular `GraphKind::Prefill`
+    /// whose capacity is absent from `terminal_prefill_catalog` (compiled as a full L0..L39 graph
+    /// rather than encoder-only) also clears deferred state whenever `capacity` and `work` exceed
+    /// `SUFFIX_REPLAY_WINDOW`, because `PreparedDecoderSuffix(128)` skips `work - 128 > 0` tokens
+    /// and resets the SWA boundary via `replay_start`.
+    pub(super) fn completes_deferred_prefill(
+        &self,
+        kind: GraphKind,
+        capacity: usize,
+        work: usize,
+    ) -> bool {
+        if kind == GraphKind::TerminalPrefill {
+            return true;
+        }
+        kind == GraphKind::Prefill
+            && !self.is_non_terminal_prefill(kind, capacity)
+            && capacity > Self::SUFFIX_REPLAY_WINDOW
+            && work > Self::SUFFIX_REPLAY_WINDOW
     }
 
     pub(super) fn prefill_cursor(request: &LiveRequest) -> usize {
@@ -953,7 +983,10 @@ impl RequestScheduler {
         let needs_terminal =
             end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
         if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
-            return if request.deferred_prefill && needs_terminal {
+            return if request.deferred_prefill
+                && needs_terminal
+                && !self.completes_deferred_prefill(GraphKind::Prefill, capacity, work)
+            {
                 GraphKind::TerminalPrefill
             } else {
                 GraphKind::Prefill
@@ -992,10 +1025,21 @@ impl RequestScheduler {
             return false;
         }
         if request.deferred_prefill {
-            let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {
-                return false;
-            };
-            return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;
+            let can_complete_via_full_prefill = remaining > Self::SUFFIX_REPLAY_WINDOW
+                && self
+                    .prefill_catalog
+                    .iter()
+                    .find(|&&cap| cap >= remaining)
+                    .is_some_and(|&cap| {
+                        self.completes_deferred_prefill(GraphKind::Prefill, cap, remaining)
+                            && self.prefill_work_from(request, start, cap, cut) >= remaining
+                    });
+            if !can_complete_via_full_prefill {
+                let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {
+                    return false;
+                };
+                return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;
+            }
         }
         let Some(&max_capacity) = self.prefill_catalog.last() else {
             return false;
@@ -2761,6 +2805,7 @@ impl RequestScheduler {
         let mut window_snapshots = Vec::new();
         for (row, lane) in step.lanes.iter().enumerate() {
             let kind = step.lane_kind(row);
+            let non_terminal_prefill = self.is_non_terminal_prefill(kind, step.token_capacity);
             let Ok(request) = self.request_mut(lane.request) else {
                 continue;
             };
@@ -2848,7 +2893,12 @@ impl RequestScheduler {
                 request.accounting.credit(prefill, output, now_ns);
                 useful_tokens[lane.request.slot as usize] = prefill + u64::from(output);
             }
-            if kind == GraphKind::TerminalPrefill && record.status != 3 {
+            let clears_deferred = kind == GraphKind::TerminalPrefill
+                || (kind == GraphKind::Prefill
+                    && !non_terminal_prefill
+                    && step.token_capacity > Self::SUFFIX_REPLAY_WINDOW
+                    && (prefill as usize) > Self::SUFFIX_REPLAY_WINDOW);
+            if clears_deferred && record.status != 3 {
                 request.deferred_prefill = false;
             }
             request.consumed_tokens = record.consumed_tokens as u64;

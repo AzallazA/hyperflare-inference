@@ -799,7 +799,7 @@ impl RequestScheduler {
             let end = lane.start_position as usize + lane.tokens;
             let deferred_after = (request.deferred_prefill
                 || self.is_non_terminal_prefill(kind, step.token_capacity))
-                && kind != GraphKind::TerminalPrefill;
+                && !self.completes_deferred_prefill(kind, step.token_capacity, lane.tokens);
             let cut = accounting
                 .cuts
                 .iter()

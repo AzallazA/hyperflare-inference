@@ -3506,16 +3506,16 @@ fn terminal_age_starts_at_eos_and_survives_an_already_queued_decode() {
 
 #[test]
 fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_it_unset() {
-    // Only capacity 512 splits into non-terminal Prefill / TerminalPrefill (window = 256).
+    // Only capacity 512 splits into non-terminal Prefill / TerminalPrefill (window = 128).
     let mut s = engine_with_terminal_prefill(&[512]);
-    // Start with an expensive Snapshot estimate so chunk 0 skips the optional message cut at 768
+    // Start with an expensive Snapshot estimate so chunk 0 skips the optional message cut at 640
     // and selects non-terminal Prefill(512), setting deferred_prefill.
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, 10 * MS);
 
     let handle = s
         .admit(RequestSpec {
-            prompt: vec![1; 1024],
-            message_boundaries: vec![768, 1024],
+            prompt: vec![1; 896],
+            message_boundaries: vec![640, 896],
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
@@ -3538,14 +3538,14 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
     assert!(s.request(handle).unwrap().deferred_prefill);
 
     // Once Snapshot timing drops within the checkpoint budget, chunk 1 cuts at message boundary
-    // 768 (256 tokens). Because deferred_prefill is set, it must run TerminalPrefill(512) to
-    // rebuild complete continuation state before capturing the message checkpoint.
+    // 640 (128 tokens <= SWA replay window). Because deferred_prefill is set, it must run
+    // TerminalPrefill(512) to rebuild complete continuation state before capturing the checkpoint.
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
 
     let second = s.plan().unwrap();
     assert_eq!(
         (second.kind, second.token_capacity, second.lanes[0].tokens),
-        (GraphKind::TerminalPrefill, 512, 256)
+        (GraphKind::TerminalPrefill, 512, 128)
     );
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&second, fence).unwrap();
@@ -3564,8 +3564,8 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
     complete(&mut s, &msg_snap, fence, 0, false);
     assert!(!s.request(handle).unwrap().deferred_prefill);
 
-    // Final prefill finishes max_new_tokens=1 with deferred_prefill cleared, so the armed prompt
-    // capture transitions into a retiring Snapshot capture and stamps terminal_since_ns.
+    // Final prefill (256 tokens) finishes max_new_tokens=1 with deferred_prefill cleared, so the
+    // armed prompt capture transitions into a retiring Snapshot capture and stamps terminal_since_ns.
     let third = s.plan().unwrap();
     assert_eq!(
         (third.kind, third.token_capacity, third.lanes[0].tokens),
@@ -4910,13 +4910,13 @@ fn deferred_prefill_finish_early_skips_incomplete_terminal_snapshot() {
 
 #[test]
 fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode() {
-    // Only capacity 512 has a TerminalPrefill graph (window = 256).
+    // Only capacity 512 has a TerminalPrefill graph (window = 128).
     let mut s = engine_with_terminal_prefill(&[512]);
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, 10 * MS);
     let handle = s
         .admit(RequestSpec {
-            prompt: vec![5; 1024],
-            message_boundaries: vec![768, 1024],
+            prompt: vec![5; 896],
+            message_boundaries: vec![640, 896],
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: false,
@@ -4928,7 +4928,7 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
         .unwrap();
     initialize(&mut s, handle);
 
-    // Chunk 0 (0..512) skips the expensive 768 cut and runs non-terminal Prefill(512).
+    // Chunk 0 (0..512) skips the expensive 640 cut and runs non-terminal Prefill(512).
     let first = s.plan().unwrap();
     assert_eq!(
         (first.kind, first.token_capacity, first.lanes[0].tokens),
@@ -4940,9 +4940,9 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
     assert!(s.request(handle).unwrap().deferred_prefill);
     assert!(s.allocate_terminal_capture(handle).unwrap().is_none());
 
-    // Make Prefill(256) stale + refresh-ready while keeping Snapshot fresh and cheap so 768
-    // becomes a cut (256 remaining, outside the terminal catalog [512]) and RefreshStart would
-    // pick Prefill(256) if deferred_prefill were ignored.
+    // Make Prefill(128) stale + refresh-ready while keeping Snapshot fresh and cheap so 640
+    // becomes a cut (128 remaining <= SWA replay window, outside terminal catalog [512]) and
+    // RefreshStart would pick Prefill(128) if deferred_prefill were ignored.
     s.advance_to(s.now_ns + 60_000 * MS).unwrap();
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
     s.refresh.credit_ns = (100 * MS) as f64;
@@ -4950,8 +4950,8 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
     let second = s.plan().unwrap();
     assert_eq!(
         (second.kind, second.token_capacity, second.lanes[0].tokens),
-        (GraphKind::TerminalPrefill, 512, 256),
-        "deferred_prefill must force TerminalPrefill even for a 256-token cut and stale Prefill(256)"
+        (GraphKind::TerminalPrefill, 512, 128),
+        "deferred_prefill must force TerminalPrefill even for a 128-token cut and stale Prefill(128)"
     );
     assert!(!matches!(second.origin, PlanOrigin::RefreshStart(_)));
     let fence = Fence(s.submitted.0 + 1);
@@ -4975,7 +4975,7 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
         s.commit(&step, fence).unwrap();
         let emitted = usize::from(
             step.kind.is_prefill()
-                && step.lanes[0].start_position + step.lanes[0].tokens as u64 == 1024,
+                && step.lanes[0].start_position + step.lanes[0].tokens as u64 == 896,
         );
         complete_timed(&mut s, &step, fence, emitted, false, gpu_time(MS));
     }
@@ -7401,10 +7401,9 @@ fn unmeasured_terminal_prefill_discovery_uses_terminal_catalog_and_mixed_respect
         }
     }
     s.measured_graph_durations(&graphs).unwrap();
-    // 1024 > 512 (the largest non-terminal capacity), so completion requires TerminalPrefill(4096);
-    // even when deferred_prefill forces a 512-token tail onto TerminalPrefill(4096), discovery must
-    // use terminal_prefill_catalog rather than prefill_catalog.
-    let handle = add(&mut s, 1, 512, 32);
+    // A 64-token tail (<= 128 SWA window) under deferred_prefill forces TerminalPrefill(4096);
+    // discovery must use terminal_prefill_catalog rather than prefill_catalog.
+    let handle = add(&mut s, 1, 64, 32);
     s.request_mut(handle).unwrap().deferred_prefill = true;
     initialize(&mut s, handle);
     let plan = s.plan().unwrap();
@@ -7458,4 +7457,178 @@ fn interactive_policy_preserves_ttft_guard_and_two_frame_prefill_pipelining() {
     assert_eq!(p2.lanes[0].start_position, 512);
     assert!(!s.plan_requires_feedback(&p2));
     assert_eq!(s.ttft_remaining_chunks(s.request(h).unwrap()), 3);
+}
+
+#[test]
+fn skip_suffix_18432_terminal_prefill_window_and_remainders() {
+    // Model DS41 TP3 catalog with PREFILL=18432 and FLARE_DS41_PREFILL_SKIP_SUFFIX=18432:
+    // only 18432 splits into non-terminal Prefill (skips L20..L39) and TerminalPrefill,
+    // while smaller capacities 256..15360 are full L0..L39 graphs with PreparedDecoderSuffix(128).
+    let caps = [
+        128usize, 256, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 15360, 18432,
+    ];
+    let make_scheduler = || {
+        let mut s = RequestScheduler::new(
+            [7; 32],
+            SchedulerLimits {
+                max_active: 2,
+                request_slots: 2,
+                pages: 4096,
+                snapshots: 8,
+                max_sequence_tokens: 131_072,
+                prefill_chunk_size: 18432,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 16,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.prefill_graphs(&caps).unwrap();
+        s.terminal_prefill_graphs(&[18432]).unwrap();
+        let mut graphs = super::tests::duration_graphs(2);
+        graphs.retain(|g| !g.kind.is_prefill());
+        let mut handle_id = 200usize;
+        for &cap in &caps {
+            handle_id += 1;
+            let ns = if cap == 18432 {
+                // Non-terminal 18432 skips L20..L39 -> faster than TerminalPrefill(18432).
+                300 * MS
+            } else {
+                (cap as u64 * 18 + 2000) * 1000
+            };
+            graphs.push(crate::execution::GraphDescriptor {
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                name: format!("prefill-{cap}"),
+                kind: GraphKind::Prefill,
+                sampling_mode: SamplingMode::General,
+                draft_tokens: 0,
+                handle: handle_id,
+                batch_capacity: 1,
+                token_capacity: cap,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: ns,
+                input_bindings: vec![],
+            });
+        }
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: "terminal-prefill-18432".into(),
+            kind: GraphKind::TerminalPrefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 999,
+            batch_capacity: 1,
+            token_capacity: 18432,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 330 * MS,
+            input_bindings: vec![],
+        });
+        s.measured_graph_durations(&graphs).unwrap();
+        s.costs = super::tests::measured_costs(&graphs);
+        s
+    };
+
+    let s0 = make_scheduler();
+    assert_eq!(
+        s0.terminal_prefill_window(),
+        128,
+        "terminal_prefill_window must cap at the 128-token SWA replay window instead of 15360"
+    );
+
+    // Verify all remainders R after a full 18432 chunk:
+    // - R <= 128 (1, 64, 127, 128): penultimate 18432 MUST run TerminalPrefill so prefill128
+    //   has valid SWA KV history (PreparedDecoderSuffix is absent / skipped==0 at R<=128).
+    // - R > 128 (129, 2045, 10237, 14333): penultimate 18432 runs non-terminal Prefill(18432)
+    //   (skipping L20..L39!), and final chunk runs exact-fit full Prefill(cap) (clearing
+    //   deferred_prefill without padding up to TerminalPrefill(18432)).
+    let cases = [
+        (1usize, GraphKind::TerminalPrefill, GraphKind::Prefill, 128usize),
+        (64, GraphKind::TerminalPrefill, GraphKind::Prefill, 128),
+        (127, GraphKind::TerminalPrefill, GraphKind::Prefill, 128),
+        (128, GraphKind::TerminalPrefill, GraphKind::Prefill, 128),
+        (129, GraphKind::Prefill, GraphKind::Prefill, 256),
+        (2045, GraphKind::Prefill, GraphKind::Prefill, 2048),
+        (10237, GraphKind::Prefill, GraphKind::Prefill, 10240),
+        (14333, GraphKind::Prefill, GraphKind::Prefill, 14336),
+    ];
+
+    for (rem, expected_first_kind, expected_second_kind, expected_second_cap) in cases {
+        let mut s = make_scheduler();
+        let prompt_len = 18432 + rem;
+        let h = add(&mut s, 7, prompt_len, 8);
+        initialize(&mut s, h);
+
+        let first = s.plan().unwrap();
+        assert_eq!(
+            (first.kind, first.token_capacity, first.lanes[0].tokens),
+            (expected_first_kind, 18432, 18432),
+            "penultimate chunk mismatch for remainder R={rem}"
+        );
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&first, f1).unwrap();
+        complete(&mut s, &first, f1, 0, false);
+        assert_eq!(
+            s.request(h).unwrap().deferred_prefill,
+            expected_first_kind == GraphKind::Prefill,
+            "deferred_prefill mismatch after chunk 0 for R={rem}"
+        );
+
+        let second = s.plan().unwrap();
+        assert_eq!(
+            (second.kind, second.token_capacity, second.lanes[0].tokens),
+            (expected_second_kind, expected_second_cap, rem),
+            "final chunk mismatch for remainder R={rem}"
+        );
+        let f2 = Fence(s.submitted.0 + 1);
+        s.commit(&second, f2).unwrap();
+        complete(&mut s, &second, f2, 1, false);
+        let req = s.request(h).unwrap();
+        assert!(
+            !req.deferred_prefill,
+            "deferred_prefill must clear after full-suffix completion for R={rem}"
+        );
+        assert_eq!(req.consumed_tokens as usize, prompt_len, "R={rem}");
+        assert!(
+            matches!(req.phase, RequestPhase::Snapshot | RequestPhase::Decode),
+            "unexpected phase {:?} after final prefill for R={rem}",
+            req.phase
+        );
+    }
+
+    // 64K prompt (3 * 18432 + 10237 = 65533): all 3 full chunks run non-terminal Prefill(18432)
+    // and only the final 10237-token chunk runs full Prefill(10240) — zero wasted TerminalPrefill(18432).
+    let mut s = make_scheduler();
+    let h64 = add(&mut s, 9, 65533, 8);
+    initialize(&mut s, h64);
+    let mut chunks = Vec::new();
+    while s.request(h64).unwrap().consumed_tokens < 65533 {
+        let p = s.plan().unwrap();
+        chunks.push((p.kind, p.token_capacity, p.lanes[0].tokens));
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&p, f).unwrap();
+        let emitted = usize::from(p.lanes[0].start_position + p.lanes[0].tokens as u64 == 65533);
+        complete(&mut s, &p, f, emitted, false);
+    }
+    assert_eq!(
+        chunks,
+        vec![
+            (GraphKind::Prefill, 18432, 18432),
+            (GraphKind::Prefill, 18432, 18432),
+            (GraphKind::Prefill, 18432, 18432),
+            (GraphKind::Prefill, 10240, 10237),
+        ]
+    );
+    assert!(!s.request(h64).unwrap().deferred_prefill);
 }
