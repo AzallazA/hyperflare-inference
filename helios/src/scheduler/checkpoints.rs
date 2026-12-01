@@ -923,17 +923,24 @@ impl RequestScheduler {
                 None
             };
             if destination.is_none() {
-                let mut quote = plan.quote.clone();
-                if cut.role == RetentionRole::Anchor {
+                let fresh_anchor = cut.role == RetentionRole::Anchor;
+                let quote = if fresh_anchor {
                     let rank = RetentionRank {
                         use_epoch: accounting.demand_epoch,
                         role: cut.role,
                         consumed_tokens: cut.endpoint as u64,
                     };
-                    quote = self.quote_snapshots(1, 0, rank);
-                }
+                    self.quote_snapshots(1, 0, rank)
+                } else {
+                    plan.quote.clone()
+                };
                 if let Some(quote) = quote {
-                    if let Some(mut rows) = self.apply_snapshot_quote(&quote)? {
+                    let rows = if fresh_anchor {
+                        Some(self.apply_fresh_snapshot_quote(&quote)?)
+                    } else {
+                        self.apply_snapshot_quote(&quote)?
+                    };
+                    if let Some(mut rows) = rows {
                         if plan.reserve_guard {
                             let guard = rows.remove(0);
                             self.request_mut(handle)?.anchor_guard = Some(guard);
@@ -952,9 +959,8 @@ impl RequestScheduler {
                     consumed_tokens: plan.anchor as u64,
                 };
                 if let Some(quote) = self.quote_snapshots(1, 0, rank) {
-                    if let Some(rows) = self.apply_snapshot_quote(&quote)? {
-                        self.request_mut(handle)?.anchor_guard = rows.first().copied();
-                    }
+                    let rows = self.apply_fresh_snapshot_quote(&quote)?;
+                    self.request_mut(handle)?.anchor_guard = rows.first().copied();
                 }
             }
             if let Some(snapshot) = destination {
@@ -1094,7 +1100,7 @@ impl RequestScheduler {
         let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
         let quote = self.quote_snapshots_with_budget(1, 0, rank, Some(gain_tokens));
         let rows = match quote {
-            Some(quote) => self.apply_snapshot_quote(&quote)?,
+            Some(quote) => Some(self.apply_fresh_snapshot_quote(&quote)?),
             None => None,
         };
         let snapshot = rows.and_then(|rows| rows.first().copied());

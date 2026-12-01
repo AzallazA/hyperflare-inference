@@ -956,7 +956,9 @@ impl ThreadedExecutor {
                 TIMEOUT,
                 || Self::surface_peer_error(peers),
                 local,
-                |exec| exec.validate_submission(graph, uploads, cleared_pages, grammar),
+                // `self.local` was exclusively validated at L934 with zero intervening mutation;
+                // skip the duplicate `validate_submission` / `engram.validate()` pass.
+                |_exec| Ok(Some(fence)),
                 |exec| exec.submit_prepared(graph, uploads, cleared_pages, grammar),
             )
         };

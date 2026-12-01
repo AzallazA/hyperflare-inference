@@ -64,7 +64,7 @@ pub(super) struct PackedRoundShape {
 }
 
 const PREFILL_FILL_STRATA: usize = 2;
-const PREFILL_CTX_STRATA: usize = 3;
+const PREFILL_CTX_STRATA: usize = 4;
 const PREFILL_STRATA: usize = PREFILL_FILL_STRATA * PREFILL_CTX_STRATA;
 const PREFILL_CTX_SCALE: f64 = 4096.0;
 const PREFILL_MAX_UPWARD_EXTRAPOLATION: f64 = 4.0;
@@ -299,7 +299,7 @@ impl PrefillCostModel {
             self.predictor = None;
             return;
         }
-        self.strata[3].observe(PrefillSample { nanos, u: 1.0, h: 0.0 });
+        self.strata[PREFILL_CTX_STRATA].observe(PrefillSample { nanos, u: 1.0, h: 0.0 });
         self.predictor = Some(PrefillPredictor::constant(self.capacity, nanos));
     }
 
@@ -318,8 +318,10 @@ impl PrefillCostModel {
             0
         } else if start_position < 32768 {
             1
-        } else {
+        } else if start_position < 131_072 {
             2
+        } else {
+            3
         };
         self.strata[fill_bin * PREFILL_CTX_STRATA + ctx_bin]
             .observe(PrefillSample { nanos, u, h });
@@ -796,6 +798,7 @@ impl ActionCosts {
         self.entry(key).is_some_and(|estimate| estimate.fresh(self.now_ns, self.ttl_ns))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn fresh_duration(&self, kind: GraphKind, tokens: usize) -> Option<u64> {
         let batch = self.batches(kind).first().copied()?;
         let key = Key { drafts: 0, kind, batch, tokens, prefill: 0, packed: 0 };
@@ -1289,5 +1292,28 @@ mod tests {
                 "start={start}: 18432 ({ns_18k}) must beat 12288 ({ns_12k}) per token"
             );
         }
+    }
+
+    #[test]
+    fn fourth_prefill_context_stratum_retains_deep_context_slope_under_mid_context_traffic() {
+        let mut model = super::PrefillCostModel::new(18432);
+        // True affine model: 350 ms + 0.5 ms * (start / 4096) for full chunks.
+        let true_ns = |start: u64| 350_000_000 + (start / 4096) * 500_000;
+        model.observe(true_ns(0), 18432, 0, true);
+        model.observe(true_ns(16_384), 18432, 16_384, true);
+        model.observe(true_ns(262_144), 18432, 262_144, true); // stratum 3 (>= 131_072)
+        // Flood stratum 2 (32K..128K) with 12 samples so a 3-stratum model would have evicted 262K.
+        for i in 0..12u64 {
+            let start = 36_864 + (i % 4) * 18_432;
+            model.observe(true_ns(start), 18432, start, true);
+        }
+        let predictor = model.predictor.unwrap();
+        assert!(predictor.has_deep_context());
+        let pred_512k = predictor.predict(18432, 524_288);
+        let expected_512k = true_ns(524_288);
+        assert!(
+            (pred_512k as i64 - expected_512k as i64).abs() < 2_000_000,
+            "pred_512k={pred_512k} expected={expected_512k}"
+        );
     }
 }

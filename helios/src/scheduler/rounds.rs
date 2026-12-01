@@ -19,6 +19,7 @@ const REQUEST_CALIBRATION_ANCHOR_FLOOR: f64 = 0.05;
 const SURPLUS_HISTORY_CAPACITY: usize = 256;
 const SURPLUS_MIN_SAMPLES: usize = 4;
 const SURPLUS_FACTOR_MAX: f64 = 2.0;
+const SURPLUS_CACHE_DEPTHS: usize = 16;
 
 #[derive(Clone, Copy)]
 struct DepthCalibration {
@@ -125,6 +126,8 @@ struct SurplusHistory {
     deep_next: usize,
     depth_one: Vec<(f32, f32)>,
     depth_one_next: usize,
+    /// Per-`depth_cap` cached `SurplusTable`, invalidated only on `push()`.
+    cache: [std::sync::OnceLock<Option<SurplusTable>>; SURPLUS_CACHE_DEPTHS],
 }
 
 impl SurplusHistory {
@@ -134,6 +137,7 @@ impl SurplusHistory {
             deep_next: 0,
             depth_one: Vec::with_capacity(SURPLUS_HISTORY_CAPACITY),
             depth_one_next: 0,
+            cache: std::array::from_fn(|_| std::sync::OnceLock::new()),
         }
     }
 
@@ -155,6 +159,16 @@ impl SurplusHistory {
                 self.deep_next = (self.deep_next + 1) % SURPLUS_HISTORY_CAPACITY;
             }
         }
+        for cell in &mut self.cache {
+            cell.take();
+        }
+    }
+
+    fn table(&self, depth: usize) -> Option<&SurplusTable> {
+        let idx = depth.min(SURPLUS_CACHE_DEPTHS - 1);
+        self.cache[idx]
+            .get_or_init(|| self.build_table(idx))
+            .as_ref()
     }
 
     fn build_from_values(depth: usize, samples: usize, mut actual_vals: Vec<f64>, mut forecast_vals: Vec<f64>) -> SurplusTable {
@@ -431,8 +445,8 @@ impl Forecasts {
         self.surplus.push(actual, forecast);
     }
 
-    pub(super) fn surplus_table(&self, depth: usize) -> Option<SurplusTable> {
-        self.surplus.build_table(depth)
+    pub(super) fn surplus_table(&self, depth: usize) -> Option<&SurplusTable> {
+        self.surplus.table(depth)
     }
 
     #[cfg(test)]
