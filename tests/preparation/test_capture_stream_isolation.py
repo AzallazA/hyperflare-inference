@@ -106,3 +106,69 @@ def test_serving_warmup_enters_the_warmup_stream_without_compilation(monkeypatch
     assert entered and all(value is warm for value in entered), (
         "the serving warmup did not run entirely on the warmup stream")
     assert captured_on and all(value is stream for value in captured_on)
+
+
+def test_empty_graph_pool_clears_side_stream_cublas_workspaces_and_reseeds_warm(monkeypatch):
+    stream, warm, _, _ = _capture_streams(monkeypatch)
+    events = []
+    pool = SimpleNamespace(id=(0, 7))
+    snapshots = []
+
+    def fake_snapshot(pool_id, include_traces=False):
+        snapshots.append((pool_id, include_traces))
+        return [{"blocks": [{"state": "inactive"}]}]
+
+    monkeypatch.setattr(capture.torch.cuda, "memory_snapshot", fake_snapshot)
+    monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device: events.append(("sync", device)))
+    monkeypatch.setattr(capture.torch._C, "_cuda_clearCublasWorkspaces", lambda: events.append(("clear",)))
+    monkeypatch.setattr(capture.torch.cuda, "empty_cache", lambda: events.append(("empty_cache",)))
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda s, device: events.append(("seed", s is warm, device)))
+
+    capture.capture_forwards(
+        {"decode": _Forward()}, {"decode": SimpleNamespace(kind="decode")},
+        session=_session(), device="cuda:0", stream=stream, pool=pool,
+        compile_decoder=False)
+
+    assert snapshots == [((0, 7), False)]
+    # Initial seed before warmup, then sync -> clear -> empty_cache -> re-seed before capture loop.
+    assert events[:5] == [
+        ("seed", True, "cuda:0"),
+        ("sync", "cuda:0"),
+        ("clear",),
+        ("empty_cache",),
+        ("seed", True, "cuda:0"),
+    ]
+
+
+def test_populated_graph_pool_preserves_existing_cublas_workspaces(monkeypatch):
+    stream, warm, _, _ = _capture_streams(monkeypatch)
+    cleared = []
+    pool = (0, 9)
+    monkeypatch.setattr(
+        capture.torch.cuda,
+        "memory_snapshot",
+        lambda pool_id, include_traces=False: [{"blocks": [{"state": "active_allocated"}]}],
+    )
+    monkeypatch.setattr(capture.torch._C, "_cuda_clearCublasWorkspaces", lambda: cleared.append(True))
+
+    capture.capture_forwards(
+        {"decode": _Forward()}, {"decode": SimpleNamespace(kind="decode")},
+        session=_session(), device="cuda:0", stream=stream, pool=pool,
+        compile_decoder=False)
+
+    assert not cleared
+
+
+def test_clear_warmup_cublas_workspaces_honors_env_disable(monkeypatch):
+    stream, warm, _, _ = _capture_streams(monkeypatch)
+    cleared = []
+    monkeypatch.setenv("FLARE_CLEAR_WARMUP_CUBLAS_WORKSPACES", "0")
+    monkeypatch.setattr(capture.torch.cuda, "memory_snapshot", lambda *a, **kw: [])
+    monkeypatch.setattr(capture.torch._C, "_cuda_clearCublasWorkspaces", lambda: cleared.append(True))
+
+    capture.capture_forwards(
+        {"decode": _Forward()}, {"decode": SimpleNamespace(kind="decode")},
+        session=_session(), device="cuda:0", stream=stream, pool=(0, 3),
+        compile_decoder=False)
+
+    assert not cleared

@@ -5,6 +5,7 @@
 """Compile prepared model forwards and capture CUDA graphs for their shapes."""
 
 from contextlib import ExitStack, contextmanager, nullcontext
+import os
 from time import monotonic
 
 import torch
@@ -84,6 +85,59 @@ def _seed_warmup_workspaces(stream, device):
         operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
         torch.mm(operand, operand, out=torch.empty_like(operand))
     stream.synchronize()
+
+
+def _clear_warmup_cublas_workspaces_enabled():
+    raw = os.environ.get("FLARE_CLEAR_WARMUP_CUBLAS_WORKSPACES", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _pool_id(pool):
+    if pool is None:
+        return None
+    if isinstance(pool, tuple) and len(pool) == 2 and all(type(v) is int for v in pool):
+        return pool
+    pool_id = getattr(pool, "id", None)
+    if isinstance(pool_id, tuple) and len(pool_id) == 2 and all(type(v) is int for v in pool_id):
+        return pool_id
+    return None
+
+
+def _pool_has_active_blocks(pool):
+    pool_id = _pool_id(pool)
+    if pool_id is None:
+        return None
+    segments = torch.cuda.memory_snapshot(pool_id, include_traces=False)
+    return any(
+        block["state"] == "active_allocated"
+        for segment in segments
+        for block in segment["blocks"]
+    )
+
+
+def _clear_warmup_cublas_workspaces(warm, device, pool):
+    """Clear per-(handle, stream) cuBLAS workspaces warmed on recipe side streams before the
+    first capture into an empty graph pool, then re-seed the dedicated warmup stream.
+
+    ``_warmup_stream`` isolates main-stream warmups, but forwards that fork onto a persistent
+    side stream (such as ``IndexSideChain``) allocate that side stream's 8 MiB PyTorch cuBLAS
+    workspace inside transient/preparation storage during warmup. Clearing cached workspaces
+    before the first capture into an empty ``pool`` frees those leaked warmup blocks so the
+    first graph capture binds both main and side-stream cuBLAS workspaces inside ``pool``
+    (shared graph pool) instead of dragging an extra 8 MiB into retained storage. When ``pool``
+    already holds active blocks from earlier captures, workspaces are left untouched so earlier
+    graphs never lose their bound workspace addresses.
+    """
+    if not _clear_warmup_cublas_workspaces_enabled():
+        return False
+    has_active = _pool_has_active_blocks(pool)
+    if has_active is None or has_active:
+        return False
+    torch.cuda.synchronize(device)
+    torch._C._cuda_clearCublasWorkspaces()
+    torch.cuda.empty_cache()
+    _seed_warmup_workspaces(warm, device)
+    return True
 
 
 def _capture_order(names, compiled, coordinator):
@@ -182,6 +236,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         prepare_kwargs["_locked"] = True
                     compiled = cache.prepare_many(forwards, signatures, **prepare_kwargs)
                 warm.synchronize()
+                _clear_warmup_cublas_workspaces(warm, device, pool)
             with phase(progress, "Release serialized compiler state", total=len(compiled)) as stage:
                 released, counted = 0, set()
                 for forward in compiled.values():
@@ -210,6 +265,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 warm.synchronize()
                 stage.update(advance=1)
         stream.wait_stream(warm)
+        _clear_warmup_cublas_workspaces(warm, device, pool)
         torch.cuda.empty_cache()
         ordered_names = _capture_order(names, compiled, coordinator)
         retired = False
