@@ -622,12 +622,19 @@ fn compare(name: &str, a: Agents, tail: PrefillTailMerge, strict: bool) -> (Run,
 fn prefill_merge_on_the_ds41_agent_replay() {
     let (off, on) = compare("ds41 replay, tail merge on", DS41_REPLAY, PrefillTailMerge::On, false);
     compare("ds41 replay, no eviction", Agents { engine: ds41_roomy_engine, ..DS41_REPLAY }, PrefillTailMerge::On, true);
-    // The answer's end-of-sentence token no longer takes a launch and a message checkpoint.
-    assert!(on.message_checkpoints * 4 < off.message_checkpoints);
+    // With H1 (#660) budgeting interior conversation-anchor splits, even `off`
+    // (`prefill_merge_min_rows = 0`) eliminates redundant short message splits on
+    // non-thinking turns (1.00 launches/turn, <=2 message checkpoints across 275 turns).
+    assert!(
+        on.message_checkpoints <= off.message_checkpoints && on.message_checkpoints <= 4,
+        "expected minimal message checkpoints: on {} vs off {}",
+        on.message_checkpoints,
+        off.message_checkpoints
+    );
     assert!(
         (on.snapshot_launches as u128) * (off.turns as u128)
-            < (off.snapshot_launches as u128) * (on.turns as u128),
-        "expected fewer snapshot launches per turn: on {}/{} vs off {}/{}",
+            <= (off.snapshot_launches as u128) * (on.turns as u128),
+        "expected no more snapshot launches per turn: on {}/{} vs off {}/{}",
         on.snapshot_launches,
         on.turns,
         off.snapshot_launches,

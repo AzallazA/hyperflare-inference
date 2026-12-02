@@ -466,12 +466,24 @@ impl RequestScheduler {
         Some((whole, split_ns))
     }
 
+    /// DeepSeek-V4.1 thinking templates without tools drop the generation prompt (`<think>`)
+    /// when rendering earlier turns, so the prompt-end checkpoint cannot be reused as Turn N+1's
+    /// conversation anchor. Retain the interior last-message anchor whenever extra work is enabled.
+    fn preserve_reasoning_interior_anchor(&self, request: &LiveRequest) -> bool {
+        self.policy.checkpoint_extra_work_fraction > 0.0
+            && request.reasoning_prompt
+            && !request.tools
+    }
+
     pub(super) fn request_anchor_endpoint(&self, request: &LiveRequest) -> Option<usize> {
         if self.limits.snapshots == 0 {
             return None;
         }
         let raw_anchor = request.checkpoint_anchor();
-        if raw_anchor >= request.prompt_tokens || request.prefix_tokens == raw_anchor as u64 {
+        if raw_anchor >= request.prompt_tokens
+            || request.prefix_tokens == raw_anchor as u64
+            || self.preserve_reasoning_interior_anchor(request)
+        {
             return Some(raw_anchor);
         }
         if let Some((latched_raw, latched_prompt, chosen)) = request.checkpoints.budgeted_anchor
@@ -605,7 +617,9 @@ impl RequestScheduler {
         // allowance (reducing to exact zero split cost when `fraction == 0.0`).
         // Unknown prefill costs retain best-effort interior anchors under nonzero
         // fractions and fall back to the zero-split prompt end under zero fraction.
-        let (anchor, anchor_split_ns) = if raw_anchor < request.prompt_tokens {
+        let (anchor, anchor_split_ns) = if raw_anchor < request.prompt_tokens
+            && !self.preserve_reasoning_interior_anchor(request)
+        {
             if raw_anchor > start {
                 let (chosen, split_ns) = match Self::anchor_split_ns(
                     request,
@@ -911,6 +925,7 @@ impl RequestScheduler {
         }
         let prompt_tokens = request.prompt_tokens;
         let latch = (raw_anchor < prompt_tokens
+            && !self.preserve_reasoning_interior_anchor(request)
             && request.prefix_tokens != raw_anchor as u64
             && request.consumed_tokens >= prompt_tokens as u64)
             .then_some((raw_anchor, prompt_tokens, anchor));
