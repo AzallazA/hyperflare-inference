@@ -1093,9 +1093,17 @@ impl NativeModel {
                 .iter()
                 .any(NativeResources::has_any_peer_copy_graphs)
                 .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
-            let lazy_count = model.ranks.first().map_or(0, NativeResources::lazy_graph_count);
-            if lazy_count > 0 {
-                let slots = crate::execution::lazy_prefill_cache_slots();
+            let lazy_prefill = model
+                .ranks
+                .first()
+                .map_or(0, NativeResources::lazy_prefill_count);
+            let lazy_spec = model
+                .ranks
+                .first()
+                .map_or(0, NativeResources::lazy_spec_count);
+            if lazy_prefill > 0 || lazy_spec > 0 {
+                let prefill_slots = crate::execution::lazy_prefill_cache_slots();
+                let spec_slots = crate::execution::lazy_spec_cache_slots();
                 let reserve_mib = model
                     .ranks
                     .iter()
@@ -1103,9 +1111,15 @@ impl NativeModel {
                     .max()
                     .unwrap_or(0)
                     .div_ceil(1 << 20);
-                phase.finish(format!(
-                    "concurrency {active} · {lazy_count} lazy graphs ({slots} cached, {reserve_mib} MiB reserve)"
-                ));
+                if lazy_spec > 0 {
+                    phase.finish(format!(
+                        "concurrency {active} · {lazy_prefill} prefill ({prefill_slots} cached) + {lazy_spec} spec ({spec_slots} cached) lazy graphs ({reserve_mib} MiB reserve)"
+                    ));
+                } else {
+                    phase.finish(format!(
+                        "concurrency {active} · {lazy_prefill} lazy graphs ({prefill_slots} cached, {reserve_mib} MiB reserve)"
+                    ));
+                }
             } else {
                 phase.finish(format!("concurrency {active}"));
             }

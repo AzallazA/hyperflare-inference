@@ -1029,6 +1029,7 @@ struct Resources {
     input_copies: InputCopyBatches,
     park_mode: ParkMode,
     lazy_graphs: super::LazyGraphCache<usize>,
+    lazy_spec_graphs: super::LazyGraphCache<usize>,
 }
 
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
@@ -1196,8 +1197,23 @@ impl GraphExecutor {
             .clone()
             .map(|binding| crate::engram::Transfers::new(binding, &manifest))
             .transpose()?;
-        let lazy_slots = if manifest.lazy_graphs.iter().any(Option::is_some) {
+        let lazy_prefill_slots = if manifest
+            .graphs
+            .iter()
+            .zip(&manifest.lazy_graphs)
+            .any(|(g, lazy)| lazy.is_some() && g.kind != GraphKind::Speculative)
+        {
             super::lazy_prefill_cache_slots()
+        } else {
+            0
+        };
+        let lazy_spec_slots = if manifest
+            .graphs
+            .iter()
+            .zip(&manifest.lazy_graphs)
+            .any(|(g, lazy)| lazy.is_some() && g.kind == GraphKind::Speculative)
+        {
+            super::lazy_spec_cache_slots()
         } else {
             0
         };
@@ -1211,7 +1227,8 @@ impl GraphExecutor {
                 engram,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 park_mode,
-                lazy_graphs: super::LazyGraphCache::new(lazy_slots),
+                lazy_graphs: super::LazyGraphCache::new(lazy_prefill_slots),
+                lazy_spec_graphs: super::LazyGraphCache::new(lazy_spec_slots),
             }),
             resolved_uploads: Vec::with_capacity(upload_capacity),
             startup_next: 0,
@@ -1625,7 +1642,12 @@ impl GraphExecutor {
             // instantiation error aborts before mutating cache pages or engram state.
             let graph_handle = if let Some(template) = lazy_template {
                 let model = &resources.model;
-                resources.lazy_graphs.resolve(
+                let cache = if graph.kind == GraphKind::Speculative {
+                    &mut resources.lazy_spec_graphs
+                } else {
+                    &mut resources.lazy_graphs
+                };
+                cache.resolve(
                     graph_index,
                     fence,
                     completed_fence,
@@ -1949,6 +1971,11 @@ impl GraphExecutor {
         if drained {
             let model = &resources.model;
             resources.lazy_graphs.clear(|exec| {
+                // SAFETY: Both streams just synchronized (`drained == true`) and
+                // `NativeResources` outlives `GraphExecutor`.
+                let _ = unsafe { model.destroy_graph_exec(exec) };
+            });
+            resources.lazy_spec_graphs.clear(|exec| {
                 // SAFETY: Both streams just synchronized (`drained == true`) and
                 // `NativeResources` outlives `GraphExecutor`.
                 let _ = unsafe { model.destroy_graph_exec(exec) };
