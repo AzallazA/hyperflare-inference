@@ -295,24 +295,36 @@ impl RequestScheduler {
                 &self.prefill_catalog
             };
             let terminal_only = self.prefill_requires_terminal_completion_from(request, start, cut);
-            for &capacity in catalog {
-                let work = self.prefill_work_from(request, start, capacity, cut);
-                if work == 0 {
-                    continue;
+            let scan_prefill = |skip_nonterminal: bool| -> f64 {
+                let mut best = 0.0f64;
+                for &capacity in catalog {
+                    let work = self.prefill_work_from(request, start, capacity, cut);
+                    if work == 0 {
+                        continue;
+                    }
+                    let first_output = start + work == request.prompt_tokens;
+                    let kind = self.resolve_prefill_kind_from(request, start, capacity, work, cut);
+                    if skip_nonterminal && kind == GraphKind::Prefill {
+                        continue;
+                    }
+                    if let Some(ns) = self
+                        .costs
+                        .prefill_duration(kind, capacity, work, request.consumed_tokens)
+                        .filter(|n| *n > 0)
+                    {
+                        let per_ms = 1e6 / ns as f64;
+                        best = best.max((work as f64 + f64::from(first_output)) * per_ms);
+                    }
                 }
-                let first_output = start + work == request.prompt_tokens;
-                let kind = self.resolve_prefill_kind_from(request, start, capacity, work, cut);
-                if terminal_only && kind == GraphKind::Prefill {
-                    continue;
-                }
-                if let Some(ns) = self
-                    .costs
-                    .prefill_duration(kind, capacity, work, request.consumed_tokens)
-                    .filter(|n| *n > 0)
-                {
-                    let per_ms = 1e6 / ns as f64;
-                    token_rate = token_rate.max((work as f64 + f64::from(first_output)) * per_ms);
-                }
+                best
+            };
+            token_rate = token_rate.max(scan_prefill(terminal_only));
+            if token_rate == 0.0
+                && terminal_only
+                && self.has_active_age_priced_stream()
+                && !self.prefill_must_complete_terminally_from(request, start, cut)
+            {
+                token_rate = token_rate.max(scan_prefill(false));
             }
         } else {
             let mut curve: Option<(u64, Vec<f64>)> = None;

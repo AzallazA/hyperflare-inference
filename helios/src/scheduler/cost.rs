@@ -705,6 +705,106 @@ impl ActionCosts {
         self.prefill_entry(kind, capacity).flatten()
     }
 
+    /// Positive duration estimate for an unmeasured pure-prefill capacity derived
+    /// strictly from already-measured GPU durations: first a measured sibling
+    /// (`Prefill` <-> `TerminalPrefill`) at the same capacity, else linear
+    /// interpolation between the nearest measured smaller peer (or the fastest
+    /// measured decode step as a forward-pass floor) and the nearest measured
+    /// strictly larger peer. Returns `None` when no larger measured peer or
+    /// positive floor exists.
+    pub fn interpolated_prefill_duration(
+        &self,
+        kind: GraphKind,
+        capacity: usize,
+        work: usize,
+        start_position: u64,
+    ) -> Option<u64> {
+        let sibling = match kind {
+            GraphKind::Prefill => Some(GraphKind::TerminalPrefill),
+            GraphKind::TerminalPrefill => Some(GraphKind::Prefill),
+            GraphKind::ScoredPrefill => None,
+            _ => return None,
+        };
+        if let Some(sib) = sibling
+            && let Some(pred) = self.prefill_predictor(sib, capacity)
+        {
+            return Some(pred.predict(work, start_position).max(1));
+        }
+        let mut lo: Option<(usize, bool, u64)> = None;
+        let mut hi: Option<(usize, bool, u64)> = None;
+        let mut decode_floor: Option<u64> = None;
+        for (key, estimate) in &self.entries {
+            if estimate.nanos == 0 {
+                continue;
+            }
+            if matches!(
+                key.kind,
+                GraphKind::Decode | GraphKind::Speculative | GraphKind::Resume
+            ) {
+                decode_floor = Some(decode_floor.map_or(estimate.nanos, |f| f.min(estimate.nanos)));
+                continue;
+            }
+            if key.batch != 1 || key.tokens == capacity {
+                continue;
+            }
+            if key.kind != kind && Some(key.kind) != sibling {
+                continue;
+            }
+            let same_kind = key.kind == kind;
+            if key.tokens > capacity {
+                if hi.is_some_and(|(c, cur_same, _)| {
+                    key.tokens > c || (key.tokens == c && cur_same && !same_kind)
+                }) {
+                    continue;
+                }
+            } else if lo.is_some_and(|(c, cur_same, _)| {
+                key.tokens < c || (key.tokens == c && cur_same && !same_kind)
+            }) {
+                continue;
+            }
+            let mut pred = estimate
+                .prefill
+                .as_ref()
+                .and_then(|model| model.predictor)
+                .unwrap_or_else(|| PrefillPredictor::constant(key.tokens, estimate.nanos));
+            if !pred.has_deep_context()
+                && let Some(theta2) = self.borrowed_prefill_context_slope(key.kind, key.tokens)
+            {
+                pred = pred.with_borrowed_context_slope(theta2);
+            }
+            let full_ns = pred.predict(key.tokens, start_position);
+            if full_ns == 0 {
+                continue;
+            }
+            let better_at_same_cap = |cur_same: bool, cur_ns: u64| {
+                (same_kind && !cur_same) || (same_kind == cur_same && full_ns < cur_ns)
+            };
+            if key.tokens > capacity {
+                if hi.is_none_or(|(c, cur_same, cur_ns)| {
+                    key.tokens < c || (key.tokens == c && better_at_same_cap(cur_same, cur_ns))
+                }) {
+                    hi = Some((key.tokens, same_kind, full_ns));
+                }
+            } else if lo.is_none_or(|(c, cur_same, cur_ns)| {
+                key.tokens > c || (key.tokens == c && better_at_same_cap(cur_same, cur_ns))
+            }) {
+                lo = Some((key.tokens, same_kind, full_ns));
+            }
+        }
+        let (c_hi, _, t_hi) = hi?;
+        let (c_lo, t_lo) = match lo {
+            Some((c, _, t)) => (c, t),
+            None => (0, decode_floor?.min(t_hi)),
+        };
+        if t_hi <= t_lo {
+            return Some(t_hi.max(1));
+        }
+        let span = (c_hi - c_lo) as u128;
+        let offset = (capacity - c_lo) as u128;
+        let interp = u128::from(t_lo) + (u128::from(t_hi - t_lo) * offset) / span;
+        Some((interp.min(u128::from(u64::MAX)) as u64).max(1))
+    }
+
     fn borrowed_prefill_context_slope(&self, kind: GraphKind, capacity: usize) -> Option<f64> {
         let slot = prefill_kind_slot(kind)?;
         self.prefill_context_slopes[slot]
@@ -1314,6 +1414,293 @@ mod tests {
         assert!(
             (pred_512k as i64 - expected_512k as i64).abs() < 2_000_000,
             "pred_512k={pred_512k} expected={expected_512k}"
+        );
+    }
+
+    #[test]
+    fn interpolated_prefill_duration_uses_sibling_or_measured_peers() {
+        use crate::execution::ExecutionTiming;
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+
+        let make = |name: &str, kind: GraphKind, batch: usize, cap: usize| GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let step_for = |kind: GraphKind, batch: usize, cap: usize, tokens: usize| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position: 0,
+                tokens,
+            }],
+            requires_feedback: true,
+        };
+        let timing = |ns: u64| {
+            let mut gpu_ns = [None; 16];
+            gpu_ns[0] = Some(ns);
+            ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None }
+        };
+
+        let graphs = vec![
+            make("p2048", GraphKind::Prefill, 1, 2048),
+            make("p4096", GraphKind::Prefill, 1, 4096),
+            make("p16384", GraphKind::Prefill, 1, 16384),
+            make("t2048", GraphKind::TerminalPrefill, 1, 2048),
+            make("d1", GraphKind::Decode, 1, 1),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        costs.advance_to(1_000_000_000, 30_000_000_000);
+
+        assert_eq!(costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0), None);
+
+        costs.observe(&step_for(GraphKind::Prefill, 1, 16384, 16384), timing(1_302_000_000));
+        assert_eq!(costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0), None);
+        costs.observe(&step_for(GraphKind::Decode, 1, 1, 1), timing(18_000_000));
+        let est_4k = costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0).unwrap();
+        let expected_4k = 18_000_000 + (1_302_000_000 - 18_000_000) / 4;
+        assert_eq!(est_4k, expected_4k);
+        assert!(u128::from(est_4k) * 16384 > u128::from(1_302_000_000u64) * 4096);
+
+        costs.observe(&step_for(GraphKind::TerminalPrefill, 1, 2048, 2048), timing(240_000_000));
+        assert_eq!(
+            costs.interpolated_prefill_duration(GraphKind::Prefill, 2048, 2048, 0),
+            Some(240_000_000)
+        );
+        let est_4k_peer = costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0).unwrap();
+        let expected_4k_peer = 240_000_000 + (1_302_000_000 - 240_000_000) * 2048 / 14336;
+        assert_eq!(est_4k_peer, expected_4k_peer);
+    }
+
+    #[test]
+    fn interpolated_prefill_duration_is_order_independent_for_same_kind_and_sibling() {
+        use crate::execution::ExecutionTiming;
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+
+        let make = |name: &str, kind: GraphKind, batch: usize, cap: usize| GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let step_for = |kind: GraphKind, batch: usize, cap: usize, tokens: usize| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position: 0,
+                tokens,
+            }],
+            requires_feedback: true,
+        };
+        let timing = |ns: u64| {
+            let mut gpu_ns = [None; 16];
+            gpu_ns[0] = Some(ns);
+            ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None }
+        };
+
+        let build = |prefill_first: bool, with_lo: bool| -> ActionCosts {
+            let mut graphs = vec![
+                make("p4096", GraphKind::Prefill, 1, 4096),
+                make("t4096", GraphKind::TerminalPrefill, 1, 4096),
+                make("d1", GraphKind::Decode, 1, 1),
+            ];
+            if prefill_first {
+                graphs.push(make("p2048", GraphKind::Prefill, 1, 2048));
+                graphs.push(make("t2048", GraphKind::TerminalPrefill, 1, 2048));
+                graphs.push(make("p16384", GraphKind::Prefill, 1, 16384));
+                graphs.push(make("t16384", GraphKind::TerminalPrefill, 1, 16384));
+            } else {
+                graphs.push(make("t2048", GraphKind::TerminalPrefill, 1, 2048));
+                graphs.push(make("p2048", GraphKind::Prefill, 1, 2048));
+                graphs.push(make("t16384", GraphKind::TerminalPrefill, 1, 16384));
+                graphs.push(make("p16384", GraphKind::Prefill, 1, 16384));
+            }
+            let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+            costs.advance_to(1_000_000_000, 30_000_000_000);
+            costs.observe(&step_for(GraphKind::Decode, 1, 1, 1), timing(18_000_000));
+            costs.observe(&step_for(GraphKind::Prefill, 1, 16384, 16384), timing(1_312_000_000));
+            costs.observe(
+                &step_for(GraphKind::TerminalPrefill, 1, 16384, 16384),
+                timing(1_200_000_000),
+            );
+            if with_lo {
+                costs.observe(&step_for(GraphKind::Prefill, 1, 2048, 2048), timing(250_000_000));
+                costs.observe(
+                    &step_for(GraphKind::TerminalPrefill, 1, 2048, 2048),
+                    timing(210_000_000),
+                );
+            }
+            costs
+        };
+
+        let pf_no_lo = build(true, false);
+        let tf_no_lo = build(false, false);
+        assert_eq!(
+            pf_no_lo.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            Some(341_500_000)
+        );
+        assert_eq!(
+            pf_no_lo.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            tf_no_lo.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0)
+        );
+        assert_eq!(
+            pf_no_lo.interpolated_prefill_duration(GraphKind::TerminalPrefill, 4096, 4096, 0),
+            Some(313_500_000)
+        );
+        assert_eq!(
+            pf_no_lo.interpolated_prefill_duration(GraphKind::TerminalPrefill, 4096, 4096, 0),
+            tf_no_lo.interpolated_prefill_duration(GraphKind::TerminalPrefill, 4096, 4096, 0)
+        );
+
+        let pf_with_lo = build(true, true);
+        let tf_with_lo = build(false, true);
+        let expected_p = 250_000_000 + (1_312_000_000 - 250_000_000) * 2048 / 14336;
+        let expected_t = 210_000_000 + (1_200_000_000 - 210_000_000) * 2048 / 14336;
+        assert_eq!(
+            pf_with_lo.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            Some(expected_p)
+        );
+        assert_eq!(
+            pf_with_lo.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            tf_with_lo.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0)
+        );
+        assert_eq!(
+            pf_with_lo.interpolated_prefill_duration(GraphKind::TerminalPrefill, 4096, 4096, 0),
+            Some(expected_t)
+        );
+        assert_eq!(
+            pf_with_lo.interpolated_prefill_duration(GraphKind::TerminalPrefill, 4096, 4096, 0),
+            tf_with_lo.interpolated_prefill_duration(GraphKind::TerminalPrefill, 4096, 4096, 0)
+        );
+    }
+
+    #[test]
+    fn interpolated_prefill_duration_isolates_scored_prefill_and_clamps_non_monotonic_timings() {
+        use crate::execution::ExecutionTiming;
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+
+        let make = |name: &str, kind: GraphKind, batch: usize, cap: usize| GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let step_for = |kind: GraphKind, batch: usize, cap: usize, tokens: usize| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position: 0,
+                tokens,
+            }],
+            requires_feedback: true,
+        };
+        let timing = |ns: u64| {
+            let mut gpu_ns = [None; 16];
+            gpu_ns[0] = Some(ns);
+            ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None }
+        };
+
+        let scored_graphs = vec![
+            make("p2048", GraphKind::Prefill, 1, 2048),
+            make("t2048", GraphKind::TerminalPrefill, 1, 2048),
+            make("p16384", GraphKind::Prefill, 1, 16384),
+            make("t16384", GraphKind::TerminalPrefill, 1, 16384),
+            make("s2048", GraphKind::ScoredPrefill, 1, 2048),
+            make("s4096", GraphKind::ScoredPrefill, 1, 4096),
+            make("s16384", GraphKind::ScoredPrefill, 1, 16384),
+            make("d1", GraphKind::Decode, 1, 1),
+        ];
+        let mut costs = ActionCosts::prepared(&scored_graphs, 1).unwrap();
+        costs.advance_to(1_000_000_000, 30_000_000_000);
+        costs.observe(&step_for(GraphKind::Decode, 1, 1, 1), timing(18_000_000));
+        costs.observe(&step_for(GraphKind::Prefill, 1, 2048, 2048), timing(200_000_000));
+        costs.observe(&step_for(GraphKind::TerminalPrefill, 1, 2048, 2048), timing(210_000_000));
+        costs.observe(&step_for(GraphKind::Prefill, 1, 16384, 16384), timing(1_300_000_000));
+        costs.observe(&step_for(GraphKind::TerminalPrefill, 1, 16384, 16384), timing(1_310_000_000));
+        assert_eq!(costs.interpolated_prefill_duration(GraphKind::ScoredPrefill, 2048, 2048, 0), None);
+        assert_eq!(costs.interpolated_prefill_duration(GraphKind::ScoredPrefill, 4096, 4096, 0), None);
+
+        costs.observe(&step_for(GraphKind::ScoredPrefill, 1, 16384, 16384), timing(1_600_000_000));
+        let expected_scored = 18_000_000 + (1_600_000_000 - 18_000_000) * 4096 / 16384;
+        assert_eq!(
+            costs.interpolated_prefill_duration(GraphKind::ScoredPrefill, 4096, 4096, 0),
+            Some(expected_scored)
+        );
+
+        let mono_graphs = vec![
+            make("p2048", GraphKind::Prefill, 1, 2048),
+            make("p4096", GraphKind::Prefill, 1, 4096),
+            make("p16384", GraphKind::Prefill, 1, 16384),
+            make("d1", GraphKind::Decode, 1, 1),
+        ];
+        let mut inverted = ActionCosts::prepared(&mono_graphs, 1).unwrap();
+        inverted.advance_to(1_000_000_000, 30_000_000_000);
+        inverted.observe(&step_for(GraphKind::Prefill, 1, 2048, 2048), timing(500_000_000));
+        inverted.observe(&step_for(GraphKind::Prefill, 1, 16384, 16384), timing(300_000_000));
+        assert_eq!(
+            inverted.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            Some(300_000_000)
+        );
+
+        let mut equal_peers = ActionCosts::prepared(&mono_graphs, 1).unwrap();
+        equal_peers.advance_to(1_000_000_000, 30_000_000_000);
+        equal_peers.observe(&step_for(GraphKind::Prefill, 1, 2048, 2048), timing(300_000_000));
+        equal_peers.observe(&step_for(GraphKind::Prefill, 1, 16384, 16384), timing(300_000_000));
+        assert_eq!(
+            equal_peers.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            Some(300_000_000)
+        );
+
+        let mut high_floor = ActionCosts::prepared(&mono_graphs, 1).unwrap();
+        high_floor.advance_to(1_000_000_000, 30_000_000_000);
+        high_floor.observe(&step_for(GraphKind::Decode, 1, 1, 1), timing(400_000_000));
+        high_floor.observe(&step_for(GraphKind::Prefill, 1, 16384, 16384), timing(250_000_000));
+        assert_eq!(
+            high_floor.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            Some(250_000_000)
         );
     }
 }

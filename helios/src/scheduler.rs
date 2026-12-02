@@ -678,6 +678,7 @@ pub struct RequestScheduler {
     speculative_catalog: Vec<(usize, Vec<usize>)>,
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
+    terminal_prefill_window: usize,
     scored_prefill_catalog: Vec<usize>,
     mixed_catalog: Vec<(usize, usize, usize)>,
     forecasts: rounds::Forecasts,
@@ -778,6 +779,7 @@ impl RequestScheduler {
             speculative_catalog: Default::default(),
             prefill_catalog: prefill_capacities(limits.prefill_chunk_size).collect(),
             terminal_prefill_catalog: Vec::new(),
+            terminal_prefill_window: 0,
             scored_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
             forecasts,
@@ -830,6 +832,7 @@ impl RequestScheduler {
             );
         }
         self.prefill_catalog = catalog;
+        self.recompute_terminal_prefill_window();
         Ok(())
     }
 
@@ -906,7 +909,22 @@ impl RequestScheduler {
             );
         }
         self.terminal_prefill_catalog = catalog;
+        self.recompute_terminal_prefill_window();
         Ok(())
+    }
+
+    fn recompute_terminal_prefill_window(&mut self) {
+        self.terminal_prefill_window = if self.terminal_prefill_catalog.is_empty() {
+            0
+        } else {
+            self.prefill_catalog
+                .iter()
+                .copied()
+                .filter(|capacity| self.terminal_prefill_catalog.binary_search(capacity).is_err())
+                .max()
+                .unwrap_or(0)
+                .min(Self::SUFFIX_REPLAY_WINDOW)
+        };
     }
 
     pub(super) fn is_non_terminal_prefill(&self, kind: GraphKind, capacity: usize) -> bool {
@@ -920,16 +938,7 @@ impl RequestScheduler {
     const SUFFIX_REPLAY_WINDOW: usize = 128;
 
     pub(super) fn terminal_prefill_window(&self) -> usize {
-        if self.terminal_prefill_catalog.is_empty() {
-            return 0;
-        }
-        self.prefill_catalog
-            .iter()
-            .copied()
-            .filter(|capacity| self.terminal_prefill_catalog.binary_search(capacity).is_err())
-            .max()
-            .unwrap_or(0)
-            .min(Self::SUFFIX_REPLAY_WINDOW)
+        self.terminal_prefill_window
     }
 
     /// True when executing `(kind, capacity, work)` runs the full decoder suffix with a
@@ -990,7 +999,6 @@ impl RequestScheduler {
             end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
         if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
             return if request.deferred_prefill
-                && needs_terminal
                 && !self.completes_deferred_prefill(GraphKind::Prefill, capacity, work)
             {
                 GraphKind::TerminalPrefill
@@ -1059,6 +1067,63 @@ impl RequestScheduler {
         self.terminal_prefill_catalog
             .binary_search(&smallest_fit)
             .is_ok()
+    }
+
+    /// Whether no legal non-terminal `Prefill` capacity can advance `request` from `start`
+    /// (including full-state capacities absent from `terminal_prefill_catalog` when allowed,
+    /// and terminal-catalog chunks that stop before the tail-protection window and `next_stop`).
+    pub(super) fn prefill_must_complete_terminally_from(
+        &self,
+        request: &LiveRequest,
+        start: usize,
+        cut: Option<usize>,
+    ) -> bool {
+        if !self.prefill_requires_terminal_completion_from(request, start, cut) {
+            return false;
+        }
+        for &capacity in &self.prefill_catalog {
+            let work = self.prefill_work_from(request, start, capacity, cut);
+            if work == 0 {
+                continue;
+            }
+            if self.resolve_prefill_kind_from(request, start, capacity, work, cut)
+                == GraphKind::Prefill
+            {
+                return false;
+            }
+            if capacity > self.terminal_prefill_window {
+                return true;
+            }
+        }
+        true
+    }
+
+    pub(super) fn has_active_age_priced_stream(&self) -> bool {
+        self.slots.iter().filter_map(|s| s.request.as_ref()).any(|r| {
+            if policy::terminal_cleanup(r) {
+                self.policy.terminal_age_price > 0.0
+            } else {
+                self.policy.decode_age_price > 0.0
+                    && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume)
+            }
+        })
+    }
+
+    pub(super) fn prefill_requires_terminal_completion_for_age(
+        &self,
+        request: &LiveRequest,
+        cut: Option<usize>,
+        age_price: f64,
+    ) -> bool {
+        if age_price > 0.0 {
+            self.prefill_must_complete_terminally_from(
+                request,
+                Self::prefill_cursor(request),
+                cut,
+            )
+        } else {
+            self.prefill_requires_terminal_completion(request, cut)
+        }
     }
 
     pub fn snapshot_slot(&self, snapshot: SnapshotId) -> StateSlotId {
@@ -1225,6 +1290,9 @@ impl RequestScheduler {
     }
 
     fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
+        if self.has_active_age_priced_stream() {
+            return true;
+        }
         if plan
             .checkpoint_plans
             .iter()
