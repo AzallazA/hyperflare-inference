@@ -57,9 +57,12 @@ pub const LAZY_SPEC_GRAPHS_ENV: &str = "FLARE_LAZY_SPEC_GRAPHS";
 /// Optional batch-capacity ceiling (`N >= 0`) overriding `HotOnly`: keeps speculative graphs
 /// with `batch_capacity <= N` eager and defers `batch_capacity > N`.
 pub const LAZY_SPEC_MAX_EAGER_BATCH_ENV: &str = "FLARE_LAZY_SPEC_MAX_EAGER_BATCH";
-/// Maximum concurrently uploaded lazy speculative `CUgraphExec`s per rank (`8` default, `3..=64`).
+/// Maximum concurrently uploaded lazy speculative `CUgraphExec`s per rank (`6` default, `3..=64`).
+/// Wave 22B V1 polish: 6 slots cover 3× the 2-frame pipeline depth alongside the eager hot anchor
+/// set while cutting DS41 lazy spec reserve from 19→15 MiB (+4 MiB KV) and worst-case resident
+/// lazy spec VRAM from ~29→~22 MiB.
 pub const LAZY_SPEC_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_SPEC_CACHE_SLOTS";
-pub const DEFAULT_LAZY_SPEC_CACHE_SLOTS: usize = 8;
+pub const DEFAULT_LAZY_SPEC_CACHE_SLOTS: usize = 6;
 /// Per-slot VRAM safety cap (MiB) for lazy speculative graphs (`4` default, `2..=32`).
 /// Measured ~3.15 MiB/graph across DS41's 71 speculative graphs (224 MiB total).
 pub const LAZY_SPEC_SLOT_CAP_MIB_ENV: &str = "FLARE_LAZY_SPEC_SLOT_CAP_MIB";
@@ -156,7 +159,7 @@ pub(crate) fn parse_lazy_prefill_cache_slots(value: Option<&str>) -> usize {
     parse_clamped_slots(value, DEFAULT_LAZY_PREFILL_CACHE_SLOTS)
 }
 
-/// Parse `FLARE_LAZY_SPEC_CACHE_SLOTS`: defaults to 8 and clamps to `3..=64`.
+/// Parse `FLARE_LAZY_SPEC_CACHE_SLOTS`: defaults to 6 and clamps to `3..=64`.
 pub(crate) fn parse_lazy_spec_cache_slots(value: Option<&str>) -> usize {
     parse_clamped_slots(value, DEFAULT_LAZY_SPEC_CACHE_SLOTS)
 }
@@ -719,8 +722,9 @@ mod tests {
         assert_eq!(parse_lazy_prefill_cache_slots(Some("6")), 6);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("999")), 64);
 
-        assert_eq!(parse_lazy_spec_cache_slots(None), 8);
+        assert_eq!(parse_lazy_spec_cache_slots(None), 6);
         assert_eq!(parse_lazy_spec_cache_slots(Some("2")), 3);
+        assert_eq!(parse_lazy_spec_cache_slots(Some("8")), 8);
         assert_eq!(parse_lazy_spec_cache_slots(Some("12")), 12);
         assert_eq!(parse_lazy_spec_cache_slots(Some("999")), 64);
 
