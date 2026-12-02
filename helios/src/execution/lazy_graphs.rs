@@ -437,7 +437,7 @@ pub(crate) fn select_deferred_graphs<'a>(
 
 /// VRAM safety reservation (in bytes) held back during KV-cache sizing for deferred
 /// prefill/vision executables (`DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB = 13 MiB/slot`).
-#[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn lazy_graph_reserve_bytes(deferred_node_counts: &[usize], cache_slots: usize) -> u64 {
     lazy_graph_reserve_bytes_with_cap(
         deferred_node_counts,
