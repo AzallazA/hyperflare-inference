@@ -311,6 +311,24 @@ class CoreStorage:
         self._preparation_pools.add(pool.id)
         return pool
 
+    def cublas_workspace_pool(self):
+        """Dedicated core-backed preparation pool for per-stream cuBLAS workspaces.
+
+        Placing capture-stream and persistent side-stream cuBLAS workspaces in a preparation pool
+        outside ``graph_pool`` lets ``unused_ranges()`` and export trimming shrink each 20 MiB
+        CUDACachingAllocator large-pool segment down to its live 8 MiB workspace (or prune it
+        completely when no captured graph references cuBLAS), while keeping a pool ID distinct from
+        ``self.pool`` so ``torch.cuda.use_mem_pool`` never nests on the same pool ID.
+        """
+        pool = getattr(self, "_cublas_workspace_pool", None)
+        if pool is None:
+            import torch
+
+            pool = torch.cuda.MemPool(self._allocator.allocator())
+            self._preparation_pools.add(pool.id)
+            self._cublas_workspace_pool = pool
+        return pool
+
     def scratch_pool(self):
         """Own zero-initialized scratch whose physical backing can be released during compilation."""
         pool = ScratchPool(self)

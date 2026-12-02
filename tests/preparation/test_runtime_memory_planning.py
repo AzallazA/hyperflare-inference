@@ -121,3 +121,88 @@ def test_zero_cost_aliases_preserve_ordering_and_memory_estimates(count, retaine
         replacement(nodes, names, buffers, inputs)
     assert predecessors() == baseline_predecessors
     assert measurements() == baseline
+
+
+def _fake_block(nbytes, begin, end, *, earliest=None):
+    return SimpleNamespace(
+        symbolic_size=sympy.Integer(nbytes) if isinstance(nbytes, int) else nbytes,
+        live_range=SimpleNamespace(begin=begin, end=end),
+        get_earliest_available=lambda: earliest,
+    )
+
+
+def test_flat_pool_compaction_beats_greedy_on_long_lived_and_staircase_intervals():
+    # Synthetic staircase + full-graph long-lived buffers modeled after DS41 prefill pool0:
+    # Greedy places large transient blocks first in a staircase, then stacks the long-lived
+    # buffers on top; pinned-floor + Balas-Taillard compaction eliminates the fragmentation gap.
+    blocks = [
+        # Long-lived full-span buffers (span = 100 >= 20% of 100)
+        _fake_block(4096, 0, 100),
+        _fake_block(4096, 0, 100),
+        _fake_block(2048, 0, 100),
+        # Overlapping staircase around t in [10, 40)
+        _fake_block(32768, 10, 22),
+        _fake_block(24576, 15, 28),
+        _fake_block(24576, 22, 35),
+        _fake_block(32768, 28, 40),
+        _fake_block(16384, 10, 35),
+        _fake_block(16384, 15, 40),
+        # Second staircase around t in [50, 80)
+        _fake_block(32768, 50, 62),
+        _fake_block(24576, 55, 68),
+        _fake_block(24576, 62, 75),
+        _fake_block(32768, 68, 80),
+        _fake_block(16384, 50, 75),
+        _fake_block(16384, 55, 80),
+        # Small temporaries including zero-size block
+        _fake_block(1024, 18, 25),
+        _fake_block(0, 0, 50),
+    ]
+    greedy_total, greedy_assign = memory_planning._pack_flat_pool(blocks, compact=False)
+    compact_total, compact_assign = memory_planning._pack_flat_pool(
+        blocks, compact=True, compact_min_bytes=0, compact_budget_s=1.0,
+    )
+    assert len(greedy_assign) == len(blocks)
+    assert len(compact_assign) == len(blocks)
+    assert compact_total < greedy_total, f"expected compaction {compact_total} < greedy {greedy_total}"
+    # Verify exact determinism on repeated calls.
+    compact_total2, compact_assign2 = memory_planning._pack_flat_pool(
+        blocks, compact=True, compact_min_bytes=0, compact_budget_s=1.0,
+    )
+    assert compact_total2 == compact_total
+    assert [off for _, off in compact_assign2] == [off for _, off in compact_assign]
+    # Zero-size block stays at offset 0.
+    zero_offsets = [off for blk, off in compact_assign if int(blk.symbolic_size) == 0]
+    assert zero_offsets == [0]
+
+
+def test_flat_pool_handles_symbolic_deferred_and_env_toggle(monkeypatch):
+    sym = sympy.Symbol("s0")
+    assert memory_planning._pack_flat_pool([_fake_block(sym, 0, 10)]) is None
+    assert memory_planning._pack_flat_pool([_fake_block(1024, 0, 10, earliest=5)]) is None
+    assert memory_planning._pack_flat_pool([_fake_block(-256, 0, 10)]) is None
+    assert memory_planning._pack_flat_pool([]) == (0, [])
+
+    monkeypatch.delenv(memory_planning.FLAT_POOL_COMPACT_SWITCH, raising=False)
+    assert memory_planning.flat_pool_compact_enabled() is True
+    monkeypatch.setenv(memory_planning.FLAT_POOL_COMPACT_SWITCH, "0")
+    assert memory_planning.flat_pool_compact_enabled() is False
+    monkeypatch.setenv(memory_planning.FLAT_POOL_COMPACT_SWITCH, "1")
+    assert memory_planning.flat_pool_compact_enabled() is True
+    monkeypatch.setenv(memory_planning.FLAT_POOL_COMPACT_SWITCH, "maybe")
+    with pytest.raises(ValueError, match=memory_planning.FLAT_POOL_COMPACT_SWITCH):
+        memory_planning.flat_pool_compact_enabled()
+
+
+def test_runtime_patches_identity_reflects_flat_pool_compact_toggle(monkeypatch):
+    from ignition import runtime_patches
+
+    runtime_patches.identity.cache_clear()
+    monkeypatch.setenv(memory_planning.FLAT_POOL_SWITCH, "1")
+    monkeypatch.setenv(memory_planning.FLAT_POOL_COMPACT_SWITCH, "1")
+    id_compact_on = runtime_patches.identity()
+    runtime_patches.identity.cache_clear()
+    monkeypatch.setenv(memory_planning.FLAT_POOL_COMPACT_SWITCH, "0")
+    id_compact_off = runtime_patches.identity()
+    runtime_patches.identity.cache_clear()
+    assert id_compact_on != id_compact_off

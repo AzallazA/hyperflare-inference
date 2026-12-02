@@ -172,3 +172,95 @@ def test_clear_warmup_cublas_workspaces_honors_env_disable(monkeypatch):
         compile_decoder=False)
 
     assert not cleared
+
+
+def test_trim_cublas_workspaces_seeds_capture_and_detected_side_streams_in_core_pool(monkeypatch):
+    stream, warm, _, _ = _capture_streams(monkeypatch)
+    stream.cuda_stream = 101
+    warm.cuda_stream = 202
+    side_handle = 303
+    ws_size = 8 << 20
+    graph_pool = SimpleNamespace(id=(0, 7))
+    ws_pool = SimpleNamespace(id=(0, 11))
+    storage = SimpleNamespace(
+        graph_pool=graph_pool,
+        transient=nullcontext,
+        retain_transient_backing=nullcontext,
+        cublas_workspace_pool=lambda: ws_pool,
+    )
+    seeded = []
+    events = []
+
+    def fake_snapshot(pool_id=None, include_traces=False):
+        if pool_id is None:
+            return [
+                {"device": 0, "stream": warm.cuda_stream, "blocks": [{"state": "active_allocated", "requested_size": ws_size}]},
+                {"device": 0, "stream": side_handle, "blocks": [{"state": "active_allocated", "requested_size": ws_size}]},
+                {"device": 0, "stream": 404, "blocks": [{"state": "inactive", "requested_size": ws_size}]},
+                {"device": 1, "stream": 505, "blocks": [{"state": "active_allocated", "requested_size": ws_size}]},
+            ]
+        assert pool_id == (0, 7)
+        return [{"blocks": [{"state": "inactive"}]}]
+
+    monkeypatch.setattr(capture, "_cublas_workspace_sizes", lambda: {ws_size})
+    monkeypatch.setattr(capture.torch.cuda, "memory_snapshot", fake_snapshot)
+    monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device: events.append(("sync", device)))
+    monkeypatch.setattr(capture.torch._C, "_cuda_clearCublasWorkspaces", lambda: events.append(("clear",)))
+    monkeypatch.setattr(capture.torch.cuda, "empty_cache", lambda: events.append(("empty_cache",)))
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda s, device: events.append(("seed_warm", s is warm)))
+    monkeypatch.setattr(
+        capture,
+        "_seed_capture_cublas_workspaces",
+        lambda cap_stream, side_handles, device, target_pool: (
+            events.append(("seed_capture", cap_stream is stream, side_handles, target_pool is ws_pool)),
+            seeded.append((cap_stream, side_handles, device, target_pool)),
+        ),
+    )
+
+    capture.capture_forwards(
+        {"decode": _Forward()}, {"decode": SimpleNamespace(kind="decode")},
+        session=_session(), device="cuda:0", stream=stream, pool=graph_pool,
+        warmup_storage=storage, compile_decoder=False)
+
+    assert seeded == [(stream, (side_handle,), "cuda:0", ws_pool)]
+    # Capture workspace seeding must occur strictly after clearing warmup workspaces and empty_cache.
+    assert events.index(("clear",)) < events.index(("seed_capture", True, (side_handle,), True))
+    assert events.index(("empty_cache",)) < events.index(("seed_capture", True, (side_handle,), True))
+
+
+def test_trim_cublas_workspaces_honors_env_disable_and_populated_pool(monkeypatch):
+    stream, warm, _, _ = _capture_streams(monkeypatch)
+    graph_pool = SimpleNamespace(id=(0, 7))
+    storage = SimpleNamespace(
+        graph_pool=graph_pool,
+        transient=nullcontext,
+        retain_transient_backing=nullcontext,
+        cublas_workspace_pool=lambda: SimpleNamespace(id=(0, 11)),
+    )
+    seeded = []
+    monkeypatch.setattr(capture, "_seed_capture_cublas_workspaces", lambda *a, **kw: seeded.append(a))
+    monkeypatch.setattr(capture.torch._C, "_cuda_clearCublasWorkspaces", lambda: None)
+    monkeypatch.setattr(capture.torch.cuda, "empty_cache", lambda: None)
+
+    # Env disable skips seeding even on empty graph pool.
+    monkeypatch.setenv("FLARE_TRIM_CUBLAS_WORKSPACES", "0")
+    monkeypatch.setattr(capture.torch.cuda, "memory_snapshot", lambda *a, **kw: [{"blocks": [{"state": "inactive"}]}])
+    capture.capture_forwards(
+        {"decode": _Forward()}, {"decode": SimpleNamespace(kind="decode")},
+        session=_session(), device="cuda:0", stream=stream, pool=graph_pool,
+        warmup_storage=storage, compile_decoder=False)
+    assert not seeded
+
+    # Populated graph pool skips both clear and capture workspace seeding.
+    monkeypatch.delenv("FLARE_TRIM_CUBLAS_WORKSPACES", raising=False)
+    monkeypatch.setattr(
+        capture.torch.cuda,
+        "memory_snapshot",
+        lambda *a, **kw: [{"device": 0, "stream": 303, "blocks": [{"state": "active_allocated", "requested_size": 8 << 20}]}],
+    )
+    monkeypatch.setattr(capture, "_cublas_workspace_sizes", lambda: {8 << 20})
+    capture.capture_forwards(
+        {"decode": _Forward()}, {"decode": SimpleNamespace(kind="decode")},
+        session=_session(), device="cuda:0", stream=stream, pool=graph_pool,
+        warmup_storage=storage, compile_decoder=False)
+    assert not seeded

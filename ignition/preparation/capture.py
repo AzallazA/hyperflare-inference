@@ -17,6 +17,7 @@ from .collectives import warmup_wait
 from .compilation import _defer_full_collection
 from .export_speed import forward_compile_settings
 from .host_memory import release_unused
+from .memory_inventory import _cublas_workspace_sizes
 from .runtime_core import capture_graph, instantiate_graph, record_export_graph
 
 
@@ -92,6 +93,11 @@ def _clear_warmup_cublas_workspaces_enabled():
     return raw not in ("0", "false", "off", "no")
 
 
+def _trim_cublas_workspaces_enabled():
+    raw = os.environ.get("FLARE_TRIM_CUBLAS_WORKSPACES", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
 def _pool_id(pool):
     if pool is None:
         return None
@@ -101,6 +107,83 @@ def _pool_id(pool):
     if isinstance(pool_id, tuple) and len(pool_id) == 2 and all(type(v) is int for v in pool_id):
         return pool_id
     return None
+
+
+def _stream_handle(stream):
+    if isinstance(stream, int):
+        return stream
+    handle = getattr(stream, "cuda_stream", None)
+    return int(handle) if isinstance(handle, int) else 0
+
+
+def _should_trim_cublas_workspaces(warmup_storage, pool):
+    if not _trim_cublas_workspaces_enabled() or warmup_storage is None:
+        return False
+    if not callable(getattr(warmup_storage, "cublas_workspace_pool", None)):
+        return False
+    pool_id = _pool_id(pool)
+    graph_pool_id = _pool_id(getattr(warmup_storage, "graph_pool", None))
+    return pool_id is not None and pool_id == graph_pool_id
+
+
+def _active_cublas_workspace_streams(device, exclude_streams=()):
+    """Return raw CUDA stream handles holding active cuBLAS workspace blocks on ``device``."""
+    sizes = _cublas_workspace_sizes()
+    if not sizes:
+        return ()
+    device_index = torch.device(device).index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    excluded = {0}
+    for item in exclude_streams:
+        handle = _stream_handle(item)
+        if handle:
+            excluded.add(handle)
+    found = []
+    seen = set()
+    for segment in torch.cuda.memory_snapshot(include_traces=False):
+        if segment.get("device") != device_index:
+            continue
+        handle = int(segment.get("stream", 0) or 0)
+        if handle in excluded or handle in seen:
+            continue
+        if any(
+            block.get("state") == "active_allocated"
+            and block.get("requested_size") in sizes
+            for block in segment.get("blocks", ())
+        ):
+            seen.add(handle)
+            found.append(handle)
+    return tuple(found)
+
+
+def _seed_capture_cublas_workspaces(capture_stream, side_stream_handles, device, target_pool):
+    """Pre-allocate capture-stream and persistent side-stream cuBLAS workspaces in ``target_pool``.
+
+    PyTorch's CUDACachingAllocator rounds each 8 MiB cuBLAS workspace up to a 20 MiB large-pool
+    segment. Segments inside ``graph_pool`` cannot have their 12 MiB inactive tails trimmed
+    because captured graphs leave graph-live temporaries marked inactive. Seeding into a
+    CoreStorage-backed preparation pool outside ``graph_pool`` lets ``unused_ranges()`` and
+    export trimming shrink each 20 MiB segment down to 8 MiB (saving 12 MiB per cuBLAS stream,
+    or pruning to 0 MiB when no graph uses cuBLAS).
+    """
+    with torch.cuda.device(device):
+        index = torch.cuda.current_device()
+        scratch_pool = _warmup_pools.get(index)
+        if scratch_pool is None:
+            scratch_pool = _warmup_pools[index] = torch.cuda.MemPool()
+        alloc_stream = torch.cuda.current_stream(device)
+        with torch.cuda.use_mem_pool(scratch_pool):
+            operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
+            out = torch.empty_like(operand)
+        streams = [capture_stream]
+        for handle in side_stream_handles:
+            streams.append(torch.cuda.ExternalStream(handle, device=device))
+        for target_stream in streams:
+            target_stream.wait_stream(alloc_stream)
+            with torch.cuda.stream(target_stream), torch.cuda.use_mem_pool(target_pool):
+                torch.mm(operand, operand, out=out)
+            target_stream.synchronize()
 
 
 def _pool_has_active_blocks(pool):
@@ -206,6 +289,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     warmup = nullcontext if warmup_storage is None else warmup_storage.transient
     warm = _warmup_stream(device)
     _seed_warmup_workspaces(warm, device)
+    trim_cublas = _should_trim_cublas_workspaces(warmup_storage, pool)
+    side_streams = set()
     with ExitStack() as capture_scope:
         if compile_decoder:
             # TP3 fork: FLARE_EXPORT_FORWARD_WORKERS / _WORKER_GIB / _WORKER_VRAM_MIB after tuning (export_speed.py); unset = tuning budget.
@@ -236,6 +321,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         prepare_kwargs["_locked"] = True
                     compiled = cache.prepare_many(forwards, signatures, **prepare_kwargs)
                 warm.synchronize()
+                if trim_cublas:
+                    side_streams.update(_active_cublas_workspace_streams(device, (warm, stream)))
                 _clear_warmup_cublas_workspaces(warm, device, pool)
             with phase(progress, "Release serialized compiler state", total=len(compiled)) as stage:
                 released, counted = 0, set()
@@ -265,8 +352,14 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 warm.synchronize()
                 stage.update(advance=1)
         stream.wait_stream(warm)
-        _clear_warmup_cublas_workspaces(warm, device, pool)
+        if trim_cublas:
+            side_streams.update(_active_cublas_workspace_streams(device, (warm, stream)))
+        cleared = _clear_warmup_cublas_workspaces(warm, device, pool)
         torch.cuda.empty_cache()
+        if cleared and trim_cublas:
+            _seed_capture_cublas_workspaces(
+                stream, tuple(sorted(side_streams)), device, warmup_storage.cublas_workspace_pool(),
+            )
         ordered_names = _capture_order(names, compiled, coordinator)
         retired = False
         with phase(progress, label, total=len(names)) as stage:
