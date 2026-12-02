@@ -336,3 +336,14 @@ def test_tensor_accounting_includes_packed_destinations_until_close(packed_stora
         packed_storage.close()
         assert allocated_tensor_bytes("cuda:0") == 512
     assert allocated_tensor_bytes("cuda:0") == 512
+
+
+def test_device_request_state_vocab_ids_records_numeric_tensor():
+    from ignition.components.sampling import DeviceRequestState
+    from ignition.preparation.tensor_metadata import NumericStorage
+
+    state = DeviceRequestState.allocate("cpu", vocab_size=32, capacity=2)
+    with NumericStorage() as numeric:
+        ids = state.vocab_ids
+    assert ids.dtype == torch.int64 and ids.shape == (32,)
+    assert numeric.ranges() == [(ids.data_ptr(), ids.data_ptr() + ids.numel() * ids.element_size())]

@@ -247,16 +247,15 @@ def test_artifact_binding_freezes_an_unpickled_entry_before_deserialization(monk
     stored.device_props = DeviceProperties(0)
     stored._could_rblock_scale = True
     kernel_source = "device = DeviceProperties(index=0)\n"
-    graph = CompiledFxGraph.__new__(CompiledFxGraph)
-    graph.compiled_fn_runner = None
-    graph.device_idxs = OrderedSet((0,))
-    graph.source_code = ("torch.cuda.set_device(0)\n"
-                         "stream = get_raw_stream(0)\n"
-                         "kernel = async_compile.triton('reduction', " + repr(kernel_source) + ")\n")
-    graph.cache_key = code_hash(graph.source_code)
-    graph._triton_bundle = StoredBundle(static_autotuners=[
-        StoredEntry(CompiledTritonKernels.key(kernel_source), stored, "restored_reduction")],
-        kernel_artifacts=[StoredArtifact(0)])
+    graph = _stored_graph(
+        "torch.cuda.set_device(0)\n"
+        "stream = get_raw_stream(0)\n"
+        "kernel = async_compile.triton('reduction', " + repr(kernel_source) + ")\n",
+        StoredBundle(
+            static_autotuners=[StoredEntry(CompiledTritonKernels.key(kernel_source), stored, "restored_reduction")],
+            kernel_artifacts=[StoredArtifact(0)],
+        ),
+    )
     entry = SimpleNamespace(compiled_fw=SimpleNamespace(result=graph), compiled_bw=None)
     data = pickle.dumps((entry, {}, {}))
     observed = []
@@ -314,13 +313,33 @@ def test_effective_last_snapshot_preserves_the_tuned_winner(monkeypatch):
         _freeze_tuning_winners(SimpleNamespace(static_autotuners=snapshots[::-1]))
 
 
+def _stored_graph(source_code, bundle, *, device=0):
+    from torch._inductor.codecache import code_hash
+    from torch._inductor.output_code import CompiledFxGraph
+    from torch.utils._ordered_set import OrderedSet
+
+    graph = CompiledFxGraph.__new__(CompiledFxGraph)
+    graph.compiled_fn_runner = None
+    graph.device_idxs = OrderedSet((device,))
+    graph.source_code = source_code
+    graph.cache_key = code_hash(source_code)
+    graph._triton_bundle = bundle
+    return graph
+
+
+def _generated_callable(graph, tuners):
+    def runner():
+        pass
+
+    runner.__code__ = compile("pass", f"/tmp/{graph.cache_key}.py", "exec")
+    return type(runner)(runner.__code__, tuners)
+
+
 def test_load_inductor_relocation_drops_unreferenced_epilogue_candidates(monkeypatch):
     import importlib
     import zlib
-    from torch._inductor.output_code import CompiledFxGraph
     from torch.utils._ordered_set import OrderedSet
     from torch._inductor.async_compile import CompiledTritonKernels
-    from torch._inductor.codecache import code_hash
     from torch._functorch._aot_autograd import aot_autograd_result
     from torch._functorch._aot_autograd.runtime_wrappers import SerializableCompiledFunction
     from torch._functorch._aot_autograd.utils import simple_wraps
@@ -345,26 +364,25 @@ def test_load_inductor_relocation_drops_unreferenced_epilogue_candidates(monkeyp
     epilogue_tuner.device_props = DeviceProperties(0)
 
     kernel_source = "device = DeviceProperties(index=0)\n# triton_red_fused_0\n"
-    graph = CompiledFxGraph.__new__(CompiledFxGraph)
-    graph.compiled_fn_runner = None
-    graph.device_idxs = OrderedSet((0,))
-    graph.source_code = (
+    orig_source = (
         "torch.cuda.set_device(0)\n"
         "stream = get_raw_stream(0)\n"
         "triton_red_fused_0 = async_compile.triton('triton_red_fused_0', " + repr(kernel_source) + ")\n"
     )
-    graph.cache_key = code_hash(graph.source_code)
     orig_key = CompiledTritonKernels.key(kernel_source)
-    graph._triton_bundle = StoredBundle(
-        static_autotuners=[
-            StoredEntry(orig_key, bound_tuner, "triton_red_fused_0"),
-            StoredEntry(
-                "unreferenced-epilogue-candidate-key",
-                epilogue_tuner,
-                "triton_tem_fused_epilogue_0",
-            ),
-        ],
-        kernel_artifacts=[StoredArtifact(0)],
+    graph = _stored_graph(
+        orig_source,
+        StoredBundle(
+            static_autotuners=[
+                StoredEntry(orig_key, bound_tuner, "triton_red_fused_0"),
+                StoredEntry(
+                    "unreferenced-epilogue-candidate-key",
+                    epilogue_tuner,
+                    "triton_tem_fused_epilogue_0",
+                ),
+            ],
+            kernel_artifacts=[StoredArtifact(0)],
+        ),
     )
     entry = SimpleNamespace(compiled_fw=SimpleNamespace(result=graph), compiled_bw=None)
     data = pickle.dumps((entry, {}, {}))
@@ -398,10 +416,7 @@ def test_load_inductor_relocation_drops_unreferenced_epilogue_candidates(monkeyp
 
 @pytest.mark.parametrize("target,freeze_tuning", [(0, True), (1, False), (1, True)])
 def test_relocate_inductor_skips_prefix_colliding_unreferenced_candidate_in_memory(monkeypatch, target, freeze_tuning):
-    from torch._inductor.output_code import CompiledFxGraph
-    from torch.utils._ordered_set import OrderedSet
     from torch._inductor.async_compile import CompiledTritonKernels
-    from torch._inductor.codecache import code_hash
     from ignition.preparation.inductor_tuning import InductorSelections
 
     tuner, _ = restored_reduction(monkeypatch)
@@ -427,26 +442,18 @@ def test_relocate_inductor_skips_prefix_colliding_unreferenced_candidate_in_memo
         "triton_tem_fused_10 = async_compile.triton('triton_tem_fused_10', " + repr(kernel_source) + ")\n"
     )
     orig_key = CompiledTritonKernels.key(kernel_source)
-    graph = CompiledFxGraph.__new__(CompiledFxGraph)
-    graph.compiled_fn_runner = None
-    graph.device_idxs = OrderedSet((0,))
-    graph.source_code = orig_source
-    graph.cache_key = code_hash(orig_source)
-    graph._triton_bundle = StoredBundle(
-        static_autotuners=[
-            StoredEntry(orig_key, bound_tuner, "triton_tem_fused_10"),
-            StoredEntry("prefix-colliding-unused-key", epilogue_tuner, "triton_tem_fused_1"),
-        ],
-        kernel_artifacts=[StoredArtifact(0)],
+    graph = _stored_graph(
+        orig_source,
+        StoredBundle(
+            static_autotuners=[
+                StoredEntry(orig_key, bound_tuner, "triton_tem_fused_10"),
+                StoredEntry("prefix-colliding-unused-key", epilogue_tuner, "triton_tem_fused_1"),
+            ],
+            kernel_artifacts=[StoredArtifact(0)],
+        ),
     )
     entry = SimpleNamespace(compiled_fw=SimpleNamespace(result=graph), compiled_bw=None)
-
-    def runner():
-        pass
-
-    runner.__code__ = compile("pass", f"/tmp/{graph.cache_key}.py", "exec")
-    fn = type(runner)(runner.__code__, {"triton_tem_fused_10": bound_tuner})
-    graph.current_callable = fn
+    graph.current_callable = _generated_callable(graph, {"triton_tem_fused_10": bound_tuner})
     selections = InductorSelections("cuda:0")
     bound = SimpleNamespace(backend=SimpleNamespace(artifact=SimpleNamespace(_flare_graph=graph)))
     selections.register(bound)
@@ -470,10 +477,8 @@ def test_relocate_inductor_skips_prefix_colliding_unreferenced_candidate_in_memo
 
 @pytest.mark.parametrize("target,freeze_tuning", [(0, True), (2, False), (2, True)])
 def test_relocate_inductor_rejects_referenced_unbound_kernel_without_partial_mutation(monkeypatch, target, freeze_tuning):
-    from torch._inductor.output_code import CompiledFxGraph
     from torch.utils._ordered_set import OrderedSet
     from torch._inductor.async_compile import CompiledTritonKernels
-    from torch._inductor.codecache import code_hash
 
     tuner, _ = restored_reduction(monkeypatch)
     first_tuner = copy.copy(tuner)
@@ -495,7 +500,6 @@ def test_relocate_inductor_rejects_referenced_unbound_kernel_without_partial_mut
         "triton_red_fused_0 = async_compile.triton('triton_red_fused_0', " + repr(kernel_source) + ")\n"
         "triton_poi_missing_1.run(stream=get_raw_stream(0))\n"
     )
-    orig_cache_key = code_hash(orig_source)
     orig_bundle = StoredBundle(
         static_autotuners=[
             StoredEntry(CompiledTritonKernels.key(kernel_source), first_tuner, "triton_red_fused_0"),
@@ -503,16 +507,15 @@ def test_relocate_inductor_rejects_referenced_unbound_kernel_without_partial_mut
         ],
         kernel_artifacts=[StoredArtifact(0)],
     )
-    graph = CompiledFxGraph.__new__(CompiledFxGraph)
-    graph.compiled_fn_runner = None
-    graph.device_idxs = OrderedSet((0,))
-    graph.source_code = orig_source
-    graph.cache_key = orig_cache_key
-    graph._triton_bundle = orig_bundle
+    graph = _stored_graph(orig_source, orig_bundle)
+    orig_cache_key = graph.cache_key
     entry = SimpleNamespace(compiled_fw=SimpleNamespace(result=graph), compiled_bw=None)
 
     with bind_device(f"cuda:{target}", freeze_tuning=freeze_tuning):
-        with pytest.raises(ValueError, match="unbound static Inductor kernels"):
+        with pytest.raises(
+            ValueError,
+            match=r"compiled forward has unbound static Inductor kernels: triton_poi_missing_1 \(missing-source-binding-key\)",
+        ):
             relocate_inductor(entry, torch.device("cuda", 0), freeze_tuning=freeze_tuning)
 
     assert graph.source_code == orig_source
@@ -527,10 +530,8 @@ def test_relocate_inductor_rejects_referenced_unbound_kernel_without_partial_mut
 
 
 def test_register_and_relocate_reject_aliased_triton_literal_without_partial_mutation(monkeypatch):
-    from torch._inductor.output_code import CompiledFxGraph
     from torch.utils._ordered_set import OrderedSet
     from torch._inductor.async_compile import CompiledTritonKernels
-    from torch._inductor.codecache import code_hash
     from ignition.preparation import inductor_tuning
     from ignition.preparation.inductor_tuning import InductorSelections
 
@@ -561,32 +562,25 @@ def test_register_and_relocate_reject_aliased_triton_literal_without_partial_mut
         "alias = async_compile.triton('kernel_x', " + repr(kernel_source) + ")\n"
     )
     orig_key = CompiledTritonKernels.key(kernel_source)
-    graph = CompiledFxGraph.__new__(CompiledFxGraph)
-    graph.compiled_fn_runner = None
-    graph.device_idxs = OrderedSet((0,))
-    graph.source_code = orig_source
-    graph.cache_key = code_hash(orig_source)
-    graph._triton_bundle = StoredBundle(
-        static_autotuners=[
-            StoredEntry(orig_key, bound_tuner, "kernel_x"),
-            StoredEntry("aliased-unbound-key", unbound_tuner, "kernel_x"),
-            StoredEntry("aliased-unbound-key", unbound_tuner, "triton_unused_shadow"),
-        ],
-        kernel_artifacts=[StoredArtifact(0)],
+    graph = _stored_graph(
+        orig_source,
+        StoredBundle(
+            static_autotuners=[
+                StoredEntry(orig_key, bound_tuner, "kernel_x"),
+                StoredEntry("aliased-unbound-key", unbound_tuner, "kernel_x"),
+                StoredEntry("aliased-unbound-key", unbound_tuner, "triton_unused_shadow"),
+            ],
+            kernel_artifacts=[StoredArtifact(0)],
+        ),
     )
-
-    def runner():
-        pass
-
-    runner.__code__ = compile("pass", f"/tmp/{graph.cache_key}.py", "exec")
-    graph.current_callable = type(runner)(runner.__code__, {"alias": bound_tuner})
+    graph.current_callable = _generated_callable(graph, {"alias": bound_tuner})
 
     selections = InductorSelections("cuda:0")
     identity = CompiledTritonKernels.key(kernel_source)
     selections.winners[identity] = pickle.dumps(other_result)
     bound = SimpleNamespace(backend=SimpleNamespace(artifact=SimpleNamespace(_flare_graph=graph)))
 
-    with pytest.raises(ValueError, match="unbound static Inductor kernels"):
+    with pytest.raises(ValueError, match=r"compiled forward has unbound static Inductor kernels: kernel_x \(aliased-unbound-key\)"):
         selections.register(bound)
 
     assert selections.instances == {}
@@ -595,7 +589,7 @@ def test_register_and_relocate_reject_aliased_triton_literal_without_partial_mut
 
     entry = SimpleNamespace(compiled_fw=SimpleNamespace(result=graph), compiled_bw=None)
     with bind_device("cuda:1"):
-        with pytest.raises(ValueError, match="unbound static Inductor kernels"):
+        with pytest.raises(ValueError, match=r"compiled forward has unbound static Inductor kernels: kernel_x \(aliased-unbound-key\)"):
             relocate_inductor(entry, torch.device("cuda", 0))
 
     assert graph.device_idxs == OrderedSet((0,))
@@ -603,11 +597,25 @@ def test_register_and_relocate_reject_aliased_triton_literal_without_partial_mut
     assert bound_tuner.triton_meta["device"] == 0
 
 
+def test_relocate_inductor_empty_static_autotuners_skips_ast_parse(monkeypatch):
+    from ignition.preparation import device_binding
+
+    orig_source = "torch.cuda.set_device(0)\n"
+    graph = _stored_graph(orig_source, StoredBundle(static_autotuners=[], kernel_artifacts=[StoredArtifact(0)]))
+    entry = SimpleNamespace(compiled_fw=SimpleNamespace(result=graph), compiled_bw=None)
+
+    def fail_parse(*args, **kwargs):
+        raise AssertionError("ast.parse should not be called when static_autotuners is empty")
+
+    monkeypatch.setattr(device_binding.ast, "parse", fail_parse)
+    with bind_device("cuda:0", freeze_tuning=True):
+        relocate_inductor(entry, torch.device("cuda", 0), freeze_tuning=True)
+
+    assert graph._triton_bundle.static_autotuners == []
+
+
 def test_register_preserves_distinct_tuners_sharing_source_key(monkeypatch):
-    from torch._inductor.output_code import CompiledFxGraph
-    from torch.utils._ordered_set import OrderedSet
     from torch._inductor.async_compile import CompiledTritonKernels
-    from torch._inductor.codecache import code_hash
     from ignition.preparation import inductor_tuning
     from ignition.preparation.inductor_tuning import InductorSelections
 
@@ -637,21 +645,14 @@ def test_register_preserves_distinct_tuners_sharing_source_key(monkeypatch):
         "kernel_b = async_compile.triton('kernel_b', " + repr(kernel_source) + ")\n"
     )
     orig_key = CompiledTritonKernels.key(kernel_source)
-    graph = CompiledFxGraph.__new__(CompiledFxGraph)
-    graph.compiled_fn_runner = None
-    graph.device_idxs = OrderedSet((0,))
-    graph.source_code = orig_source
-    graph.cache_key = code_hash(orig_source)
-    graph._triton_bundle = StoredBundle(
-        static_autotuners=[StoredEntry(orig_key, tuner_a, "kernel_a")],
-        kernel_artifacts=[StoredArtifact(0)],
+    graph = _stored_graph(
+        orig_source,
+        StoredBundle(
+            static_autotuners=[StoredEntry(orig_key, tuner_a, "kernel_a")],
+            kernel_artifacts=[StoredArtifact(0)],
+        ),
     )
-
-    def runner():
-        pass
-
-    runner.__code__ = compile("pass", f"/tmp/{graph.cache_key}.py", "exec")
-    graph.current_callable = type(runner)(runner.__code__, {"kernel_a": tuner_a, "kernel_b": tuner_b})
+    graph.current_callable = _generated_callable(graph, {"kernel_a": tuner_a, "kernel_b": tuner_b})
 
     selections = InductorSelections("cuda:0")
     identity = CompiledTritonKernels.key(kernel_source)

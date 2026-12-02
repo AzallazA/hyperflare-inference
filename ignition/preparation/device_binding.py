@@ -89,44 +89,46 @@ def _device_source(source, original, target, kernel_keys=None):
     return b"".join(parts).decode()
 
 
-def _referenced_kernel_names(source):
-    """Collect module identifiers and async_compile.triton kernel names in generated Inductor code."""
+def _source_kernel_refs(source, *, include_keys=False):
+    """Collect module identifiers, async_compile.triton kernel names, and optionally cache keys."""
+    if include_keys:
+        from torch._inductor.async_compile import CompiledTritonKernels
+
     names = set()
+    keys = set() if include_keys else None
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Name):
             names.add(node.id)
-        elif (isinstance(node, ast.Call) and ast.unparse(node.func) == "async_compile.triton"
-                and node.args and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)):
-            names.add(node.args[0].value)
-    return names
+        elif isinstance(node, ast.Call) and ast.unparse(node.func) == "async_compile.triton":
+            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                names.add(node.args[0].value)
+            if (include_keys and len(node.args) > 1
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)):
+                keys.add(CompiledTritonKernels.key(node.args[1].value))
+    return (names, keys) if include_keys else names
 
 
-def _source_kernel_keys(source):
-    from torch._inductor.async_compile import CompiledTritonKernels
-
-    keys = set()
-    for node in ast.walk(ast.parse(source)):
-        if (isinstance(node, ast.Call) and ast.unparse(node.func) == "async_compile.triton"
-                and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)
-                and isinstance(node.args[1].value, str)):
-            keys.add(CompiledTritonKernels.key(node.args[1].value))
-    return keys
-
-
-def _filter_static_autotuners(bundle, source, bound_keys):
+def _filter_static_autotuners(bundle, source, bound_keys=None):
     # Epilogue-fusion benchmarking bundles template candidates that final code never names;
     # only static autotuners still named in the generated module require an async_compile binding.
+    if not bundle.static_autotuners:
+        return []
     referenced_names = None
+    if bound_keys is None:
+        referenced_names, bound_keys = _source_kernel_refs(source, include_keys=True)
     retained = []
     for entry_kernel in bundle.static_autotuners:
         if entry_kernel.cache_key in bound_keys:
             retained.append(entry_kernel)
             continue
         if referenced_names is None:
-            referenced_names = _referenced_kernel_names(source)
+            referenced_names = _source_kernel_refs(source)
         if entry_kernel.kernel_name in referenced_names:
-            raise ValueError("compiled forward has unbound static Inductor kernels")
+            raise ValueError(
+                "compiled forward has unbound static Inductor kernels: "
+                f"{entry_kernel.kernel_name} ({entry_kernel.cache_key})"
+            )
     return retained
 
 
@@ -181,7 +183,7 @@ def relocate_inductor(entry, original, *, freeze_tuning=False):
         raise ValueError("compiled forward must use one CUDA device")
     if not relocate:
         if bundle := graph._triton_bundle:
-            retained = _filter_static_autotuners(bundle, graph.source_code, _source_kernel_keys(graph.source_code))
+            retained = _filter_static_autotuners(bundle, graph.source_code)
             retained_bundle = replace(bundle, static_autotuners=retained)
             _freeze_tuning_winners(retained_bundle)
             graph._triton_bundle = retained_bundle
@@ -191,9 +193,7 @@ def relocate_inductor(entry, original, *, freeze_tuning=False):
     if bundle := graph._triton_bundle:
         retained = _filter_static_autotuners(bundle, rebound_source, kernel_keys)
         if freeze_tuning:
-            retained_bundle = replace(bundle, static_autotuners=retained)
-            _freeze_tuning_winners(retained_bundle)
-            retained = retained_bundle.static_autotuners
+            _freeze_tuning_winners(replace(bundle, static_autotuners=retained))
     graph.source_code = rebound_source
     graph.cache_key = code_hash(rebound_source)
     graph.device_idxs = OrderedSet((target.index,))

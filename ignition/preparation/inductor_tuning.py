@@ -163,7 +163,6 @@ class InductorSelections:
             identity = CompiledTritonKernels.key(_device_source(source, original, 0))
             bindings[cache_key] = identity, entries[cache_key], tuner
             discovered.append((identity, tuner))
-        # Epilogue-fusion benchmarking bundles template candidates that final code never names.
         if graph._triton_bundle is not None:
             _filter_static_autotuners(graph._triton_bundle, graph.source_code, bindings)
         for identity, tuner in discovered:

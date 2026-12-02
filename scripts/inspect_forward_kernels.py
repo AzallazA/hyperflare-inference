@@ -80,14 +80,14 @@ def main():
                            for key, item in static.items() if key not in generated.values()])
         if args.load:
             ordinal, = graph.device_idxs
-            with (torch.no_grad(), torch._inductor.config.patch(compile_threads=1),
-                  bind_device('cuda:0'), _guard_code_cache(path.parent / 'guards')):
-                artifact, _ = _load_inductor(compiled, torch.device('cuda', ordinal), frozen=frozen)
-            loaded = artifact._flare_graph
-            module = _kernel_globals(loaded) if generated else {}
-            report['live_bindings'] = {name: f'{type(module.get(name)).__module__}.{type(module.get(name)).__qualname__}'
-                                       for name in generated}
             try:
+                with (torch.no_grad(), torch._inductor.config.patch(compile_threads=1),
+                      bind_device('cuda:0'), _guard_code_cache(path.parent / 'guards')):
+                    artifact, _ = _load_inductor(compiled, torch.device('cuda', ordinal), frozen=frozen)
+                loaded = artifact._flare_graph
+                module = _kernel_globals(loaded) if generated else {}
+                report['live_bindings'] = {name: f'{type(module.get(name)).__module__}.{type(module.get(name)).__qualname__}'
+                                           for name in generated}
                 backend = SimpleNamespace(artifact=artifact)
                 holder = SimpleNamespace(_artifacts=SimpleNamespace(compiled_fn=backend))
                 InductorSelections('cuda:0').register(BoundForward(holder, None, True))
