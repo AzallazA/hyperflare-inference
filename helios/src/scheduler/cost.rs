@@ -906,12 +906,15 @@ impl ActionCosts {
             .map(|estimate| estimate.nanos)
     }
 
+    /// Returns the smallest declared batch with a positive measured duration,
+    /// retaining measured estimates after `ttl_ns` expiry just like prefill costs.
     pub fn measured_duration(&self, kind: GraphKind, tokens: usize) -> Option<u64> {
-        let batch = self.batches(kind).first().copied()?;
-        let key = Key { drafts: 0, kind, batch, tokens, prefill: 0, packed: 0 };
-        self.entry(key)
-            .filter(|estimate| estimate.nanos != 0)
-            .map(|estimate| estimate.nanos)
+        self.batches(kind).iter().find_map(|&batch| {
+            let key = Key { drafts: 0, kind, batch, tokens, prefill: 0, packed: 0 };
+            self.entry(key)
+                .map(|estimate| estimate.nanos)
+                .filter(|&nanos| nanos != 0)
+        })
     }
 
     pub fn stale_keys(&self) -> impl Iterator<Item = Key> + '_ {
@@ -1118,6 +1121,50 @@ mod tests {
         costs.advance_to(costs.ttl_ns, costs.ttl_ns);
         assert_eq!(costs.fresh_duration(GraphKind::Snapshot, 1), None);
         assert_eq!(costs.measured_duration(GraphKind::Snapshot, 1), Some(750_000));
+
+        // Multi-batch catalog falls back to a measured wider batch when batch 1 is
+        // still unmeasured, prefers batch 1 once observed, retains after ttl expiry,
+        // and resets its rolling window on the next observation after expiry.
+        use crate::execution::ExecutionTiming;
+        let multi_graphs: Vec<_> = [1usize, 4]
+            .into_iter()
+            .map(|batch| GraphDescriptor {
+                name: format!("snapshot-b{batch}"),
+                kind: GraphKind::Snapshot,
+                sampling_mode: SamplingMode::General,
+                confidence_width: 0,
+                draft_tokens: 0,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            })
+            .collect();
+        let mut multi = ActionCosts::prepared(&multi_graphs, 1).unwrap();
+        let ttl = 30_000_000_000u64;
+        multi.advance_to(0, ttl);
+        assert_eq!(multi.measured_duration(GraphKind::Snapshot, 1), None);
+        let mut step_b4 = step.clone();
+        step_b4.batch_capacity = 4;
+        let mut step_b1 = step;
+        step_b1.batch_capacity = 1;
+        multi.set_measured(&step_b4, 900_000);
+        assert_eq!(multi.measured_duration(GraphKind::Snapshot, 1), Some(900_000));
+        multi.set_measured(&step_b1, 400_000);
+        assert_eq!(multi.measured_duration(GraphKind::Snapshot, 1), Some(400_000));
+        multi.advance_to(ttl, ttl);
+        assert_eq!(multi.measured_duration(GraphKind::Snapshot, 1), Some(400_000));
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(550_000);
+        multi.observe(
+            &step_b1,
+            ExecutionTiming { gpu_ns, wall_ns: 550_000, queued: false, readiness: None },
+        );
+        assert_eq!(multi.measured_duration(GraphKind::Snapshot, 1), Some(550_000));
     }
 
     #[test]

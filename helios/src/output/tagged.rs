@@ -28,6 +28,16 @@ pub struct OutputConfig {
     pub tools: Vec<Value>,
 }
 
+pub enum Candidate {
+    Complete(Vec<(String, String)>),
+    /// The apparent closing tag lies inside an open JSON string; skip to the
+    /// matching unescaped quote before scanning for another closer.
+    InJsonString,
+    /// The apparent closing tag lies inside an open non-JSON argument value;
+    /// keep scanning past this tag for a later closer.
+    IncompleteValue,
+}
+
 pub trait ToolDialect {
     const NAME: &'static str;
     const TRIM_NEWLINES: bool;
@@ -36,9 +46,9 @@ pub trait ToolDialect {
     const FUNCTION: Option<(&'static str, &'static str)> = None;
     const TOOL_ENDS_REASONING: bool = false;
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>>;
-    /// `None` means the apparent closing tag is text inside a JSON string.
-    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Option<Vec<(String, String)>>> {
-        Self::parse(body, tools).map(Some)
+    /// Evaluates a candidate call body ending at an apparent closing tag.
+    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
+        Self::parse(body, tools).map(Candidate::Complete)
     }
     /// Parse an unclosed call body at natural end-of-sequence (`Termination::Eos`).
     /// Accepts only structurally complete, self-delimited, non-strict calls.
@@ -323,13 +333,18 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
             };
             let end = self.search_from + end;
             self.search_from += consumed;
-            if let Some(calls) = D::parse_candidate(&self.buffer[..end], &self.tools)? {
-                self.buffer.drain(..self.search_from);
-                self.search_from = 0;
-                self.outer_closed = outer_closed;
-                break calls;
+            match D::parse_candidate(&self.buffer[..end], &self.tools)? {
+                Candidate::Complete(calls) => {
+                    self.buffer.drain(..self.search_from);
+                    self.search_from = 0;
+                    self.outer_closed = outer_closed;
+                    break calls;
+                }
+                Candidate::InJsonString => {
+                    self.in_json_string = true;
+                }
+                Candidate::IncompleteValue => {}
             }
-            self.in_json_string = true;
         };
         Ok(Progress {
             events: self.emit_calls(calls),

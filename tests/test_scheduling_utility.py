@@ -503,6 +503,29 @@ def test_first_output_waiting_age_scaling_linearity_exclusions_and_burst_bounds(
         assert max(waiter_ttfts) < 15000.0, f"{k_dec}/{batch_cap}/{n_waiters}: max_ttft={max(waiter_ttfts)}"
 
 
+def test_coalescing_horizon_averages_active_decoder_budgets():
+    graphs = (
+        Graph("prefill-512", 10.0, prefill_capacity=512),
+        Graph("decode-b1", 15.0, decode_capacity=1),
+        Graph("decode-b2", 20.0, decode_capacity=2),
+        Graph("decode-b4", 24.0, decode_capacity=4),
+    )
+    policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    # Mixed cohort: one near-EOS decoder (budget=1) and one long decoder (budget=100).
+    # Cohort-mean horizon is (min(1, 64) + min(100, 64)) / 2 = 32.5.
+    policy.prepare([View("d0", 0, 1, ()), View("d1", 0, 100, ()), View("p0", 512, 128, ())], graphs)
+    actual_mixed = policy._coalesce_token["p0"] * exp(policy.log_scale)
+    expected_mixed = 64.0 * 3.0 * (1.0 - (2.0 / 20.0) / (3.0 / 24.0)) * 32.5 / 512.0
+    assert abs(actual_mixed - expected_mixed) < 1e-9
+
+    # Single-decoder cohort matches exact min(horizon, post_prefill, budget).
+    policy_single = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    policy_single.prepare([View("d0", 0, 10, ()), View("p0", 512, 128, ())], graphs)
+    actual_single = policy_single._coalesce_token["p0"] * exp(policy_single.log_scale)
+    expected_single = 64.0 * 2.0 * (1.0 - (1.0 / 15.0) / (2.0 / 20.0)) * 10.0 / 512.0
+    assert abs(actual_single - expected_single) < 1e-9
+
+
 def test_coalescing_surplus_vanishes_at_saturated_batch_and_single_token_budget():
     graphs = (
         Graph("prefill-512", 10.0, prefill_capacity=512),

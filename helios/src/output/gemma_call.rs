@@ -5,12 +5,22 @@
 
 //! Brace-delimited calls with bare keys and `<|"|>`-quoted strings.
 
-use crate::Result;
+use crate::{Result, output::tagged::Candidate};
 use serde_json::{Map, Value};
 
 const QUOTE: &str = "<|\"|>";
 
-fn quoted<'a>(text: &mut &'a str) -> Option<Result<&'a str>> {
+enum ParseError {
+    IncompleteValue,
+    Error(crate::Error),
+}
+impl From<&str> for ParseError {
+    fn from(message: &str) -> Self {
+        Self::Error(message.into())
+    }
+}
+
+fn quoted<'a>(text: &mut &'a str) -> Option<std::result::Result<&'a str, ParseError>> {
     let current: &'a str = text;
     let body = current.strip_prefix(QUOTE)?;
     Some(match body.split_once(QUOTE) {
@@ -18,11 +28,15 @@ fn quoted<'a>(text: &mut &'a str) -> Option<Result<&'a str>> {
             *text = rest;
             Ok(value)
         }
-        None => Err("unterminated tool call string".into()),
+        None => Err(ParseError::IncompleteValue),
     })
 }
 
-fn value(text: &mut &str, schema: Option<&Value>, depth: usize) -> Result<Value> {
+fn value(
+    text: &mut &str,
+    schema: Option<&Value>,
+    depth: usize,
+) -> std::result::Result<Value, ParseError> {
     if depth > 128 {
         return Err("tool call arguments exceed the nesting bound".into());
     }
@@ -106,7 +120,12 @@ fn value(text: &mut &str, schema: Option<&Value>, depth: usize) -> Result<Value>
 
 pub struct GemmaCall;
 impl GemmaCall {
-    fn parse_body(body: &str, tools: &[Value], eos: bool) -> Result<Vec<(String, String)>> {
+    fn parse_body(
+        body: &str,
+        tools: &[Value],
+        eos: bool,
+        allow_incomplete_value: bool,
+    ) -> Result<Candidate> {
         let body = body.trim_start();
         let call = body
             .strip_prefix("call:")
@@ -128,11 +147,23 @@ impl GemmaCall {
             return Err("incomplete strict Gemma call tool call".into());
         }
         let schema = function.and_then(|function| function.get("parameters"));
-        let arguments = value(&mut rest, schema, 0)?;
+        let arguments = match value(&mut rest, schema, 0) {
+            Ok(arguments) => arguments,
+            Err(ParseError::IncompleteValue) if allow_incomplete_value => {
+                return Ok(Candidate::IncompleteValue);
+            }
+            Err(ParseError::IncompleteValue) => {
+                return Err("unterminated tool call string".into());
+            }
+            Err(ParseError::Error(err)) => return Err(err),
+        };
         if !rest.trim().is_empty() {
             return Err("unexpected content after tool call arguments".into());
         }
-        Ok(vec![(name.to_owned(), arguments.to_string())])
+        Ok(Candidate::Complete(vec![(
+            name.to_owned(),
+            arguments.to_string(),
+        )]))
     }
 }
 impl super::tagged::ToolDialect for GemmaCall {
@@ -142,10 +173,23 @@ impl super::tagged::ToolDialect for GemmaCall {
     const CLOSE: &'static str = "<tool_call|>";
 
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        Self::parse_body(body, tools, false)
+        match Self::parse_body(body, tools, false, false)? {
+            Candidate::Complete(calls) => Ok(calls),
+            Candidate::InJsonString | Candidate::IncompleteValue => {
+                Err("unterminated tool call string".into())
+            }
+        }
+    }
+    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
+        Self::parse_body(body, tools, false, true)
     }
     fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        Self::parse_body(body, tools, true)
+        match Self::parse_body(body, tools, true, false)? {
+            Candidate::Complete(calls) => Ok(calls),
+            Candidate::InJsonString | Candidate::IncompleteValue => {
+                Err("unterminated tool call string".into())
+            }
+        }
     }
 }
 
@@ -322,5 +366,83 @@ mod tests {
                 .unwrap();
             assert!(parser.finish(cause).unwrap().is_empty(), "{cause:?}");
         }
+    }
+
+    #[test]
+    fn literal_closing_tool_tag_inside_quoted_string_parses_across_splits() {
+        use crate::output::{
+            Input, ModelOutput, Termination,
+            tagged::{OutputConfig, OutputStart, TaggedOutput},
+        };
+        use crate::server::output::Accumulator;
+
+        let tools = vec![json!({"function":{"name":"lookup","parameters":{"properties":{
+            "q":{"type":"string"},"items":{"type":"array","items":{"type":"string"}}
+        }}}})];
+        let text = "<|tool_call>call:lookup{q:<|\"|>grep <tool_call|> pattern<|\"|>,items:[<|\"|>a<tool_call|>b<|\"|>]}<tool_call|>";
+        for split in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+            let mut parser = TaggedOutput::<GemmaCall>::new(OutputConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: tools.clone(),
+            });
+            let mut output = Accumulator::new("gemma-literal-close".into());
+            for part in [&text[..split], &text[split..]] {
+                output
+                    .apply(parser.push(Input::Text(part)).unwrap())
+                    .unwrap();
+            }
+            output
+                .apply(parser.finish(Termination::Eos).unwrap())
+                .unwrap();
+            output.finish().unwrap();
+            let calls = output.message()["tool_calls"].as_array().unwrap().clone();
+            assert_eq!(calls.len(), 1, "split {split}");
+            let args: Value =
+                serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                args,
+                json!({"q": "grep <tool_call|> pattern", "items": ["a<tool_call|>b"]}),
+                "split {split}"
+            );
+        }
+
+        // Single-character streaming also preserves literal `<tool_call|>`.
+        let mut parser = TaggedOutput::<GemmaCall>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: tools.clone(),
+        });
+        let mut output = Accumulator::new("gemma-char-by-char".into());
+        let mut char_buf = [0u8; 4];
+        for ch in text.chars() {
+            let s = ch.encode_utf8(&mut char_buf);
+            output.apply(parser.push(Input::Text(s)).unwrap()).unwrap();
+        }
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        let args: Value = serde_json::from_str(
+            output.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            json!({"q": "grep <tool_call|> pattern", "items": ["a<tool_call|>b"]})
+        );
+
+        // Unterminated `<|"|>` string followed by `<tool_call|>` and EOS still fails.
+        let mut parser = TaggedOutput::<GemmaCall>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools,
+        });
+        let pushed = parser.push(Input::Text(
+            "<|tool_call>call:lookup{q:<|\"|>unfinished<tool_call|>",
+        ));
+        assert!(pushed.is_err() || parser.finish(Termination::Eos).is_err());
     }
 }

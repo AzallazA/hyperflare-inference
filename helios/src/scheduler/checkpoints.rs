@@ -1091,6 +1091,13 @@ impl RequestScheduler {
         }
     }
 
+    fn snapshot_discovery_in_flight(&self) -> bool {
+        self.snapshot_discovery.is_some_and(|handle| {
+            self.request(handle)
+                .is_ok_and(|request| request.phase != RequestPhase::Finishing)
+        })
+    }
+
     pub(super) fn allocate_terminal_capture(
         &mut self,
         handle: RequestHandle,
@@ -1102,36 +1109,17 @@ impl RequestScheduler {
         if request.deferred_prefill {
             return Ok(None);
         }
-        if self.policy.checkpoint_extra_work_fraction == 0.0 {
-            self.stats.checkpoint_skip_work_budget += 1;
-            return Ok(None);
-        }
         let (mut accounting, _, _) = self.checkpoint_selection(request);
         accounting.cuts.clear();
         accounting.reserved_ns = 0;
-        let Some(prefill) = accounting.initial_prefill_ns else {
+        let measured = self.costs.measured_duration(GraphKind::Snapshot, 1);
+        let discovering = measured.is_none()
+            && self.policy.checkpoint_extra_work_fraction > 0.0
+            && !self.snapshot_discovery_in_flight();
+        let cost = measured.or_else(|| discovering.then_some(0));
+        let (Some(cost), Some(prefill)) = (cost, accounting.initial_prefill_ns) else {
             self.stats.checkpoint_skip_unknown_cost += 1;
             return Ok(None);
-        };
-        let cost = match self.costs.measured_duration(GraphKind::Snapshot, 1) {
-            Some(cost) => cost,
-            None => {
-                // Allow a single cold-boot discovery capture when no request already
-                // owns or is capturing a snapshot row so GraphKind::Snapshot is measured
-                // on Call #1 (dispatched automatically as PlanOrigin::Discovery).
-                // Do not check `r.phase == RequestPhase::Snapshot` because `handle`
-                // itself transitioned before calling here.
-                let capture_active = self.slots.iter().filter_map(|s| s.request.as_ref()).any(|r| {
-                    r.terminal_snapshot.is_some()
-                        || r.boundary_capture.is_some()
-                        || r.checkpoint_capture.is_some()
-                });
-                if capture_active {
-                    self.stats.checkpoint_skip_unknown_cost += 1;
-                    return Ok(None);
-                }
-                0
-            }
         };
         if accounting.extra_spent_ns.saturating_add(cost)
             > allowance(
@@ -1155,6 +1143,9 @@ impl RequestScheduler {
         };
         let snapshot = rows.and_then(|rows| rows.first().copied());
         if snapshot.is_some() {
+            if discovering {
+                self.snapshot_discovery = Some(handle);
+            }
             accounting.reserved_ns = cost;
             let request = self.request_mut(handle)?;
             request.checkpoint_copy_ns = cost;
@@ -1866,16 +1857,31 @@ mod tests {
         let reuse1 = scheduler.plan_admission(&follow_up1).unwrap().resident_tokens();
         assert_eq!(reuse1, 513, "Call #1 endpoint snapshot must be cached");
 
-        // Verify 1-shot gate blocks a second simultaneous cold discovery capture.
-        let mut concurrent = super::super::tests::scheduler(2, 128, 16);
+        // Verify 1-shot gate blocks a second simultaneous cold discovery capture,
+        // and cancelling the discovery holder immediately releases the slot for a peer.
+        let mut concurrent = super::super::tests::scheduler(2, 128, 2);
         concurrent.graph_durations(&graphs).unwrap();
         measure(&mut concurrent, GraphKind::Prefill, 512, 512_000);
         let a = concurrent.admit(super::super::tests::spec(512, 2)).unwrap();
         let b = concurrent.admit(super::super::tests::spec(512, 2)).unwrap();
+        // Storage exhaustion must not claim the discovery slot.
+        let held1 = concurrent.reserve_snapshot(0).unwrap();
+        let held2 = concurrent.reserve_snapshot(0).unwrap();
+        assert_eq!(concurrent.allocate_terminal_capture(a).unwrap(), None);
+        assert_eq!(concurrent.stats().checkpoint_skip_storage, 1);
+        assert_eq!(concurrent.stats().checkpoint_skip_unknown_cost, 0);
+        concurrent.release_snapshot(held1);
+        concurrent.release_snapshot(held2);
         let snap_a = concurrent.allocate_terminal_capture(a).unwrap();
         assert!(snap_a.is_some());
         concurrent.request_mut(a).unwrap().terminal_snapshot = snap_a;
         assert_eq!(concurrent.allocate_terminal_capture(b).unwrap(), None);
+        assert_eq!(concurrent.stats().checkpoint_skip_unknown_cost, 1);
+        concurrent.cancel(a).unwrap();
+        let snap_b = concurrent.allocate_terminal_capture(b).unwrap();
+        assert!(snap_b.is_some(), "cancelling discovery request must immediately release discovery slot");
+        concurrent.release_snapshot(snap_b.unwrap());
+        concurrent.cancel(b).unwrap();
 
         // Advance past estimate_ttl_ns (>30s idle): fresh_duration is None, measured_duration is Some.
         let idle_at = scheduler.now_ns + scheduler.policy.estimate_ttl_ns + 1_000_000;
