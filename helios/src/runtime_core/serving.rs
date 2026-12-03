@@ -198,6 +198,7 @@ impl NativeResources {
             persistent_workers,
             collectives: None,
             engram: None,
+            host_embed: None,
             cache: self.cache.clone(),
             offload: None,
             abi_version: execution.abi_version,
@@ -213,5 +214,77 @@ impl NativeResources {
         };
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    /// Resolve per-rank CPU-staged host embedding delivery when the loaded core declares
+    /// `host_embed_table` + `host_embed_stage` + `host_embed_ready`. Returns `Ok(None)` for
+    /// cores without host-embedding staging (preserving Wave 23 compatibility unchanged).
+    pub fn host_embed_binding(
+        &self,
+        rank: usize,
+        world: usize,
+        manifest: &ExecutionManifest,
+    ) -> Result<Option<crate::host_embed::Binding>> {
+        let has_stage = manifest
+            .buffers
+            .iter()
+            .any(|b| b.name == crate::host_embed::STAGE_BUFFER);
+        let has_table = manifest
+            .buffers
+            .iter()
+            .any(|b| b.name == crate::host_embed::TABLE_BUFFER);
+        let has_consumed = manifest
+            .buffers
+            .iter()
+            .any(|b| b.name == crate::host_embed::CONSUMED_BUFFER);
+        let has_event = self.events.contains_key(crate::host_embed::READY_EVENT);
+        let has_copies = self.host_embed_copy_bytes.iter().any(|&bytes| bytes > 0);
+        if !has_stage && !has_table && !has_consumed && !has_event && !has_copies {
+            return Ok(None);
+        }
+        let table = manifest.buffer(crate::host_embed::TABLE_BUFFER)?;
+        let stage = manifest.buffer(crate::host_embed::STAGE_BUFFER)?;
+        let ready_event = self
+            .events
+            .get(crate::host_embed::READY_EVENT)
+            .map(|event| *event as usize)
+            .ok_or_else(|| invalid("host_embed_ready event is missing"))?;
+        if table.shape.len() != 2 || stage.shape.len() != 2 {
+            return Err(invalid(
+                "host_embed_table and host_embed_stage must be 2D contiguous tensors",
+            ));
+        }
+        let row_bytes = table.shape[1]
+            .checked_mul(table.dtype.size())
+            .ok_or_else(|| invalid("host_embed row byte width overflow"))?;
+        let max_stage_rows = stage.shape[0];
+        let mut layouts = Vec::with_capacity(manifest.graphs.len());
+        for graph in &manifest.graphs {
+            let index = self
+                .names
+                .iter()
+                .position(|name| *name == graph.name)
+                .ok_or_else(|| invalid("execution references an unknown graph"))?;
+            let copy_bytes = self
+                .host_embed_copy_bytes
+                .get(index)
+                .copied()
+                .unwrap_or(0);
+            layouts.push(crate::host_embed::resolve_graph_layout(
+                copy_bytes,
+                row_bytes,
+                max_stage_rows,
+                graph.token_capacity,
+                world,
+            )?);
+        }
+        let binding = crate::host_embed::Binding {
+            rank,
+            world,
+            ready_event,
+            layouts,
+        };
+        crate::host_embed::validate_manifest_binding(manifest, &binding)?;
+        Ok(Some(binding))
     }
 }

@@ -420,7 +420,7 @@ mod context_variant_tests {
     }
 
     fn manifest(graphs: Vec<GraphDescriptor>) -> ExecutionManifest {
-        ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![], engram: None, collectives: None,
+        ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![], engram: None, host_embed: None, collectives: None,
             cache: None, offload: None, persistent_workers: vec![], abi_version: crate::execution::ABI_VERSION, context: 1, device: 0,
             max_active: 1, input_frame_bytes: 0, buffers: vec![], graphs, peer_copy_graphs: vec![], lazy_graphs: vec![] }
     }

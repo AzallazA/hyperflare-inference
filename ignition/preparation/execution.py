@@ -164,7 +164,8 @@ class PreparedExecution(PreparedGraphBundle):
 
     def __init__(self, *, signatures: Mapping[str, GraphSignature], max_active: int = 4,
                  estimated_durations_ns=None, export_zero_ranges=(), export_events=None,
-                 tuning_graphs=None, tuned_bindings=None, persistent_workers=(), **kwargs):
+                 tuning_graphs=None, tuned_bindings=None, persistent_workers=(),
+                 host_embed=None, **kwargs):
         serving = dict(kwargs.pop("graphs"))
         tuners = dict(tuning_graphs or {})
         if set(serving).intersection(tuners):
@@ -250,6 +251,7 @@ class PreparedExecution(PreparedGraphBundle):
         self.max_active = max_active
         self.export_zero_ranges = tuple(export_zero_ranges)
         self.export_events = dict(export_events or {})
+        self.host_embed = None if host_embed is None else dict(host_embed)
 
     def manifest(self, *, all_variants=False) -> dict[str, Any]:
         return self._manifest(all_variants=all_variants, export_graphs=False)
@@ -326,7 +328,8 @@ class PreparedExecution(PreparedGraphBundle):
                         },
                     }
                     for worker in self.persistent_workers
-                ]}
+                ],
+                **({} if (export_graphs or self.host_embed is None) else {"host_embed": dict(self.host_embed)})}
 
     def start_executor(self, *, peers=None):
         """Synchronize preparation and consume the bundle into the native executor."""

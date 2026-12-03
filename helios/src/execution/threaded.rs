@@ -1344,6 +1344,15 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
         (Some(_), None) | (None, Some(_)) => return false,
         _ => {}
     }
+    match (&a.host_embed, &b.host_embed) {
+        (Some(a), Some(b))
+            if a.world != b.world || a.rank == b.rank || a.layouts != b.layouts =>
+        {
+            return false;
+        }
+        (Some(_), None) | (None, Some(_)) => return false,
+        _ => {}
+    }
     match (&a.offload, &b.offload) {
         (Some(a), Some(b)) if !a.shares(b) || a.rank() == b.rank() => return false,
         (Some(_), None) | (None, Some(_)) => return false,

@@ -186,6 +186,7 @@ pub struct NativeResources {
     lazy_is_spec: Vec<bool>,
     names: Vec<String>,
     peer_copy_graphs: Vec<bool>,
+    host_embed_copy_bytes: Vec<usize>,
     reservations: Vec<(u64, usize)>,
     execution: Option<protobuf::wire::Execution>,
     // An integrated GPU (GB10) registers host memory without pinning it.
@@ -490,6 +491,7 @@ impl NativeResources {
                 lazy_is_spec: vec![],
                 names: vec![],
                 peer_copy_graphs: vec![],
+                host_embed_copy_bytes: vec![],
                 reservations: vec![],
                 execution: core.execution.clone(),
                 integrated: integrated != 0,
@@ -1046,6 +1048,21 @@ impl NativeResources {
             } else {
                 Default::default()
             };
+            let host_embed_stage_span: Option<(String, usize, usize)> = core
+                .execution
+                .as_ref()
+                .and_then(|execution| {
+                    execution
+                        .buffers
+                        .iter()
+                        .find(|b| b.name == crate::host_embed::STAGE_BUFFER)
+                })
+                .and_then(|b| {
+                    let r = b.reference.as_ref()?;
+                    let offset = protobuf::size(r.offset).ok()?;
+                    let nbytes = protobuf::size(b.nbytes).ok()?;
+                    Some((r.allocation.clone(), offset, nbytes))
+                });
             for graph in &core.graphs {
                 let (graph_context, upload_stream, partition_sms) =
                     if let Some(partition) = self.green_partition.as_ref() {
@@ -1071,6 +1088,8 @@ impl NativeResources {
                 self.templates.push(handle);
                 let mut nodes = Vec::with_capacity(graph.node_count);
                 let mut has_peer_copies = false;
+                let mut has_host_embed_wait = false;
+                let mut host_embed_copy_spans: Vec<(usize, usize)> = Vec::new();
                 let mut records = files.records(core, &graph.resource)?;
                 for _ in 0..graph.node_count {
                     let node = protobuf::node(records.read()?)?;
@@ -1284,6 +1303,9 @@ impl NativeResources {
                             )?;
                         }
                         Node::EventWait { event } => {
+                            if event == crate::host_embed::READY_EVENT {
+                                has_host_embed_wait = true;
+                            }
                             driver.check(
                                 "cuGraphAddEventWaitNode",
                                 (driver.graph_event_wait)(
@@ -1344,28 +1366,31 @@ impl NativeResources {
                             destination,
                             nbytes,
                         } => {
-                            let is_peer = |reference: &Reference| {
-                                self.allocations
-                                    .get(&reference.allocation)
-                                    .is_some_and(|storage| matches!(storage.memory, Memory::Peer))
-                            };
-                            if is_peer(source) || is_peer(destination) {
+                            let src_storage = &self.allocations[&source.allocation];
+                            let dst_storage = &self.allocations[&destination.allocation];
+                            if matches!(src_storage.memory, Memory::Peer)
+                                || matches!(dst_storage.memory, Memory::Peer)
+                            {
                                 has_peer_copies = true;
                             }
-                            let endpoint = |reference| CopyEndpoint {
-                                memory_type: 2,
-                                device: self.address(reference),
-                                pitch: *nbytes,
-                                height: 1,
-                                ..CopyEndpoint::default()
-                            };
-                            let params = CopyParams {
-                                source: endpoint(source),
-                                destination: endpoint(destination),
-                                width: *nbytes,
-                                height: 1,
-                                depth: 1,
-                            };
+                            if let Some((stage_alloc, stage_offset, stage_nbytes)) =
+                                &host_embed_stage_span
+                                && &source.allocation == stage_alloc
+                                && source.offset >= *stage_offset
+                                && source
+                                    .offset
+                                    .checked_add(*nbytes)
+                                    .is_some_and(|end| end <= stage_offset.saturating_add(*stage_nbytes))
+                            {
+                                host_embed_copy_spans.push((source.offset - *stage_offset, *nbytes));
+                            }
+                            let params = build_copy_params(
+                                src_storage.memory,
+                                self.address(source),
+                                dst_storage.memory,
+                                self.address(destination),
+                                *nbytes,
+                            )?;
                             driver.check(
                                 "cuGraphAddMemcpyNode",
                                 (driver.graph_copy)(
@@ -1426,6 +1451,10 @@ impl NativeResources {
                 }
                 dependencies.finish()?;
                 records.finish()?;
+                let host_embed_bytes = crate::host_embed::validate_graph_copy_spans(
+                    has_host_embed_wait,
+                    &host_embed_copy_spans,
+                )?;
                 if let Some(is_spec) = deferred.is_deferred(graph.name.as_str()) {
                     // Retain the validated CUgraph template (already pushed to `self.templates`)
                     // and defer instantiation + upload until first launch inside `GraphExecutor`.
@@ -1438,6 +1467,7 @@ impl NativeResources {
                     self.lazy_is_spec.push(is_spec);
                     self.names.push(graph.name.clone());
                     self.peer_copy_graphs.push(has_peer_copies);
+                    self.host_embed_copy_bytes.push(host_embed_bytes);
                     phase.advance(1);
                     continue;
                 }
@@ -1451,6 +1481,7 @@ impl NativeResources {
                 self.lazy_is_spec.push(false);
                 self.names.push(graph.name.clone());
                 self.peer_copy_graphs.push(has_peer_copies);
+                self.host_embed_copy_bytes.push(host_embed_bytes);
                 driver.check(
                     "cuGraphUpload",
                     (driver.graph_upload)(executable, upload_stream),
@@ -1956,9 +1987,104 @@ pub(super) fn mixed_device_bytes_named(name: &str, nbytes: u64) -> Option<u64> {
     (bytes <= nbytes).then_some(bytes)
 }
 
+/// Build CUDA Driver `CUDA_MEMCPY3D` (`CopyParams`) for a validated `Node::Copy`.
+/// Supports device/peer D2D copies and pinned `MappedHost -> Device` H2D Copy Engine DMA.
+fn build_copy_params(
+    src_memory: Memory,
+    src_address: u64,
+    dst_memory: Memory,
+    dst_address: u64,
+    nbytes: usize,
+) -> Result<CopyParams> {
+    if matches!(dst_memory, Memory::MappedHost) {
+        return Err(invalid(
+            "graph copy destination cannot be mapped host memory",
+        ));
+    }
+    if matches!(src_memory, Memory::MappedHost) && matches!(dst_memory, Memory::Peer) {
+        return Err(invalid("host-to-peer graph copy is unsupported"));
+    }
+    let source = match src_memory {
+        Memory::MappedHost => {
+            #[cfg(unix)]
+            {
+                CopyEndpoint {
+                    memory_type: 1, // CU_MEMORYTYPE_HOST
+                    host: src_address as Handle,
+                    pitch: nbytes,
+                    height: 1,
+                    ..CopyEndpoint::default()
+                }
+            }
+            #[cfg(windows)]
+            {
+                CopyEndpoint {
+                    memory_type: 4, // CU_MEMORYTYPE_UNIFIED (VMM host-NUMA)
+                    device: src_address,
+                    pitch: nbytes,
+                    height: 1,
+                    ..CopyEndpoint::default()
+                }
+            }
+        }
+        Memory::Device | Memory::Peer => CopyEndpoint {
+            memory_type: 2, // CU_MEMORYTYPE_DEVICE
+            device: src_address,
+            pitch: nbytes,
+            height: 1,
+            ..CopyEndpoint::default()
+        },
+    };
+    let destination = CopyEndpoint {
+        memory_type: 2, // CU_MEMORYTYPE_DEVICE
+        device: dst_address,
+        pitch: nbytes,
+        height: 1,
+        ..CopyEndpoint::default()
+    };
+    Ok(CopyParams {
+        source,
+        destination,
+        width: nbytes,
+        height: 1,
+        depth: 1,
+    })
+}
+
 #[cfg(test)]
 mod persisting_l2_limit_tests {
-    use super::{PERSISTING_L2_CACHE_LIMIT, apply_context_limits, persisting_l2_limit};
+    use super::{
+        Memory, PERSISTING_L2_CACHE_LIMIT, apply_context_limits, build_copy_params,
+        persisting_l2_limit,
+    };
+
+    #[test]
+    fn build_copy_params_encodes_d2d_and_h2d_and_rejects_invalid_directions() {
+        let d2d = build_copy_params(Memory::Device, 0x1000, Memory::Device, 0x2000, 4096).unwrap();
+        assert_eq!(d2d.source.memory_type, 2);
+        assert_eq!(d2d.source.device, 0x1000);
+        assert!(d2d.source.host.is_null());
+        assert_eq!(d2d.destination.memory_type, 2);
+        assert_eq!(d2d.destination.device, 0x2000);
+        assert_eq!((d2d.width, d2d.height, d2d.depth), (4096, 1, 1));
+
+        let h2d =
+            build_copy_params(Memory::MappedHost, 0x0c00_0000_0000, Memory::Device, 0x8000, 65536)
+                .unwrap();
+        #[cfg(unix)]
+        {
+            assert_eq!(h2d.source.memory_type, 1);
+            assert_eq!(h2d.source.host as usize as u64, 0x0c00_0000_0000);
+            assert_eq!(h2d.source.device, 0);
+        }
+        assert_eq!(h2d.destination.memory_type, 2);
+        assert_eq!(h2d.destination.device, 0x8000);
+        assert_eq!((h2d.width, h2d.height, h2d.depth), (65536, 1, 1));
+
+        assert!(build_copy_params(Memory::MappedHost, 0x1000, Memory::MappedHost, 0x2000, 64).is_err());
+        assert!(build_copy_params(Memory::Device, 0x1000, Memory::MappedHost, 0x2000, 64).is_err());
+        assert!(build_copy_params(Memory::MappedHost, 0x1000, Memory::Peer, 0x2000, 64).is_err());
+    }
 
     #[test]
     fn recorded_size_is_bounded_by_the_serving_device() {

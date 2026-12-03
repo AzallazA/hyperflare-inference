@@ -400,6 +400,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         cache: None,
         collectives: None,
         engram: None,
+        host_embed: None,
         offload: None,
     }
 }

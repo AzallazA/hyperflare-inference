@@ -444,6 +444,8 @@ impl PersistentWorkerDescriptor {
 #[derive(Clone, Debug)]
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
+    /// Optional per-rank CPU-staged host embedding gather + async CE H2D delivery.
+    pub host_embed: Option<crate::host_embed::Binding>,
     /// Present when this rank's graphs launch collectives over a transport between hosts.
     pub collectives: Option<CollectiveHealth>,
     /// This rank's prefix checkpoint storage, present after cache allocation.
@@ -865,6 +867,9 @@ impl ExecutionManifest {
             }
         }
         self.validate_tuning()?;
+        if let Some(binding) = &self.host_embed {
+            crate::host_embed::validate_manifest_binding(self, binding)?;
+        }
         if !self.peer_copy_graphs.is_empty() && self.peer_copy_graphs.len() != self.graphs.len() {
             return Err(Error::execution(
                 ExecutionError::Manifest,

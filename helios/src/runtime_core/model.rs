@@ -1359,6 +1359,12 @@ impl NativeModel {
                         events,
                     });
                 }
+                let (logical_rank, world) = self
+                    .cluster
+                    .as_ref()
+                    .map_or((index, self.ranks.len()), |c| (c.rank, c.world));
+                manifest.host_embed =
+                    rank.host_embed_binding(logical_rank, world, &manifest)?;
                 Ok(manifest)
             })
             .collect()

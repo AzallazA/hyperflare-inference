@@ -627,6 +627,26 @@ impl Core {
                 }
                 self.validate_reference(source, *nbytes)?;
                 self.validate_reference(destination, *nbytes)?;
+                let src_mem = self
+                    .allocations
+                    .iter()
+                    .find(|a| a.name == source.allocation)
+                    .map(|a| a.memory);
+                let dst_mem = self
+                    .allocations
+                    .iter()
+                    .find(|a| a.name == destination.allocation)
+                    .map(|a| a.memory);
+                if matches!(dst_mem, Some(Memory::MappedHost)) {
+                    return Err(invalid(
+                        "graph copy destination cannot be mapped host memory",
+                    ));
+                }
+                if matches!(src_mem, Some(Memory::MappedHost))
+                    && matches!(dst_mem, Some(Memory::Peer))
+                {
+                    return Err(invalid("host-to-peer graph copy is unsupported"));
+                }
             }
             Node::Empty => {}
             Node::EventWait { event } => {
@@ -1119,5 +1139,124 @@ mod tests {
                 "expected invalid batch_mem_op case {idx} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn copy_node_validation_allows_d2d_and_h2d_and_rejects_h2h_d2h_and_host_to_peer() {
+        let mut value = core();
+        value.allocations.push(Allocation {
+            name: "host_stage".into(),
+            nbytes: 4096,
+            alignment: 4096,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address: Some(0x0c00_0000_0000),
+            memory: Memory::MappedHost,
+            sizing: None,
+        });
+        value.allocations.push(Allocation {
+            name: "peer_buf".into(),
+            nbytes: 4096,
+            alignment: 256,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address: Some(0x0900_0000_0000),
+            memory: Memory::Peer,
+            sizing: None,
+        });
+
+        // D2D: valid
+        assert!(value
+            .validate_node(&Node::Copy {
+                source: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                destination: Reference {
+                    allocation: "state".into(),
+                    offset: 256,
+                },
+                nbytes: 256,
+            })
+            .is_ok());
+
+        // H2D (MappedHost -> Device): valid
+        assert!(value
+            .validate_node(&Node::Copy {
+                source: Reference {
+                    allocation: "host_stage".into(),
+                    offset: 0,
+                },
+                destination: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                nbytes: 1024,
+            })
+            .is_ok());
+
+        // D2P / P2D: valid
+        assert!(value
+            .validate_node(&Node::Copy {
+                source: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                destination: Reference {
+                    allocation: "peer_buf".into(),
+                    offset: 0,
+                },
+                nbytes: 256,
+            })
+            .is_ok());
+
+        // H2H (MappedHost -> MappedHost): rejected
+        assert!(value
+            .validate_node(&Node::Copy {
+                source: Reference {
+                    allocation: "host_stage".into(),
+                    offset: 0,
+                },
+                destination: Reference {
+                    allocation: "host_stage".into(),
+                    offset: 256,
+                },
+                nbytes: 256,
+            })
+            .is_err());
+
+        // D2H (Device -> MappedHost): rejected
+        assert!(value
+            .validate_node(&Node::Copy {
+                source: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                destination: Reference {
+                    allocation: "host_stage".into(),
+                    offset: 0,
+                },
+                nbytes: 256,
+            })
+            .is_err());
+
+        // Host -> Peer: rejected
+        assert!(value
+            .validate_node(&Node::Copy {
+                source: Reference {
+                    allocation: "host_stage".into(),
+                    offset: 0,
+                },
+                destination: Reference {
+                    allocation: "peer_buf".into(),
+                    offset: 0,
+                },
+                nbytes: 256,
+            })
+            .is_err());
     }
 }
