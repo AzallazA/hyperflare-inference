@@ -100,6 +100,92 @@ def _staged_host_embed_copy_fake(stage, dst, consumed, sequence, event):
     pass
 
 
+@torch.library.custom_op("flare::staged_host_embed_copy_slice", mutates_args=("dst",))
+def staged_host_embed_copy_slice(
+    stage_slice: torch.Tensor,
+    dst: torch.Tensor,
+    event: int,
+    wait_ready: bool,
+) -> None:
+    """Optionally wait on ``host_embed_ready`` and H2D-copy ``stage_slice -> dst`` without releasing ``stage``."""
+    if stage_slice.ndim != 2 or dst.ndim != 2 or stage_slice.shape != dst.shape:
+        raise ValueError(
+            f"staged_host_embed_copy_slice requires matching 2D stage_slice/dst shapes, "
+            f"got {stage_slice.shape} vs {dst.shape}"
+        )
+    if stage_slice.dtype != dst.dtype or stage_slice.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(
+            f"staged_host_embed_copy_slice requires matching BF16/FP16/FP32 dtypes, "
+            f"got {stage_slice.dtype} vs {dst.dtype}"
+        )
+    if not stage_slice.is_contiguous() or not dst.is_contiguous():
+        raise ValueError("staged_host_embed_copy_slice requires contiguous stage_slice and dst tensors")
+
+    if dst.device.type != "cuda":
+        dst.copy_(stage_slice)
+        return
+
+    from cuda.bindings import driver
+
+    stream = torch.cuda.current_stream(dst.device)
+    if wait_ready:
+        flags = int(torch.cuda.is_current_stream_capturing())
+        status, = driver.cuStreamWaitEvent(
+            driver.CUstream(stream.cuda_stream),
+            driver.CUevent(event),
+            flags,
+        )
+        if int(status):
+            raise RuntimeError(f"host embedding readiness wait failed: {status}")
+
+    nbytes = dst.numel() * dst.element_size()
+    if nbytes:
+        if os.name == "nt":
+            status, = driver.cuMemcpyAsync(
+                driver.CUdeviceptr(dst.data_ptr()),
+                driver.CUdeviceptr(stage_slice.data_ptr()),
+                nbytes,
+                driver.CUstream(stream.cuda_stream),
+            )
+        else:
+            status, = driver.cuMemcpyHtoDAsync(
+                driver.CUdeviceptr(dst.data_ptr()),
+                int(stage_slice.data_ptr()),
+                nbytes,
+                driver.CUstream(stream.cuda_stream),
+            )
+        if int(status):
+            raise RuntimeError(f"host embedding H2D slice copy failed: {status}")
+
+
+@staged_host_embed_copy_slice.register_fake
+def _staged_host_embed_copy_slice_fake(stage_slice, dst, event, wait_ready):
+    pass
+
+
+@torch.library.custom_op("flare::signal_host_embed_consumed", mutates_args=("consumed",))
+def signal_host_embed_consumed(
+    consumed: torch.Tensor,
+    sequence: torch.Tensor,
+) -> None:
+    """Release ``host_embed_stage`` by storing ``sequence`` into ``consumed`` with system release ordering."""
+    if consumed.shape != (1,) or consumed.dtype != torch.int64:
+        raise ValueError("host_embed_consumed must be a contiguous int64[1] tensor")
+    if sequence.shape != (1,) or sequence.dtype != torch.int64:
+        raise ValueError("submission_sequence must be a contiguous int64[1] tensor")
+
+    if consumed.device.type != "cuda":
+        consumed.copy_(sequence)
+        return
+
+    _signal_host_embed_consumed[(1,)](consumed, sequence, num_warps=1)
+
+
+@signal_host_embed_consumed.register_fake
+def _signal_host_embed_consumed_fake(consumed, sequence):
+    pass
+
+
 def sharded_half_pair_layout(token_capacity: int, world: int) -> dict[str, Any]:
     """Build a manifest layout entry for TP row-sharded Half-A / Half-B prefill staging."""
     if type(token_capacity) is not int or token_capacity <= 0:
@@ -335,3 +421,69 @@ class PreparedHostEmbedStage:
         res_a = half_a[:, None, :].expand(-1, streams, -1).contiguous()
         res_b = half_b[:, None, :].expand(-1, streams, -1).contiguous()
         return res_a, res_b
+
+    def copy_half_a(
+        self,
+        half_rows: int,
+        *,
+        device: torch.device | None = None,
+    ) -> torch.Tensor:
+        """Wait on ``host_embed_ready`` and H2D-copy Half A (``stage[:half_rows]``) without releasing ``stage``."""
+        if type(half_rows) is not int or half_rows <= 0:
+            raise ValueError("half_rows must be a positive integer")
+        if self.rows != 2 * half_rows:
+            raise ValueError(
+                f"PreparedHostEmbedStage rows ({self.rows}) must equal 2 * half_rows ({2 * half_rows})"
+            )
+        target_device = self.stage.device if device is None else torch.device(device)
+        dst = torch.empty((half_rows, self.stage.shape[1]), dtype=self.stage.dtype, device=target_device)
+        torch.ops.flare.staged_host_embed_copy_slice(
+            self.stage[:half_rows], dst, self.handle, True,
+        )
+        return dst
+
+    def copy_half_b(
+        self,
+        half_rows: int,
+        *,
+        device: torch.device | None = None,
+    ) -> torch.Tensor:
+        """H2D-copy Half B (``stage[half_rows:2*half_rows]``) without waiting or releasing ``stage``."""
+        if type(half_rows) is not int or half_rows <= 0:
+            raise ValueError("half_rows must be a positive integer")
+        if self.rows != 2 * half_rows:
+            raise ValueError(
+                f"PreparedHostEmbedStage rows ({self.rows}) must equal 2 * half_rows ({2 * half_rows})"
+            )
+        target_device = self.stage.device if device is None else torch.device(device)
+        dst = torch.empty((half_rows, self.stage.shape[1]), dtype=self.stage.dtype, device=target_device)
+        torch.ops.flare.staged_host_embed_copy_slice(
+            self.stage[half_rows : 2 * half_rows], dst, self.handle, False,
+        )
+        return dst
+
+    def signal_consumed(self) -> None:
+        """Emit the deferred system-release store releasing ``host_embed_stage`` for the next chunk."""
+        torch.ops.flare.signal_host_embed_consumed(self.consumed, self.sequence)
+
+    def expand_half(
+        self,
+        raw_half: torch.Tensor,
+        *,
+        streams: int = 1,
+        live_counts: torch.Tensor | None = None,
+        offset: int | torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Fuse ``live_counts`` zero-fill and ``1 -> streams`` expand for one half (bit-identical to ``gather_sharded``)."""
+        if raw_half.ndim != 2:
+            raise ValueError(f"expand_half requires a 2D [half_rows, hidden] tensor, got {raw_half.shape}")
+        if type(streams) is not int or streams <= 0:
+            raise ValueError("streams must be a positive integer")
+        half = raw_half
+        if live_counts is not None and offset is not None:
+            row = torch.arange(raw_half.shape[0], dtype=torch.int32, device=raw_half.device)
+            live = live_counts[0]
+            half = torch.where((row + offset < live)[:, None], half, 0)
+        if streams == 1:
+            return half.contiguous()
+        return half[:, None, :].expand(-1, streams, -1).contiguous()

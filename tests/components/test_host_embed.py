@@ -192,6 +192,84 @@ def test_prepared_host_embed_stage_aot_handle_and_sharded_outputs():
     assert torch.count_nonzero(full_out[3:]) == 0
 
 
+def test_split_host_embed_copy_slice_and_signal_consumed_cpu_and_fake_tensor():
+    allocator, _ = _fake_host_allocator()
+    table = torch.randn((16, 16), dtype=torch.bfloat16)
+    sequence = torch.tensor([321], dtype=torch.int64)
+    staging = HostEmbedStaging.allocate(
+        table, 8, sequence, host_allocator=allocator, ready=SimpleNamespace(cuda_event=88),
+    )
+    staging.stage[:8].copy_(table[:8])
+
+    dst_a = torch.empty((4, 16), dtype=torch.bfloat16)
+    dst_b = torch.empty((4, 16), dtype=torch.bfloat16)
+    torch.ops.flare.staged_host_embed_copy_slice(staging.stage[:4], dst_a, 88, True)
+    assert torch.equal(dst_a, table[:4])
+    assert int(staging.consumed.item()) == 0
+
+    torch.ops.flare.staged_host_embed_copy_slice(staging.stage[4:8], dst_b, 88, False)
+    assert torch.equal(dst_b, table[4:8])
+    assert int(staging.consumed.item()) == 0
+
+    torch.ops.flare.signal_host_embed_consumed(staging.consumed, staging.sequence)
+    assert int(staging.consumed.item()) == 321
+
+    # FakeTensorMode with unbacked SymInt event must trace cleanly without specializing.
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    with FakeTensorMode(shape_env=ShapeEnv()) as mode:
+        fake_stage = mode.from_tensor(staging.stage)
+        fake_a = torch.empty((4, 16), dtype=torch.bfloat16)
+        fake_b = torch.empty((4, 16), dtype=torch.bfloat16)
+        fake_consumed = mode.from_tensor(staging.consumed)
+        fake_seq = mode.from_tensor(staging.sequence)
+        sym_event = mode.shape_env.create_unbacked_symint()
+        torch.ops.flare.staged_host_embed_copy_slice(fake_stage[:4], fake_a, sym_event, True)
+        torch.ops.flare.staged_host_embed_copy_slice(fake_stage[4:8], fake_b, sym_event, False)
+        torch.ops.flare.signal_host_embed_consumed(fake_consumed, fake_seq)
+
+
+@pytest.mark.parametrize("streams", [1, 4])
+@pytest.mark.parametrize("live", [0, 5, 18, 24])
+def test_prepared_host_embed_stage_split_halves_bit_identical_to_gather_sharded(
+    streams: int, live: int,
+):
+    allocator, _ = _fake_host_allocator()
+    table = torch.arange(32 * 8, dtype=torch.bfloat16).reshape(32, 8)
+    sequence = torch.tensor([17], dtype=torch.int64)
+    staging = HostEmbedStaging.allocate(
+        table, 8, sequence, host_allocator=allocator, ready=SimpleNamespace(cuda_event=0x5678),
+    )
+    prepared = PreparedHostEmbedStage(staging, rows=8)
+
+    tokens = torch.tensor([i % 32 for i in range(24)], dtype=torch.int64)
+    staged_ref = gather_sharded_rows_cpu(table, tokens, live=live, rank=1, world=3, token_capacity=24)
+    staging.stage[:8].copy_(staged_ref)
+    live_counts = torch.tensor([live], dtype=torch.int32)
+
+    # Reference combined Wave 24 path.
+    ref_a, ref_b = prepared.gather_sharded(
+        4, streams=streams, live_counts=live_counts, offset_a=4, offset_b=16, device=table.device,
+    )
+    assert int(staging.consumed.item()) == 17
+
+    # Reset consumed and verify split Half-A / Half-B + deferred release path.
+    staging.consumed.zero_()
+    raw_a = prepared.copy_half_a(4, device=table.device)
+    assert int(staging.consumed.item()) == 0, "copy_half_a must not release stage early"
+    out_a = prepared.expand_half(raw_a, streams=streams, live_counts=live_counts, offset=4)
+
+    raw_b = prepared.copy_half_b(4, device=table.device)
+    assert int(staging.consumed.item()) == 0, "copy_half_b must not release stage before signal_consumed"
+    out_b = prepared.expand_half(raw_b, streams=streams, live_counts=live_counts, offset=16)
+
+    prepared.signal_consumed()
+    assert int(staging.consumed.item()) == 17
+
+    assert torch.equal(out_a, ref_a)
+    assert torch.equal(out_b, ref_b)
+
+
 @pytest.mark.parametrize("world", [1, 2, 3])
 @pytest.mark.parametrize("live", [0, 1, 5, 11, 12, 17, 24, 99])
 def test_sharded_row_gather_matches_host_embedding_reference(world: int, live: int):

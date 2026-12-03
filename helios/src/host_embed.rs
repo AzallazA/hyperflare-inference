@@ -41,6 +41,9 @@ pub const STAGE_BUFFER: &str = "host_embed_stage";
 pub const CONSUMED_BUFFER: &str = "host_embed_consumed";
 /// External CUDA event waited on inside consuming graphs before `Node::Copy` H2D.
 pub const READY_EVENT: &str = "host_embed_ready";
+/// Optional runtime delay (microseconds, default `0`, max `500_000`) inserted after `consumed`
+/// release before starting chunk `k+1`'s CPU DDR5 gather, as a runtime escape hatch.
+pub const WAKE_DELAY_US_ENV: &str = "FLARE_HOST_EMBED_WAKE_DELAY_US";
 
 const STAGING_FRAMES: usize = 2;
 const SPIN_ROUNDS: u32 = 1 << 12;
@@ -50,6 +53,8 @@ const PREFETCH_DISTANCE: usize = 4;
 const MAX_PREFETCH_BYTES: usize = 512;
 const PARALLEL_GATHER_MIN_BYTES: usize = 4 << 20;
 const MAX_GATHER_THREADS: usize = 16;
+const MAX_WAKE_DELAY_US: u64 = 500_000;
+const WAKE_DELAY_SLICE: Duration = Duration::from_micros(500);
 
 #[cfg(target_arch = "x86_64")]
 const HOST_EMBED_MWAITX_LIMIT_US: u64 = 100;
@@ -631,6 +636,39 @@ fn configured_gather_threads(world: usize) -> usize {
     )
 }
 
+fn parse_wake_delay_us(value: Option<&str>) -> u64 {
+    match value.map(str::trim) {
+        None | Some("") => 0,
+        Some(text) => match text.parse::<u64>() {
+            Ok(us) => us.min(MAX_WAKE_DELAY_US),
+            Err(_) => {
+                eprintln!(
+                    "{WAKE_DELAY_US_ENV}={text:?} is not a nonnegative integer; using 0"
+                );
+                0
+            }
+        },
+    }
+}
+
+fn configured_wake_delay_us() -> u64 {
+    parse_wake_delay_us(std::env::var(WAKE_DELAY_US_ENV).ok().as_deref())
+}
+
+fn sleep_cancellable(delay: Duration, cancelled: &AtomicBool) -> Result<()> {
+    let deadline = std::time::Instant::now() + delay;
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("host embedding gather cancelled".into());
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        thread::sleep((deadline - now).min(WAKE_DELAY_SLICE));
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 fn parse_mwaitx_env(value: Option<&str>, host_wait: Option<&str>, has_mwaitx: bool) -> bool {
     if !has_mwaitx {
@@ -989,6 +1027,7 @@ fn run_worker_loop(
     stage_nbytes: usize,
     row_bytes: usize,
     release_wait: ReleaseWait,
+    wake_delay_us: u64,
     ready_slots: [ReadySlotPtrs; STAGING_FRAMES],
     errors: Arc<[Mutex<Option<Error>>; STAGING_FRAMES]>,
     pool: WideGatherPool,
@@ -1012,6 +1051,9 @@ fn run_worker_loop(
                 ReleaseWait::StreamFreeWord { ptr } => {
                     wait_free_word_u32(ptr, job.sequence, &cancelled)?;
                 }
+            }
+            if wake_delay_us > 0 && job.prev_sequence > 0 {
+                sleep_cancellable(Duration::from_micros(wake_delay_us), &cancelled)?;
             }
             if out_bytes > 0 {
                 let output =
@@ -1114,6 +1156,7 @@ impl Transfers {
         let cancelled = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel::<GatherJob>(STAGING_FRAMES);
         let threads = configured_gather_threads(binding.world);
+        let wake_delay_us = configured_wake_delay_us();
         let pool = WideGatherPool::new(binding.rank, threads);
         let worker_errors = errors.clone();
         let worker_cancelled = cancelled.clone();
@@ -1133,6 +1176,7 @@ impl Transfers {
                     stage_nbytes,
                     row_bytes,
                     release_wait,
+                    wake_delay_us,
                     ready_ptrs,
                     worker_errors,
                     pool,
@@ -1527,6 +1571,7 @@ mod tests {
                 stage_len,
                 row_bytes,
                 ReleaseWait::InGraphConsumed { ptr: consumed_ptr },
+                0,
                 ready_ptrs,
                 worker_errors,
                 WideGatherPool::new(0, 2),
@@ -1633,6 +1678,7 @@ mod tests {
                 64,
                 16,
                 ReleaseWait::InGraphConsumed { ptr: consumed_ptr },
+                0,
                 ready_ptrs,
                 worker_errors,
                 WideGatherPool::new(0, 1),
@@ -1694,6 +1740,7 @@ mod tests {
                 32,
                 16,
                 ReleaseWait::StreamFreeWord { ptr: free_ptr },
+                0,
                 ready_ptrs,
                 worker_errors,
                 WideGatherPool::new(0, 1),
@@ -2024,5 +2071,252 @@ mod tests {
         let mut bad_cap = binding.clone();
         bad_cap.layouts[0] = GraphLayout::Full { rows: 24 };
         assert!(validate_manifest_binding(&manifest, &bad_cap).is_err());
+    }
+
+    #[test]
+    fn split_two_span_h2d_and_deferred_release_pipeline_is_race_free() {
+        // 1. Verify manifest auto-discovery accepts two split contiguous Node::Copy spans
+        //    (Half A + Half B across separate streams in arbitrary graph node order) and
+        //    deduces DS41 TP3 `ShardedHalfPair { token_capacity: 18432, shard_rows: 3072 }`.
+        let row_bytes = 5120 * 2;
+        let shard_rows = 3072usize;
+        let half_bytes = shard_rows * row_bytes; // 30 MiB per half, 60 MiB total
+        for spans in [
+            [(0usize, half_bytes), (half_bytes, half_bytes)],
+            [(half_bytes, half_bytes), (0usize, half_bytes)],
+        ] {
+            let total = validate_graph_copy_spans(true, &spans).unwrap();
+            assert_eq!(total, 2 * half_bytes);
+            assert_eq!(
+                resolve_graph_layout(total, row_bytes, 6144, 18432, 3).unwrap(),
+                GraphLayout::ShardedHalfPair {
+                    token_capacity: 18432,
+                    shard_rows: 3072,
+                }
+            );
+        }
+        // Only Half A copied without Half B mismatches ShardedHalfPair / Full and is rejected.
+        let only_half_a = validate_graph_copy_spans(true, &[(0, half_bytes)]).unwrap();
+        assert!(resolve_graph_layout(only_half_a, row_bytes, 6144, 18432, 3).is_err());
+
+        // 2. Simulate 2-deep pipelining with split Half-A H2D -> L0/L1 work -> Half-B H2D
+        //    -> L2 work -> deferred `signal_host_embed_consumed`.
+        let test_row_bytes = 64usize;
+        let table_rows = 64usize;
+        let half_rows = 8usize;
+        let rows_per_chunk = 2 * half_rows;
+        let mut table = vec![0u8; table_rows * test_row_bytes];
+        for r in 0..table_rows {
+            table[r * test_row_bytes..(r + 1) * test_row_bytes].fill((r + 1) as u8);
+        }
+        let mut stage = vec![0u8; rows_per_chunk * test_row_bytes];
+        let consumed = AtomicI64::new(0);
+        let ready = [AtomicU32::new(0), AtomicU32::new(0)];
+        let errors: Arc<[Mutex<Option<Error>>; STAGING_FRAMES]> =
+            Arc::new(std::array::from_fn(|_| Mutex::new(None)));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<GatherJob>(STAGING_FRAMES);
+
+        let table_ptr = table.as_ptr() as usize;
+        let stage_ptr = stage.as_mut_ptr() as usize;
+        let stage_len = stage.len();
+        let consumed_ptr = &consumed as *const AtomicI64 as usize;
+        let ready_ptrs = [
+            ReadySlotPtrs {
+                ready_ptr: &ready[0] as *const AtomicU32 as usize,
+            },
+            ReadySlotPtrs {
+                ready_ptr: &ready[1] as *const AtomicU32 as usize,
+            },
+        ];
+
+        let worker_errors = errors.clone();
+        let worker_cancelled = cancelled.clone();
+        let handle = thread::spawn(move || {
+            run_worker_loop(
+                table_ptr,
+                table_rows * test_row_bytes,
+                stage_ptr,
+                stage_len,
+                test_row_bytes,
+                ReleaseWait::InGraphConsumed { ptr: consumed_ptr },
+                0,
+                ready_ptrs,
+                worker_errors,
+                WideGatherPool::new(0, 2),
+                rx,
+                worker_cancelled,
+            );
+        });
+
+        let mut states = [SlotState::default(); STAGING_FRAMES];
+        let mut prev_seq = 0u64;
+        let mut in_flight: Vec<(u64, usize, u32, Vec<i64>)> = Vec::new();
+        let total_chunks = 16u64;
+
+        for seq in 1..=total_chunks {
+            let ids: Vec<i64> = (0..rows_per_chunk)
+                .map(|r| ((seq as usize * 11 + r) % table_rows) as i64)
+                .collect();
+            let frame = seq as usize % STAGING_FRAMES;
+            let generation = states[frame].prepare(seq).unwrap();
+            tx.send(GatherJob {
+                frame,
+                generation,
+                sequence: seq,
+                prev_sequence: prev_seq,
+                ids: ids.clone(),
+            })
+            .unwrap();
+            prev_seq = seq;
+            in_flight.push((seq, frame, generation, ids));
+
+            if in_flight.len() == STAGING_FRAMES || seq == total_chunks {
+                while !in_flight.is_empty()
+                    && (in_flight.len() == STAGING_FRAMES || seq == total_chunks)
+                {
+                    let (cur_seq, cur_frame, cur_gen, cur_ids) = in_flight.remove(0);
+                    while (ready[cur_frame]
+                        .load(Ordering::Acquire)
+                        .wrapping_sub(cur_gen) as i32)
+                        < 0
+                    {
+                        thread::yield_now();
+                    }
+                    let snapshot =
+                        unsafe { std::slice::from_raw_parts(stage_ptr as *const u8, stage_len) };
+                    // Phase 1: Copy Half A (`0..half_rows`).
+                    for r in 0..half_rows {
+                        let expected_byte = (cur_ids[r] + 1) as u8;
+                        assert!(
+                            snapshot[r * test_row_bytes..(r + 1) * test_row_bytes]
+                                .iter()
+                                .all(|&b| b == expected_byte),
+                            "Half A race at seq {cur_seq} row {r}"
+                        );
+                    }
+                    // Simulate L0/L1 work before Half B H2D starts (next chunk is already queued!).
+                    thread::sleep(Duration::from_micros(200));
+                    // Phase 2: Copy Half B (`half_rows..2*half_rows`) — must remain intact!
+                    for r in half_rows..rows_per_chunk {
+                        let expected_byte = (cur_ids[r] + 1) as u8;
+                        assert!(
+                            snapshot[r * test_row_bytes..(r + 1) * test_row_bytes]
+                                .iter()
+                                .all(|&b| b == expected_byte),
+                            "Half B race at seq {cur_seq} row {r}"
+                        );
+                    }
+                    // Simulate L2 work before deferred `signal_host_embed_consumed`.
+                    thread::sleep(Duration::from_micros(200));
+                    consumed.store(cur_seq as i64, Ordering::Release);
+                    states[cur_frame].finish(cur_seq).unwrap();
+                }
+            }
+        }
+        drop(tx);
+        handle.join().unwrap();
+        for slot in errors.iter() {
+            assert!(slot.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn wake_delay_us_env_parsing_and_post_release_delay_behavior() {
+        assert_eq!(parse_wake_delay_us(None), 0);
+        assert_eq!(parse_wake_delay_us(Some("")), 0);
+        assert_eq!(parse_wake_delay_us(Some("0")), 0);
+        assert_eq!(parse_wake_delay_us(Some(" 2500 ")), 2500);
+        assert_eq!(parse_wake_delay_us(Some("999999999")), MAX_WAKE_DELAY_US);
+        assert_eq!(parse_wake_delay_us(Some("-5")), 0);
+        assert_eq!(parse_wake_delay_us(Some("invalid")), 0);
+
+        // `sleep_cancellable` aborts promptly when cancelled.
+        let cancel_flag = AtomicBool::new(true);
+        let t0 = std::time::Instant::now();
+        assert!(sleep_cancellable(Duration::from_millis(200), &cancel_flag).is_err());
+        assert!(t0.elapsed() < Duration::from_millis(20));
+
+        // Worker applies `wake_delay_us` only after `prev_sequence > 0`, never on cold Chunk 1.
+        let table = vec![5u8; 32];
+        let mut stage = vec![0u8; 32];
+        let consumed = AtomicI64::new(0);
+        let ready = [AtomicU32::new(0), AtomicU32::new(0)];
+        let errors: Arc<[Mutex<Option<Error>>; STAGING_FRAMES]> =
+            Arc::new(std::array::from_fn(|_| Mutex::new(None)));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<GatherJob>(STAGING_FRAMES);
+
+        let table_ptr = table.as_ptr() as usize;
+        let stage_ptr = stage.as_mut_ptr() as usize;
+        let consumed_ptr = &consumed as *const AtomicI64 as usize;
+        let ready_ptrs = [
+            ReadySlotPtrs {
+                ready_ptr: &ready[0] as *const AtomicU32 as usize,
+            },
+            ReadySlotPtrs {
+                ready_ptr: &ready[1] as *const AtomicU32 as usize,
+            },
+        ];
+
+        let worker_errors = errors.clone();
+        let worker_cancelled = cancelled.clone();
+        let handle = thread::spawn(move || {
+            run_worker_loop(
+                table_ptr,
+                32,
+                stage_ptr,
+                32,
+                16,
+                ReleaseWait::InGraphConsumed { ptr: consumed_ptr },
+                10_000, // 10 ms escape-hatch delay
+                ready_ptrs,
+                worker_errors,
+                WideGatherPool::new(0, 1),
+                rx,
+                worker_cancelled,
+            );
+        });
+
+        // Chunk 1 (`prev_sequence == 0`) must NOT wait 10 ms.
+        let c1_start = std::time::Instant::now();
+        tx.send(GatherJob {
+            frame: 1,
+            generation: 1,
+            sequence: 1,
+            prev_sequence: 0,
+            ids: vec![0, 1],
+        })
+        .unwrap();
+        while ready[1].load(Ordering::Acquire) < 1 {
+            thread::yield_now();
+        }
+        assert!(c1_start.elapsed() < Duration::from_millis(8));
+
+        // Chunk 2 (`prev_sequence == 1`) waits for `consumed = 1` + 10 ms delay.
+        tx.send(GatherJob {
+            frame: 0,
+            generation: 1,
+            sequence: 2,
+            prev_sequence: 1,
+            ids: vec![0, 1],
+        })
+        .unwrap();
+        let c2_release = std::time::Instant::now();
+        consumed.store(1, Ordering::Release);
+        while ready[0].load(Ordering::Acquire) < 1 {
+            thread::yield_now();
+        }
+        assert!(
+            c2_release.elapsed() >= Duration::from_millis(8),
+            "expected >= 8ms delay after consumed release, got {:?}",
+            c2_release.elapsed()
+        );
+
+        drop(tx);
+        handle.join().unwrap();
+        for slot in errors.iter() {
+            assert!(slot.lock().unwrap().is_none());
+        }
     }
 }
