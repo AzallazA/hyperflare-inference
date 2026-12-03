@@ -1031,6 +1031,7 @@ struct Resources {
     park_mode: ParkMode,
     lazy_graphs: super::LazyGraphCache<usize>,
     lazy_spec_graphs: super::LazyGraphCache<usize>,
+    lazy_destroyer: Option<super::DeferredDestroyer<usize>>,
 }
 
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
@@ -1223,6 +1224,26 @@ impl GraphExecutor {
         } else {
             0
         };
+        let lazy_destroyer = if (lazy_prefill_slots > 0 || lazy_spec_slots > 0)
+            && super::lazy_async_destroy_enabled()
+        {
+            let destroyer = model.graph_exec_destroyer();
+            Some(
+                super::DeferredDestroyer::spawn(
+                    format!("flare-graph-reap-d{}", manifest.device),
+                    move |exec| {
+                        // SAFETY: Every handle retired to `lazy_destroyer` had
+                        // `last_fence <= completed` verified before eviction, and
+                        // `GraphExecutor::close()` joins this reaper thread before
+                        // releasing `NativeResources` / the rank `CUcontext`.
+                        unsafe { destroyer.destroy_graph_exec(exec) }
+                    },
+                )
+                .map_err(|e| format!("start deferred graph reaper: {e}"))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             manifest,
             copy_logprobs: true,
@@ -1236,6 +1257,7 @@ impl GraphExecutor {
                 park_mode,
                 lazy_graphs: super::LazyGraphCache::new(lazy_prefill_slots),
                 lazy_spec_graphs: super::LazyGraphCache::new(lazy_spec_slots),
+                lazy_destroyer,
             }),
             resolved_uploads: Vec::with_capacity(upload_capacity),
             startup_next: 0,
@@ -1655,29 +1677,54 @@ impl GraphExecutor {
             .copied()
             .flatten();
         let completed_fence = self.completed;
+        let mut deferred_evict: Option<usize> = None;
         let mut operation = || -> Result<()> {
-            // Resolve any deferred prefill/vision executable before recording `started`
-            // so one-time cold upload stays outside GPU graph duration timing and any
+            // Resolve any deferred prefill/vision/speculative executable before recording
+            // `started` so one-time cold upload stays outside GPU graph duration timing and any
             // instantiation error aborts before mutating cache pages or engram state.
             let graph_handle = if let Some(template) = lazy_template {
                 let model = &resources.model;
+                let destroyer = resources.lazy_destroyer.as_ref();
                 let cache = if graph.kind == GraphKind::Speculative {
                     &mut resources.lazy_spec_graphs
                 } else {
                     &mut resources.lazy_graphs
                 };
-                cache.resolve(
-                    graph_index,
-                    fence,
-                    completed_fence,
-                    // SAFETY: The template handle is validated by the manifest and owned by
-                    // `NativeResources` for the entire lifetime of `GraphExecutor`.
-                    || unsafe { model.instantiate_and_upload_graph(template.template, template.flags) },
-                    || model.synchronize(),
-                    // SAFETY: `LazyGraphCache::resolve` guarantees the evicted executable's
-                    // last fence is `<= completed_fence` (or synchronized `model` above).
-                    |exec| unsafe { model.destroy_graph_exec(exec) },
-                )?
+                if let Some(destroyer) = destroyer {
+                    let (handle, evicted) = cache.resolve_deferred(
+                        graph_index,
+                        fence,
+                        completed_fence,
+                        // SAFETY: The template handle is validated by the manifest and owned by
+                        // `NativeResources` for the entire lifetime of `GraphExecutor`.
+                        || unsafe {
+                            model.instantiate_and_upload_graph(template.template, template.flags)
+                        },
+                        || model.synchronize(),
+                        || destroyer.flush(),
+                        // SAFETY: `LazyGraphCache::resolve_deferred` guarantees the evicted
+                        // executable's last fence is `<= completed_fence` (or synchronized
+                        // `model` above).
+                        |exec| unsafe { model.destroy_graph_exec(exec) },
+                    )?;
+                    deferred_evict = evicted;
+                    handle
+                } else {
+                    cache.resolve(
+                        graph_index,
+                        fence,
+                        completed_fence,
+                        // SAFETY: The template handle is validated by the manifest and owned by
+                        // `NativeResources` for the entire lifetime of `GraphExecutor`.
+                        || unsafe {
+                            model.instantiate_and_upload_graph(template.template, template.flags)
+                        },
+                        || model.synchronize(),
+                        // SAFETY: `LazyGraphCache::resolve` guarantees the evicted executable's
+                        // last fence is `<= completed_fence` (or synchronized `model` above).
+                        |exec| unsafe { model.destroy_graph_exec(exec) },
+                    )?
+                }
             } else {
                 graph.handle
             };
@@ -1761,7 +1808,19 @@ impl GraphExecutor {
             }
             Ok(())
         };
-        if let Err(error) = operation() {
+        let result = operation();
+        // Retire any evicted lazy executable AFTER `cuGraphLaunch` + readback enqueue so the
+        // ~12.5 ms `cuGraphExecDestroy` runs on the background reaper while the GPU is executing.
+        let retire_result = if let Some(exec) = deferred_evict {
+            if let Some(destroyer) = &resources.lazy_destroyer {
+                destroyer.retire(exec)
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result.and(retire_result) {
             self.poison = Some(error.clone());
             return Err(error);
         }
@@ -2002,7 +2061,7 @@ impl GraphExecutor {
             && engram.is_ok()
             && host_embed.is_ok()
             && worker.is_ok();
-        let error = compute
+        let mut error = compute
             .err()
             .or(copy.err())
             .or(engram.err())
@@ -2010,6 +2069,12 @@ impl GraphExecutor {
             .or(worker.err())
             .or(self.poison.take());
         if drained {
+            if let Some(mut destroyer) = resources.lazy_destroyer.take()
+                && let Err(reap_err) = destroyer.shutdown()
+                && error.is_none()
+            {
+                error = Some(reap_err);
+            }
             let model = &resources.model;
             resources.lazy_graphs.clear(|exec| {
                 // SAFETY: Both streams just synchronized (`drained == true`) and

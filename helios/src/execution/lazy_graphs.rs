@@ -15,39 +15,51 @@
 //! deferred `prefill`/`vision` and cold/intermediate `speculative` templates for on-demand
 //! instantiation inside [`crate::execution::GraphExecutor`].
 //!
-//! Prefill/vision and speculative deferred graphs use **separate** bounded LRU caches
+//! Prefill/vision and speculative deferred graphs use **separate** bounded caches
 //! (`lazy_graphs` and `lazy_spec_graphs`) so:
-//! 1. Heavy prefill graphs (~10–12 MiB) and compact speculative graphs (~3.15 MiB) each
-//!    reserve VRAM proportional to their own size (`13 MiB/slot` vs `4 MiB/slot`).
+//! 1. Heavy prefill graphs (~8.0 MiB measured on SM120 DS41) and compact speculative graphs
+//!    (~3.10 MiB measured across 71 DS41 spec graphs) each reserve VRAM proportional to their
+//!    own size (`10 MiB/slot` vs `3 MiB/slot`).
 //! 2. Prefill/vision launches never evict active speculative decode shapes, and speculative
 //!    acceptance fluctuations never evict hot prefill graphs.
 //! 3. Both caches enforce `max_slots >= 3` while `GraphExecutor` allows at most two frames
-//!    in flight (`FRAMES == 2`), guaranteeing the LRU victim always satisfies
-//!    `victim.last_fence <= completed` and eviction order is 100% deterministic across TP ranks.
+//!    in flight (`FRAMES == 2`), protecting the 2 most recently launched entries from eviction
+//!    so the frequency-weighted victim always satisfies `victim.last_fence <= completed` and
+//!    eviction order is 100% lockstep-deterministic across TP ranks.
+//! 4. On eviction, `cuGraphExecDestroy` (~12.5 ms) is retired off the critical path onto a
+//!    rank-local background reaper thread after `cuGraphLaunch`, with an automatic
+//!    flush + synchronous-destroy retry fallback if VRAM is too tight to hold `max_slots + 1`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 
 use crate::cache::Fence;
 
 /// Toggle deferred instantiation/upload for all lazy graphs (`1` default, `0` eager).
 pub const LAZY_PREFILL_GRAPHS_ENV: &str = "FLARE_LAZY_PREFILL_GRAPHS";
-/// Maximum concurrently uploaded lazy prefill/vision `CUgraphExec`s per rank (`3` default, `3..=64`).
+/// Maximum concurrently uploaded lazy prefill/vision `CUgraphExec`s per rank (`4` default, `3..=64`).
+/// Wave 25 FC25-2: DS41 SM120 prefill graphs measure 8.0 MiB each, so 4 slots @ 10 MiB cap
+/// (40 MiB reserve) adds only +1 MiB over Wave 24's 3x13=39 MiB while reducing prefill churn.
 pub const LAZY_PREFILL_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_PREFILL_CACHE_SLOTS";
-pub const DEFAULT_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
+pub const DEFAULT_LAZY_PREFILL_CACHE_SLOTS: usize = 4;
 pub const MIN_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
 pub const MAX_LAZY_PREFILL_CACHE_SLOTS: usize = 64;
 
-/// Per-slot VRAM safety cap (MiB) for lazy prefill/vision graphs (`13` default, `4..=64`).
-/// Wave 22A V3: SM120 DS41 export logs measure 10–12 MiB per prefill graph (down from 22 MiB).
+/// Per-slot VRAM safety cap (MiB) for lazy prefill/vision graphs (`10` default, `4..=64`).
+/// Wave 25 FC25-2: Wave 24 SM120 DS41 export logs measure 7.38 MiB avg / 8.0 MiB terminal prefill.
 pub const LAZY_PREFILL_SLOT_CAP_MIB_ENV: &str = "FLARE_LAZY_PREFILL_SLOT_CAP_MIB";
-pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 13;
+pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 10;
 pub const MIN_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 4;
 pub const MAX_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 64;
 
 /// Wave 22A P3: Keep the largest `terminal_prefill` graph eagerly instantiated/uploaded at
 /// startup (`1` default, `0` defer) to eliminate the ~53.5 ms Chunk 7→8 cold upload stall.
 pub const LAZY_EAGER_TERMINAL_PREFILL_ENV: &str = "FLARE_LAZY_EAGER_TERMINAL_PREFILL";
+
+/// Wave 25 FC25-2: Retire evicted lazy `CUgraphExec`s on a rank-local background thread after
+/// `cuGraphLaunch` (`1` default, `0` synchronous destroy before instantiate).
+pub const LAZY_ASYNC_DESTROY_ENV: &str = "FLARE_LAZY_ASYNC_DESTROY";
 
 /// Wave 22A V1: Policy for deferring cold/wide `speculative` graphs:
 /// - unset/`""`/`1`/`true`/`on`/`hot`/`hot_only` (default): keep hot anchor set eager, defer cold buckets
@@ -57,16 +69,16 @@ pub const LAZY_SPEC_GRAPHS_ENV: &str = "FLARE_LAZY_SPEC_GRAPHS";
 /// Optional batch-capacity ceiling (`N >= 0`) overriding `HotOnly`: keeps speculative graphs
 /// with `batch_capacity <= N` eager and defers `batch_capacity > N`.
 pub const LAZY_SPEC_MAX_EAGER_BATCH_ENV: &str = "FLARE_LAZY_SPEC_MAX_EAGER_BATCH";
-/// Maximum concurrently uploaded lazy speculative `CUgraphExec`s per rank (`6` default, `3..=64`).
-/// Wave 22B V1 polish: 6 slots cover 3× the 2-frame pipeline depth alongside the eager hot anchor
-/// set while cutting DS41 lazy spec reserve from 19→15 MiB (+4 MiB KV) and worst-case resident
-/// lazy spec VRAM from ~29→~22 MiB.
+/// Maximum concurrently uploaded lazy speculative `CUgraphExec`s per rank (`16` default, `3..=64`).
+/// Wave 25 FC25-2: 6 slots thrashed 63/213 C=16 steps evicting hot `(80, 36)`; 16 slots cover the
+/// full C=16/C=12 packed speculative working set without evictions.
 pub const LAZY_SPEC_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_SPEC_CACHE_SLOTS";
-pub const DEFAULT_LAZY_SPEC_CACHE_SLOTS: usize = 6;
-/// Per-slot VRAM safety cap (MiB) for lazy speculative graphs (`4` default, `2..=32`).
-/// Measured ~3.15 MiB/graph across DS41's 71 speculative graphs (224 MiB total).
+pub const DEFAULT_LAZY_SPEC_CACHE_SLOTS: usize = 16;
+/// Per-slot VRAM safety cap (MiB) for lazy speculative graphs (`3` default, `2..=32`).
+/// Measured 3.10 MiB/graph across DS41's 71 speculative graphs (220 MiB total); 16x3=48 MiB
+/// caps extra spec reserve to <= +24 MiB over Wave 24's 6x4=24 MiB.
 pub const LAZY_SPEC_SLOT_CAP_MIB_ENV: &str = "FLARE_LAZY_SPEC_SLOT_CAP_MIB";
-pub const DEFAULT_LAZY_SPEC_SLOT_CAP_MIB: u64 = 4;
+pub const DEFAULT_LAZY_SPEC_SLOT_CAP_MIB: u64 = 3;
 pub const MIN_LAZY_SPEC_SLOT_CAP_MIB: u64 = 2;
 pub const MAX_LAZY_SPEC_SLOT_CAP_MIB: u64 = 32;
 
@@ -154,12 +166,17 @@ pub(crate) fn parse_lazy_eager_terminal_prefill(value: Option<&str>) -> bool {
     parse_lazy_prefill_enabled(value)
 }
 
-/// Parse `FLARE_LAZY_PREFILL_CACHE_SLOTS`: defaults to 3 and clamps to `3..=64`.
+/// Parse `FLARE_LAZY_ASYNC_DESTROY`: defaults ON (`true`).
+pub(crate) fn parse_lazy_async_destroy(value: Option<&str>) -> bool {
+    parse_lazy_prefill_enabled(value)
+}
+
+/// Parse `FLARE_LAZY_PREFILL_CACHE_SLOTS`: defaults to 4 and clamps to `3..=64`.
 pub(crate) fn parse_lazy_prefill_cache_slots(value: Option<&str>) -> usize {
     parse_clamped_slots(value, DEFAULT_LAZY_PREFILL_CACHE_SLOTS)
 }
 
-/// Parse `FLARE_LAZY_SPEC_CACHE_SLOTS`: defaults to 6 and clamps to `3..=64`.
+/// Parse `FLARE_LAZY_SPEC_CACHE_SLOTS`: defaults to 16 and clamps to `3..=64`.
 pub(crate) fn parse_lazy_spec_cache_slots(value: Option<&str>) -> usize {
     parse_clamped_slots(value, DEFAULT_LAZY_SPEC_CACHE_SLOTS)
 }
@@ -239,6 +256,15 @@ pub(crate) fn lazy_eager_terminal_prefill() -> bool {
     *EAGER.get_or_init(|| {
         let value = std::env::var(LAZY_EAGER_TERMINAL_PREFILL_ENV).ok();
         parse_lazy_eager_terminal_prefill(value.as_deref())
+    })
+}
+
+/// Whether evicted lazy `CUgraphExec`s are retired asynchronously off the critical path.
+pub(crate) fn lazy_async_destroy_enabled() -> bool {
+    static ASYNC_DESTROY: OnceLock<bool> = OnceLock::new();
+    *ASYNC_DESTROY.get_or_init(|| {
+        let value = std::env::var(LAZY_ASYNC_DESTROY_ENV).ok();
+        parse_lazy_async_destroy(value.as_deref())
     })
 }
 
@@ -503,14 +529,31 @@ pub(crate) fn lazy_spec_reserve_bytes_with_cap(
     estimate.min(cap)
 }
 
+/// Saturating hit-count ceiling for LFU-protected eviction so stale shapes still age out
+/// promptly across workload shifts (e.g. C=16 -> C=1).
+const MAX_HOT_HITS: u32 = 8;
+
+/// Number of most-recently-used entries strictly protected from eviction to guarantee
+/// 2-frame pipelining safety (`FRAMES == 2`, `max_slots >= 3`).
+const PIPELINE_PROTECTED_RECENT: usize = 2;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CacheEntry<H> {
     graph_index: usize,
     handle: H,
     last_fence: Fence,
+    hits: u32,
 }
 
-/// Single-threaded bounded LRU cache of instantiated lazy `CUgraphExec`s owned by `GraphExecutor`.
+/// Single-threaded bounded cache of instantiated lazy `CUgraphExec`s owned by `GraphExecutor`.
+///
+/// Uses a 2-frame-safe, lockstep-deterministic aged-LFU/LRU policy:
+/// - The 2 most recently used entries (highest `last_fence`) are never evicted, guaranteeing
+///   `victim.last_fence <= completed` under 2-frame pipelining without stream synchronization.
+/// - Among remaining entries, the cache evicts the lowest `(hits, last_fence)` entry so one-off
+///   cold scans never evict hot prefill or speculative shapes (`(80, 36)` etc.).
+/// - On each eviction, remaining entries decrement `hits` by 1 so previously hot shapes age out
+///   cleanly when the serving regime changes.
 pub(crate) struct LazyGraphCache<H = usize> {
     max_slots: usize,
     entries: Vec<CacheEntry<H>>,
@@ -534,12 +577,37 @@ impl<H: Copy> LazyGraphCache<H> {
         self.entries.len()
     }
 
-    /// Resolve a lazy graph executable for `graph_index` at submission `fence`.
-    ///
-    /// On a miss when the cache is full, the least-recently-used entry (strictly oldest
-    /// `last_fence`) is destroyed *before* instantiating the replacement so peak VRAM never
-    /// exceeds `max_slots` executables. If the victim's `last_fence` somehow exceeds
-    /// `completed`, `sync_stream` drains the GPU before destruction.
+    /// Deterministically choose a victim slot outside the 2 most recently launched entries.
+    fn select_victim_pos(&self) -> usize {
+        debug_assert!(self.entries.len() > PIPELINE_PROTECTED_RECENT);
+        // Find the two highest `last_fence` indices (the 2-frame in-flight window).
+        let mut newest = (usize::MAX, Fence(0));
+        let mut second = (usize::MAX, Fence(0));
+        for (pos, entry) in self.entries.iter().enumerate() {
+            if newest.0 == usize::MAX || entry.last_fence >= newest.1 {
+                second = newest;
+                newest = (pos, entry.last_fence);
+            } else if second.0 == usize::MAX || entry.last_fence >= second.1 {
+                second = (pos, entry.last_fence);
+            }
+        }
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|&(pos, _)| pos != newest.0 && pos != second.0)
+            .min_by_key(|(_, entry)| (entry.hits, entry.last_fence))
+            .map(|(pos, _)| pos)
+            .expect("full lazy graph cache (>=3 slots) must contain an evictable entry")
+    }
+
+    fn age_entries(&mut self) {
+        for entry in &mut self.entries {
+            entry.hits = entry.hits.saturating_sub(1);
+        }
+    }
+
+    /// Resolve a lazy graph executable for `graph_index` at submission `fence`, destroying any
+    /// evicted victim synchronously *before* instantiating the replacement.
     pub(crate) fn resolve<E, Inst, SyncFn, Destroy>(
         &mut self,
         graph_index: usize,
@@ -564,20 +632,16 @@ impl<H: Copy> LazyGraphCache<H> {
             .find(|entry| entry.graph_index == graph_index)
         {
             entry.last_fence = fence;
+            entry.hits = entry.hits.saturating_add(1).min(MAX_HOT_HITS);
             return Ok(entry.handle);
         }
         if self.entries.len() >= self.max_slots {
-            let victim_pos = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.last_fence)
-                .map(|(pos, _)| pos)
-                .expect("full lazy graph cache must contain at least one entry");
+            let victim_pos = self.select_victim_pos();
             if self.entries[victim_pos].last_fence > completed {
                 sync_stream()?;
             }
             let victim = self.entries.swap_remove(victim_pos);
+            self.age_entries();
             destroy(victim.handle)?;
         }
         let handle = instantiate()?;
@@ -585,8 +649,85 @@ impl<H: Copy> LazyGraphCache<H> {
             graph_index,
             handle,
             last_fence: fence,
+            hits: 1,
         });
         Ok(handle)
+    }
+
+    /// Resolve a lazy graph executable and return any evicted victim handle for post-launch
+    /// deferred asynchronous destruction, keeping `cuGraphExecDestroy` (~12.5 ms) off the
+    /// critical path before `cuGraphLaunch`.
+    ///
+    /// If `instantiate()` fails while VRAM is tight (holding `max_slots + 1` transiently or
+    /// overlapping a previously retired async destroy), this automatically flushes any prior
+    /// deferred destruction, destroys the evicted victim synchronously, and retries once.
+    pub(crate) fn resolve_deferred<E, Inst, SyncFn, FlushFn, Destroy>(
+        &mut self,
+        graph_index: usize,
+        fence: Fence,
+        completed: Fence,
+        mut instantiate: Inst,
+        sync_stream: SyncFn,
+        mut flush_deferred: FlushFn,
+        destroy_sync: Destroy,
+    ) -> std::result::Result<(H, Option<H>), E>
+    where
+        Inst: FnMut() -> std::result::Result<H, E>,
+        SyncFn: FnOnce() -> std::result::Result<(), E>,
+        FlushFn: FnMut(),
+        Destroy: FnOnce(H) -> std::result::Result<(), E>,
+    {
+        debug_assert!(
+            self.max_slots >= MIN_LAZY_PREFILL_CACHE_SLOTS,
+            "lazy graph resolve_deferred called on inactive cache"
+        );
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.graph_index == graph_index)
+        {
+            entry.last_fence = fence;
+            entry.hits = entry.hits.saturating_add(1).min(MAX_HOT_HITS);
+            return Ok((entry.handle, None));
+        }
+        let evicted = if self.entries.len() >= self.max_slots {
+            let victim_pos = self.select_victim_pos();
+            if self.entries[victim_pos].last_fence > completed {
+                sync_stream()?;
+            }
+            let victim = self.entries.swap_remove(victim_pos);
+            self.age_entries();
+            Some(victim.handle)
+        } else {
+            None
+        };
+        match instantiate() {
+            Ok(handle) => {
+                self.entries.push(CacheEntry {
+                    graph_index,
+                    handle,
+                    last_fence: fence,
+                    hits: 1,
+                });
+                Ok((handle, evicted))
+            }
+            Err(_) => {
+                // Tight-VRAM fallback: reclaim both any previously retired background victim
+                // and the newly evicted victim synchronously before retrying once.
+                flush_deferred();
+                if let Some(victim_handle) = evicted {
+                    destroy_sync(victim_handle)?;
+                }
+                let handle = instantiate()?;
+                self.entries.push(CacheEntry {
+                    graph_index,
+                    handle,
+                    last_fence: fence,
+                    hits: 1,
+                });
+                Ok((handle, None))
+            }
+        }
     }
 
     /// Destroy every cached executable in reverse insertion order.
@@ -597,6 +738,125 @@ impl<H: Copy> LazyGraphCache<H> {
         for entry in self.entries.drain(..).rev() {
             destroy(entry.handle);
         }
+    }
+}
+
+struct DeferredDestroyState<H, E> {
+    pending: Option<H>,
+    in_flight: bool,
+    shutdown: bool,
+    last_error: Option<E>,
+}
+
+/// Rank-local background reaper for evicted lazy `CUgraphExec` handles.
+///
+/// Caps un-reclaimed evicted handles to at most 1 at any instant, runs off pinned execution
+/// cores, captures any CUDA destroy error, and joins cleanly on [`Self::shutdown`] / [`Drop`].
+pub(crate) struct DeferredDestroyer<H: Copy + Send + 'static = usize, E: Send + 'static = crate::Error> {
+    shared: Arc<(Mutex<DeferredDestroyState<H, E>>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl<H: Copy + Send + 'static, E: Send + 'static> DeferredDestroyer<H, E> {
+    pub(crate) fn spawn<F>(name: String, mut destroy: F) -> std::io::Result<Self>
+    where
+        F: FnMut(H) -> std::result::Result<(), E> + Send + 'static,
+    {
+        let shared = Arc::new((
+            Mutex::new(DeferredDestroyState {
+                pending: None,
+                in_flight: false,
+                shutdown: false,
+                last_error: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = shared.clone();
+        let worker = thread::Builder::new().name(name).spawn(move || {
+            crate::os::unpin_current_thread();
+            let (lock, cv) = &*worker_shared;
+            loop {
+                let handle = {
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while state.pending.is_none() && !state.shutdown {
+                        state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let Some(handle) = state.pending.take() else {
+                        break;
+                    };
+                    state.in_flight = true;
+                    handle
+                };
+                let result = destroy(handle);
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = result
+                    && state.last_error.is_none()
+                {
+                    state.last_error = Some(err);
+                }
+                state.in_flight = false;
+                cv.notify_all();
+            }
+        })?;
+        Ok(Self {
+            shared,
+            worker: Some(worker),
+        })
+    }
+
+    /// Hand an already-completed victim handle to the background reaper thread.
+    ///
+    /// Bounds concurrent un-reclaimed victims to at most 1: if a prior background destroy is
+    /// still executing, waits for it to finish before queuing `handle`. Returns any error
+    /// recorded by an earlier asynchronous destruction.
+    pub(crate) fn retire(&self, handle: H) -> std::result::Result<(), E> {
+        let (lock, cv) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while state.pending.is_some() || state.in_flight {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        let prior_error = state.last_error.take();
+        if !state.shutdown {
+            state.pending = Some(handle);
+            cv.notify_one();
+        }
+        match prior_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Wait until any queued or active background destruction finishes.
+    pub(crate) fn flush(&self) {
+        let (lock, cv) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while state.pending.is_some() || state.in_flight {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Drain all queued victims, join the reaper thread, and return any recorded error.
+    pub(crate) fn shutdown(&mut self) -> std::result::Result<(), E> {
+        let (lock, cv) = &*self.shared;
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            cv.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match state.last_error.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<H: Copy + Send + 'static, E: Send + 'static> Drop for DeferredDestroyer<H, E> {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
     }
 }
 
@@ -711,10 +971,10 @@ mod tests {
 
     #[test]
     fn cache_slots_and_caps_parsing_default_and_clamp_to_safe_bounds() {
-        assert_eq!(parse_lazy_prefill_cache_slots(None), 3);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("")), 3);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("invalid")), 3);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("0")), 3);
+        assert_eq!(parse_lazy_prefill_cache_slots(None), 4);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("")), 4);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("invalid")), 4);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("0")), 4);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("1")), 3);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("2")), 3);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("3")), 3);
@@ -722,16 +982,26 @@ mod tests {
         assert_eq!(parse_lazy_prefill_cache_slots(Some("6")), 6);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("999")), 64);
 
-        assert_eq!(parse_lazy_spec_cache_slots(None), 6);
+        assert_eq!(parse_lazy_spec_cache_slots(None), 16);
         assert_eq!(parse_lazy_spec_cache_slots(Some("2")), 3);
         assert_eq!(parse_lazy_spec_cache_slots(Some("8")), 8);
         assert_eq!(parse_lazy_spec_cache_slots(Some("12")), 12);
+        assert_eq!(parse_lazy_spec_cache_slots(Some("16")), 16);
         assert_eq!(parse_lazy_spec_cache_slots(Some("999")), 64);
 
-        assert_eq!(parse_slot_cap_mib(None, 13, 4, 64), 13);
-        assert_eq!(parse_slot_cap_mib(Some("1"), 13, 4, 64), 4);
-        assert_eq!(parse_slot_cap_mib(Some("22"), 13, 4, 64), 22);
-        assert_eq!(parse_slot_cap_mib(Some("200"), 13, 4, 64), 64);
+        assert_eq!(parse_slot_cap_mib(None, 10, 4, 64), 10);
+        assert_eq!(parse_slot_cap_mib(Some("1"), 10, 4, 64), 4);
+        assert_eq!(parse_slot_cap_mib(Some("22"), 10, 4, 64), 22);
+        assert_eq!(parse_slot_cap_mib(Some("200"), 10, 4, 64), 64);
+
+        assert_eq!(parse_slot_cap_mib(None, 3, 2, 32), 3);
+        assert_eq!(parse_slot_cap_mib(Some("1"), 3, 2, 32), 2);
+        assert_eq!(parse_slot_cap_mib(Some("4"), 3, 2, 32), 4);
+
+        assert!(parse_lazy_async_destroy(None));
+        assert!(parse_lazy_async_destroy(Some("1")));
+        assert!(!parse_lazy_async_destroy(Some("0")));
+        assert!(!parse_lazy_async_destroy(Some("off")));
     }
 
     #[test]
@@ -918,21 +1188,26 @@ mod tests {
         let small = lazy_graph_reserve_bytes(&[512, 512], 4);
         assert_eq!(small, (10 << 20) + (512 << 10));
 
-        // DS41-scale prefill graphs cap at 13 MiB/slot (39 MiB for 3 slots, 52 MiB for 4 slots).
+        // DS41-scale prefill graphs cap at 10 MiB/slot (30 MiB for 3 slots, 40 MiB for 4 slots).
         let huge3 = lazy_graph_reserve_bytes(&[100_000; 8], 3);
-        assert_eq!(huge3, 39 << 20);
+        assert_eq!(huge3, 30 << 20);
         let huge4 = lazy_graph_reserve_bytes(&[100_000; 8], 4);
-        assert_eq!(huge4, 52 << 20);
+        assert_eq!(huge4, 40 << 20);
         // Custom override (e.g. legacy 22 MiB/slot) honored cleanly.
         assert_eq!(lazy_graph_reserve_bytes_with_cap(&[100_000; 8], 3, 22), 66 << 20);
 
-        // DS41-scale speculative LRU (8 slots, ~1800 nodes each):
-        // 14400 * 2304 (~31.6 MiB) + 8 * 0.5 MiB + 4 MiB -> capped at 8 * 4 MiB = 32 MiB.
-        let spec8 = lazy_spec_reserve_bytes_with_cap(&[1800; 56], 8, 4);
-        assert_eq!(spec8, 32 << 20);
+        // DS41-scale speculative cache (16 slots, 3 MiB/slot cap -> 48 MiB ceiling):
+        let spec16 = lazy_spec_reserve_bytes_with_cap(&[1800; 56], 16, 3);
+        assert_eq!(spec16, 48 << 20);
+        // DS41 ~700-node spec graphs stay proportional below cap (~36.6 MiB):
+        let spec16_ds41 = lazy_spec_reserve_bytes_with_cap(&[700; 54], 16, 3);
+        assert_eq!(
+            spec16_ds41,
+            16 * 700 * 2304 + 16 * (512 << 10) + (4 << 20)
+        );
         // Small speculative graphs stay proportional below cap:
         // 3 * 512 * 2304 (3.375 MiB) + 3 * 0.5 MiB (1.5 MiB) + 4 MiB = 8.875 MiB.
-        let spec_small = lazy_spec_reserve_bytes_with_cap(&[512; 3], 8, 4);
+        let spec_small = lazy_spec_reserve_bytes_with_cap(&[512; 3], 16, 3);
         assert_eq!(spec_small, 3 * 512 * 2304 + 3 * (512 << 10) + (4 << 20));
     }
 
@@ -1179,5 +1454,164 @@ mod tests {
         assert_eq!(cache.len(), 0);
         // swap_remove(0) moved 52 into slot 0 -> entries = [52, 51]; drain().rev() destroys 51 then 52.
         assert_eq!(destroyed, vec![50, 51, 52]);
+    }
+
+    #[test]
+    fn lfu_protected_eviction_keeps_hot_shapes_across_cold_scans_and_ages_on_regime_shift() {
+        let mut cache = LazyGraphCache::new(4);
+        let mut fence = 1u64;
+        let mut destroyed = Vec::new();
+        let mut next =
+            |cache: &mut LazyGraphCache<usize>, destroyed: &mut Vec<usize>, graph: usize| {
+                let f = Fence(fence);
+                let c = Fence(fence.saturating_sub(2));
+                fence += 1;
+                cache
+                    .resolve::<(), _, _, _>(
+                        graph,
+                        f,
+                        c,
+                        || Ok(graph + 100),
+                        || panic!("4-slot cache with 2-frame window must never sync"),
+                        |h| {
+                            destroyed.push(h);
+                            Ok(())
+                        },
+                    )
+                    .unwrap()
+            };
+
+        // Warm hot shape 10 (e.g. prefill18432 or spec (80,36)) with 5 hits, plus one cold shape 11.
+        for _ in 0..5 {
+            next(&mut cache, &mut destroyed, 10);
+        }
+        next(&mut cache, &mut destroyed, 11);
+        next(&mut cache, &mut destroyed, 12);
+        next(&mut cache, &mut destroyed, 13);
+        // Cache now holds {10 (hits=5, old), 11 (hits=1), 12 (hits=1), 13 (hits=1)}.
+        // 12 and 13 are the 2 most recently used (protected); between 10 (hits=5) and 11 (hits=1),
+        // LFU must evict cold shape 11 — NOT hot shape 10!
+        next(&mut cache, &mut destroyed, 14);
+        assert_eq!(destroyed, vec![111]);
+        // Re-hitting 10 is still a cache hit!
+        let before_destroyed = destroyed.len();
+        assert_eq!(next(&mut cache, &mut destroyed, 10), 110);
+        assert_eq!(destroyed.len(), before_destroyed);
+
+        // Now simulate a complete workload shift (new working set 20..30 never touching 10 again):
+        // aging must eventually evict 10 rather than pinning it forever.
+        for g in 20..32 {
+            next(&mut cache, &mut destroyed, g);
+        }
+        assert!(
+            destroyed.contains(&110),
+            "aged LFU must eventually evict stale shape 10 after workload shift: {destroyed:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_deferred_avoids_blocking_instantiate_and_recovers_on_tight_vram_oom() {
+        use std::cell::Cell;
+
+        let mut cache = LazyGraphCache::new(3);
+        for (graph, fence) in [(0, 1), (1, 2), (2, 3)] {
+            let (h, evicted) = cache
+                .resolve_deferred::<&'static str, _, _, _, _>(
+                    graph,
+                    Fence(fence),
+                    Fence(0),
+                    || Ok(graph + 10),
+                    || Ok(()),
+                    || {},
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(h, graph + 10);
+            assert_eq!(evicted, None);
+        }
+
+        // Fast path: instantiate succeeds without destroying victim first; victim is returned
+        // for post-launch deferred destruction.
+        let flushed = Cell::new(false);
+        let sync_destroyed = Cell::new(false);
+        let (h3, evicted) = cache
+            .resolve_deferred::<&'static str, _, _, _, _>(
+                3,
+                Fence(4),
+                Fence(2),
+                || Ok(13),
+                || panic!("completed victim must not sync"),
+                || flushed.set(true),
+                |_| {
+                    sync_destroyed.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(h3, 13);
+        assert_eq!(evicted, Some(10));
+        assert!(!flushed.get());
+        assert!(!sync_destroyed.get());
+
+        // Tight-VRAM fallback: first instantiate fails with OOM -> flushes deferred reaper,
+        // synchronously destroys the evicted victim (11), and retries instantiate successfully.
+        let attempts = Cell::new(0usize);
+        let mut sync_victims = Vec::new();
+        let (h4, evicted2) = cache
+            .resolve_deferred::<&'static str, _, _, _, _>(
+                4,
+                Fence(5),
+                Fence(3),
+                || {
+                    let n = attempts.get();
+                    attempts.set(n + 1);
+                    if n == 0 { Err("oom") } else { Ok(14) }
+                },
+                || Ok(()),
+                || flushed.set(true),
+                |v| {
+                    sync_victims.push(v);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert!(flushed.get());
+        assert_eq!(sync_victims, vec![11]);
+        assert_eq!(h4, 14);
+        assert_eq!(evicted2, None);
+    }
+
+    #[test]
+    fn deferred_destroyer_reaps_off_critical_path_bounds_inflight_and_joins_on_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let reaped = Arc::new(Mutex::new(Vec::new()));
+
+        let active_w = active.clone();
+        let max_active_w = max_active.clone();
+        let reaped_w = reaped.clone();
+        let mut destroyer = DeferredDestroyer::<usize, &'static str>::spawn(
+            "test-graph-reap".into(),
+            move |h| {
+                let now = active_w.fetch_add(1, Ordering::AcqRel) + 1;
+                max_active_w.fetch_max(now, Ordering::AcqRel);
+                thread::sleep(Duration::from_millis(2));
+                reaped_w.lock().unwrap().push(h);
+                active_w.fetch_sub(1, Ordering::AcqRel);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        for h in 1..=6 {
+            destroyer.retire(h).unwrap();
+        }
+        destroyer.shutdown().unwrap();
+        assert_eq!(*reaped.lock().unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(max_active.load(Ordering::Acquire), 1);
     }
 }

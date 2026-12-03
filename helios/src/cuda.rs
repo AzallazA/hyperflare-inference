@@ -713,6 +713,35 @@ pub(crate) struct Stream {
     handle: usize,
 }
 
+/// Thread-safe handle for calling `cuGraphExecDestroy` on a rank's exact `CUcontext`
+/// from a dedicated deferred-destruction worker thread.
+#[derive(Clone)]
+pub(crate) struct GraphExecDestroyer {
+    driver: Arc<Driver>,
+    context: usize,
+}
+
+impl GraphExecDestroyer {
+    /// Bind the rank's `CUcontext` on the calling thread and destroy `executable`.
+    ///
+    /// # Safety
+    /// `self.context` must remain live for the duration of this call, and every GPU
+    /// launch of `executable` must have already completed before calling.
+    pub(crate) unsafe fn destroy_graph_exec(&self, executable: usize) -> Result<()> {
+        if executable == 0 {
+            return Ok(());
+        }
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.set_context)(self.context as Handle))?;
+            self.driver.check(
+                "cuGraphExecDestroy",
+                (self.driver.graph_exec_destroy)(executable as Handle),
+            )
+        }
+    }
+}
+
 /// Reject a batch whose arrays disagree in length, that has more than
 /// [`BATCH_ENTRIES`] entries, that carries more than [`BATCH_BYTES`], or that
 /// contains an empty entry.
@@ -920,6 +949,15 @@ impl Stream {
                 "cuGraphExecDestroy",
                 (self.driver.graph_exec_destroy)(executable as Handle),
             )
+        }
+    }
+
+    /// Create a thread-safe handle for destroying completed `CUgraphExec`s on a background
+    /// reaper thread bound to this stream's exact rank `CUcontext`.
+    pub(crate) fn graph_exec_destroyer(&self) -> GraphExecDestroyer {
+        GraphExecDestroyer {
+            driver: self.driver.clone(),
+            context: self.context,
         }
     }
 
