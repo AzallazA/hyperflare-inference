@@ -738,7 +738,26 @@ mod tests {
         );
         assert!(warm.pages < base.pages);
         assert_eq!(warm.host.prefix_cache_memory_bytes, 4 * GIB);
-        assert!(warm.host.prefix_cache_host_bytes > 4 * GIB);
+        // Memory-only warm cache without local disk allocates zero pinned intake slots (#674).
+        assert_eq!(warm.host.prefix_cache_host_bytes, 4 * GIB);
+        let warm_disk = plan_ranks(
+            &cores,
+            &config,
+            &LoadOptions {
+                prefix_cache: crate::offload::PrefixCacheOffload {
+                    memory_bytes: Some(4 * GIB),
+                    disk: Some(std::path::PathBuf::from("/tmp/plan-disk")),
+                    disk_limit: Some(8 * GIB),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            4,
+            &devices,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(warm_disk.host.prefix_cache_host_bytes > 4 * GIB);
         assert!(
             plan_ranks(
                 &cores,
