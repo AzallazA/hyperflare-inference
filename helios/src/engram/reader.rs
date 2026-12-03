@@ -317,13 +317,19 @@ impl Drop for ResidentMapping {
 const RESIDENT_SEALS: i32 =
     libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
 
+// F_SEAL_FUTURE_WRITE requires Linux 5.1+. The read-only resident mapping also
+// uses MADV_POPULATE_READ (Linux 5.14), so this does not raise the existing
+// minimum kernel dependency.
+#[cfg(target_os = "linux")]
+const RESIDENT_FUTURE_SEALS: i32 =
+    libc::F_SEAL_FUTURE_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+
 #[cfg(unix)]
-fn seal_resident(file: &File) -> Result<()> {
-    // The loading threads have joined and their writable mapping is gone.
-    // Kernel-held page references can still make F_SEAL_WRITE temporarily busy.
+fn seal_resident_seals(file: &File, seals: i32) -> Result<()> {
+    // Kernel-held page references can still make the write seal temporarily busy.
     // Publish only after every required seal succeeds; persistent busy state fails.
     for attempt in 0..4 {
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, RESIDENT_SEALS) } == 0 {
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } == 0 {
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
@@ -335,23 +341,61 @@ fn seal_resident(file: &File) -> Result<()> {
     unreachable!()
 }
 
+#[cfg(unix)]
+#[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
+fn seal_resident(file: &File) -> Result<()> {
+    seal_resident_seals(file, RESIDENT_SEALS)
+}
+
+#[cfg(target_os = "linux")]
+fn seal_resident_future(file: &File) -> Result<()> {
+    seal_resident_seals(file, RESIDENT_FUTURE_SEALS)
+}
+
+#[cfg(unix)]
+fn has_resident_seals(seals: i32) -> bool {
+    if seals & RESIDENT_SEALS == RESIDENT_SEALS {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        seals & RESIDENT_FUTURE_SEALS == RESIDENT_FUTURE_SEALS
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 impl Resident {
     pub(super) fn load(file: &File, plane: Plane) -> Result<Self> {
+        Self::load_with_progress(file, plane, None)
+    }
+
+    pub(super) fn load_with_progress(
+        file: &File,
+        plane: Plane,
+        progress: Option<&std::sync::atomic::AtomicU64>,
+    ) -> Result<Self> {
         Self::initialize(plane, |address, extent, required| {
-            Self::read_plane(file, plane, address, extent, required, load_readers())
+            Self::read_plane(file, plane, address, extent, required, load_readers(), progress)
         })
     }
 
     /// Load `plane` into process-private anonymous memory (see `private_tables`).
     #[cfg(unix)]
-    pub(super) fn load_private(file: &File, plane: Plane) -> Result<Self> {
+    pub(super) fn load_private_with_progress(
+        file: &File,
+        plane: Plane,
+        progress: Option<&std::sync::atomic::AtomicU64>,
+    ) -> Result<Self> {
         let skip = (plane.offset % BLOCK as u64) as usize;
         let required = skip
             .checked_add(plane.nbytes)
             .ok_or("resident Engram plane exceeds host range")?;
         let extent = plane.resident_bytes()?;
         let storage = ResidentMapping::anonymous(extent)?;
-        Self::read_plane(file, plane, storage.address, extent, required, load_readers())?;
+        Self::read_plane(file, plane, storage.address, extent, required, load_readers(), progress)?;
         // Readers joined; nothing writes the plane after this point.
         storage.make_read_only()?;
         Ok(Self {
@@ -371,6 +415,7 @@ impl Resident {
         extent: usize,
         required: usize,
         readers: usize,
+        progress: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<()> {
         {
             let skip = (plane.offset % BLOCK as u64) as usize;
@@ -398,6 +443,9 @@ impl Resident {
                                         return Err(format!(
                                             "resident Engram read at {source} returned {count}, requires {needed} bytes"
                                         ).into());
+                                    }
+                                    if let Some(bytes) = progress {
+                                        bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
                                     }
                                 }
                                 Ok(())
@@ -497,7 +545,21 @@ impl Resident {
         #[cfg(windows)]
         let address = storage.0;
         fill(address, extent, required)?;
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        {
+            // Keep the populated mapping and make it read-only before sealing.
+            // Remapping a sealed file would discard every populated page table,
+            // requiring a second full populate pass over the resident tables.
+            storage.make_read_only()?;
+            seal_resident_future(&backing)?;
+            Ok(Self {
+                storage,
+                file: Some(backing),
+                skip,
+                nbytes: plane.nbytes,
+            })
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             drop(storage);
             seal_resident(&backing)?;
@@ -516,7 +578,7 @@ impl Resident {
     #[cfg(unix)]
     pub(super) fn from_shared(file: File, plane: Plane) -> Result<Self> {
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
-        if seals < 0 || seals & RESIDENT_SEALS != RESIDENT_SEALS {
+        if seals < 0 || !has_resident_seals(seals) {
             return Err("resident embedding table must have immutable size and contents".into());
         }
         let skip = (plane.offset % BLOCK as u64) as usize;
@@ -1593,13 +1655,23 @@ const GATHER_BYTES_PER_THREAD: usize = 128 << 10;
 
 /// Default cap on CPU threads one RAM-resident gather fans out across.
 /// A RAM-resident plane for one process's readers: process-private when `private` (Unix only).
+#[cfg(test)]
 fn load_resident(file: &File, plane: Plane, private: bool) -> Result<Resident> {
+    load_resident_with_progress(file, plane, private, None)
+}
+
+fn load_resident_with_progress(
+    file: &File,
+    plane: Plane,
+    private: bool,
+    progress: Option<&std::sync::atomic::AtomicU64>,
+) -> Result<Resident> {
     #[cfg(unix)]
     if private {
-        return Resident::load_private(file, plane);
+        return Resident::load_private_with_progress(file, plane, progress);
     }
     let _ = private;
-    Resident::load(file, plane)
+    Resident::load_with_progress(file, plane, progress)
 }
 
 pub fn default_gather_threads() -> usize {
@@ -2073,6 +2145,31 @@ impl Reader {
         workers: usize,
         resident_scales: bool,
     ) -> Result<Self> {
+        Self::from_files_with_progress(
+            files,
+            planes,
+            resident,
+            cache_bytes,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_files_with_progress(
+        files: &[Arc<File>],
+        planes: &[Plane; 2],
+        resident: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        progress: Option<&std::sync::atomic::AtomicU64>,
+    ) -> Result<Self> {
         if resident && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
@@ -2085,13 +2182,27 @@ impl Reader {
             #[cfg(not(unix))]
             let private = false;
             Data::Ram([
-                Arc::new(load_resident(&files[planes[0].file], planes[0], private)?),
-                Arc::new(load_resident(&files[planes[1].file], planes[1], private)?),
+                Arc::new(load_resident_with_progress(
+                    &files[planes[0].file],
+                    planes[0],
+                    private,
+                    progress,
+                )?),
+                Arc::new(load_resident_with_progress(
+                    &files[planes[1].file],
+                    planes[1],
+                    private,
+                    progress,
+                )?),
             ])
         } else {
             let mut disk = DiskReader::from_files(files, stats.clone(), workers)?;
             if resident_scales {
-                disk.resident_scales = Some(Resident::load(&files[planes[1].file], planes[1])?);
+                disk.resident_scales = Some(Resident::load_with_progress(
+                    &files[planes[1].file],
+                    planes[1],
+                    progress,
+                )?);
                 stats.resident_scale_bytes.fetch_add(planes[1].resident_bytes()? as u64, Ordering::Relaxed);
             }
             if cache_bytes != 0 {
@@ -2461,6 +2572,52 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn resident_future_write_seal_retains_readonly_mapping_and_is_accepted_by_from_shared() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-future-seal-{}.bin",
+            std::process::id()
+        ));
+        let payload: Vec<u8> = (0..(BLOCK * 2)).map(|i| (i * 17 + 3) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let file = open_file(&path).unwrap();
+        let plane = Plane {
+            file: 0,
+            offset: 0,
+            nbytes: payload.len(),
+            row_bytes: 64,
+        };
+        let loaded_bytes = std::sync::atomic::AtomicU64::new(0);
+        let resident = Resident::load_with_progress(&file, plane, Some(&loaded_bytes)).unwrap();
+        assert_eq!(loaded_bytes.load(Ordering::Relaxed) as usize, plane.resident_bytes().unwrap());
+        assert_eq!(resident.bytes(), payload.as_slice());
+
+        let raw_fd = resident.descriptor().expect("memfd descriptor");
+        let seals = unsafe { libc::fcntl(raw_fd, libc::F_GET_SEALS) };
+        assert!(has_resident_seals(seals));
+        assert_eq!(seals & RESIDENT_FUTURE_SEALS, RESIDENT_FUTURE_SEALS);
+
+        // `pwrite` is blocked by F_SEAL_FUTURE_WRITE.
+        let value = 0u8;
+        assert_eq!(
+            unsafe { libc::pwrite(raw_fd, (&value as *const u8).cast(), 1, 0) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+
+        // Another rank sharing the same memfd can reopen it via `from_shared`.
+        let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(dup_fd >= 0);
+        let shared = Resident::from_shared(unsafe { File::from_raw_fd(dup_fd) }, plane).unwrap();
+        assert_eq!(shared.bytes(), payload.as_slice());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     #[cfg(unix)]
     fn shared_resident_rows_are_readable_without_first_access_page_faults() {
         let path = std::env::temp_dir().join(format!(
@@ -2701,7 +2858,7 @@ mod tests {
         let required = 513 + plane.nbytes;
         for readers in [1, 3, 4, 16, 64] {
             let buffer = Aligned::new(extent).unwrap();
-            Resident::read_plane(&file, plane, buffer.0, extent, required, readers).unwrap();
+            Resident::read_plane(&file, plane, buffer.0, extent, required, readers, None).unwrap();
             let view = unsafe { std::slice::from_raw_parts((buffer.0 + 513) as *const u8, plane.nbytes) };
             assert_eq!(view, &bytes[513..513 + plane.nbytes], "{readers} readers");
         }

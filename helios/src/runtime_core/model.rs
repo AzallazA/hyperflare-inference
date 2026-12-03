@@ -986,6 +986,7 @@ impl NativeModel {
                 .iter()
                 .flat_map(|(index, _)| &index.tables)
                 .any(|table| table.prefetch.is_some());
+            let engram_loaded_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let engram_loader = if has_engram {
                 // The row-cache budget is shared by the groups that still have a disk-backed table;
                 // all-RAM groups need none of it. Within a group, `load_readers` splits by disk bytes.
@@ -1019,27 +1020,57 @@ impl NativeModel {
                     }
                 }
                 let bg_storage = table_storage.clone();
+                let bg_loaded_bytes = engram_loaded_bytes.clone();
                 let groups: Vec<_> = engram.into_iter().zip(engram_tokens).collect();
                 let handle = std::thread::Builder::new()
                     .name("flare-engram-load".into())
                     .spawn(move || {
-                        let mut loaded = Vec::with_capacity(groups.len());
-                        for (position, ((index, ranks), tokens)) in groups.into_iter().enumerate() {
-                            let has_disk =
-                                bg_storage[position].contains(&crate::engram::Storage::Disk);
-                            let prepared = crate::engram::Shared::load_readers(
-                                index,
-                                &direct_files,
-                                tokens,
-                                &bg_storage[position],
-                                if has_disk { group_budget } else { 0 },
-                                workers,
-                                gather_threads,
-                                embedding_table_resident_scales,
-                            )?;
-                            loaded.push((ranks, tokens, prepared));
-                        }
-                        Ok(loaded)
+                        // Shard groups are independent. Load them concurrently via `thread::scope`,
+                        // then join in group order so binding order and final state stay deterministic.
+                        let direct_files = &direct_files;
+                        let bg_storage = &bg_storage;
+                        let loaded_bytes = bg_loaded_bytes.as_ref();
+                        std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(groups.len());
+                            for (position, ((index, ranks), tokens)) in
+                                groups.into_iter().enumerate()
+                            {
+                                let group_storage = &bg_storage[position];
+                                let has_disk =
+                                    group_storage.contains(&crate::engram::Storage::Disk);
+                                let budget = if has_disk { group_budget } else { 0 };
+                                handles.push(
+                                    std::thread::Builder::new()
+                                        .name(format!("flare-engram-rank-{position}"))
+                                        .spawn_scoped(scope, move || {
+                                            crate::engram::Shared::load_readers_with_progress(
+                                                index,
+                                                direct_files,
+                                                tokens,
+                                                group_storage,
+                                                budget,
+                                                workers,
+                                                gather_threads,
+                                                embedding_table_resident_scales,
+                                                Some(loaded_bytes),
+                                            )
+                                            .map(|prepared| (ranks, tokens, prepared))
+                                        })
+                                        .map_err(|e| {
+                                            invalid(format!("start Engram rank loader: {e}"))
+                                        })?,
+                                );
+                            }
+                            let mut loaded = Vec::with_capacity(handles.len());
+                            for handle in handles {
+                                loaded.push(
+                                    handle
+                                        .join()
+                                        .map_err(|_| invalid("Engram rank loader panicked"))??,
+                                );
+                            }
+                            Ok(loaded)
+                        })
                     })
                     .map_err(|e| invalid(format!("start background embedding loader: {e}")))?;
                 EngramBgGuard(Some(handle))
@@ -1124,8 +1155,24 @@ impl NativeModel {
                 phase.finish(format!("concurrency {active}"));
             }
             if has_engram {
-                let phase = progress.phase("Prepare embedding tables", None);
+                // Disk-only progress guard: only attach a byte total and advance_bytes
+                // when resident bytes > 0 (pure disk tables without resident scales stay
+                // indeterminate rather than displaying 0.0 GiB).
+                let progress_total = (resident_bytes != 0).then_some(resident_bytes);
+                let phase = progress.phase("Prepare embedding tables", progress_total);
+                let initial_loaded = if resident_bytes != 0 {
+                    let loaded = engram_loaded_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                    phase.advance_bytes(loaded);
+                    loaded
+                } else {
+                    0
+                };
                 let loaded_groups = engram_loader.finish()?;
+                if resident_bytes != 0 {
+                    let final_loaded =
+                        engram_loaded_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                    phase.advance_bytes(final_loaded.saturating_sub(initial_loaded));
+                }
                 let mut bindings = Vec::new();
                 // Rank 0 runs on CPU 1 and ranks 1..N-1 on CPUs 2..N, leaving CPU 0 free for OS IRQs.
                 // Each Engram reader group (including per-rank sharded groups) receives disjoint CPUs.
@@ -1197,11 +1244,16 @@ impl NativeModel {
                 } else {
                     ""
                 };
+                let resident_note = if resident_bytes != 0 {
+                    format!(" · {:.1} GiB", resident_bytes as f64 / (1u64 << 30) as f64)
+                } else {
+                    String::new()
+                };
                 phase.finish(if cache_bytes == 0 {
-                    label
+                    format!("{label}{resident_note}")
                 } else {
                     format!(
-                        "{label} · {:.0} MiB row cache{prefetch_note}",
+                        "{label}{resident_note} · {:.0} MiB row cache{prefetch_note}",
                         cache_bytes as f64 / (1u64 << 20) as f64
                     )
                 });

@@ -1203,6 +1203,33 @@ impl Shared {
         gather_threads: usize,
         resident_scales: bool,
     ) -> Result<PreparedReaders> {
+        Self::load_readers_with_progress(
+            index,
+            files,
+            max_tokens,
+            storage,
+            cache_bytes,
+            workers,
+            gather_threads,
+            resident_scales,
+            None,
+        )
+    }
+
+    /// Load RAM-resident planes and initialize disk/cache readers on CPU, optionally accumulating
+    /// loaded resident bytes into `progress`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_readers_with_progress(
+        index: Index,
+        files: &[Arc<std::fs::File>],
+        max_tokens: usize,
+        storage: &[Storage],
+        cache_bytes: u64,
+        workers: usize,
+        gather_threads: usize,
+        resident_scales: bool,
+        progress: Option<&std::sync::atomic::AtomicU64>,
+    ) -> Result<PreparedReaders> {
         if storage.len() != index.tables.len() {
             return Err("embedding table storage list does not match the table count".into());
         }
@@ -1238,7 +1265,7 @@ impl Shared {
                 let rows = max_tokens
                     .checked_mul(table.heads)
                     .ok_or("embedding row capacity exceeds host range")?;
-                reader::Reader::from_files(
+                reader::Reader::from_files_with_progress(
                     files,
                     &table.planes,
                     ram,
@@ -1247,6 +1274,7 @@ impl Shared {
                     stats.clone(),
                     workers,
                     resident_scales && !ram,
+                    progress,
                 )
                 .map(|reader| reader.with_gather_threads(gather_threads))
             })
