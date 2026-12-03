@@ -10874,3 +10874,377 @@ fn full_gpu_hit_evicted_while_queued_issues_pool_lookup_on_next_admission() {
     assert_eq!(worker.active.iter().flatten().count(), 1);
     assert_eq!(fake_store(&mut worker).tickets_seen, [true]);
 }
+
+fn enable_vlm_image_tokens(
+    config: &mut ModelConfig,
+    feature_token: u32,
+    span: Option<crate::model::contract::ImageSpan>,
+) {
+    config.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 4,
+        features_per_request: 64,
+        max_images: 4,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+    };
+    config.contract.frontend.image_preparation =
+        Some(crate::model::contract::ImagePreparationKind::Qwen);
+    config.contract.frontend.image_layout = Some(crate::model::contract::ImageLayoutKind::Qwen);
+    config.contract.frontend.image_tokens = Some(crate::model::contract::ImageTokenLayout {
+        feature_token,
+        span,
+    });
+}
+
+#[test]
+fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
+    let feature_token = 18u32;
+    let prompt_data = |n: usize| PromptData {
+        positions: (0..n).map(|p| [p as i64; 3]).collect(),
+        vision_token_indices: vec![-1; n],
+        spans: vec![],
+    };
+
+    // 1. KV preemption after decoding in-vocab feature_token (both with and without checkpoint
+    // eviction, plus a second park/readmit round preserving the original prompt boundary).
+    for evict_checkpoint in [false, true] {
+        let mut fixture = Fixture::new();
+        enable_vlm_image_tokens(&mut fixture.config, feature_token, None);
+        fixture.config.prepared_sequence_tokens = 4096;
+        fixture.config.limits.max_sequence_tokens = 4096;
+        fixture.config.limits.pages = 6;
+        fixture.config.limits.max_active = 2;
+        let page_tokens = crate::model::scheduler_capabilities(&fixture.config).page_tokens;
+        let budget = (page_tokens * 4) as u32;
+        let (sender, receiver) = mpsc::channel();
+        let (first, mut first_generation) = fixture.incoming_for(vec![0; 60], budget, prompt_data(60));
+        let (second, mut second_generation) =
+            fixture.incoming_for(vec![2; 60], budget, prompt_data(60));
+        sender.send(vec![first, second]).unwrap();
+        let mut worker = fixture.worker_for(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let mut sequence = 0;
+        while worker.parked.is_empty() {
+            sequence += 1;
+            assert!(sequence < (page_tokens * 8) as u64, "no request was parked");
+            let step = worker.plan().unwrap().0.expect("page pressure must make progress");
+            worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+            let sample = match step.kind {
+                GraphKind::Decode | GraphKind::Resume => Some(feature_token),
+                GraphKind::Prefill => {
+                    let lane = &step.lanes[0];
+                    let live = worker.scheduler.request(lane.request).unwrap();
+                    (lane.start_position as usize + lane.tokens == live.prompt_tokens)
+                        .then_some(feature_token)
+                }
+                _ => None,
+            };
+            let frame = completion(&worker, &step, sequence, sample);
+            worker.complete(step.kind, frame).unwrap();
+            worker.publish().unwrap();
+            let _ = budget_events(&mut first_generation);
+            let _ = budget_events(&mut second_generation);
+        }
+        let (parked_in, parked_state) = worker.parked.front().unwrap();
+        assert_eq!(parked_state.carried.prompt_tokens, Some(60));
+        assert!(parked_in.prompt.tokens[60..].contains(&feature_token));
+        assert!(parked_in.prompt.data.vision_token_indices[60..].iter().all(|&i| i == -1));
+
+        let running = worker
+            .active
+            .iter()
+            .flatten()
+            .map(|active| active.request)
+            .collect::<Vec<_>>();
+        worker.retire(&running).unwrap();
+        if evict_checkpoint {
+            let pressure = worker
+                .scheduler
+                .admit(RequestSpec {
+                    prompt: vec![3; page_tokens * 5],
+                    max_new_tokens: 1,
+                    growable_output: false,
+                    preserve_message_anchor: false,
+                    message_boundaries: vec![],
+                    conditioning: vec![],
+                    grammar_constrained: false,
+                    prompt_logprobs: false,
+                })
+                .unwrap();
+            worker.scheduler.cancel(pressure).unwrap();
+        }
+        // Readmission succeeds without killing the worker thread.
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert!(worker.parked.is_empty());
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        let resumed_slot = worker
+            .active
+            .iter()
+            .position(Option::is_some)
+            .unwrap();
+        // Drive prefill/restore and one decode step emitting feature_token again, then pack and verify.
+        let mut saw_prefill = false;
+        let mut decoded_after_readmit = false;
+        for _ in 0..16 {
+            let Some(step) = worker.plan().unwrap().0 else {
+                break;
+            };
+            sequence += 1;
+            worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+            if step.kind == GraphKind::Prefill {
+                saw_prefill = true;
+                let uploads = crate::model::Inputs::uploads(worker.inputs.as_ref().unwrap());
+                let indices = uploads
+                    .iter()
+                    .find(|upload| upload.buffer == "vision_token_indices")
+                    .unwrap()
+                    .bytes;
+                assert!(
+                    indices
+                        .chunks_exact(4)
+                        .all(|chunk| i32::from_le_bytes(chunk.try_into().unwrap()) == -1),
+                    "decoded feature_token continuation must pack -1 vision_token_indices"
+                );
+            }
+            let sample = match step.kind {
+                GraphKind::Decode | GraphKind::Resume => {
+                    decoded_after_readmit = true;
+                    Some(feature_token)
+                }
+                GraphKind::Prefill => {
+                    let lane = &step.lanes[0];
+                    let live = worker.scheduler.request(lane.request).unwrap();
+                    (lane.start_position as usize + lane.tokens == live.prompt_tokens)
+                        .then_some(feature_token)
+                }
+                _ => None,
+            };
+            let frame = completion(&worker, &step, sequence, sample);
+            worker.complete(step.kind, frame).unwrap();
+            worker.publish().unwrap();
+            if decoded_after_readmit {
+                break;
+            }
+        }
+        assert!(saw_prefill, "evict_checkpoint={evict_checkpoint}");
+        assert!(decoded_after_readmit, "evict_checkpoint={evict_checkpoint}");
+
+        // Trigger a second park (via non-terminal park_with_tokens, as grammar transition does)
+        // and verify carried.prompt_tokens remains anchored at the original 60 prompt tokens.
+        let live = worker
+            .scheduler
+            .request(worker.active[resumed_slot].as_ref().unwrap().request)
+            .unwrap();
+        let tokens = live.tokens().to_vec();
+        let generated = live.generated_tokens;
+        let remaining = worker.active[resumed_slot]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .prompt
+            .max_new_tokens
+            .saturating_sub(generated)
+            .max(1);
+        worker
+            .park_with_tokens(resumed_slot, tokens, generated, remaining, false, None, false)
+            .unwrap();
+        assert_eq!(worker.parked.front().unwrap().1.carried.prompt_tokens, Some(60));
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+    }
+
+    // 2. thinking_token_budget park + readmit after decoding feature_token.
+    let mut fixture = Fixture::new();
+    enable_vlm_image_tokens(&mut fixture.config, feature_token, None);
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming_for(vec![0; 4], 2, prompt_data(4));
+    incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = fixture.worker_for(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let mut sequence = 0;
+    budget_pass(&mut worker, &mut sequence, &[feature_token, feature_token]);
+    assert_eq!(worker.parked.len(), 1);
+    assert_eq!(worker.parked.front().unwrap().1.carried.prompt_tokens, Some(4));
+    assert_eq!(
+        worker.parked.front().unwrap().0.prompt.tokens,
+        vec![0, 0, 0, 0, feature_token, feature_token, 4]
+    );
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.parked.is_empty());
+    budget_pass(&mut worker, &mut sequence, &[2, 2]);
+    let (tokens, finished, _) = budget_events(&mut generation);
+    assert_eq!(tokens, vec![feature_token, feature_token, 4, 2, 2]);
+    assert_eq!(finished, vec![(4, 5, "length")]);
+}
+
+#[test]
+fn vlm_feature_and_span_tokens_survive_grammar_transition_readmission() {
+    let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+    // Tokens in speculative_reasoning_fixture: 0="a", 1="b", 2="c", 3="d", 4="x".
+    // Configure token 0 as in-vocab feature_token and tokens 1/4 as in-vocab atomic span bounds.
+    enable_vlm_image_tokens(
+        &mut fixture.config,
+        0,
+        Some(crate::model::contract::ImageSpan {
+            start_token: 1,
+            end_token: 4,
+            max_tokens: 16,
+            interior_tokens: vec![2],
+            unscoped_tokens: vec![],
+        }),
+    );
+    let output_cfg = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+    let grammar = compiler
+        .compile_lark_in("start: \"cd\"", Some(&envelope))
+        .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    // Initial prompt uses non-image token 3 ("d") only.
+    let (mut incoming, mut generation) = fixture.incoming_for(
+        vec![3, 3],
+        16,
+        PromptData {
+            positions: vec![[0; 3], [1; 3]],
+            vision_token_indices: vec![-1, -1],
+            spans: vec![],
+        },
+    );
+    incoming.prompt.grammar = Some(grammar);
+    incoming.prompt.grammar_reasoning = Some(output_cfg);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker_for(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // decodes feature_token (0)
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    let first = planned(&mut worker, GraphKind::Speculative, 4);
+    let live = worker.scheduler.request(handle).unwrap();
+    // Burst decodes span start_token (1), feature_token (0), then </think> with overshoot.
+    let frame = speculative_burst_frame(
+        &worker,
+        &first,
+        4,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[1, 0, think_end, 4],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_eq!(worker.parked.len(), 1);
+    assert_eq!(
+        worker.parked.front().unwrap().0.prompt.tokens,
+        vec![3, 3, 0, 1, 0, think_end]
+    );
+    assert_eq!(worker.parked.front().unwrap().1.carried.prompt_tokens, Some(2));
+
+    // Readmission transitions to constrained mode with decoded feature and span tokens treated as
+    // ordinary text.
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let next_handle = worker.active.iter().flatten().next().unwrap().request;
+    let next_slot = next_handle.slot as usize;
+    assert!(worker.scheduler.request(next_handle).unwrap().grammar_constrained);
+
+    advance(&mut worker, GraphKind::Restore, 5, None);
+    advance(&mut worker, GraphKind::Prefill, 6, Some(2)); // "c"
+    advance(&mut worker, GraphKind::Snapshot, 7, None);
+    let step = planned(&mut worker, GraphKind::Speculative, 8);
+    let live = worker.scheduler.request(next_handle).unwrap();
+    let final_frame = speculative_burst_frame(
+        &worker,
+        &step,
+        8,
+        next_slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[3], // "d"
+        false,
+    );
+    worker.complete(GraphKind::Speculative, final_frame).unwrap();
+    let step = planned(&mut worker, GraphKind::Speculative, 9);
+    let live = worker.scheduler.request(next_handle).unwrap();
+    let eos_frame = speculative_burst_frame(
+        &worker,
+        &step,
+        9,
+        next_slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[eos],
+        true,
+    );
+    worker.complete(GraphKind::Speculative, eos_frame).unwrap();
+    worker.publish().unwrap();
+    let (tokens, finished, _) = budget_events(&mut generation);
+    assert_eq!(tokens, vec![0, 1, 0, think_end, 2, 3, eos]);
+    assert_eq!(finished, vec![(2, 7, "stop")]);
+}
+
+#[test]
+fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_worker() {
+    #[derive(Clone, Copy)]
+    enum FailureKind {
+        FromPrompt,
+        TokenStops,
+        TextStops,
+    }
+
+    for kind in [
+        FailureKind::FromPrompt,
+        FailureKind::TokenStops,
+        FailureKind::TextStops,
+    ] {
+        let mut fixture = Fixture::new();
+        enable_vlm_image_tokens(&mut fixture.config, 18, None);
+        let (sender, receiver) = mpsc::channel();
+        let good_data = PromptData {
+            positions: vec![[0; 3], [1; 3]],
+            vision_token_indices: vec![-1, -1],
+            spans: vec![],
+        };
+        let (mut bad, mut bad_generation) = fixture.incoming_for(vec![1, 2], 4, good_data.clone());
+        match kind {
+            FailureKind::FromPrompt => {
+                // Initial prompt places feature_token with -1 index so Admission::from_continuation fails.
+                bad.prompt.tokens = vec![1, 18];
+            }
+            FailureKind::TokenStops => {
+                bad.prompt.stop_sequences = vec![vec![fixture.config.contract.vocabulary as u32]];
+            }
+            FailureKind::TextStops => {
+                bad.prompt.stop_strings = vec![String::new()];
+            }
+        }
+        let (healthy, mut healthy_generation) = fixture.incoming_for(vec![1, 2], 4, good_data);
+        sender.send(vec![bad, healthy]).unwrap();
+
+        let mut worker = fixture.worker_for(receiver);
+        let initial_pages = worker.scheduler.free_page_count();
+        let initial_slots = worker.scheduler.free_slot_count();
+
+        // Worker::admit must succeed, fail only the malformed request, and admit the healthy peer.
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert!(matches!(
+            bad_generation.events.try_recv(),
+            Ok(GenerationEvent::Error(_))
+        ));
+        assert!(bad_generation.failure.lock().unwrap().is_some());
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        assert_eq!(worker.admissions.iter().flatten().count(), 1);
+        assert!(healthy_generation.events.try_recv().is_err());
+
+        // Retiring the healthy request must return every scheduler slot and page cleanly.
+        let handle = worker.active.iter().flatten().next().unwrap().request;
+        worker.retire(&[handle]).unwrap();
+        assert_eq!(worker.scheduler.free_slot_count(), initial_slots);
+        assert_eq!(worker.scheduler.free_page_count(), initial_pages);
+        assert!(worker.admissions.iter().all(Option::is_none));
+    }
+}

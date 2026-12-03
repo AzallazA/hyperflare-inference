@@ -1889,57 +1889,95 @@ impl<'a> Worker<'a> {
                 }
                 continue;
             }
-            self.admissions[slot] = Some(crate::model::Admission::from_prompt(
+            let initial_prompt_tokens = parked
+                .as_ref()
+                .and_then(|parked| parked.carried.prompt_tokens)
+                .unwrap_or(incoming.prompt.tokens.len());
+            let request_admission = match crate::model::Admission::from_continuation(
                 self.config,
                 handle,
                 &incoming.prompt,
+                initial_prompt_tokens,
                 incoming.prompt.ignore_eos,
                 grammar_constrained,
-            )?);
+            ) {
+                Ok(admission) => admission,
+                Err(error) => {
+                    self.scheduler.cancel(handle)?;
+                    incoming.fail(error);
+                    progress = true;
+                    continue;
+                }
+            };
             let parked = match parked {
                 Some(parked) => parked,
-                None => Parked {
-                    stops: super::stops::TokenStops::new(
+                None => {
+                    let stops = match super::stops::TokenStops::new(
                         incoming.prompt.stop_sequences.clone(),
                         self.config.contract.vocabulary,
-                    )?,
-                    text_stops: if incoming.prompt.stop_strings.is_empty() {
+                    ) {
+                        Ok(stops) => stops,
+                        Err(error) => {
+                            self.scheduler.cancel(handle)?;
+                            incoming.fail(error);
+                            progress = true;
+                            continue;
+                        }
+                    };
+                    let text_stops = if incoming.prompt.stop_strings.is_empty() {
                         None
                     } else {
-                        let mut stops = super::stops::TextStops::new(self.frontend, incoming.prompt.stop_strings.clone())?;
-                        if incoming.prompt.logprobs {
-                            stops.track(self.frontend);
+                        match super::stops::TextStops::new(
+                            self.frontend,
+                            incoming.prompt.stop_strings.clone(),
+                        ) {
+                            Ok(mut stops) => {
+                                if incoming.prompt.logprobs {
+                                    stops.track(self.frontend);
+                                }
+                                Some(stops)
+                            }
+                            Err(error) => {
+                                self.scheduler.cancel(handle)?;
+                                incoming.fail(error);
+                                progress = true;
+                                continue;
+                            }
                         }
-                        Some(stops)
-                    },
-                    last_token: None,
-                    carried: Carried::default(),
-                    checkpoint_accounting: Default::default(),
-                    reasoning: incoming
-                        .prompt
-                        .reasoning_cut
-                        .as_mut()
-                        .map(|cut| {
-                            super::output::Decoder::new(
-                                self.frontend,
-                                &self.config.eos_token_ids,
-                                cut.output
-                                    .take()
-                                    .or_else(|| incoming.prompt.grammar_reasoning.clone()),
-                            )
-                        })
-                        .or_else(|| {
-                            incoming.prompt.grammar_reasoning.as_ref().map(|output| {
+                    };
+                    Parked {
+                        stops,
+                        text_stops,
+                        last_token: None,
+                        carried: Carried::default(),
+                        checkpoint_accounting: Default::default(),
+                        reasoning: incoming
+                            .prompt
+                            .reasoning_cut
+                            .as_mut()
+                            .map(|cut| {
                                 super::output::Decoder::new(
                                     self.frontend,
                                     &self.config.eos_token_ids,
-                                    Some(output.clone()),
+                                    cut.output
+                                        .take()
+                                        .or_else(|| incoming.prompt.grammar_reasoning.clone()),
                                 )
                             })
-                        }),
-                    held_logprobs: VecDeque::new(),
-                },
+                            .or_else(|| {
+                                incoming.prompt.grammar_reasoning.as_ref().map(|output| {
+                                    super::output::Decoder::new(
+                                        self.frontend,
+                                        &self.config.eos_token_ids,
+                                        Some(output.clone()),
+                                    )
+                                })
+                            }),
+                        held_logprobs: VecDeque::new(),
+                    }
+                }
             };
+            self.admissions[slot] = Some(request_admission);
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
             }
