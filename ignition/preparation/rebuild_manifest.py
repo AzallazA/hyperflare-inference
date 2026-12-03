@@ -229,11 +229,12 @@ def _members(value):
     return [(f'.{field.name}', getattr(value, field.name)) for field in fields(value)]
 
 
-def reproduction_arguments(model, plan, *, compiled_forwards=None, multi_host=None):
-    """Build canonical `ignition export` arguments reproducing `plan` without host-local paths."""
+def reproduction_arguments(model, plan, *, compiled_forwards=None, multi_host=None, prog=None):
+    """Build canonical `<prog> export` arguments reproducing `plan` without host-local paths."""
     from dataclasses import replace
     from pathlib import Path
     from ignition.parameters import ParameterContext
+    from ignition.registry import current_prog
 
     if model.directory is not None:
         target = Path(model.directory).name
@@ -259,7 +260,8 @@ def reproduction_arguments(model, plan, *, compiled_forwards=None, multi_host=No
         gpus=plan.gpus,
         world_size=plan.world_size,
     )
-    return ['ignition', 'export', target, *params.reproduction_args(context)]
+    program = current_prog() if prog is None else prog
+    return [program, 'export', target, *params.reproduction_args(context)]
 
 
 SCOPE_DEPLOYMENT = 'PREPARATION_PARAMETER_SCOPE_DEPLOYMENT'
@@ -286,7 +288,7 @@ def _preparation_value(value):
     raise TypeError(f'unsupported preparation parameter value type: {type(value).__name__}')
 
 
-def from_plan(model, plan, *, compiled_forwards=None, multi_host=None):
+def from_plan(model, plan, *, compiled_forwards=None, multi_host=None, prog=None):
     """Build a `PreparationManifest` exclusively from `plan.parameters` and checkpoint provenance."""
     from dataclasses import replace
     from ignition.parameters import ParameterContext, ParameterScope
@@ -332,7 +334,8 @@ def from_plan(model, plan, *, compiled_forwards=None, multi_host=None):
         'checkpoint_revision': plan.checkpoint.revision if model.directory is None else '',
         'local_checkpoint': model.directory is not None,
         'reproduction_args': reproduction_arguments(
-            model, plan, compiled_forwards=params.compiled_forwards, multi_host=params.multi_host
+            model, plan, compiled_forwards=params.compiled_forwards, multi_host=params.multi_host,
+            prog=prog,
         ),
         'parameters': parameters,
     }
