@@ -617,10 +617,11 @@ impl RequestScheduler {
         // allowance (reducing to exact zero split cost when `fraction == 0.0`).
         // Unknown prefill costs retain best-effort interior anchors under nonzero
         // fractions and fall back to the zero-split prompt end under zero fraction.
-        let (anchor, anchor_split_ns) = if raw_anchor < request.prompt_tokens
-            && !self.preserve_reasoning_interior_anchor(request)
-        {
-            if raw_anchor > start {
+        let (anchor, anchor_split_ns) = if raw_anchor < request.prompt_tokens {
+            if self.preserve_reasoning_interior_anchor(request) {
+                accounting.budgeted_anchor = None;
+                (raw_anchor, 0)
+            } else if raw_anchor > start {
                 let (chosen, split_ns) = match Self::anchor_split_ns(
                     request,
                     &catalog,
@@ -5044,5 +5045,81 @@ mod tests {
         assert_eq!(zero_sel.cuts[0].endpoint, 512);
         assert_eq!(scheduler.request_anchor_endpoint(zero_req), Some(512));
         scheduler.cancel(zero_handle).unwrap();
+    }
+
+    #[test]
+    fn preserved_reasoning_anchor_clears_stale_latch_and_respects_tools_and_zero_fraction() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 5);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.05,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Prompt 0..1024 with interior boundary 896:
+        // whole = 400 ns (allowance at 0.05 = 20 ns), split_ns = 110 ns > 20 ns.
+        let mut spec = super::super::tests::spec(1024, 3);
+        spec.message_boundaries = vec![896];
+        spec.reasoning_prompt = true;
+        spec.tools = false;
+        let handle = scheduler.admit(spec).unwrap();
+
+        // Nonzero fraction + reasoning_prompt && !tools retains raw_anchor without charging split_ns
+        // or setting budgeted_anchor, and clears any stale fallback latch.
+        {
+            let req = scheduler.request_mut(handle).unwrap();
+            req.checkpoints.extra_spent_ns = 1_000;
+            req.checkpoints.budgeted_anchor = Some((896, 1024, 1024));
+        }
+        let req = scheduler.request(handle).unwrap();
+        let (sel, _, _) = scheduler.checkpoint_selection(req);
+        assert_eq!(sel.cuts[0].endpoint, 896);
+        assert_eq!(sel.cuts[0].role, RetentionRole::Anchor);
+        assert_eq!(sel.cuts[0].split_ns, 0);
+        assert_eq!(sel.budgeted_anchor, None);
+        assert_eq!(scheduler.request_anchor_endpoint(req), Some(896));
+        scheduler.cancel(handle).unwrap();
+
+        // With tools == true (local 3c019d03 rule), the interior anchor is still budgeted.
+        let mut tools_spec = super::super::tests::spec(1024, 3);
+        tools_spec.message_boundaries = vec![896];
+        tools_spec.reasoning_prompt = true;
+        tools_spec.tools = true;
+        let tools_handle = scheduler.admit(tools_spec).unwrap();
+        let tools_req = scheduler.request(tools_handle).unwrap();
+        let (tools_sel, _, _) = scheduler.checkpoint_selection(tools_req);
+        assert_eq!(tools_sel.cuts[0].endpoint, 1024);
+        assert_eq!(scheduler.request_anchor_endpoint(tools_req), Some(1024));
+        scheduler.cancel(tools_handle).unwrap();
+
+        // Zero fraction strictly falls back to prompt end even for reasoning_prompt && !tools.
+        let mut zero_scheduler = super::super::tests::scheduler(2, 128, 16);
+        zero_scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
+            measure(&mut zero_scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut zero_scheduler, GraphKind::Snapshot, 1, 5);
+        zero_scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut zero_spec = super::super::tests::spec(1024, 3);
+        zero_spec.message_boundaries = vec![896];
+        zero_spec.reasoning_prompt = true;
+        zero_spec.tools = false;
+        let zero_handle = zero_scheduler.admit(zero_spec).unwrap();
+        let zero_req = zero_scheduler.request(zero_handle).unwrap();
+        let (zero_sel, _, _) = zero_scheduler.checkpoint_selection(zero_req);
+        assert_eq!(zero_sel.cuts[0].endpoint, 1024);
+        assert_eq!(zero_scheduler.request_anchor_endpoint(zero_req), Some(1024));
+        zero_scheduler.cancel(zero_handle).unwrap();
     }
 }

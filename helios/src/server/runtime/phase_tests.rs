@@ -234,6 +234,7 @@ impl Fixture {
         let (first_token, first_token_ready) = oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
+        let outcome = RequestOutcome::new(self.metrics.clone(), false);
         (
             Incoming {
                 _capacity: None,
@@ -245,6 +246,7 @@ impl Fixture {
                 first_token: std::cell::Cell::new(Some(first_token)),
                 cancelled: cancelled.clone(),
                 failure: failure.clone(),
+                outcome: outcome.clone(),
                 metrics: self.metrics.clone(),
                 observation: Some(false),
                 host_lookup: true,
@@ -263,9 +265,10 @@ impl Fixture {
                 events: receiver,
                 _capacity: None,
                 admission: admitted,
-                first_token: first_token_ready,
+                first_token: Some(first_token_ready),
                 cancelled,
                 failure,
+                outcome,
                 enqueue_ns: None,
             },
         )
@@ -1719,16 +1722,25 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
         (RequestPhase::Restore, 13)
     );
     assert!(matches!(
-        generation.first_token.try_recv(),
+        generation.first_token.as_mut().unwrap().try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
     advance(&mut worker, GraphKind::Restore, 4, None);
     assert!(matches!(
-        generation.first_token.try_recv(),
+        generation.first_token.as_mut().unwrap().try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
     advance(&mut worker, GraphKind::Resume, 5, Some(2));
-    assert!(generation.first_token.try_recv().unwrap().is_ok());
+    assert_eq!(
+        generation
+            .first_token
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .unwrap()
+            .unwrap(),
+        13
+    );
     assert!(matches!(
         generation.events.try_recv().unwrap(),
         GenerationEvent::ObservedToken { token: 2, .. }
@@ -4560,7 +4572,7 @@ async fn unread_http_stream_preserves_all_tokens_and_its_terminal_event() {
         // kernel send-buffer sizes or wall-clock delays to make the test fail.
         let expected = (0..100).map(|i| 1 + i % 3).collect::<Vec<_>>();
         for &token in &expected {
-            incoming[0].observe_token(token);
+            incoming[0].observe_token(token, 0);
             incoming[0].emit_token(token);
         }
         if fail {
@@ -5014,14 +5026,14 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
         assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
         let incoming = receiver.try_recv().unwrap().remove(0);
         incoming.notify_admission(Ok(()));
-        incoming.observe_token(1);
+        incoming.observe_token(1, 0);
         incoming.emit_token(1);
         let mut reader = response.into_body().into_data_stream();
         let first = reader.next().await.unwrap().unwrap();
         // Not polling the body reproduces transport backpressure deterministically,
         // without depending on the OS TCP send-buffer size or a timed sleep.
         for _ in 1..3000 {
-            incoming.observe_token(1);
+            incoming.observe_token(1, 0);
             incoming.emit_token(1);
         }
         incoming.emit(GenerationEvent::Finished {
@@ -5246,7 +5258,7 @@ async fn responses_carry_the_first_non_empty_served_name() {
         .await.unwrap().unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     incoming[0].notify_admission(Ok(()));
-    incoming[0].observe_token(1);
+    incoming[0].observe_token(1, 0);
     incoming[0].emit_token(1);
     incoming[0].emit(GenerationEvent::Finished {
         prompt_tokens: incoming[0].prompt.tokens.len(), generated_tokens: 1,
@@ -5510,7 +5522,7 @@ async fn chat_stream_flushes_headers_over_tcp_before_admission_or_tokens() {
     .unwrap();
     let mut socket = client.await.unwrap();
     incoming[0].notify_admission(Ok(()));
-    incoming[0].observe_token(1);
+    incoming[0].observe_token(1, 0);
     incoming[0].emit_token(1);
     tokio::task::spawn_blocking(move || {
         socket
@@ -8438,4 +8450,1180 @@ fn forced_reasoning_close_readmission_anchors_first_output_wait_with_and_without
     let readmitted_acc = worker.scheduler.request(readmitted).unwrap().accounting();
     assert_eq!(readmitted_acc.arrival_ns, arrival_ns);
     assert_eq!(readmitted_acc.first_output_wait_ns, carried_last_output);
+}
+
+#[tokio::test]
+async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messages() {
+    use axum::{Extension, extract::State};
+    use serde_json::{Value, json};
+
+    fn parse_sse_json(text: &str) -> Vec<(Option<String>, Value)> {
+        let mut events = Vec::new();
+        let mut current_event: Option<String> = None;
+        for line in text.lines() {
+            if let Some(name) = line.strip_prefix("event:") {
+                current_event = Some(name.trim().to_owned());
+            } else if let Some(data) = line.strip_prefix("data:") {
+                let payload = data.trim();
+                if payload != "[DONE]" {
+                    events.push((
+                        current_event.take(),
+                        serde_json::from_str::<Value>(payload).unwrap(),
+                    ));
+                }
+            }
+        }
+        events
+    }
+
+    // Drive requests through a single Worker so the scheduler publishes and
+    // reuses a real prefix checkpoint across requests.
+    let (http_tx, http_rx) = mpsc::sync_channel(8);
+    let mut fixture = Fixture::new();
+    for graph in &mut fixture.config.contract.graphs {
+        graph.inputs.retain(|binding| {
+            !matches!(
+                binding.source,
+                crate::model::contract::ValueSource::ImageFeatureIndex
+                    | crate::model::contract::ValueSource::ImageFeatureSlot
+            )
+        });
+    }
+    let state = http_state_for(fixture, http_tx, None, &[]);
+    let (worker_tx, worker_rx) = mpsc::channel();
+    let mut worker_fixture = Fixture::new();
+    for graph in &mut worker_fixture.config.contract.graphs {
+        graph.inputs.retain(|binding| {
+            !matches!(
+                binding.source,
+                crate::model::contract::ValueSource::ImageFeatureIndex
+                    | crate::model::contract::ValueSource::ImageFeatureSlot
+            )
+        });
+    }
+    let mut worker = worker_fixture.worker(worker_rx);
+    let mut fence = 1u64;
+
+    // Warm the prefix cache with a 13-token prompt of token 0 ("a").
+    let (warm_incoming, _warm_generation) = worker_fixture.incoming(vec![0; 13], 1);
+    worker_tx.send(vec![warm_incoming]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    for (kind, token) in [
+        (GraphKind::Init, None),
+        (GraphKind::Prefill, Some(1)),
+        (GraphKind::Snapshot, None),
+    ] {
+        advance(&mut worker, kind, fence, token);
+        fence += 1;
+    }
+    assert!(worker.publish().unwrap());
+    assert!(worker.active.iter().all(Option::is_none));
+
+    async fn run_http_with_worker(
+        state: &Arc<super::super::HttpState>,
+        http_rx: &mpsc::Receiver<Vec<Incoming>>,
+        worker_tx: &mpsc::Sender<Vec<Incoming>>,
+        worker: &mut Worker<'_>,
+        fence: &mut u64,
+        path: &str,
+        body: Value,
+        samples: &[u32],
+    ) -> (Vec<(Option<String>, Value)>, Vec<u64>) {
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("anthropic-version", "2023-06-01")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = tokio::spawn(super::super::http::generate(
+            State(state.clone()),
+            Extension(ingress),
+            request,
+        ));
+        let mut incoming = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match http_rx.try_recv() {
+                    Ok(incoming) => return incoming,
+                    Err(mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        for item in &mut incoming {
+            item.prompt.data.vision_token_indices = vec![-1; item.prompt.tokens.len()];
+        }
+        worker_tx.send(incoming).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let reused_per_slot: Vec<u64> = worker
+            .active
+            .iter()
+            .flatten()
+            .map(|active| {
+                worker
+                    .scheduler
+                    .request(active.request)
+                    .unwrap()
+                    .reused_prompt_tokens()
+            })
+            .collect();
+        let reader = tokio::spawn(async move {
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap()
+        });
+        let mut generated_per_slot = [0usize; 4];
+        for _ in 0..64 {
+            let _ = worker.admit().unwrap();
+            let Some(step) = worker.plan().unwrap().0 else {
+                if worker.active.iter().all(Option::is_none) {
+                    break;
+                }
+                let _ = worker.publish().unwrap();
+                continue;
+            };
+            let seq = *fence;
+            *fence += 1;
+            worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+            let mut records = vec![CompletionRecord::default(); 4];
+            for lane in &step.lanes {
+                let live = worker.scheduler.request(lane.request).unwrap();
+                let slot = lane.request.slot as usize;
+                let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                    || (step.kind == GraphKind::Prefill
+                        && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+                let token = generates.then(|| {
+                    let idx = generated_per_slot[slot];
+                    generated_per_slot[slot] += 1;
+                    samples[idx.min(samples.len() - 1)]
+                });
+                records[slot] = CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: seq as i64,
+                    consumed_tokens: (lane.start_position + lane.tokens as u64) as i64,
+                    generated_tokens: live.generated_tokens as i64 + i64::from(token.is_some()),
+                    token_id: token.map_or(-1, i64::from),
+                    status: 1,
+                    ..Default::default()
+                };
+            }
+            let frame = FrameCompletion {
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                fence: Fence(seq),
+                graph_index: 0,
+                timing: Default::default(),
+                records: records.into(),
+            };
+            worker.complete(step.kind, frame).unwrap();
+            let _ = worker.publish().unwrap();
+            if worker.active.iter().all(Option::is_none) {
+                break;
+            }
+        }
+        assert!(worker.active.iter().all(Option::is_none));
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), reader)
+            .await
+            .unwrap()
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        (parse_sse_json(text), reused_per_slot)
+    }
+
+    // 1. Chat streaming with prefix reuse and continuous_usage_stats=true:
+    // every chunk (initial role, intermediate content, finish, final usage)
+    // must report the real reused prompt token count.
+    let (chat_hit_events, chat_hit_reused) = run_http_with_worker(
+        &state,
+        &http_rx,
+        &worker_tx,
+        &mut worker,
+        &mut fence,
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "aaaaaaaaaaaaa"}],
+            "max_tokens": 3,
+            "stream": true,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+        }),
+        &[1, 2, 3],
+    )
+    .await;
+    assert_eq!(chat_hit_reused, vec![13]);
+    assert!(chat_hit_events.len() >= 5, "{chat_hit_events:?}");
+    let final_cached = chat_hit_events
+        .last()
+        .unwrap()
+        .1["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(final_cached, 13);
+    for (_, chunk) in &chat_hit_events {
+        assert_eq!(
+            chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 13,
+            "chunk={chunk}"
+        );
+    }
+
+    // 2. Chat streaming with zero prefix reuse still reports cached_tokens=0.
+    let (chat_miss_events, chat_miss_reused) = run_http_with_worker(
+        &state,
+        &http_rx,
+        &worker_tx,
+        &mut worker,
+        &mut fence,
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "bbbbbbbbbbbbb"}],
+            "max_tokens": 2,
+            "stream": true,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+        }),
+        &[2, 3],
+    )
+    .await;
+    assert_eq!(chat_miss_reused, vec![0]);
+    assert!(chat_miss_events.len() >= 4, "{chat_miss_events:?}");
+    for (_, chunk) in &chat_miss_events {
+        assert_eq!(
+            chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 0,
+            "chunk={chunk}"
+        );
+    }
+
+    // 3. Completions streaming with n=2 and prefix reuse reports the first
+    // choice's cached_tokens on intermediate chunks and matches final usage.
+    let (cmpl_events, cmpl_reused) = run_http_with_worker(
+        &state,
+        &http_rx,
+        &worker_tx,
+        &mut worker,
+        &mut fence,
+        "/v1/completions",
+        json!({
+            "prompt": "aaaaaaaaaaaaa",
+            "n": 2,
+            "max_tokens": 2,
+            "stream": true,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+        }),
+        &[1, 2],
+    )
+    .await;
+    assert_eq!(cmpl_reused, vec![13, 13]);
+    assert!(cmpl_events.len() >= 5, "{cmpl_events:?}");
+    for (_, chunk) in &cmpl_events {
+        assert_eq!(
+            chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 13,
+            "chunk={chunk}"
+        );
+    }
+
+    // 4. Anthropic Messages streaming preserves message_start=0 cache reads
+    // and reports the actual cache_read_input_tokens on message_delta.
+    let (msg_events, msg_reused) = run_http_with_worker(
+        &state,
+        &http_rx,
+        &worker_tx,
+        &mut worker,
+        &mut fence,
+        "/v1/messages",
+        json!({
+            "messages": [{"role": "user", "content": "aaaaaaaaaaaaa"}],
+            "max_tokens": 2,
+            "stream": true,
+        }),
+        &[1, 2],
+    )
+    .await;
+    assert_eq!(msg_reused, vec![13]);
+    let message_start = msg_events
+        .iter()
+        .find(|(name, _)| name.as_deref() == Some("message_start"))
+        .expect("missing message_start");
+    assert_eq!(message_start.1["message"]["usage"]["cache_read_input_tokens"], 0);
+    assert_eq!(message_start.1["message"]["usage"]["input_tokens"], 13);
+    let message_delta = msg_events
+        .iter()
+        .find(|(name, _)| name.as_deref() == Some("message_delta"))
+        .expect("missing message_delta");
+    assert_eq!(message_delta.1["usage"]["cache_read_input_tokens"], 13);
+    assert_eq!(message_delta.1["usage"]["input_tokens"], 0);
+}
+
+#[tokio::test]
+async fn completions_continuous_usage_tracks_staggered_first_choice_readiness() {
+    use serde_json::{Value, json};
+
+    let (response, incoming) = http_generation_request(
+        "/v1/completions",
+        json!({
+            "prompt": ["aaaaaaaaaaaaa", "bbbbbbbbbbbbb"],
+            "n": 2,
+            "max_tokens": 2,
+            "stream": true,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+        }),
+    )
+    .await;
+    assert_eq!(incoming.len(), 4);
+    for item in &incoming {
+        item.notify_admission(Ok(()));
+    }
+
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+
+    async fn next_chunk(
+        body: &mut (impl futures_util::Stream<Item = std::result::Result<axum::body::Bytes, axum::Error>> + Unpin),
+    ) -> Value {
+        use futures_util::StreamExt;
+        loop {
+            let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), body.next())
+                .await
+                .unwrap()
+                .expect("stream ended unexpectedly")
+                .unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            for line in text.lines() {
+                if let Some(payload) = line.strip_prefix("data:") {
+                    let payload = payload.trim();
+                    if payload != "[DONE]" {
+                        return serde_json::from_str(payload).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    // Choice 1 (sibling of prompt 0) emits before prompt 0's first choice (index 0)
+    // has reached its first token: sibling reuse (9) must not populate prompt 0.
+    incoming[1].observe_token(1, 9);
+    incoming[1].emit_token(1);
+    let c1 = next_chunk(&mut body).await;
+    assert_eq!(c1["choices"][0]["index"], 1);
+    assert_eq!(c1["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+
+    // Prompt 0's first choice (index 0) reaches its first token with reused=5.
+    incoming[0].observe_token(1, 5);
+    incoming[0].emit_token(1);
+    let c0 = next_chunk(&mut body).await;
+    assert_eq!(c0["choices"][0]["index"], 0);
+    assert_eq!(c0["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
+
+    // Prompt 1's first choice (index 2) reaches its first token with reused=3,
+    // followed by sibling choice 3 with reused=7. Cumulative cached count is 5 + 3 = 8.
+    incoming[2].observe_token(2, 3);
+    incoming[2].emit_token(2);
+    let c2 = next_chunk(&mut body).await;
+    assert_eq!(c2["choices"][0]["index"], 2);
+    assert_eq!(c2["usage"]["prompt_tokens_details"]["cached_tokens"], 8);
+
+    incoming[3].observe_token(2, 7);
+    incoming[3].emit_token(2);
+    let c3 = next_chunk(&mut body).await;
+    assert_eq!(c3["choices"][0]["index"], 3);
+    assert_eq!(c3["usage"]["prompt_tokens_details"]["cached_tokens"], 8);
+
+    for (idx, reused) in [(0, 5), (1, 9), (2, 3), (3, 7)] {
+        incoming[idx].emit(GenerationEvent::Finished {
+            prompt_tokens: incoming[idx].prompt.tokens.len(),
+            generated_tokens: 1,
+            reused_prompt_tokens: reused,
+            reason: "stop",
+            termination: crate::output::Termination::Eos,
+            stop_sequence: None,
+        });
+    }
+    let mut final_usage = None;
+    use futures_util::StreamExt;
+    while let Some(bytes) = tokio::time::timeout(std::time::Duration::from_secs(5), body.next())
+        .await
+        .unwrap()
+    {
+        let bytes = bytes.unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data:") {
+                let payload = payload.trim();
+                if payload != "[DONE]" {
+                    let value: Value = serde_json::from_str(payload).unwrap();
+                    assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], 8);
+                    if value["choices"].as_array().is_some_and(Vec::is_empty) {
+                        final_usage = Some(value);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        final_usage.expect("missing final usage chunk")["usage"]["prompt_tokens_details"]
+            ["cached_tokens"],
+        8
+    );
+}
+
+#[tokio::test]
+async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption() {
+    use axum::{Extension, extract::State};
+    use serde_json::{Value, json};
+
+    // Exercise both an initial prefix hit (13) and an initial prefix miss (0)
+    // followed by preemption after token 1, checkpoint publication, and
+    // readmission where the continuation prompt hits the newly published prefix.
+    for (prompt_text, expected_cached) in [("aaaaaaaaaaaaa", 13u64), ("bbbbbbbbbbbbb", 0u64)] {
+        let (http_tx, http_rx) = mpsc::sync_channel(8);
+        let mut fixture = Fixture::new();
+        for graph in &mut fixture.config.contract.graphs {
+            graph.inputs.retain(|binding| {
+                !matches!(
+                    binding.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+        }
+        let state = http_state_for(fixture, http_tx, None, &[]);
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let mut worker_fixture = Fixture::new();
+        for graph in &mut worker_fixture.config.contract.graphs {
+            graph.inputs.retain(|binding| {
+                !matches!(
+                    binding.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+        }
+        let mut worker = worker_fixture.worker(worker_rx);
+        let mut fence = 1u64;
+
+        // Warm prefix cache with 13 tokens of "a" so "aaaaaaaaaaaaa" hits (13)
+        // while "bbbbbbbbbbbbb" misses (0).
+        let (warm_incoming, _warm_generation) = worker_fixture.incoming(vec![0; 13], 1);
+        worker_tx.send(vec![warm_incoming]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        for (kind, token) in [
+            (GraphKind::Init, None),
+            (GraphKind::Prefill, Some(1)),
+            (GraphKind::Snapshot, None),
+        ] {
+            advance(&mut worker, kind, fence, token);
+            fence += 1;
+        }
+        assert!(worker.publish().unwrap());
+
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({
+                    "messages": [{"role": "user", "content": prompt_text}],
+                    "max_tokens": 3,
+                    "stream": true,
+                    "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = tokio::spawn(super::super::http::generate(
+            State(state.clone()),
+            Extension(ingress),
+            request,
+        ));
+        let mut incoming = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match http_rx.try_recv() {
+                    Ok(incoming) => return incoming,
+                    Err(mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        incoming[0].prompt.data.vision_token_indices = vec![-1; incoming[0].prompt.tokens.len()];
+        worker_tx.send(incoming).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        assert_eq!(
+            worker.scheduler.request(handle).unwrap().reused_prompt_tokens(),
+            expected_cached
+        );
+
+        let reader = tokio::spawn(async move {
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap()
+        });
+
+        // Generate token 1 before parking/preemption.
+        let mut generated = 0usize;
+        let samples = [1u32, 2, 3];
+        while generated == 0 {
+            let step = worker.plan().unwrap().0.unwrap();
+            let seq = fence;
+            fence += 1;
+            worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+            let lane = &step.lanes[0];
+            let live = worker.scheduler.request(lane.request).unwrap();
+            let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                || (step.kind == GraphKind::Prefill
+                    && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+            let token = generates.then(|| {
+                let t = samples[generated];
+                generated += 1;
+                t
+            });
+            let frame = completion(&worker, &step, seq, token);
+            worker.complete(step.kind, frame).unwrap();
+            let _ = worker.publish().unwrap();
+        }
+
+        // Park the active request mid-decode (preserving carried.reused_prompt_tokens),
+        // warm a checkpoint for the continuation prefix so readmission sees a different
+        // live.reused_prompt_tokens() in the initial-miss case, then readmit and finish.
+        let continuation = worker.scheduler.request(handle).unwrap().tokens().to_vec();
+        worker
+            .park_with_tokens(0, continuation.clone(), 1, 2, false, None, false)
+            .unwrap();
+        if expected_cached == 0 {
+            let (warm_cont, _warm_cont_gen) = worker_fixture.incoming(vec![1; 13], 1);
+            let saved_parked = worker.parked.pop_front().unwrap();
+            worker_tx.send(vec![warm_cont]).unwrap();
+            assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+            for (kind, token) in [
+                (GraphKind::Init, None),
+                (GraphKind::Prefill, Some(2)),
+                (GraphKind::Snapshot, None),
+            ] {
+                advance(&mut worker, kind, fence, token);
+                fence += 1;
+            }
+            assert!(worker.publish().unwrap());
+            worker.parked.push_front(saved_parked);
+        }
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let readmitted = worker.active[0].as_ref().unwrap();
+        assert_eq!(readmitted.carried.reused_prompt_tokens, Some(expected_cached));
+        if expected_cached == 0 {
+            assert_eq!(
+                worker
+                    .scheduler
+                    .request(readmitted.request)
+                    .unwrap()
+                    .reused_prompt_tokens(),
+                13
+            );
+        }
+
+        for _ in 0..32 {
+            let Some(step) = worker.plan().unwrap().0 else {
+                if worker.active.iter().all(Option::is_none) {
+                    break;
+                }
+                let _ = worker.publish().unwrap();
+                continue;
+            };
+            let seq = fence;
+            fence += 1;
+            worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+            let lane = &step.lanes[0];
+            let live = worker.scheduler.request(lane.request).unwrap();
+            let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                || (step.kind == GraphKind::Prefill
+                    && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+            let token = generates.then(|| {
+                let t = samples[generated.min(samples.len() - 1)];
+                generated += 1;
+                t
+            });
+            let frame = completion(&worker, &step, seq, token);
+            worker.complete(step.kind, frame).unwrap();
+            let _ = worker.publish().unwrap();
+            if worker.active.iter().all(Option::is_none) {
+                break;
+            }
+        }
+        assert!(worker.active.iter().all(Option::is_none));
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), reader)
+            .await
+            .unwrap()
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let chunks: Vec<Value> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim)
+            .filter(|payload| *payload != "[DONE]")
+            .map(|payload| serde_json::from_str::<Value>(payload).unwrap())
+            .collect();
+        assert!(chunks.len() >= 5, "{chunks:?}");
+        for chunk in &chunks {
+            assert_eq!(
+                chunk["usage"]["prompt_tokens_details"]["cached_tokens"], expected_cached,
+                "prompt={prompt_text} chunk={chunk}"
+            );
+        }
+        assert_eq!(chunks.last().unwrap()["usage"]["completion_tokens"], 3);
+    }
+}
+
+fn text_http_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    for graph in &mut fixture.config.contract.graphs {
+        graph.inputs.retain(|binding| {
+            !matches!(
+                binding.source,
+                crate::model::contract::ValueSource::ImageFeatureIndex
+                    | crate::model::contract::ValueSource::ImageFeatureSlot
+            )
+        });
+    }
+    fixture
+}
+
+fn chatml_tool_fixture() -> Fixture {
+    let mut fixture = Fixture::reasoning();
+    fixture.config.contract.frontend.tools = Some(crate::model::contract::ToolParser {
+        kind: crate::model::contract::ToolParserKind::QwenCoder,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+    });
+    fixture
+}
+
+fn worker_for_http_state<'a>(
+    state: &'a super::super::HttpState,
+    stop: &'a AtomicBool,
+    receiver: mpsc::Receiver<Vec<Incoming>>,
+) -> Worker<'a> {
+    let config = state.model.config();
+    let manifest = crate::model::testing::manifest(config);
+    let mut scheduler = RequestScheduler::new(
+        config.identity,
+        config.limits,
+        crate::model::scheduler_capabilities_with_manifest(config, &manifest).unwrap(),
+    )
+    .unwrap();
+    let mut graphs = manifest.graphs.clone();
+    for graph in &mut graphs {
+        graph.estimated_duration_ns = 1000;
+    }
+    scheduler.measured_graph_durations(&graphs).unwrap();
+    let mut worker = Worker::new(
+        config,
+        &state.frontend,
+        stop,
+        state.model.metrics(),
+        scheduler,
+        receiver,
+        4,
+    );
+    worker.inputs = Some(crate::model::Inputs::new(config, &manifest).unwrap());
+    worker
+}
+
+fn emit_worker_tokens(worker: &mut Worker<'_>, sequence: &mut u64, tokens: &[u32]) {
+    let mut iter = tokens.iter().copied().peekable();
+    for _ in 0..(tokens.len() * 4 + 32) {
+        let Some(step) = worker.plan().unwrap().0 else {
+            break;
+        };
+        let lane = &step.lanes[0];
+        let live = worker.scheduler.request(lane.request).unwrap();
+        let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+            || (step.kind == GraphKind::Prefill
+                && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+        let token = if generates {
+            match iter.next() {
+                Some(token) => Some(token),
+                None => break,
+            }
+        } else {
+            None
+        };
+        *sequence += 1;
+        worker.reserve_and_pack(&step, Fence(*sequence)).unwrap();
+        let mut frame = completion(worker, &step, *sequence, token);
+        let slot = lane.request.slot as usize;
+        if token.is_some_and(|t| worker.config.eos_token_ids.contains(&t))
+            && !worker.active[slot].as_ref().unwrap().incoming.prompt.ignore_eos
+        {
+            frame.records[slot].status = 2;
+        }
+        worker.complete(step.kind, frame).unwrap();
+        worker.publish().unwrap();
+    }
+    assert!(iter.peek().is_none(), "worker did not consume all scripted tokens");
+}
+
+fn tool_request_body(path: &str, stream: bool, max_tokens: u32) -> serde_json::Value {
+    match path {
+        "/v1/chat/completions" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": "a"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"n": {"type": "string"}}
+                    }
+                }
+            }]
+        }),
+        "/v1/messages" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": "a"}],
+            "tools": [{
+                "name": "lookup",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"n": {"type": "string"}}
+                }
+            }]
+        }),
+        "/v1/responses" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_output_tokens": max_tokens,
+            "input": "a",
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"n": {"type": "string"}}
+                }
+            }]
+        }),
+        "/v1/completions" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_tokens": max_tokens,
+            "prompt": "a"
+        }),
+        _ => panic!("unexpected path: {path}"),
+    }
+}
+
+fn plain_request_body(path: &str, stream: bool, max_tokens: u32) -> serde_json::Value {
+    match path {
+        "/v1/chat/completions" | "/v1/messages" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": "a"}]
+        }),
+        "/v1/responses" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_output_tokens": max_tokens,
+            "input": "a"
+        }),
+        "/v1/completions" => serde_json::json!({
+            "model": "qwen-worker-phases",
+            "stream": stream,
+            "max_tokens": max_tokens,
+            "prompt": "a"
+        }),
+        _ => panic!("unexpected path: {path}"),
+    }
+}
+
+async fn send_http_generate(
+    state: &Arc<super::super::HttpState>,
+    path: &str,
+    body: serde_json::Value,
+) -> tokio::task::JoinHandle<axum::response::Response> {
+    use axum::{Extension, extract::State};
+    let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    tokio::spawn(super::super::http::generate(
+        State(state.clone()),
+        Extension(ingress),
+        request,
+    ))
+}
+
+async fn wait_for_admitted(worker: &mut Worker<'_>, count: usize) {
+    for _ in 0..1000 {
+        let _ = worker.admit().unwrap();
+        if worker.active.iter().filter(|slot| slot.is_some()).count() == count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!(
+        "timed out waiting for {count} admitted request(s); active={}",
+        worker.active.iter().filter(|slot| slot.is_some()).count()
+    );
+}
+
+#[tokio::test]
+async fn output_stream_tool_call_parse_failure_counts_as_failed_not_cancelled() {
+    use futures_util::StreamExt;
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(chatml_tool_fixture(), sender, None, &[]);
+        let stop = AtomicBool::new(false);
+        let tok = |text: &str| state.frontend.tokenizer().token_to_id(text).unwrap();
+        let response_task = send_http_generate(&state, path, tool_request_body(path, true, 20)).await;
+        let mut worker = worker_for_http_state(&state, &stop, receiver);
+        // Wait for the HTTP task to enqueue the request, then admit and emit a
+        // malformed ChatML tool call with duplicate parameter names while keeping
+        // the request active in the worker.
+        wait_for_admitted(&mut worker, 1).await;
+        let mut seq = 1;
+        emit_worker_tokens(
+            &mut worker,
+            &mut seq,
+            &[
+                tok("</think>"),
+                tok("<tool_call>"),
+                tok("<function=lookup>"),
+                tok("<parameter=n>"),
+                tok("a"),
+                tok("</parameter>"),
+                tok("<parameter=n>"),
+                tok("b"),
+                tok("</parameter>"),
+                tok("</function>"),
+                tok("</tool_call>"),
+            ],
+        );
+        assert!(
+            worker.active[0].is_some(),
+            "{path}: worker should still hold active slot before stream aborts"
+        );
+        let response = response_task.await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+        let mut body_bytes = Vec::new();
+        let mut stream = response.into_body().into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            body_bytes.extend_from_slice(&chunk.unwrap());
+        }
+        let payload = String::from_utf8(body_bytes).unwrap();
+        assert!(
+            payload.contains("tool parameter names must be nonempty and unique"),
+            "{path}: expected SSE parse error frame, got {payload:?}"
+        );
+        // Worker observes the closed channel / cancellation on the next decode
+        // step and admit pass; the request must stay failed, never cancelled.
+        emit_worker_tokens(&mut worker, &mut seq, &[tok("a")]);
+        let _ = worker.admit().unwrap();
+        assert!(worker.active.iter().all(Option::is_none), "{path}");
+        assert_eq!(worker.scheduler.stats().active_requests, 0, "{path}");
+        assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1, "{path}");
+        assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 0, "{path}");
+        assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn output_failure_after_worker_completion_counts_as_failed_without_double_counting() {
+    use futures_util::StreamExt;
+    for (stream_mode, incomplete_at_eos) in [(true, false), (true, true), (false, true)] {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(chatml_tool_fixture(), sender, None, &[]);
+        let stop = AtomicBool::new(false);
+        let tok = |text: &str| state.frontend.tokenizer().token_to_id(text).unwrap();
+        let response_task = send_http_generate(
+            &state,
+            "/v1/chat/completions",
+            tool_request_body("/v1/chat/completions", stream_mode, 20),
+        )
+        .await;
+        let mut worker = worker_for_http_state(&state, &stop, receiver);
+        wait_for_admitted(&mut worker, 1).await;
+        let mut seq = 1;
+        let tokens = if incomplete_at_eos {
+            vec![tok("</think>"), tok("<tool_call>"), tok("<function=lookup>"), tok("<eos>")]
+        } else {
+            vec![
+                tok("</think>"),
+                tok("<tool_call>"),
+                tok("<function=lookup>"),
+                tok("<parameter=n>"),
+                tok("a"),
+                tok("</parameter>"),
+                tok("<parameter=n>"),
+                tok("b"),
+                tok("</parameter>"),
+                tok("</function>"),
+                tok("</tool_call>"),
+                tok("<eos>"),
+            ]
+        };
+        emit_worker_tokens(&mut worker, &mut seq, &tokens);
+        // Drain terminal checkpoint / publish phases so the worker finishes and
+        // retires the active slot before HTTP decodes the buffered output.
+        for _ in 0..16 {
+            if worker.active.iter().all(Option::is_none) {
+                break;
+            }
+            emit_worker_tokens(&mut worker, &mut seq, &[]);
+            worker.publish().unwrap();
+        }
+        assert!(worker.active.iter().all(Option::is_none));
+        let response = response_task.await.unwrap();
+        if stream_mode {
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let mut body_bytes = Vec::new();
+            let mut stream = response.into_body().into_data_stream();
+            while let Some(chunk) = stream.next().await {
+                body_bytes.extend_from_slice(&chunk.unwrap());
+            }
+            let payload = String::from_utf8(body_bytes).unwrap();
+            assert!(
+                payload.contains("\"error\""),
+                "expected SSE error frame for incomplete_at_eos={incomplete_at_eos}, got {payload:?}"
+            );
+        } else {
+            assert_eq!(response.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1);
+        assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
+        assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn http_client_disconnect_without_output_error_still_counts_as_cancelled() {
+    use futures_util::StreamExt;
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/messages",
+        "/v1/responses",
+    ] {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(text_http_fixture(), sender, None, &[]);
+        let stop = AtomicBool::new(false);
+        let tok = |text: &str| state.frontend.tokenizer().token_to_id(text).unwrap();
+        let response_task = send_http_generate(&state, path, plain_request_body(path, true, 10)).await;
+        let mut worker = worker_for_http_state(&state, &stop, receiver);
+        wait_for_admitted(&mut worker, 1).await;
+        let mut seq = 1;
+        emit_worker_tokens(&mut worker, &mut seq, &[tok("a")]);
+        let response = response_task.await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+        let mut stream = response.into_body().into_data_stream();
+        assert!(stream.next().await.unwrap().is_ok(), "{path}");
+        // Drop the HTTP response stream without any output failure.
+        drop(stream);
+        emit_worker_tokens(&mut worker, &mut seq, &[tok("b")]);
+        let _ = worker.admit().unwrap();
+        assert!(worker.active.iter().all(Option::is_none), "{path}");
+        assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1, "{path}");
+        assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 0, "{path}");
+        assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn http_normal_completion_and_multichoice_output_failure_accounting() {
+    use futures_util::StreamExt;
+    // Normal streaming and non-streaming completions across all protocols.
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/messages",
+        "/v1/responses",
+    ] {
+        for stream_mode in [false, true] {
+            let (sender, receiver) = mpsc::sync_channel(4);
+            let state = http_state_for(text_http_fixture(), sender, None, &[]);
+            let stop = AtomicBool::new(false);
+            let tok = |text: &str| state.frontend.tokenizer().token_to_id(text).unwrap();
+            let response_task =
+                send_http_generate(&state, path, plain_request_body(path, stream_mode, 2)).await;
+            let mut worker = worker_for_http_state(&state, &stop, receiver);
+            wait_for_admitted(&mut worker, 1).await;
+            let mut seq = 1;
+            emit_worker_tokens(&mut worker, &mut seq, &[tok("a"), tok("<eos>")]);
+            for _ in 0..16 {
+                if worker.active.iter().all(Option::is_none) {
+                    break;
+                }
+                emit_worker_tokens(&mut worker, &mut seq, &[]);
+                worker.publish().unwrap();
+            }
+            let response = response_task.await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{path} stream={stream_mode}");
+            let mut stream = response.into_body().into_data_stream();
+            while let Some(chunk) = stream.next().await {
+                assert!(chunk.is_ok(), "{path} stream={stream_mode}");
+            }
+            assert_eq!(
+                state.model.metrics().completed.load(Ordering::Relaxed),
+                1,
+                "{path} stream={stream_mode}"
+            );
+            assert_eq!(
+                state.model.metrics().cancelled.load(Ordering::Relaxed),
+                0,
+                "{path} stream={stream_mode}"
+            );
+            assert_eq!(
+                state.model.metrics().failed.load(Ordering::Relaxed),
+                0,
+                "{path} stream={stream_mode}"
+            );
+        }
+    }
+
+    // Multi-choice (n = 2): choice 0 fails in output decoding while choice 1 is
+    // still active in the worker; choice 0 counts as failed and choice 1 cancels.
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(text_http_fixture(), sender, None, &[]);
+    let stop = AtomicBool::new(false);
+    let body = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "prompt": "a",
+        "max_tokens": 6,
+        "stream": true,
+        "n": 2
+    });
+    let response_task = send_http_generate(&state, "/v1/completions", body).await;
+    let mut worker = worker_for_http_state(&state, &stop, receiver);
+    wait_for_admitted(&mut worker, 2).await;
+    // Mix token and protocol events on choice 0 so Decoder::push_protocol returns
+    // an output-layer error while choice 1 remains live in the worker.
+    worker.active[0].as_ref().unwrap().incoming.emit_token(0);
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .emit(GenerationEvent::Protocol(vec![crate::output::Piece::Text("bad".into())]));
+    let response = response_task.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let mut body_bytes = Vec::new();
+    let mut stream = response.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        body_bytes.extend_from_slice(&chunk.unwrap());
+    }
+    let payload = String::from_utf8(body_bytes).unwrap();
+    assert!(
+        payload.contains("cannot mix token decoding with worker-decoded protocol pieces"),
+        "expected output error frame, got {payload:?}"
+    );
+    let _ = worker.admit().unwrap();
+    assert!(worker.active.iter().all(Option::is_none));
+    assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1);
+    assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
+
+    // Multi-choice (n = 2): sibling choice 1 already finished generating in the
+    // worker (`GENERATED`) before choice 0 fails in output decoding on its first
+    // polled event. Because choice 1's buffered output was never delivered or
+    // validated, dropping it counts as cancelled rather than completed.
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(text_http_fixture(), sender, None, &[]);
+    let stop = AtomicBool::new(false);
+    let body = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "prompt": "a",
+        "max_tokens": 6,
+        "stream": true,
+        "n": 2
+    });
+    let response_task = send_http_generate(&state, "/v1/completions", body).await;
+    let mut worker = worker_for_http_state(&state, &stop, receiver);
+    wait_for_admitted(&mut worker, 2).await;
+    // Finish choice 1 on the worker side first so its outcome parks in GENERATED.
+    let choice1 = worker.clear_active_slot(1).unwrap();
+    worker.scheduler.cancel(choice1.request).unwrap();
+    choice1.incoming.emit_finished(GenerationEvent::Finished {
+        prompt_tokens: 1,
+        generated_tokens: 0,
+        reused_prompt_tokens: 0,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::Eos,
+    });
+    drop(choice1);
+    // Fail choice 0 on its first event (cursor starts at 0) while choice 1's
+    // buffered Finished remains unread in `generations[1]`.
+    worker.active[0].as_ref().unwrap().incoming.emit(
+        GenerationEvent::LogprobToken(crate::execution::TokenLogprobs {
+            token: 0,
+            logprob: 0.0,
+            top: vec![],
+        }),
+    );
+    let response = response_task.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let mut body_bytes = Vec::new();
+    let mut stream = response.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        body_bytes.extend_from_slice(&chunk.unwrap());
+    }
+    let payload = String::from_utf8(body_bytes).unwrap();
+    assert!(
+        payload.contains("logprob decoder was not initialized"),
+        "expected output error frame, got {payload:?}"
+    );
+    let _ = worker.admit().unwrap();
+    assert!(worker.active.iter().all(Option::is_none));
+    assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1);
+    assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
+
+    // Deferred client disconnect after the worker already finished generating
+    // (`GENERATED`) and retired the active slot, before the HTTP stream reads
+    // or validates the terminal event, counts as cancelled rather than completed.
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(text_http_fixture(), sender, None, &[]);
+    let stop = AtomicBool::new(false);
+    let tok = |text: &str| state.frontend.tokenizer().token_to_id(text).unwrap();
+    let response_task = send_http_generate(
+        &state,
+        "/v1/completions",
+        plain_request_body("/v1/completions", true, 4),
+    )
+    .await;
+    let mut worker = worker_for_http_state(&state, &stop, receiver);
+    wait_for_admitted(&mut worker, 1).await;
+    let mut seq = 1;
+    emit_worker_tokens(&mut worker, &mut seq, &[tok("a"), tok("<eos>")]);
+    for _ in 0..16 {
+        if worker.active.iter().all(Option::is_none) {
+            break;
+        }
+        emit_worker_tokens(&mut worker, &mut seq, &[]);
+        worker.publish().unwrap();
+    }
+    assert!(worker.active.iter().all(Option::is_none));
+    let response = response_task.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    // Drop the unread SSE stream without consuming or validating `Finished`.
+    drop(response);
+    assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
+    assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 0);
 }
