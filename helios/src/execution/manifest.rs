@@ -94,12 +94,18 @@ impl GraphKind {
     }
 
     /// Whether this graph requires the execution queue to drain empty before it is
-    /// submitted. `TerminalPrefill` blocks *following* frames once queued, but can
-    /// overlap H2D/Engram preparation behind a preceding non-feedback `Prefill` chunk.
+    /// submitted. `TerminalPrefill`, `Init`, and `Resume` block *following* frames once
+    /// queued, but can overlap H2D/IPC preparation behind a preceding non-feedback frame
+    /// (subject to scheduler-enforced slot disjointness and fresh-cost/grammar guards).
     pub fn requires_empty_queue(self) -> bool {
         !matches!(
             self,
-            Self::Decode | Self::Speculative | Self::Prefill | Self::TerminalPrefill
+            Self::Decode
+                | Self::Speculative
+                | Self::Prefill
+                | Self::TerminalPrefill
+                | Self::Init
+                | Self::Resume
         )
     }
 

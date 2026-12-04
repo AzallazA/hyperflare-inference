@@ -1860,9 +1860,15 @@ impl RequestScheduler {
             .sum();
         let drafts = if kind == GraphKind::Speculative { capacity - 1 } else { 0 };
         let packed = if kind == GraphKind::Speculative { batch * capacity } else { 0 };
-        let feedback = !self.costs.is_fresh(cost::Key { drafts,
-            kind, batch, tokens: capacity, prefill: 0, packed,
-        })
+        let key = cost::Key {
+            drafts,
+            kind,
+            batch,
+            tokens: capacity,
+            prefill: 0,
+            packed,
+        };
+        let feedback = self.costs.duration_key(key).is_none_or(|ns| ns == 0)
             || kind.blocks_following()
             || bits(selected).any(|slot| {
                 self.slots[slot].request.as_ref().unwrap().grammar_constrained

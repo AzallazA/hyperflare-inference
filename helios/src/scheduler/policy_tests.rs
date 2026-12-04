@@ -2605,6 +2605,9 @@ fn ordinary_income_excludes_queued_wall_wait_and_idle_retains_credit_while_abort
 
 #[test]
 fn saved_fresh_plans_gain_a_physical_staleness_feedback_barrier_at_commit() {
+    // Wave 26 FC26-4: Already-measured ordinary Decode plans refresh expired TTL estimates
+    // asynchronously from queued CUDA event timing (`timing.gpu_ns`), while lifecycle /
+    // empty-queue-gated plans (such as Init) and probes still enforce a staleness barrier at commit.
     let mut s = engine(2, false);
     let a = add(&mut s, 1, 64, 4096);
     let b = add(&mut s, 2, 64, 4096);
@@ -2613,16 +2616,42 @@ fn saved_fresh_plans_gain_a_physical_staleness_feedback_barrier_at_commit() {
     let second = s.phase_plan(GraphKind::Decode, Some(b));
     assert!(!first.requires_feedback);
     s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
-    assert!(s.plan_requires_feedback(&first));
+    // Ordinary measured Decode stays pipelined past TTL expiry and refreshes asynchronously.
+    assert!(!s.plan_requires_feedback(&first));
+    assert!(!s.plan_requires_empty_queue(&first));
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&first, fence).unwrap();
-    assert!(s.submitted_step(fence).unwrap().requires_feedback);
+    assert!(!s.submitted_step(fence).unwrap().requires_feedback);
     assert_eq!(s.submitted_timing(fence).unwrap().freshness, CostFreshness::Fresh);
-    let order = s.costs.refresh_order(cost::Key::from_step(&second));
-    let pending = s.request(b).unwrap().pending;
-    assert!(s.commit(&second, Fence(fence.0 + 1)).is_err());
-    assert_eq!(s.request(b).unwrap().pending, pending);
-    assert_eq!(s.costs.refresh_order(cost::Key::from_step(&second)), order);
+    s.commit(&second, Fence(fence.0 + 1)).unwrap();
+    // Completing the queued Decode refreshes its cost table entry back to fresh.
+    let mut timing = gpu_time(10 * MS);
+    timing.queued = true;
+    complete_timed(&mut s, &first, fence, 0, false, timing);
+    assert!(s.costs.is_fresh(cost::Key::from_step(&first)));
+    complete_timed(&mut s, &second, Fence(fence.0 + 1), 0, false, timing);
+
+    // Conversely, a saved fresh Init plan DOES gain an empty-queue staleness barrier at commit
+    // once its cost expires, and blocks following work once committed.
+    let mut s2 = engine(2, false);
+    let d = add(&mut s2, 1, 64, 4096);
+    ready(&mut s2, &[d]);
+    let w = add(&mut s2, 2, 64, 4096);
+    let saved_init = s2.phase_plan(GraphKind::Init, Some(w));
+    assert!(s2.plan_requires_feedback(&saved_init));
+    assert!(!s2.plan_requires_empty_queue(&saved_init));
+    s2.advance_to(s2.now_ns + s2.policy.estimate_ttl_ns).unwrap();
+    assert!(
+        s2.plan_requires_empty_queue(&saved_init),
+        "stale Init must require an empty queue at commit"
+    );
+    let f_dec = Fence(s2.submitted.0 + 1);
+    let dec = s2.phase_plan(GraphKind::Decode, Some(d));
+    s2.commit(&dec, f_dec).unwrap();
+    assert!(
+        s2.commit(&saved_init, Fence(f_dec.0 + 1)).is_err(),
+        "stale saved Init must be rejected behind an in-flight Decode"
+    );
 }
 
 #[test]
@@ -3387,10 +3416,15 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         set_cost(&mut s, GraphKind::Prefill, 1, capacity, MS);
     }
     let waiting = add(&mut s, 2, 54, 128);
-    assert!(
-        s.plan().is_none(),
-        "refilling decode hides higher-value feedback work"
-    );
+    // Wave 26 FC26-4: Fresh, slot-disjoint Init chains directly into Frame 1 behind Decode
+    // instead of stalling Frame 0 to drain, while still blocking any following step until Init completes.
+    let feedback = s.plan().expect("fresh slot-disjoint Init should chain behind Decode");
+    assert_eq!(feedback.kind, GraphKind::Init);
+    assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
+    assert!(!s.plan_requires_empty_queue(&feedback));
+    let next = Fence(s.submitted.0 + 1);
+    s.commit(&feedback, next).unwrap();
+    assert!(s.plan().is_none(), "2-frame window is full and Init blocks following work");
     let finish = s.submissions[&fence].expected_finish_ns;
     s.advance_to(finish).unwrap();
     complete_timed(
@@ -3401,17 +3435,45 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         true,
         gpu_time(plan.estimated_duration_ns()),
     );
-    let feedback = s.plan().unwrap();
-    // The arriving request first needs its feedback-only initialization.
-    assert_eq!(feedback.kind, GraphKind::Init);
-    assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
-    let next = Fence(s.submitted.0 + 1);
-    s.commit(&feedback, next).unwrap();
-    assert!(s.plan().is_none(), "feedback still owns the entire window");
+    // Even after Frame 0 completes (submissions.len() == 1), in-flight Init MUST block following work!
+    assert!(s.plan().is_none(), "feedback Init still owns the window until completion");
+
+    // Non-chainable higher-value feedback work (e.g. a grammar-constrained Init) MUST still
+    // drain the in-flight queue rather than letting lower-value Decode steal Frame 1.
+    let mut s2 = feedback_window_engine(None, PolicyConfig::throughput());
+    set_cost(&mut s2, GraphKind::Decode, 1, 1, 10 * MS);
+    let dec_h = add(&mut s2, 1, 64, 128);
+    ready(&mut s2, &[dec_h]);
+    let dec_plan = s2.plan().unwrap();
+    let f_dec = Fence(s2.submitted.0 + 1);
+    s2.commit(&dec_plan, f_dec).unwrap();
+    for capacity in [64, 128, 256, 512] {
+        set_cost(&mut s2, GraphKind::Prefill, 1, capacity, MS);
+    }
+    let _gram_wait = s2
+        .admit(RequestSpec {
+            prompt: vec![42; 54],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: true,
+            prompt_logprobs: false,
+            growable_output: false,
+            tools: false,
+            reasoning_prompt: false,
+        })
+        .unwrap();
+    assert!(
+        s2.plan().is_none(),
+        "refilling decode must not hide non-chainable grammar Init feedback work"
+    );
 }
 
 #[test]
 fn stale_feedback_winner_drains_once_then_rejoins_the_pipeline() {
+    // Wave 26 FC26-4: An already-measured stale ordinary Decode cohort pipelines directly
+    // behind an in-flight Decode frame and refreshes asynchronously from CUDA GPU timing
+    // (`timing.gpu_ns`) without draining the 2-frame pipeline.
     let mut policy = PolicyConfig::throughput();
     policy.estimate_ttl_ns = 3 * MS;
     let mut s = feedback_window_engine(None, policy);
@@ -3428,10 +3490,18 @@ fn stale_feedback_winner_drains_once_then_rejoins_the_pipeline() {
     s.commit(&first, fence).unwrap();
     s.advance_to(s.now_ns + 4 * MS).unwrap();
     set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
-    assert!(
-        s.plan().is_none(),
-        "a stale higher-value cohort must drain rather than be hidden by a fresh alternative"
-    );
+    // Decode(B=2) is stale (TTL expired) but already has a retained measured cost (10 ms),
+    // so it wins AND pipelines directly into Frame 1 without draining Frame 0.
+    let queued_refresh = s
+        .plan()
+        .expect("stale already-measured ordinary Decode(B=2) should pipeline asynchronously");
+    assert_eq!(queued_refresh.batch_capacity, 2);
+    assert!(!s.plan_requires_feedback(&queued_refresh));
+    assert!(!s.plan_requires_empty_queue(&queued_refresh));
+    let next = Fence(s.submitted.0 + 1);
+    s.commit(&queued_refresh, next).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+
     s.advance_to(s.submissions[&fence].expected_finish_ns)
         .unwrap();
     complete_timed(
@@ -3442,23 +3512,17 @@ fn stale_feedback_winner_drains_once_then_rejoins_the_pipeline() {
         true,
         gpu_time(first.estimated_duration_ns()),
     );
-    let probe = s.plan().unwrap();
-    assert_eq!(probe.batch_capacity, 2);
-    assert!(s.plan_requires_feedback(&probe));
-    let next = Fence(s.submitted.0 + 1);
-    s.commit(&probe, next).unwrap();
     s.advance_to(s.submissions[&next].expected_finish_ns)
         .unwrap();
-    complete_timed(
-        &mut s,
-        &probe,
-        next,
-        0,
-        true,
-        gpu_time(probe.estimated_duration_ns()),
+    let mut queued_timing = gpu_time(queued_refresh.estimated_duration_ns());
+    queued_timing.queued = true;
+    complete_timed(&mut s, &queued_refresh, next, 0, true, queued_timing);
+    assert!(
+        s.costs.is_fresh(cost::Key::from_step(&queued_refresh)),
+        "queued completion GPU timing must refresh the stale Decode(B=2) estimate"
     );
     for _ in 0..2 {
-        let plan = s.plan().expect("refreshed work must not repeatedly drain");
+        let plan = s.plan().expect("refreshed work must stay 2-frame pipelined");
         assert!(!s.plan_requires_feedback(&plan));
         let fence = Fence(s.submitted.0 + 1);
         s.commit(&plan, fence).unwrap();
@@ -8262,6 +8326,122 @@ fn terminal_prefill_pipelines_behind_nonfeedback_prefill_and_blocks_following() 
         "stale TerminalPrefill cost must drain queue for clean timing measurement"
     );
     assert!(s.commit(&stale_term, Fence(pf.0 + 1)).is_err());
+}
+
+#[test]
+fn fc26_4_init_and_resume_chain_behind_nonfeedback_frames_and_block_following() {
+    // 1. Fresh slot-disjoint Init chains behind non-feedback Speculative and blocks following.
+    let mut s = engine(4, true);
+    let d1 = add(&mut s, 1, 64, 128);
+    ready(&mut s, &[d1]);
+    let spec = s.phase_plan(GraphKind::Speculative, Some(d1));
+    assert!(!s.plan_requires_feedback(&spec));
+    let f0 = Fence(s.submitted.0 + 1);
+    s.commit(&spec, f0).unwrap();
+
+    let incoming = add(&mut s, 2, 64, 128);
+    let init = s.phase_plan(GraphKind::Init, Some(incoming));
+    assert_eq!(init.kind, GraphKind::Init);
+    assert!(s.plan_requires_feedback(&init));
+    assert!(
+        !s.plan_requires_empty_queue(&init),
+        "fresh slot-disjoint Init must chain behind non-feedback Speculative"
+    );
+    let f1 = Fence(f0.0 + 1);
+    s.commit(&init, f1).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+    assert!(s.submitted_step(f1).unwrap().requires_feedback);
+    assert!(!s.submission_requires_empty_queue(f1).unwrap());
+    // Frame 0 completes -> Init in Frame 1 MUST still block following work until Init completes.
+    complete(&mut s, &spec, f0, 0, false);
+    assert_eq!(s.submissions.len(), 1);
+    assert!(
+        s.plan().is_none(),
+        "in-flight pipelined Init must still block following steps until completion"
+    );
+    complete(&mut s, &init, f1, 0, false);
+    assert_eq!(s.request(incoming).unwrap().phase, RequestPhase::Prefill);
+
+    // 2. Fresh slot-disjoint Resume chains behind non-feedback Decode and blocks following.
+    let mut s2 = engine(4, false);
+    let r_dec = add(&mut s2, 1, 64, 128);
+    ready(&mut s2, &[r_dec]);
+    // Create a second request sharing the exact same prompt so it hits prefix cache -> Restore -> Resume.
+    let r_res = add(&mut s2, 1, 64, 128);
+    let rest_plan = s2.phase_plan(GraphKind::Restore, Some(r_res));
+    assert_eq!(rest_plan.kind, GraphKind::Restore);
+    assert!(s2.plan_requires_empty_queue(&rest_plan));
+    let f_rest = Fence(s2.submitted.0 + 1);
+    s2.commit(&rest_plan, f_rest).unwrap();
+    complete(&mut s2, &rest_plan, f_rest, 0, false);
+    assert_eq!(s2.request(r_res).unwrap().phase, RequestPhase::Resume);
+
+    let dec = s2.phase_plan(GraphKind::Decode, Some(r_dec));
+    let f_dec = Fence(s2.submitted.0 + 1);
+    s2.commit(&dec, f_dec).unwrap();
+
+    let resume = s2.phase_plan(GraphKind::Resume, Some(r_res));
+    assert_eq!(resume.kind, GraphKind::Resume);
+    assert!(s2.plan_requires_feedback(&resume));
+    assert!(
+        !s2.plan_requires_empty_queue(&resume),
+        "fresh slot-disjoint Resume must chain behind non-feedback Decode"
+    );
+    let f_res = Fence(f_dec.0 + 1);
+    s2.commit(&resume, f_res).unwrap();
+    assert_eq!(s2.submissions.len(), 2);
+    // Cancel the resuming request while both frames are in flight: retirement must wait for f_res.
+    s2.cancel(r_res).unwrap();
+    complete(&mut s2, &dec, f_dec, 0, false);
+    assert!(
+        s2.slots[r_res.slot as usize].retiring,
+        "slot in pipelined Resume must stay retired until Resume completes"
+    );
+    complete(&mut s2, &resume, f_res, 0, false);
+    assert!(
+        !s2.slots[r_res.slot as usize].retiring && s2.slots[r_res.slot as usize].request.is_none(),
+        "slot must release cleanly once pipelined Resume completes"
+    );
+}
+
+#[test]
+fn fc26_4_ordinary_stale_pipelining_refreshes_asynchronously_while_discovery_and_probes_isolate() {
+    // 1. Already-measured stale ordinary Speculative pipelines 2 frames deep and refreshes via gpu_ns.
+    let mut s = engine(4, true);
+    let a = add(&mut s, 1, 64, 512);
+    let b = add(&mut s, 2, 64, 512);
+    ready(&mut s, &[a, b]);
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
+    let p1 = s.plan().unwrap();
+    assert_eq!(p1.kind, GraphKind::Speculative);
+    assert_eq!(p1.origin, PlanOrigin::Ordinary);
+    assert!(!s.costs.is_fresh(cost::Key::from_step(&p1)));
+    assert!(!s.plan_requires_feedback(&p1));
+    assert!(!s.plan_requires_empty_queue(&p1));
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&p1, f1).unwrap();
+    let p2 = s.plan().expect("stale already-measured ordinary Speculative must stay 2-frame pipelined");
+    assert_eq!(p2.kind, GraphKind::Speculative);
+    let f2 = Fence(f1.0 + 1);
+    s.commit(&p2, f2).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+    let mut queued_timing = gpu_time(12 * MS);
+    queued_timing.queued = true;
+    complete_timed(&mut s, &p1, f1, 0, false, queued_timing);
+    assert!(
+        s.costs.is_fresh(cost::Key::from_step(&p1)),
+        "async queued GPU completion must refresh expired ordinary Speculative cost"
+    );
+    complete_timed(&mut s, &p2, f2, 0, false, queued_timing);
+
+    // 2. Unmeasured Discovery (nanos == 0) MUST remain isolated (requires feedback + empty queue).
+    let mut cold = cold_engine(2, false);
+    let h = add(&mut cold, 1, 64, 64);
+    let disc = cold.plan().unwrap();
+    assert_eq!(disc.origin, PlanOrigin::Discovery);
+    assert!(cold.plan_requires_feedback(&disc));
+    assert!(cold.plan_requires_empty_queue(&disc));
+    let _ = h;
 }
 
 #[test]

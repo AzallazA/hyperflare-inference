@@ -1324,24 +1324,40 @@ impl RequestScheduler {
             GraphKind::Prefill => self.prefill_step_requires_feedback(plan),
             kind => kind.blocks_following(),
         };
+        let key = cost::Key::from_step(plan);
+        // Wave 26 FC26-4: Already-measured ordinary pipelining steps (`Decode`, `Speculative`,
+        // non-feedback `Prefill`) refresh expired TTL estimates asynchronously from CUDA event
+        // timing (`timing.gpu_ns`, which isolates GPU replay duration even when `timing.queued`
+        // is true) without stalling 2-frame pipelining. Unmeasured steps (`nanos == 0`, cold
+        // `Discovery`) and funded probes (`RefreshStart`/`AcceptanceStart`) remain strictly isolated.
+        let cost_requires_feedback = match plan.origin {
+            PlanOrigin::Ordinary if !kind_requires_feedback => {
+                self.costs.duration_key(key).is_none_or(|ns| ns == 0)
+            }
+            _ => !self.costs.is_fresh(key),
+        };
         plan.requires_feedback
             || kind_requires_feedback
             || self.capabilities.completion_inputs.iter().any(|(key, inputs)| *key == geometry && !inputs.is_empty())
             || plan.lanes.iter().any(|lane| self.request(lane.request).is_ok_and(|request|
                 request.grammar_constrained))
-            || !self.costs.is_fresh(cost::Key::from_step(plan))
+            || cost_requires_feedback
             || plan.origin.is_probe()
     }
 
     /// Whether `plan` must wait for the in-flight execution queue to drain empty before
-    /// submission. `TerminalPrefill` still sets `requires_feedback = true` so nothing can
-    /// follow it until completion, but may overlap H2D/Engram preparation behind a preceding
-    /// non-feedback `Prefill` chunk when no grammar, checkpoint cut, logprob, probe, or stale
-    /// cost barrier is active.
+    /// submission.
+    ///
+    /// - `TerminalPrefill` still sets `requires_feedback = true` so nothing can follow it until
+    ///   completion, but may overlap H2D/Engram preparation behind a preceding non-feedback
+    ///   `Prefill` chunk when no grammar, checkpoint cut, logprob, probe, or stale cost barrier
+    ///   is active.
+    /// - Wave 26 FC26-4: `Init` and `Resume` likewise keep `requires_feedback = true` (blocking
+    ///   following frames until their state transition completes), but may chain behind an
+    ///   in-flight non-feedback `Decode`, `Speculative`, or `Prefill` frame when all lanes are
+    ///   strictly slot-disjoint from in-flight submissions and no grammar, checkpoint capture,
+    ///   logprob, completion input, probe, or stale-cost barrier is active.
     pub fn plan_requires_empty_queue(&self, plan: &ScheduledPlan) -> bool {
-        if plan.kind != GraphKind::TerminalPrefill {
-            return self.plan_requires_feedback(plan);
-        }
         let geometry = (
             plan.kind,
             plan.batch_capacity,
@@ -1350,24 +1366,59 @@ impl RequestScheduler {
             plan.packed_token_capacity,
             plan.prefill_capacity(),
         );
-        !self
-            .submissions
-            .values()
-            .all(|step| step.kind == GraphKind::Prefill && !step.requires_feedback)
-            || self
-                .capabilities
-                .completion_inputs
-                .iter()
-                .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
-            || plan.lanes.iter().any(|lane| {
-                self.request(lane.request).map_or(true, |request| {
-                    request.grammar_constrained
-                        || request.prompt_logprobs
-                        || request.checkpoint_capture.is_some()
-                })
-            })
-            || !self.costs.is_fresh(cost::Key::from_step(plan))
-            || plan.origin.is_probe()
+        match plan.kind {
+            GraphKind::TerminalPrefill => {
+                !self
+                    .submissions
+                    .values()
+                    .all(|step| step.kind == GraphKind::Prefill && !step.requires_feedback)
+                    || self
+                        .capabilities
+                        .completion_inputs
+                        .iter()
+                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+                    || plan.lanes.iter().any(|lane| {
+                        self.request(lane.request).map_or(true, |request| {
+                            request.grammar_constrained
+                                || request.prompt_logprobs
+                                || request.checkpoint_capture.is_some()
+                        })
+                    })
+                    || !self.costs.is_fresh(cost::Key::from_step(plan))
+                    || plan.origin.is_probe()
+            }
+            GraphKind::Init | GraphKind::Resume => {
+                let in_flight_compatible = self.submissions.values().all(|step| {
+                    !step.requires_feedback
+                        && matches!(
+                            step.kind,
+                            GraphKind::Decode | GraphKind::Speculative | GraphKind::Prefill
+                        )
+                        && !step.lanes.iter().any(|in_flight| {
+                            plan.lanes
+                                .iter()
+                                .any(|lane| lane.request.slot == in_flight.request.slot)
+                        })
+                });
+                !in_flight_compatible
+                    || !plan.checkpoint_plans.is_empty()
+                    || self
+                        .capabilities
+                        .completion_inputs
+                        .iter()
+                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+                    || plan.lanes.iter().any(|lane| {
+                        self.request(lane.request).map_or(true, |request| {
+                            request.grammar_constrained
+                                || request.prompt_logprobs
+                                || request.checkpoint_capture.is_some()
+                        })
+                    })
+                    || !self.costs.is_fresh(cost::Key::from_step(plan))
+                    || plan.origin.is_probe()
+            }
+            _ => self.plan_requires_feedback(plan),
+        }
     }
 
     pub fn submission_requires_empty_queue(&self, fence: Fence) -> Result<bool> {
