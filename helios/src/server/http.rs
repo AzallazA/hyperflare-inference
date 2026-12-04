@@ -321,11 +321,18 @@ pub(super) async fn generate(
         .await;
     let (decoded, prepared, extra, tool_grammars, strict_validators) = match preparation {
         Ok(Ok(v)) => v,
-        Ok(Err(PreparationError::Http(status, message))) => return error(protocol, status, message),
-        Ok(Err(PreparationError::Failure(failure))) => {
-            return failure_response(&state, protocol, failure);
+        Ok(Err(PreparationError::Http(status, message))) => {
+            return with_request_id(error(protocol, status, message), &id);
         }
-        Err(e) => return error(protocol, StatusCode::INTERNAL_SERVER_ERROR, e),
+        Ok(Err(PreparationError::Failure(failure))) => {
+            return rejection(&state, protocol, &id, "preparation", failure);
+        }
+        Err(e) => {
+            return with_request_id(
+                error(protocol, StatusCode::INTERNAL_SERVER_ERROR, e),
+                &id,
+            );
+        }
     };
     if count {
         return Json(json!({"input_tokens":prepared[0].prompt.tokens.len()})).into_response();
