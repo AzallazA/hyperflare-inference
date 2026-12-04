@@ -79,7 +79,7 @@ pub use model::{
 };
 pub use selection::{EmbeddingTableStorage, EmbeddingTableStorageSpec, LoadOptions, TableSelector};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
@@ -185,7 +185,18 @@ pub struct NativeResources {
     lazy_templates: Vec<Option<crate::execution::LazyGraphTemplate>>,
     lazy_is_spec: Vec<bool>,
     names: Vec<String>,
+    /// Graphs containing at least one Copy Engine `Node::Copy` with a `Memory::Peer` endpoint.
     peer_copy_graphs: Vec<bool>,
+    /// Graphs referencing `Memory::Peer` through any copy, memset, kernel argument/attribute,
+    /// batch mem op, indirect peer-pointer table allocation, or module global.
+    peer_access_graphs: Vec<bool>,
+    /// True on single-host PCIe multi-rank deployments where all peer-access graphs must
+    /// serialize against host prefix-cache Copy Engine batches.
+    gate_peer_access: bool,
+    /// Allocations whose stored payload bytes contain an address inside a `Memory::Peer` range.
+    peer_table_allocations: HashSet<String>,
+    /// Loaded CUDA modules whose globals reference `Memory::Peer` storage.
+    peer_modules: HashSet<String>,
     host_embed_copy_bytes: Vec<usize>,
     reservations: Vec<(u64, usize)>,
     execution: Option<protobuf::wire::Execution>,
@@ -205,6 +216,195 @@ pub struct NativeResources {
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
 // owning context, and mutable ownership serializes loading and destruction.
 unsafe impl Send for NativeResources {}
+
+fn merge_sorted_intervals(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    intervals.retain(|&(start, end)| start < end);
+    intervals.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn peer_address_intervals(allocations: &HashMap<String, Storage>) -> Vec<(u64, u64)> {
+    let intervals = allocations
+        .values()
+        .filter(|storage| matches!(storage.memory, Memory::Peer) && storage.nbytes > 0)
+        .filter_map(|storage| {
+            storage
+                .address
+                .checked_add(storage.nbytes as u64)
+                .map(|end| (storage.address, end))
+        })
+        .collect();
+    merge_sorted_intervals(intervals)
+}
+
+#[inline]
+fn address_in_intervals(value: u64, intervals: &[(u64, u64)], floor: u64, ceiling: u64) -> bool {
+    if value < floor || value >= ceiling {
+        return false;
+    }
+    let idx = intervals.partition_point(|&(start, _)| start <= value);
+    idx > 0 && value < intervals[idx - 1].1
+}
+
+/// Returns true if any little-endian 64-bit value in `bytes` falls inside a sorted, disjoint
+/// address interval in `intervals`.
+///
+/// When `aligned_start` is `Some(alloc_offset)`, scans 8-byte boundaries aligned to the
+/// allocation start (fast path for large stored payload buffers such as pointer tables).
+/// When `None`, scans every 8-byte window (used for small kernel parameter blobs).
+pub(super) fn contains_interval_address(
+    bytes: &[u8],
+    intervals: &[(u64, u64)],
+    aligned_start: Option<usize>,
+) -> bool {
+    if intervals.is_empty() || bytes.len() < 8 {
+        return false;
+    }
+    let floor = intervals[0].0;
+    let ceiling = intervals.last().unwrap().1;
+    if let Some(alloc_offset) = aligned_start {
+        let skip = (8 - (alloc_offset % 8)) % 8;
+        if skip >= bytes.len() {
+            return false;
+        }
+        for chunk in bytes[skip..].chunks_exact(8) {
+            let value = u64::from_le_bytes(chunk.try_into().unwrap());
+            if address_in_intervals(value, intervals, floor, ceiling) {
+                return true;
+            }
+        }
+        false
+    } else {
+        for window in bytes.windows(8) {
+            let value = u64::from_le_bytes(window.try_into().unwrap());
+            if address_in_intervals(value, intervals, floor, ceiling) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Computes the set of allocation names that are `Memory::Peer` or hold pointers to `Memory::Peer`
+/// (either via explicit `Allocation.relocations` or scanned payload tables), together with their
+/// sorted address intervals for matching inline fixed-address kernel parameters.
+fn collect_peer_referencing_allocations(
+    core: &Core,
+    allocations: &HashMap<String, Storage>,
+    payload_peer_tables: &HashSet<String>,
+) -> (HashSet<String>, Vec<(u64, u64)>) {
+    let mut peer_refs: HashSet<String> = allocations
+        .iter()
+        .filter(|(_, storage)| matches!(storage.memory, Memory::Peer))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in payload_peer_tables {
+        if allocations.contains_key(name) {
+            peer_refs.insert(name.clone());
+        }
+    }
+    loop {
+        let before = peer_refs.len();
+        for allocation in &core.allocations {
+            if !peer_refs.contains(&allocation.name)
+                && allocation
+                    .relocations
+                    .iter()
+                    .any(|rel| peer_refs.contains(&rel.target.allocation))
+            {
+                peer_refs.insert(allocation.name.clone());
+            }
+        }
+        if peer_refs.len() == before {
+            break;
+        }
+    }
+    let intervals = peer_refs
+        .iter()
+        .filter_map(|name| allocations.get(name))
+        .filter(|storage| storage.nbytes > 0)
+        .filter_map(|storage| {
+            storage
+                .address
+                .checked_add(storage.nbytes as u64)
+                .map(|end| (storage.address, end))
+        })
+        .collect();
+    (peer_refs, merge_sorted_intervals(intervals))
+}
+
+/// Inspect one graph node and return `(has_peer_copy_node, has_peer_access)`.
+///
+/// `has_peer_copy_node` is true strictly for `Node::Copy` with a `Memory::Peer` endpoint.
+/// `has_peer_access` is true whenever the node references `Memory::Peer` through a copy,
+/// memset, batch mem op, kernel argument or attribute relocation, inline fixed address into a
+/// peer or peer-pointer-table allocation, or a module whose globals reference `Memory::Peer`.
+fn node_peer_usage(
+    node: &Node,
+    function_modules: &HashMap<usize, &str>,
+    allocations: &HashMap<String, Storage>,
+    peer_refs: &HashSet<String>,
+    peer_ref_intervals: &[(u64, u64)],
+    peer_modules: &HashSet<String>,
+) -> (bool, bool) {
+    let is_direct_peer = |reference: &Reference| {
+        allocations
+            .get(&reference.allocation)
+            .is_some_and(|storage| matches!(storage.memory, Memory::Peer))
+    };
+    let blob_references_peer = |blob: &Blob| {
+        blob.relocations
+            .iter()
+            .any(|rel| peer_refs.contains(&rel.target.allocation))
+            || contains_interval_address(&blob.data, peer_ref_intervals, None)
+    };
+    match node {
+        Node::Copy {
+            source,
+            destination,
+            ..
+        } => {
+            let copy_peer = is_direct_peer(source) || is_direct_peer(destination);
+            let access_peer = copy_peer
+                || peer_refs.contains(&source.allocation)
+                || peer_refs.contains(&destination.allocation);
+            (copy_peer, access_peer)
+        }
+        Node::Memset { destination, .. } => (false, peer_refs.contains(&destination.allocation)),
+        Node::Kernel {
+            function,
+            arguments,
+            attributes,
+            ..
+        } => {
+            let module_peer = function_modules
+                .get(function)
+                .is_some_and(|module| peer_modules.contains(*module));
+            let arg_peer = arguments.iter().any(blob_references_peer)
+                || attributes
+                    .iter()
+                    .any(|attr| blob_references_peer(&attr.value));
+            (false, module_peer || arg_peer)
+        }
+        Node::BatchMemOp { operations, .. } => (
+            false,
+            operations.iter().any(|op| {
+                op.address
+                    .as_ref()
+                    .is_some_and(|reference| peer_refs.contains(&reference.allocation))
+            }),
+        ),
+        Node::Empty | Node::EventWait { .. } => (false, false),
+    }
+}
 
 fn clamp_cooperative_grid(mut grid: [u32; 3], capacity: u64) -> Result<[u32; 3]> {
     let axis = (0..3).max_by_key(|&axis| grid[axis]).unwrap();
@@ -491,6 +691,10 @@ impl NativeResources {
                 lazy_is_spec: vec![],
                 names: vec![],
                 peer_copy_graphs: vec![],
+                peer_access_graphs: vec![],
+                gate_peer_access: false,
+                peer_table_allocations: HashSet::new(),
+                peer_modules: HashSet::new(),
                 host_embed_copy_bytes: vec![],
                 reservations: vec![],
                 execution: core.execution.clone(),
@@ -828,9 +1032,11 @@ impl NativeResources {
         ranks: usize,
     ) -> Result<()> {
         let driver = self.driver.clone();
+        let peer_intervals = peer_address_intervals(&self.allocations);
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
-            payload::load(self, files, core, phase, ranks)?;
+            let peer_tables = payload::load(self, files, core, phase, ranks, &peer_intervals)?;
+            self.peer_table_allocations.extend(peer_tables);
             for allocation in &core.allocations {
                 for relocation in &allocation.relocations {
                     let address =
@@ -891,6 +1097,11 @@ impl NativeResources {
                 }
             }
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
+            let (peer_refs, peer_ref_intervals) = collect_peer_referencing_allocations(
+                core,
+                &self.allocations,
+                &self.peer_table_allocations,
+            );
             let mut modules = HashMap::new();
             for module in &core.modules {
                 if skip_module == Some(module.name.as_str()) {
@@ -909,6 +1120,7 @@ impl NativeResources {
                 )?;
                 self.modules.push(handle);
                 modules.insert(&module.name, handle);
+                let mut module_uses_peer = false;
                 for global in &module.globals {
                     let symbol = CString::new(global.symbol.as_str()).unwrap();
                     let (mut address, mut size) = (0, 0);
@@ -923,6 +1135,15 @@ impl NativeResources {
                             global.symbol
                         )));
                     }
+                    if !peer_ref_intervals.is_empty()
+                        && (global
+                            .relocations
+                            .iter()
+                            .any(|rel| peer_refs.contains(&rel.target.allocation))
+                            || contains_interval_address(&contents, &peer_ref_intervals, Some(0)))
+                    {
+                        module_uses_peer = true;
+                    }
                     for relocation in &global.relocations {
                         self.relocate(&mut contents, relocation, relocation.offset)?;
                     }
@@ -930,6 +1151,9 @@ impl NativeResources {
                         "cuMemcpyHtoD_v2",
                         (driver.upload)(address, contents.as_ptr().cast(), size),
                     )?;
+                }
+                if module_uses_peer {
+                    self.peer_modules.insert(module.name.clone());
                 }
                 phase.advance(1);
             }
@@ -1012,6 +1236,16 @@ impl NativeResources {
                 )?;
                 dynamic_shared.insert(function as usize, bytes as u32);
             }
+            let (peer_refs, peer_ref_intervals) = collect_peer_referencing_allocations(
+                core,
+                &self.allocations,
+                &self.peer_table_allocations,
+            );
+            let function_modules: HashMap<usize, &str> = core
+                .functions
+                .iter()
+                .map(|entry| (entry.id, entry.module.as_str()))
+                .collect();
             let worker_graph_name = core
                 .execution
                 .as_ref()
@@ -1096,6 +1330,7 @@ impl NativeResources {
                 self.templates.push(handle);
                 let mut nodes = Vec::with_capacity(graph.node_count);
                 let mut has_peer_copies = false;
+                let mut has_peer_access = false;
                 let mut has_host_embed_wait = false;
                 let mut host_embed_copy_spans: Vec<(usize, usize)> = Vec::new();
                 let mut records = files.records(core, &graph.resource)?;
@@ -1109,6 +1344,16 @@ impl NativeResources {
                             ));
                         }
                     }
+                    let (node_copy_peer, node_access_peer) = node_peer_usage(
+                        &node,
+                        &function_modules,
+                        &self.allocations,
+                        &peer_refs,
+                        &peer_ref_intervals,
+                        &self.peer_modules,
+                    );
+                    has_peer_copies |= node_copy_peer;
+                    has_peer_access |= node_access_peer;
                     let node = &node;
                     let mut result = null_mut();
                     match node {
@@ -1376,11 +1621,6 @@ impl NativeResources {
                         } => {
                             let src_storage = &self.allocations[&source.allocation];
                             let dst_storage = &self.allocations[&destination.allocation];
-                            if matches!(src_storage.memory, Memory::Peer)
-                                || matches!(dst_storage.memory, Memory::Peer)
-                            {
-                                has_peer_copies = true;
-                            }
                             if let Some((stage_alloc, stage_offset, stage_nbytes)) =
                                 &host_embed_stage_span
                                 && &source.allocation == stage_alloc
@@ -1475,6 +1715,7 @@ impl NativeResources {
                     self.lazy_is_spec.push(is_spec);
                     self.names.push(graph.name.clone());
                     self.peer_copy_graphs.push(has_peer_copies);
+                    self.peer_access_graphs.push(has_peer_access);
                     self.host_embed_copy_bytes.push(host_embed_bytes);
                     phase.advance(1);
                     continue;
@@ -1489,6 +1730,7 @@ impl NativeResources {
                 self.lazy_is_spec.push(false);
                 self.names.push(graph.name.clone());
                 self.peer_copy_graphs.push(has_peer_copies);
+                self.peer_access_graphs.push(has_peer_access);
                 self.host_embed_copy_bytes.push(host_embed_bytes);
                 driver.check(
                     "cuGraphUpload",
@@ -1603,8 +1845,30 @@ impl NativeResources {
         Ok(())
     }
 
+    /// True when at least one graph contains a Copy Engine `Node::Copy` targeting `Memory::Peer`.
     pub(super) fn has_any_peer_copy_graphs(&self) -> bool {
         self.peer_copy_graphs.iter().any(|&has_peer| has_peer)
+    }
+
+    /// True when at least one graph touches `Memory::Peer` via copy, memset, batch mem op,
+    /// kernel arguments, indirect pointer tables, or module globals.
+    pub(super) fn has_any_peer_access_graphs(&self) -> bool {
+        self.peer_access_graphs.iter().any(|&has_peer| has_peer)
+    }
+
+    /// Configure whether single-host PCIe multi-rank `CopyEngineGate` gating covers all
+    /// peer-access graphs (`peer_access_graphs`) rather than only `Node::Copy(Memory::Peer)`.
+    pub(super) fn set_gate_peer_access(&mut self, gate: bool) {
+        self.gate_peer_access = gate;
+    }
+
+    /// True when prepared graph `index` must acquire `CopyEngineGate` during serving.
+    pub(super) fn graph_uses_copy_gate(&self, index: usize) -> bool {
+        if self.gate_peer_access {
+            self.peer_access_graphs.get(index).copied().unwrap_or(false)
+        } else {
+            self.peer_copy_graphs.get(index).copied().unwrap_or(false)
+        }
     }
 
     pub(super) fn lazy_prefill_count(&self) -> usize {
@@ -1840,11 +2104,12 @@ impl NativeResources {
 }
 
 impl NativeResources {
-    /// Phase 1 of teardown: stop any persistent worker, synchronize this rank's context,
-    /// and destroy all graphs, modules, events, streams, device/host mappings, and green contexts
-    /// while peer contexts and shared VA reservations stay alive.
-    /// Returns `false` when the worker or context cannot be drained, retaining the driver until process exit.
-    pub(super) fn release_execution_resources(&mut self) -> bool {
+    /// Phase 1 of teardown: stop any persistent worker, then synchronize this rank's CUDA context
+    /// while all peer-accessible device memory, `MappedHost` mailboxes, and host workers remain live.
+    ///
+    /// Returns `false` when the worker or context fails to confirm drain, retaining the driver
+    /// and preventing subsequent teardown phases from unmapping live memory.
+    pub(super) fn drain_execution_context(&mut self) -> bool {
         if self.context.is_null() {
             return true;
         }
@@ -1856,7 +2121,31 @@ impl NativeResources {
         unsafe {
             let mut previous = null_mut();
             let had_previous = (self.driver.context_get)(&mut previous) == 0;
-            if (self.driver.context_set)(self.context) != 0 || (self.driver.context_sync)() != 0 {
+            let synced = (self.driver.context_set)(self.context) == 0
+                && (self.driver.context_sync)() == 0;
+            if had_previous && previous != self.context {
+                let _ = (self.driver.context_set)(previous);
+            }
+            if !synced {
+                std::mem::forget(self.driver.clone());
+                self.context = null_mut();
+                return false;
+            }
+            true
+        }
+    }
+
+    /// Phase 2 of teardown: destroy all graphs, modules, events, streams, and device/host
+    /// mappings after every rank has drained and host offload/Engram threads have joined,
+    /// while peer contexts and shared VA reservations remain alive.
+    pub(super) fn destroy_execution_resources(&mut self) -> bool {
+        if self.context.is_null() {
+            return true;
+        }
+        unsafe {
+            let mut previous = null_mut();
+            let had_previous = (self.driver.context_get)(&mut previous) == 0;
+            if (self.driver.context_set)(self.context) != 0 {
                 if had_previous && previous != self.context {
                     let _ = (self.driver.context_set)(previous);
                 }
@@ -1921,7 +2210,7 @@ impl NativeResources {
         }
     }
 
-    /// Phase 2 of teardown: destroy green contexts, release VA reservations, and destroy or
+    /// Phase 3 of teardown: destroy green contexts, release VA reservations, and destroy or
     /// release this rank's CUDA context.
     pub(super) fn release_reservations_and_context(&mut self) {
         if self.context.is_null() {
@@ -1967,7 +2256,7 @@ impl Drop for NativeResources {
     fn drop(&mut self) {
         // SAFETY: This owner is the sole resource destroyer. On a failed drain,
         // retain the driver and all GPU resources until process termination.
-        if self.release_execution_resources() {
+        if self.drain_execution_context() && self.destroy_execution_resources() {
             self.release_reservations_and_context();
         }
     }
@@ -2152,5 +2441,341 @@ mod persisting_l2_limit_tests {
         )
         .unwrap();
         assert_eq!(requested, [(0, 4096)]);
+    }
+}
+
+#[cfg(test)]
+mod peer_usage_tests {
+    use super::*;
+    use format::{Allocation, Attribute, BatchMemOpEntry, Function, Module};
+
+    fn storage(address: u64, nbytes: usize, memory: Memory) -> Storage {
+        Storage {
+            base: address,
+            address,
+            nbytes,
+            memory,
+            fixed: true,
+            mappings: Vec::new(),
+        }
+    }
+
+    fn minimal_core(allocations: Vec<Allocation>, functions: Vec<Function>) -> Core {
+        Core {
+            resources: HashMap::new(),
+            architecture: [12, 0],
+            allocations,
+            modules: vec![Module {
+                name: "mod0".into(),
+                file: "mod0.cubin".into(),
+                globals: Vec::new(),
+            }],
+            functions,
+            graphs: Vec::new(),
+            reservations: Vec::new(),
+            execution: None,
+            context: format::Context::default(),
+            events: Vec::new(),
+        }
+    }
+
+    fn alloc_desc(
+        name: &str,
+        address: u64,
+        nbytes: usize,
+        memory: Memory,
+        relocations: Vec<Relocation>,
+    ) -> Allocation {
+        Allocation {
+            name: name.into(),
+            nbytes,
+            alignment: 256,
+            file: None,
+            data_spans: Vec::new(),
+            sources: Vec::new(),
+            relocations,
+            address: Some(address),
+            memory,
+            sizing: None,
+        }
+    }
+
+    #[test]
+    fn node_peer_usage_distinguishes_peer_copy_nodes_from_kernel_and_table_peer_access() {
+        let peer_addr = 0x0000_7f00_1000_0000u64;
+        let table_addr = 0x0000_7f00_2000_0000u64;
+        let reloc_table_addr = 0x0000_7f00_3000_0000u64;
+        let local_addr = 0x0000_7f00_4000_0000u64;
+
+        let mut allocations = HashMap::new();
+        allocations.insert("peer_slab".into(), storage(peer_addr, 4096, Memory::Peer));
+        allocations.insert("rank_data".into(), storage(table_addr, 4096, Memory::Device));
+        allocations.insert(
+            "reloc_table".into(),
+            storage(reloc_table_addr, 4096, Memory::Device),
+        );
+        allocations.insert("local_buf".into(), storage(local_addr, 4096, Memory::Device));
+
+        let core = minimal_core(
+            vec![
+                alloc_desc("peer_slab", peer_addr, 4096, Memory::Peer, vec![]),
+                alloc_desc("rank_data", table_addr, 4096, Memory::Device, vec![]),
+                alloc_desc(
+                    "reloc_table",
+                    reloc_table_addr,
+                    4096,
+                    Memory::Device,
+                    vec![Relocation {
+                        offset: 0,
+                        target: Reference {
+                            allocation: "peer_slab".into(),
+                            offset: 64,
+                        },
+                        kind: RelocationKind::Pointer,
+                    }],
+                ),
+                alloc_desc("local_buf", local_addr, 4096, Memory::Device, vec![]),
+            ],
+            vec![
+                Function {
+                    id: 0,
+                    module: "mod0".into(),
+                    symbol: "k0".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                },
+                Function {
+                    id: 1,
+                    module: "peer_mod".into(),
+                    symbol: "k1".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                },
+            ],
+        );
+
+        let peer_intervals = peer_address_intervals(&allocations);
+        let mut table_bytes = vec![0u8; 32];
+        table_bytes[8..16].copy_from_slice(&(peer_addr + 128).to_le_bytes());
+        assert!(contains_interval_address(&table_bytes, &peer_intervals, Some(0)));
+        assert!(!contains_interval_address(&[0u8; 32], &peer_intervals, Some(0)));
+
+        let payload_peer_tables: HashSet<String> = ["rank_data".to_string()].into_iter().collect();
+        let (peer_refs, peer_ref_intervals) =
+            collect_peer_referencing_allocations(&core, &allocations, &payload_peer_tables);
+        assert!(peer_refs.contains("peer_slab"));
+        assert!(peer_refs.contains("rank_data"));
+        assert!(peer_refs.contains("reloc_table"));
+        assert!(!peer_refs.contains("local_buf"));
+
+        let function_modules: HashMap<usize, &str> =
+            core.functions.iter().map(|f| (f.id, f.module.as_str())).collect();
+        let peer_modules: HashSet<String> = ["peer_mod".to_string()].into_iter().collect();
+
+        // 1. Copy Engine Node::Copy with Memory::Peer sets BOTH flags.
+        let peer_copy = Node::Copy {
+            source: Reference {
+                allocation: "local_buf".into(),
+                offset: 0,
+            },
+            destination: Reference {
+                allocation: "peer_slab".into(),
+                offset: 0,
+            },
+            nbytes: 64,
+        };
+        assert_eq!(
+            node_peer_usage(
+                &peer_copy,
+                &function_modules,
+                &allocations,
+                &peer_refs,
+                &peer_ref_intervals,
+                &peer_modules,
+            ),
+            (true, true)
+        );
+
+        // 2. Local Node::Copy sets neither flag.
+        let local_copy = Node::Copy {
+            source: Reference {
+                allocation: "local_buf".into(),
+                offset: 0,
+            },
+            destination: Reference {
+                allocation: "local_buf".into(),
+                offset: 128,
+            },
+            nbytes: 64,
+        };
+        assert_eq!(
+            node_peer_usage(
+                &local_copy,
+                &function_modules,
+                &allocations,
+                &peer_refs,
+                &peer_ref_intervals,
+                &peer_modules,
+            ),
+            (false, false)
+        );
+
+        // 3. Kernel passing raw fixed Memory::Peer address (e.g., PCIeTwoShotBF16) sets peer_access only.
+        let kernel_inline_peer = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: (peer_addr + 256).to_le_bytes().to_vec(),
+                relocations: vec![],
+            }],
+            attributes: vec![],
+        };
+        assert_eq!(
+            node_peer_usage(
+                &kernel_inline_peer,
+                &function_modules,
+                &allocations,
+                &peer_refs,
+                &peer_ref_intervals,
+                &peer_modules,
+            ),
+            (false, true)
+        );
+
+        // 4. Kernel passing raw address into payload-scanned rank_data table (e.g., PCIeOneshotAllReducePool).
+        let kernel_rank_data = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: (table_addr + 128).to_le_bytes().to_vec(),
+                relocations: vec![],
+            }],
+            attributes: vec![],
+        };
+        assert_eq!(
+            node_peer_usage(
+                &kernel_rank_data,
+                &function_modules,
+                &allocations,
+                &peer_refs,
+                &peer_ref_intervals,
+                &peer_modules,
+            ),
+            (false, true)
+        );
+
+        // 5. Kernel with relocation into reloc_table or peer_slab via attribute.
+        let kernel_attr_reloc = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: local_addr.to_le_bytes().to_vec(),
+                relocations: vec![],
+            }],
+            attributes: vec![Attribute {
+                id: 1,
+                value: Blob {
+                    data: vec![0u8; 64],
+                    relocations: vec![Relocation {
+                        offset: 0,
+                        target: Reference {
+                            allocation: "reloc_table".into(),
+                            offset: 0,
+                        },
+                        kind: RelocationKind::Pointer,
+                    }],
+                },
+            }],
+        };
+        assert_eq!(
+            node_peer_usage(
+                &kernel_attr_reloc,
+                &function_modules,
+                &allocations,
+                &peer_refs,
+                &peer_ref_intervals,
+                &peer_modules,
+            ),
+            (false, true)
+        );
+
+        // 6. Kernel in a module whose global references Memory::Peer.
+        let kernel_peer_module = Node::Kernel {
+            function: 1,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: local_addr.to_le_bytes().to_vec(),
+                relocations: vec![],
+            }],
+            attributes: vec![],
+        };
+        assert_eq!(
+            node_peer_usage(
+                &kernel_peer_module,
+                &function_modules,
+                &allocations,
+                &peer_refs,
+                &peer_ref_intervals,
+                &peer_modules,
+            ),
+            (false, true)
+        );
+
+        // 7. BatchMemOp referencing a peer allocation sets peer_access only.
+        let peer_batch_mem_op = Node::BatchMemOp {
+            flags: 0,
+            operations: vec![BatchMemOpEntry {
+                operation: 2,
+                address: Some(Reference {
+                    allocation: "peer_slab".into(),
+                    offset: 0,
+                }),
+                value: 1,
+                flags: 0,
+            }],
+        };
+        assert_eq!(
+            node_peer_usage(
+                &peer_batch_mem_op,
+                &function_modules,
+                &allocations,
+                &peer_refs,
+                &peer_ref_intervals,
+                &peer_modules,
+            ),
+            (false, true)
+        );
+
+        // 8. Purely local kernel sets neither flag.
+        let local_kernel = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: local_addr.to_le_bytes().to_vec(),
+                relocations: vec![],
+            }],
+            attributes: vec![],
+        };
+        assert_eq!(
+            node_peer_usage(
+                &local_kernel,
+                &function_modules,
+                &allocations,
+                &peer_refs,
+                &peer_ref_intervals,
+                &peer_modules,
+            ),
+            (false, false)
+        );
     }
 }

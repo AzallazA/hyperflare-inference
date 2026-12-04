@@ -57,7 +57,7 @@ impl NativeResources {
                     .iter()
                     .position(|name| *name == g.name)
                     .ok_or_else(|| invalid("execution references an unknown graph"))?;
-                peer_copy_graphs.push(self.peer_copy_graphs.get(index).copied().unwrap_or(false));
+                peer_copy_graphs.push(self.graph_uses_copy_gate(index));
                 let lazy = self.lazy_templates.get(index).copied().flatten();
                 lazy_graphs.push(lazy);
                 let handle = lazy.map_or(self.executables[index] as usize, |tpl| tpl.template);
