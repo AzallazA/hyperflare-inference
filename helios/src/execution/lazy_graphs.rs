@@ -40,11 +40,12 @@ use crate::cache::Fence;
 
 /// Toggle deferred instantiation/upload for all lazy graphs (`1` default, `0` eager).
 pub const LAZY_PREFILL_GRAPHS_ENV: &str = "FLARE_LAZY_PREFILL_GRAPHS";
-/// Maximum concurrently uploaded lazy prefill/vision `CUgraphExec`s per rank (`3` default, `3..=64`).
-/// Wave 26 FC26-1: With `terminal_prefill18432` eager (P3) and aged-LFU protecting `prefill18432`,
-/// 3 slots @ 9 MiB cap (27 MiB reserve) avoids prefill thrashing while reclaiming 13 MiB vs Wave 25.
+/// Maximum concurrently uploaded lazy prefill/vision `CUgraphExec`s per rank (`4` default, `3..=64`).
+/// Wave 27 PF27-1/PF27-7: With `prefill18432` pinned eager (net 0 MiB swap from rarely-hit
+/// `terminal_prefill18432`), 4 lazy prefill slots @ 9 MiB cap (36 MiB reserve) holds all 4 hot
+/// prefill/tail buckets without thrashing.
 pub const LAZY_PREFILL_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_PREFILL_CACHE_SLOTS";
-pub const DEFAULT_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
+pub const DEFAULT_LAZY_PREFILL_CACHE_SLOTS: usize = 4;
 pub const MIN_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
 pub const MAX_LAZY_PREFILL_CACHE_SLOTS: usize = 64;
 
@@ -56,8 +57,10 @@ pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 9;
 pub const MIN_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 4;
 pub const MAX_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 64;
 
-/// Wave 22A P3: Keep the largest `terminal_prefill` graph eagerly instantiated/uploaded at
-/// startup (`1` default, `0` defer) to eliminate the ~53.5 ms Chunk 7→8 cold upload stall.
+/// Wave 27 PF27-1/PF27-7: Keep the largest base `prefill` graph (`prefill18432` on DS41; falling
+/// back to the largest `terminal_prefill` when no `prefill` graph exists) eagerly instantiated and
+/// uploaded at startup (`1` default, `0` defer) — net 0 MiB swap from rarely-hit
+/// `terminal_prefill18432` that eliminates cold upload stalls and cost poisoning on 18K chunks.
 pub const LAZY_EAGER_TERMINAL_PREFILL_ENV: &str = "FLARE_LAZY_EAGER_TERMINAL_PREFILL";
 
 /// Wave 26 FC26-1: Retire evicted lazy `CUgraphExec`s on a rank-local background thread after
@@ -372,16 +375,28 @@ pub(crate) fn select_deferred_graphs<'a>(
         return selection;
     }
 
-    let pinned_terminal = if eager_terminal_prefill {
+    // Wave 27 PF27-1/PF27-7: Pin the largest base non-terminal `prefill` graph (`prefill18432` on
+    // DS41) eager — a net 0 MiB swap from rarely-hit `terminal_prefill18432` — preferring base
+    // graphs over `-split-ctx` variants and falling back to the largest `terminal_prefill` when a
+    // catalog has no `prefill` graphs.
+    let pick_largest_base = |kind: &str| {
         graphs
             .iter()
-            .filter(|g| g.kind == "terminal_prefill" && !excluded.contains(g.name))
+            .filter(|g| g.kind == kind && !excluded.contains(g.name))
             .max_by(|a, b| {
                 a.token_capacity
                     .cmp(&b.token_capacity)
+                    .then_with(|| {
+                        crate::model::catalog::context_variant(a.name)
+                            .is_none()
+                            .cmp(&crate::model::catalog::context_variant(b.name).is_none())
+                    })
                     .then_with(|| a.name.cmp(b.name))
             })
             .map(|g| g.name)
+    };
+    let pinned_prefill = if eager_terminal_prefill {
+        pick_largest_base("prefill").or_else(|| pick_largest_base("terminal_prefill"))
     } else {
         None
     };
@@ -390,7 +405,7 @@ pub(crate) fn select_deferred_graphs<'a>(
         if excluded.contains(g.name) {
             continue;
         }
-        if is_lazy_graph_kind(g.kind) && Some(g.name) != pinned_terminal {
+        if is_lazy_graph_kind(g.kind) && Some(g.name) != pinned_prefill {
             selection.prefill.insert(g.name);
         }
     }
@@ -982,10 +997,10 @@ mod tests {
 
     #[test]
     fn cache_slots_and_caps_parsing_default_and_clamp_to_safe_bounds() {
-        assert_eq!(parse_lazy_prefill_cache_slots(None), 3);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("")), 3);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("invalid")), 3);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("0")), 3);
+        assert_eq!(parse_lazy_prefill_cache_slots(None), 4);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("")), 4);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("invalid")), 4);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("0")), 4);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("1")), 3);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("2")), 3);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("3")), 3);
@@ -1071,12 +1086,12 @@ mod tests {
             .collect();
         let excluded = HashSet::new();
 
-        // Default Wave 22A policy: P3 eager terminal_prefill + V1 HotOnly speculative.
+        // Wave 27 PF27-1/PF27-7: Pin largest non-terminal `prefill` (`prefill18432`) eager
+        // (net 0 MiB swap from `terminal_prefill18432`) + V1 HotOnly speculative.
         let sel = select_deferred_graphs(&specs, &excluded, true, true, LazySpecPolicy::HotOnly);
-        // P3: terminal_prefill18432 stays eager; all 14 prefill + 5 vision graphs stay lazy.
-        assert!(!sel.prefill.contains("terminal_prefill18432"));
+        assert!(!sel.prefill.contains("prefill18432"));
         assert_eq!(sel.prefill.len(), 19);
-        assert!(sel.prefill.contains("prefill18432"));
+        assert!(sel.prefill.contains("terminal_prefill18432"));
         assert!(sel.prefill.contains("vision9216"));
 
         // V1: 56 of 71 speculative graphs deferred (~177 MiB gross), 15 hot anchors stay eager.
@@ -1122,8 +1137,9 @@ mod tests {
             assert_eq!(sel.is_deferred(lifecycle), None);
         }
 
-        // Disabling P3 defers terminal_prefill18432 again (20 prefill/vision graphs).
+        // Disabling eager prefill pin defers all 20 prefill/vision graphs.
         let no_p3 = select_deferred_graphs(&specs, &excluded, true, false, LazySpecPolicy::Disabled);
+        assert!(no_p3.prefill.contains("prefill18432"));
         assert!(no_p3.prefill.contains("terminal_prefill18432"));
         assert_eq!(no_p3.prefill.len(), 20);
         assert!(no_p3.speculative.is_empty());
@@ -1173,6 +1189,40 @@ mod tests {
         assert!(!sel.prefill.contains("terminal_prefill18432"));
         assert!(sel.prefill.contains("terminal_prefill512"));
         assert!(sel.prefill.contains("terminal_prefill4096"));
+    }
+
+    #[test]
+    fn eager_prefill_pin_prefers_base_prefill_over_context_variant_and_terminal_prefill() {
+        let specs = [
+            LazyGraphSpec {
+                name: "prefill18432",
+                kind: "prefill",
+                batch_capacity: 1,
+                token_capacity: 18432,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "prefill18432-split-ctx32768",
+                kind: "prefill",
+                batch_capacity: 1,
+                token_capacity: 18432,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "terminal_prefill18432",
+                kind: "terminal_prefill",
+                batch_capacity: 1,
+                token_capacity: 18432,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+        ];
+        let sel = select_deferred_graphs(&specs, &HashSet::new(), true, true, LazySpecPolicy::HotOnly);
+        assert!(!sel.prefill.contains("prefill18432"));
+        assert!(sel.prefill.contains("prefill18432-split-ctx32768"));
+        assert!(sel.prefill.contains("terminal_prefill18432"));
     }
 
     #[test]

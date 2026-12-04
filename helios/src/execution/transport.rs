@@ -874,11 +874,16 @@ pub struct ExecutionTiming {
     pub wall_ns: u64,
     /// Another frame was outstanding when this frame was dispatched.
     pub queued: bool,
+    /// At least one rank performed a cold lazy-graph instantiation/upload before launching this
+    /// frame. Cold graph builds inflate `wall_ns` and cross-rank GPU event skew and must not
+    /// poison steady-state cost models (`PF27-7`).
+    pub cold_graph_build: bool,
 }
 
 impl ExecutionTiming {
     pub(crate) fn merge_rank(&mut self, rank: usize, peer: Self) -> Result<()> {
         self.gpu_ns[rank] = peer.gpu_ns[0];
+        self.cold_graph_build |= peer.cold_graph_build;
         match (&mut self.readiness, peer.readiness) {
             (Some(local), Some(remote)) => local.merge(remote),
             (None, None) => Ok(()),
@@ -897,6 +902,7 @@ struct Pending {
     grammar: bool,
     dispatched: Instant,
     queued: bool,
+    cold_graph_build: bool,
 }
 
 struct Frame {
@@ -1668,6 +1674,7 @@ impl GraphExecutor {
             grammar: blocks_following,
             dispatched,
             queued,
+            cold_graph_build: false,
         });
         self.next_sequence += 1;
         let lazy_template = self
@@ -1678,6 +1685,7 @@ impl GraphExecutor {
             .flatten();
         let completed_fence = self.completed;
         let mut deferred_evict: Option<usize> = None;
+        let mut cold_graph_build = false;
         let mut operation = || -> Result<()> {
             // Resolve any deferred prefill/vision/speculative executable before recording
             // `started` so one-time cold upload stays outside GPU graph duration timing and any
@@ -1697,8 +1705,11 @@ impl GraphExecutor {
                         completed_fence,
                         // SAFETY: The template handle is validated by the manifest and owned by
                         // `NativeResources` for the entire lifetime of `GraphExecutor`.
-                        || unsafe {
-                            model.instantiate_and_upload_graph(template.template, template.flags)
+                        || {
+                            cold_graph_build = true;
+                            unsafe {
+                                model.instantiate_and_upload_graph(template.template, template.flags)
+                            }
                         },
                         || model.synchronize(),
                         || destroyer.flush(),
@@ -1716,8 +1727,11 @@ impl GraphExecutor {
                         completed_fence,
                         // SAFETY: The template handle is validated by the manifest and owned by
                         // `NativeResources` for the entire lifetime of `GraphExecutor`.
-                        || unsafe {
-                            model.instantiate_and_upload_graph(template.template, template.flags)
+                        || {
+                            cold_graph_build = true;
+                            unsafe {
+                                model.instantiate_and_upload_graph(template.template, template.flags)
+                            }
                         },
                         || model.synchronize(),
                         // SAFETY: `LazyGraphCache::resolve` guarantees the evicted executable's
@@ -1728,6 +1742,9 @@ impl GraphExecutor {
             } else {
                 graph.handle
             };
+            if let Some(pending) = frame.pending.as_mut() {
+                pending.cold_graph_build = cold_graph_build;
+            }
             // Validated destinations are disjoint, so copies within a batch do
             // not depend on each other. Omitted input ranges remain untouched.
             resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
@@ -1998,6 +2015,7 @@ impl GraphExecutor {
                     .as_nanos()
                     .min(u64::MAX as u128) as u64,
                 queued: pending.queued,
+                cold_graph_build: pending.cold_graph_build,
             },
             records,
             logprobs,

@@ -1358,9 +1358,10 @@ impl RequestScheduler {
     /// Whether `plan` must wait for the in-flight execution queue to drain empty before
     /// submission.
     ///
-    /// - `TerminalPrefill` still sets `requires_feedback = true` so nothing can follow it until
-    ///   completion, but may overlap H2D/Engram preparation behind a preceding non-feedback
-    ///   `Prefill` chunk when no grammar, checkpoint cut, logprob, probe, or stale cost barrier
+    /// - `TerminalPrefill` and sampling `Prefill` tail chunks (`PF27-1`) still set
+    ///   `requires_feedback = true` so nothing can follow them until completion, but may
+    ///   overlap H2D/Engram preparation behind a preceding non-feedback `Prefill` chunk when
+    ///   no grammar, checkpoint cut, logprob, completion input, probe, or stale cost barrier
     ///   is active.
     /// - Wave 26 FC26-4: `Init` and `Resume` likewise keep `requires_feedback = true` (blocking
     ///   following frames until their state transition completes), but may chain behind an
@@ -1378,6 +1379,26 @@ impl RequestScheduler {
         );
         match plan.kind {
             GraphKind::TerminalPrefill => {
+                !self
+                    .submissions
+                    .values()
+                    .all(|step| step.kind == GraphKind::Prefill && !step.requires_feedback)
+                    || self
+                        .capabilities
+                        .completion_inputs
+                        .iter()
+                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+                    || plan.lanes.iter().any(|lane| {
+                        self.request(lane.request).map_or(true, |request| {
+                            request.grammar_constrained
+                                || request.prompt_logprobs
+                                || request.checkpoint_capture.is_some()
+                        })
+                    })
+                    || !self.costs.is_fresh(cost::Key::from_step(plan))
+                    || plan.origin.is_probe()
+            }
+            GraphKind::Prefill if self.plan_requires_feedback(plan) => {
                 !self
                     .submissions
                     .values()

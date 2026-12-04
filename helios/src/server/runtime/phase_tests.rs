@@ -2615,6 +2615,7 @@ fn observe_prefill(worker: &mut Worker<'_>, cap: usize, work: usize, pos: u64, n
             gpu_ns,
             wall_ns: ns,
             queued: false,
+            cold_graph_build: false,
             readiness: None,
         },
     );
@@ -11291,6 +11292,7 @@ fn observe_prefill_rate_updates_on_half_filled_single_lane_prefill_and_skips_par
         gpu_ns,
         wall_ns: 10_000_000,
         queued: false,
+        cold_graph_build: false,
         readiness: None,
     };
 

@@ -19,13 +19,18 @@ thread_local! {
 }
 
 pub(crate) fn observed_duration_ns(timing: ExecutionTiming) -> Option<u64> {
-    timing
-        .gpu_ns
-        .into_iter()
-        .flatten()
-        .max()
-        .filter(|ns| *ns > 0)
-        .map(|ns| if timing.queued { ns } else { ns.max(timing.wall_ns) })
+    let gpu = if timing.cold_graph_build {
+        timing.gpu_ns.into_iter().flatten().filter(|ns| *ns > 0).min()
+    } else {
+        timing.gpu_ns.into_iter().flatten().max().filter(|ns| *ns > 0)
+    };
+    gpu.map(|ns| {
+        if timing.queued || timing.cold_graph_build {
+            ns
+        } else {
+            ns.max(timing.wall_ns)
+        }
+    })
 }
 
 /// Prefers the shortest positive measured duration, yielding `0` only when every
@@ -1124,7 +1129,16 @@ impl ActionCosts {
         timing: ExecutionTiming,
         prefill: Option<(usize, u64)>,
     ) {
-        let Some(raw_sample) = timing.gpu_ns.into_iter().flatten().max().filter(|n| *n > 0) else {
+        let raw_sample = if timing.cold_graph_build {
+            // Cold lazy-graph instantiation/destroy/upload introduces asymmetric per-rank
+            // launch skew: earlier ranks start their CUDA event and stall at the first
+            // collective waiting for the slowest instantiator, while the slowest instantiator
+            // measures the true GPU replay duration (`min` positive across ranks).
+            timing.gpu_ns.into_iter().flatten().filter(|n| *n > 0).min()
+        } else {
+            timing.gpu_ns.into_iter().flatten().max().filter(|n| *n > 0)
+        };
+        let Some(raw_sample) = raw_sample else {
             return;
         };
         let sample = raw_sample.saturating_sub(timing.readiness.map_or(0, |intervals| intervals.wait_ns()));
@@ -1134,6 +1148,12 @@ impl ActionCosts {
         if let Some(&index) = self.index.get(&key) {
             let estimate = &mut self.entries[index].1;
             let fresh = estimate.fresh(self.now_ns, self.ttl_ns);
+            // Never let a cold lazy-graph rebuild perturb an already-measured fresh steady-state
+            // cost model; still allow cold discovery (`nanos == 0`) or stale refresh (`!fresh`)
+            // using the skew-free `gpu_ns.min()` above.
+            if timing.cold_graph_build && estimate.nanos > 0 && fresh {
+                return;
+            }
             if let Some(model) = estimate.prefill.as_mut() {
                 let (work, start_position) = prefill.unwrap_or((key.tokens, 0));
                 estimate.nanos = model.observe(sample, work, start_position, fresh);
@@ -1313,7 +1333,7 @@ mod tests {
         gpu_ns[0] = Some(550_000);
         multi.observe(
             &step_b1,
-            ExecutionTiming { gpu_ns, wall_ns: 550_000, queued: false, readiness: None },
+            ExecutionTiming { gpu_ns, wall_ns: 550_000, queued: false, cold_graph_build: false, readiness: None },
         );
         assert_eq!(multi.measured_duration(GraphKind::Snapshot, 1), Some(550_000));
     }
@@ -1359,6 +1379,7 @@ mod tests {
                 gpu_ns,
                 wall_ns: ns,
                 queued: false,
+                cold_graph_build: false,
                 readiness: None,
             }
         };
@@ -1464,6 +1485,7 @@ mod tests {
                 gpu_ns,
                 wall_ns: ns,
                 queued: false,
+                cold_graph_build: false,
                 readiness: None,
             }
         };
@@ -1551,6 +1573,7 @@ mod tests {
                 gpu_ns,
                 wall_ns: ns,
                 queued: false,
+                cold_graph_build: false,
                 readiness: None,
             }
         };
@@ -1652,7 +1675,7 @@ mod tests {
         let timing = |ns: u64| {
             let mut gpu_ns = [None; 16];
             gpu_ns[0] = Some(ns);
-            ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None }
+            ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, cold_graph_build: false, readiness: None }
         };
 
         let graphs = vec![
@@ -1722,7 +1745,7 @@ mod tests {
         let timing = |ns: u64| {
             let mut gpu_ns = [None; 16];
             gpu_ns[0] = Some(ns);
-            ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None }
+            ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, cold_graph_build: false, readiness: None }
         };
 
         let build = |prefill_first: bool, with_lo: bool| -> ActionCosts {
@@ -1838,7 +1861,7 @@ mod tests {
         let timing = |ns: u64| {
             let mut gpu_ns = [None; 16];
             gpu_ns[0] = Some(ns);
-            ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None }
+            ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, cold_graph_build: false, readiness: None }
         };
 
         let scored_graphs = vec![
@@ -1914,6 +1937,7 @@ mod tests {
                 gpu_ns,
                 wall_ns: ns,
                 queued: false,
+                cold_graph_build: false,
                 readiness: None,
             }
         };
@@ -2031,5 +2055,90 @@ mod tests {
         costs.observe(&mixed_step(4, 1, 2048, Some((128, 0))), make_test_timing(20_000_000));
         let guarded = costs.mixed_duration(4, 1, 2048, 2048, 0).unwrap();
         assert_eq!(guarded, 80_000_000);
+    }
+
+    #[test]
+    fn cold_graph_build_excludes_wall_and_skew_from_prefill_cost_model() {
+        use crate::execution::ExecutionTiming;
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+
+        let make_prefill = |name: &str, cap: usize| GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let step_for = |cap: usize, tokens: usize, start_position: u64| ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position,
+                tokens,
+            }],
+            requires_feedback: true,
+        };
+
+        let graphs = vec![make_prefill("p12288", 12288), make_prefill("p18432", 18432)];
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        let ttl = 60_000_000_000u64;
+        costs.advance_to(1_000_000_000, ttl);
+
+        // Cold discovery with asymmetric TP3 instantiate skew:
+        // Rank 0 finished instantiate early and stalled at collective (405 ms),
+        // Rank 2 finished instantiate last and measured actual GPU execution (360 ms),
+        // wall_ns includes full 50 ms cold build (410 ms).
+        let mut cold_gpu = [None; 16];
+        cold_gpu[0] = Some(405_000_000);
+        cold_gpu[1] = Some(382_000_000);
+        cold_gpu[2] = Some(360_000_000);
+        let cold_timing = ExecutionTiming {
+            gpu_ns: cold_gpu,
+            wall_ns: 410_000_000,
+            queued: false,
+            cold_graph_build: true,
+            readiness: None,
+        };
+        // observed_duration_ns must exclude cold wall_ns AND cross-rank skew.
+        assert_eq!(super::observed_duration_ns(cold_timing), Some(360_000_000));
+        costs.observe(&step_for(18432, 18432, 0), cold_timing);
+        assert_eq!(
+            costs.prefill_duration(GraphKind::Prefill, 18432, 18432, 0),
+            Some(360_000_000),
+            "cold discovery must use skew-free gpu_ns.min()"
+        );
+
+        // Once warm and fresh, a subsequent cold rebuild (e.g. after cache eviction) must NOT
+        // perturb the fresh steady-state PrefillCostModel even if all ranks measure higher.
+        let mut hot_evict_gpu = [None; 16];
+        hot_evict_gpu[0] = Some(450_000_000);
+        hot_evict_gpu[1] = Some(440_000_000);
+        hot_evict_gpu[2] = Some(430_000_000);
+        let rebuild_timing = ExecutionTiming {
+            gpu_ns: hot_evict_gpu,
+            wall_ns: 490_000_000,
+            queued: false,
+            cold_graph_build: true,
+            readiness: None,
+        };
+        costs.observe(&step_for(18432, 18432, 0), rebuild_timing);
+        assert_eq!(
+            costs.prefill_duration(GraphKind::Prefill, 18432, 18432, 0),
+            Some(360_000_000),
+            "fresh steady-state prefill cost must ignore subsequent cold rebuilds"
+        );
     }
 }

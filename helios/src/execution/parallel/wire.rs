@@ -420,7 +420,10 @@ pub(super) fn completion(value: &FrameCompletion) -> Vec<u8> {
     number(&mut bytes, usize::from(value.timing.gpu_ns[0].is_some()));
     number(&mut bytes, value.timing.gpu_ns[0].unwrap_or(0) as usize);
     number(&mut bytes, value.timing.wall_ns as usize);
-    number(&mut bytes, usize::from(value.timing.queued));
+    number(
+        &mut bytes,
+        usize::from(value.timing.queued) | (usize::from(value.timing.cold_graph_build) << 1),
+    );
     number(&mut bytes, value.timing.readiness.map_or(0, |samples| samples.len));
     if let Some(samples) = value.timing.readiness {
         for pair in &samples.intervals[..samples.len] {
@@ -480,8 +483,8 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
     let present = reader.number()?;
     let gpu_ns = reader.number()? as u64;
     let wall_ns = reader.number()? as u64;
-    let queued = reader.number()?;
-    if present > 1 || queued > 1 || (present == 0 && gpu_ns != 0) {
+    let flags = reader.number()?;
+    if present > 1 || flags > 3 || (present == 0 && gpu_ns != 0) {
         return Err(invalid("invalid rank timing interval"));
     }
     let count = reader.number()?;
@@ -519,6 +522,7 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
             None,
         ],
         wall_ns,
-        queued: queued == 1,
+        queued: (flags & 1) != 0,
+        cold_graph_build: (flags & 2) != 0,
     })
 }
