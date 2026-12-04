@@ -932,11 +932,17 @@ impl Readback {
         })
     }
 
+    fn device_copy_destination(&self) -> Option<u64> {
+        match self {
+            Self::MappedHost { .. } => None,
+            Self::DeviceCopy(host) => Some(host.address() as u64),
+        }
+    }
+
+    #[cfg(test)]
     unsafe fn enqueue_copy(&self, stream: &Stream, source: usize, nbytes: usize) -> Result<()> {
         match self {
             Self::MappedHost { .. } => Ok(()),
-            // SAFETY: The caller retains the device source and this pinned
-            // destination until the transfer stream completes.
             Self::DeviceCopy(host) => unsafe { stream.download(host, source, nbytes) },
         }
     }
@@ -969,6 +975,73 @@ impl Readback {
             }
             Self::DeviceCopy(host) => host.bytes(),
         }
+    }
+}
+
+/// Wave 27 DN27-9: Stack-allocated batcher coalescing linear per-frame DtoH telemetry readbacks
+/// (`completion_records`, `proposal_confidence`, `completion_speculative_survival`,
+/// `readiness_timestamps`, `prompt_logprobs`) into one `cuMemcpyBatchAsync_v2` call (with
+/// automatic `BATCH_BYTES` chunking for large readbacks and zero heap allocation).
+struct ReadbackCopyBatch {
+    destinations: [u64; 8],
+    sources: [u64; 8],
+    sizes: [usize; 8],
+    len: usize,
+    bytes: usize,
+}
+
+impl ReadbackCopyBatch {
+    fn new() -> Self {
+        Self {
+            destinations: [0; 8],
+            sources: [0; 8],
+            sizes: [0; 8],
+            len: 0,
+            bytes: 0,
+        }
+    }
+
+    fn push_and_flush(
+        &mut self,
+        destination: u64,
+        source: u64,
+        nbytes: usize,
+        submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if nbytes == 0 {
+            return Ok(());
+        }
+        let mut offset = 0usize;
+        while offset < nbytes {
+            if self.len == self.sizes.len() || self.bytes == BATCH_BYTES {
+                self.flush(submit)?;
+            }
+            let chunk = (nbytes - offset).min(BATCH_BYTES - self.bytes);
+            self.destinations[self.len] = destination + offset as u64;
+            self.sources[self.len] = source + offset as u64;
+            self.sizes[self.len] = chunk;
+            self.len += 1;
+            self.bytes += chunk;
+            offset += chunk;
+        }
+        Ok(())
+    }
+
+    fn flush(
+        &mut self,
+        submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let count = self.len;
+        self.len = 0;
+        self.bytes = 0;
+        submit(
+            &self.destinations[..count],
+            &self.sources[..count],
+            &self.sizes[..count],
+        )
     }
 }
 
@@ -1774,16 +1847,72 @@ impl GraphExecutor {
             resources.copy.wait(&frame.produced)?;
             let address = self.manifest.buffer("completion_records")?.address
                 + index * self.manifest.completion_bytes();
-            // SAFETY: The manifest bounds both completion rows; index selects one
-            // row in that retained allocation. The copy stream waits for the model
-            // event, and the pinned output is not read or reused before transferred
-            // completes. Shutdown drains both streams before releasing either owner.
+            // SAFETY: The manifest bounds all completion/sidecar rows; index selects one
+            // row in each retained allocation. The copy stream waits for the model event,
+            // and pinned destinations are not read or reused before `transferred` completes.
+            // Shutdown drains both streams before releasing any owner.
+            // Wave 27 DN27-9: Coalesce all linear DtoH telemetry readbacks into one
+            // `cuMemcpyBatchAsync_v2` submission on the copy stream.
             unsafe {
-                resources.copy.download(
-                    &frame.output,
-                    address,
+                let mut downloads = ReadbackCopyBatch::new();
+                let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
+                    resources.copy.copy_batch(dst, src, sizes)
+                };
+                downloads.push_and_flush(
+                    frame.output.address() as u64,
+                    address as u64,
                     self.manifest.completion_bytes(),
+                    &mut submit_downloads,
                 )?;
+                if prompt_rows != 0 {
+                    let b = self.manifest.buffer("prompt_logprobs")?;
+                    if let Some(dst) = frame.prompt_logprobs.as_ref().unwrap().device_copy_destination() {
+                        downloads.push_and_flush(
+                            dst,
+                            (b.address + index * b.nbytes / 2) as u64,
+                            prompt_rows * super::PROMPT_FIELDS * 4,
+                            &mut submit_downloads,
+                        )?;
+                    }
+                }
+                if graph.confidence_width > 0 {
+                    let confidence = self.manifest.buffer("proposal_confidence")?;
+                    if let Some(dst) = frame.confidence.as_ref().unwrap().device_copy_destination() {
+                        downloads.push_and_flush(
+                            dst,
+                            (confidence.address + index * confidence.nbytes / 2) as u64,
+                            confidence.nbytes / 2,
+                            &mut submit_downloads,
+                        )?;
+                    }
+                }
+                if reads_speculative_survival(graph) {
+                    if let Some(readback) = &frame.survival {
+                        let buffer = self.manifest.buffer("completion_speculative_survival")?;
+                        if let Some(dst) = readback.device_copy_destination() {
+                            downloads.push_and_flush(
+                                dst,
+                                (buffer.address + index * buffer.nbytes / 2) as u64,
+                                buffer.nbytes / 2,
+                                &mut submit_downloads,
+                            )?;
+                        }
+                    }
+                }
+                if crate::engram::consumes(graph.kind) {
+                    if let Some(readback) = &frame.readiness {
+                        let buffer = self.manifest.buffer("readiness_timestamps")?;
+                        if let Some(dst) = readback.device_copy_destination() {
+                            downloads.push_and_flush(
+                                dst,
+                                (buffer.address + index * buffer.nbytes / 2) as u64,
+                                buffer.nbytes / 2,
+                                &mut submit_downloads,
+                            )?;
+                        }
+                    }
+                }
+                downloads.flush(&mut submit_downloads)?;
                 if logprobs != 0 {
                     let b = self.manifest.buffer("completion_logprobs")?;
                     frame.logprobs.as_ref().unwrap().enqueue_pitched_copy(
@@ -1791,31 +1920,6 @@ impl GraphExecutor {
                         b.shape[3] * 4, (2 + 2 * logprob_width) * 4,
                         self.manifest.request_capacity() * self.manifest.completion_token_capacity,
                     )?;
-                }
-                if prompt_rows != 0 {
-                    let b = self.manifest.buffer("prompt_logprobs")?;
-                    frame.prompt_logprobs.as_ref().unwrap().enqueue_copy(&resources.copy,
-                        b.address + index * b.nbytes / 2, prompt_rows * super::PROMPT_FIELDS * 4)?;
-                }
-                if graph.confidence_width > 0 {
-                    let confidence = self.manifest.buffer("proposal_confidence")?;
-                    frame.confidence.as_ref().unwrap().enqueue_copy(
-                        &resources.copy, confidence.address + index * confidence.nbytes / 2, confidence.nbytes / 2,
-                    )?;
-                }
-                if reads_speculative_survival(graph) {
-                    if let Some(readback) = &frame.survival {
-                        let buffer = self.manifest.buffer("completion_speculative_survival")?;
-                        readback.enqueue_copy(&resources.copy, buffer.address + index * buffer.nbytes / 2,
-                                              buffer.nbytes / 2)?;
-                    }
-                }
-                if crate::engram::consumes(graph.kind) {
-                    if let Some(readback) = &frame.readiness {
-                        let buffer = self.manifest.buffer("readiness_timestamps")?;
-                        readback.enqueue_copy(&resources.copy, buffer.address + index * buffer.nbytes / 2,
-                                              buffer.nbytes / 2)?;
-                    }
                 }
             }
             resources.copy.record(&frame.transferred)?;
@@ -2639,6 +2743,68 @@ mod input_copy_tests {
             Ok(())
         }).unwrap();
         batches.submit(8192, std::iter::empty(), |_, _, _| panic!("empty input must not enqueue")).unwrap();
+    }
+
+    #[test]
+    fn readback_copy_batch_coalesces_steady_telemetry_and_splits_oversized_copies() {
+        let collect_calls = |ops: &[(u64, u64, usize)]| -> Vec<Vec<(u64, u64, usize)>> {
+            let mut batch = ReadbackCopyBatch::new();
+            let mut calls: Vec<Vec<(u64, u64, usize)>> = Vec::new();
+            let mut record = |dst: &[u64], src: &[u64], sizes: &[usize]| -> Result<()> {
+                assert!(!sizes.is_empty());
+                assert!(sizes.iter().all(|&s| s > 0));
+                assert!(sizes.iter().sum::<usize>() <= BATCH_BYTES);
+                calls.push(
+                    dst.iter()
+                        .zip(src)
+                        .zip(sizes)
+                        .map(|((&d, &s), &n)| (d, s, n))
+                        .collect(),
+                );
+                Ok(())
+            };
+            for &(d, s, n) in ops {
+                batch.push_and_flush(d, s, n, &mut record).unwrap();
+            }
+            batch.flush(&mut record).unwrap();
+            // Flushing an already-empty batch must be a no-op.
+            batch.flush(&mut record).unwrap();
+            calls
+        };
+
+        // Steady-state DS41 decode readbacks (2816 B + 320 B + 48 B) coalesce into ONE batch call.
+        let steady = collect_calls(&[
+            (0x1000, 0xA000, 2816),
+            (0x2000, 0xB000, 0), // zero-byte skipped
+            (0x3000, 0xC000, 320),
+            (0x4000, 0xD000, 48),
+        ]);
+        assert_eq!(steady.len(), 1);
+        assert_eq!(
+            steady[0],
+            vec![
+                (0x1000, 0xA000, 2816),
+                (0x3000, 0xC000, 320),
+                (0x4000, 0xD000, 48),
+            ]
+        );
+
+        // Oversized readback (> BATCH_BYTES) splits cleanly across driver limits preserving all ranges.
+        let big = BATCH_BYTES + 1024;
+        let split = collect_calls(&[
+            (0x1000, 0xA000, 2816),
+            (0x10_0000, 0x20_0000, big),
+        ]);
+        assert_eq!(split.len(), 2);
+        let flattened: Vec<(u64, u64, usize)> = split.into_iter().flatten().collect();
+        assert_eq!(flattened[0], (0x1000, 0xA000, 2816));
+        let mut cursor = 0usize;
+        for &(d, s, n) in &flattened[1..] {
+            assert_eq!(d, 0x10_0000 + cursor as u64);
+            assert_eq!(s, 0x20_0000 + cursor as u64);
+            cursor += n;
+        }
+        assert_eq!(cursor, big);
     }
 
     #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
