@@ -338,6 +338,60 @@ def _finish_with_small_items(
     return total, placed
 
 
+def _greedy_pack_order(
+    order: list[int],
+    nb: list[int],
+    nb_al: list[int],
+    adj: list[list[int]],
+    align_bytes: int,
+) -> tuple[int, list[int]]:
+    """Hole-aware first-fit-low placement in ``order`` starting from offset 0."""
+    n = len(nb)
+    offs = [-1] * n
+    total = 0
+    for i in order:
+        occ = sorted((offs[j], offs[j] + nb_al[j]) for j in adj[i] if offs[j] >= 0)
+        cand = 0
+        nbytes = nb[i]
+        for start, stop in occ:
+            if cand + nbytes <= start:
+                break
+            if stop > cand:
+                cand = stop
+        offs[i] = cand
+        hi = cand + nbytes
+        if hi > total:
+            total = hi
+    return _align_up(total, align_bytes), offs
+
+
+def _compute_local_live_peaks(nb: list[int], beg: list[int], end: list[int]) -> list[int]:
+    """Compute per-buffer local simultaneous live byte pressure in O(N log N)."""
+    n = len(nb)
+    events = []
+    for i in range(n):
+        events.append((beg[i], 1, i))
+        events.append((end[i], 0, i))
+    events.sort()
+    cur_live = 0
+    buf_peak = [0] * n
+    active: set[int] = set()
+    for _, kind, idx in events:
+        if kind == 0:
+            active.remove(idx)
+            cur_live -= nb[idx]
+        else:
+            active.add(idx)
+            cur_live += nb[idx]
+            if cur_live > buf_peak[idx]:
+                buf_peak[idx] = cur_live
+            if len(active) <= 128:
+                for a in active:
+                    if cur_live > buf_peak[a]:
+                        buf_peak[a] = cur_live
+    return buf_peak
+
+
 def _compact_flat_pool_offsets(
     nb: list[int],
     beg: list[int],
@@ -346,12 +400,23 @@ def _compact_flat_pool_offsets(
     greedy_tot: int,
     greedy_offs: list[int],
     align_bytes: int,
-    budget_s: float = 3.0,
+    budget_s: float = 3.5,
 ) -> tuple[int, list[int]]:
-    """Pinned-floor + coarse-to-fine Balas-Taillard disjunctive-graph strip-packing compaction.
+    """Hole-aware adaptive floor-pinning + priority promotion + Balas-Taillard strip-packing compaction.
 
-    Always starts from the greedy baseline and returns ``min(greedy, rolling_dag, focused_dag)``
-    so compaction can never regress pool size on any input.
+    Wave 26 FC26-2 upgrades over the original 20%-pinned floor + Balas-Taillard pass:
+    1. Removes the artificial ``floor_of`` barrier that blocked transient buffers from filling empty
+       holes underneath pinned buffers whose lifetimes ended earlier.
+    2. Sweeps multi-threshold long-lived floor-pinning (20% down to 1% of graph span) plus
+       local-peak-pressure ordering so cross-layer medium/small buffers (e.g. 4.5 MiB rotary/index
+       buffers spanning 2-10% of a 40-layer prefill graph) pin to the low floor instead of creating
+       mid-air fragmentation walls.
+    3. Runs iterative critical-ceiling priority promotion (O(N log N)/iter) to resolve global
+       staircases without local BFS window caps, followed by hole-aware Balas-Taillard DAG
+       compaction over tight-contact hot neighborhoods.
+
+    Always starts from ``greedy_tot`` and returns the strictly smallest verified layout so
+    compaction can never regress pool size on any input.
     """
     n = len(nb)
     span = [end[i] - beg[i] for i in range(n)]
@@ -364,201 +429,177 @@ def _compact_flat_pool_offsets(
     min_b, max_e = min(beg), max(end)
     total_span = max(1, max_e - min_b)
     max_nb = max(nb)
-
-    # Pin long-lived buffers (>= 20% of total graph span) cleanly at offset 0 so they never
-    # stack atop transient staircases; short-lived buffers compact cleanly above their floor.
-    pinned = [i for i in range(n) if span[i] >= total_span * 0.20]
-    if len(pinned) == n:
-        pinned = []
-    pinned_set = set(pinned)
-    pinned_offs = _greedy_place_above(pinned, nb, span, beg, adj, {}, [0] * n, align_bytes)
-    floor_of = [0] * n
-    for i in range(n):
-        if i in pinned_set:
-            continue
-        floor = 0
-        for j in adj[i]:
-            if j in pinned_offs:
-                top = pinned_offs[j] + nb_al[j]
-                if top > floor:
-                    floor = top
-        floor_of[i] = floor
-
+    zero_floor = [0] * n
     best_tot = greedy_tot
     best_offs = greedy_offs
     t_start = time.perf_counter()
 
-    # Coarse-to-fine size tiers (mirrors large activations -> medium temps -> 256 KiB polish).
-    thr1 = max(align_bytes, max_nb // 8)
-    thr2 = max(align_bytes, max_nb // 48)
-    thr3 = max(align_bytes, min(256 << 10, max_nb // 128))
-    big1 = [i for i in range(n) if i not in pinned_set and nb[i] >= thr1]
-    big1_set = set(big1)
-    big2 = [i for i in range(n) if i not in pinned_set and nb[i] >= thr2]
-    big2_set = set(big2)
-    big3 = [i for i in range(n) if i not in pinned_set and nb[i] >= thr3]
-    rem12 = [i for i in big2 if i not in big1_set]
-    rem23 = [i for i in big3 if i not in big2_set]
-    peak1 = _live_peak_aligned(list(pinned_set) + big1, nb, beg, end, align_bytes)
+    # Stage 0: Fast hole-free multi-threshold floor sweep (O(N log N) per policy).
+    buf_peak = _compute_local_live_peaks(nb, beg, end)
+    candidates: list[tuple[int, list[int], list[int]]] = []
+    for frac in (0.20, 0.10, 0.05, 0.03, 0.025, 0.02, 0.015, 0.01):
+        thr = total_span * frac
+        pin = [i for i in range(n) if span[i] >= thr]
+        if len(pin) == n:
+            continue
+        rest = [i for i in range(n) if span[i] < thr]
+        order = (
+            sorted(pin, key=lambda i: (-span[i], -nb[i], beg[i], i))
+            + sorted(rest, key=lambda i: (-nb[i], -span[i], beg[i], i))
+        )
+        tot, offs = _greedy_pack_order(order, nb, nb_al, adj, align_bytes)
+        candidates.append((tot, order, offs))
+        if tot < best_tot:
+            best_tot, best_offs = tot, offs
+    for frac in (0.20, 0.02):
+        thr = total_span * frac
+        pin = [i for i in range(n) if span[i] >= thr]
+        if len(pin) == n:
+            continue
+        rest = [i for i in range(n) if span[i] < thr]
+        order = (
+            sorted(pin, key=lambda i: (-span[i], -nb[i], beg[i], i))
+            + sorted(rest, key=lambda i: (-buf_peak[i], -nb[i], -span[i], beg[i], i))
+        )
+        tot, offs = _greedy_pack_order(order, nb, nb_al, adj, align_bytes)
+        candidates.append((tot, order, offs))
+        if tot < best_tot:
+            best_tot, best_offs = tot, offs
 
-    # Pass 1: Rolling BFS-window Balas-Taillard (3 coarse-to-fine stages, deterministic caps).
-    def run_rolling_stage(
-        sub: list[int],
-        offs: dict[int, int],
-        target_stop: int,
-        max_rounds: int,
-        max_win: int,
-        stage_deadline: float,
-        seed: int,
-    ) -> dict[int, int]:
-        if len(sub) < 2:
-            return offs
-        offs = dict(offs)
-        sub_set = set(sub)
-        stuck: dict[int, int] = {}
-        for rnd in range(max_rounds):
-            if time.perf_counter() >= stage_deadline:
+    # Stage 1: Iterative critical-ceiling priority promotion (~35% of budget, capped at 1.2s).
+    # Runs two complementary promotion rules: (a) strict long-span wall promotion and
+    # (b) wall + large-supporter promotion, keeping the strictly best layout.
+    if best_tot > peak_al + gap_margin and candidates:
+        candidates.sort(key=lambda item: item[0])
+        starts = [candidates[0]]
+        for cand in candidates[1:]:
+            if cand[0] != starts[0][0] or cand[1][:16] != starts[0][1][:16]:
+                starts.append(cand)
                 break
-            worst_node = -1
-            worst_h = 0
-            alt_node = -1
-            alt_h = 0
-            for i in sub:
-                h = offs[i] + nb[i]
-                if h > worst_h:
-                    worst_h = h
-                    worst_node = i
-                if h > alt_h and stuck.get(i, 0) <= rnd:
-                    alt_h = h
-                    alt_node = i
-            if worst_h <= target_stop:
+        promo_budget = min(1.2, budget_s * 0.35)
+        promo_configs = [(starts[0], False), (starts[0], True)]
+        if len(starts) > 1:
+            promo_configs.append((starts[1], False))
+        per_cfg = promo_budget / len(promo_configs)
+        for ci, ((init_tot, init_order, init_offs), boost_large) in enumerate(promo_configs):
+            if best_tot <= peak_al + gap_margin:
                 break
-            if alt_node != -1 and alt_h > target_stop:
-                center = alt_node
-                win_cap = max_win
-                win_iters = 500
-            else:
-                center = worst_node
-                win_cap = min(len(sub), max_win * 2)
-                win_iters = 800
-                stuck.clear()
-
-            win = [center]
-            win_set = {center}
-            qi = 0
-            while qi < len(win) and len(win) < win_cap:
-                u = win[qi]
-                qi += 1
-                nbrs = [v for v in adj[u] if v in sub_set and v not in win_set]
-                nbrs.sort(key=lambda v: (-(offs[v] + nb[v]), -nb[v], v))
-                for v in nbrs:
-                    if len(win) >= win_cap:
-                        break
-                    win_set.add(v)
-                    win.append(v)
-            if len(win) <= 2:
-                stuck[center] = rnd + 8
-                continue
-            before_h = max(offs[i] + nb[i] for i in win)
-            best_d, after_h = _balas_taillard_subdag(
-                win, nb, nb_al, adj, sub_set, offs, floor_of, target_stop,
-                win_iters, stage_deadline, seed + rnd * 997,
-            )
-            if after_h < before_h:
-                for k, idx in enumerate(win):
-                    offs[idx] = best_d[k]
-            else:
-                stuck[center] = rnd + 8
-        return offs
-
-    p1_budget = budget_s * 0.45
-    offs1 = _greedy_place_above(big1, nb, span, beg, adj, pinned_offs, floor_of, align_bytes)
-    offs1 = run_rolling_stage(big1, offs1, peak1, 28, 75, t_start + p1_budget * 0.40, 42)
-    offs2 = _greedy_place_above(rem12, nb, span, beg, adj, offs1, floor_of, align_bytes)
-    offs2 = run_rolling_stage(big2, offs2, peak_al, 24, 95, t_start + p1_budget * 0.78, 7)
-    offs3 = _greedy_place_above(rem23, nb, span, beg, adj, offs2, floor_of, align_bytes)
-    offs3 = run_rolling_stage(big3, offs3, peak_al, 12, 110, t_start + p1_budget, 19)
-    cand_tot, cand_offs = _finish_with_small_items(n, nb, span, beg, adj, offs3, align_bytes)
-    if cand_tot < best_tot:
-        best_tot, best_offs = cand_tot, cand_offs
-
-    # Pass 2: If a meaningful gap remains, run global hot-component Balas-Taillard (excels on
-    # wider staircases where local BFS windows miss cross-layer couplings).
-    if best_tot > peak_al + max(4 << 20, peak_al // 64) and time.perf_counter() - t_start < budget_s:
-        def run_focused_stage(
-            sub: list[int],
-            offs: dict[int, int],
-            target_stop: int,
-            max_iters: int,
-            stage_deadline: float,
-            seed: int,
-        ) -> dict[int, int]:
-            if len(sub) < 2:
-                return offs
-            sub_set = set(sub)
-            hot = [i for i in sub if offs[i] + nb[i] > target_stop]
-            if not hot:
-                return offs
-            keep = set(hot)
-            frontier = list(hot)
-            for _ in range(4):
-                nxt = []
-                for u in frontier:
+            cfg_deadline = t_start + per_cfg * (ci + 1)
+            prio = [0.0] * n
+            base_rank = {idx: r for r, idx in enumerate(init_order)}
+            cur_tot, cur_offs = init_tot, init_offs
+            no_imp = 0
+            for _ in range(80):
+                if time.perf_counter() >= cfg_deadline or best_tot <= peak_al + gap_margin:
+                    break
+                thresh = max(peak_al, cur_tot - max(2 << 20, (cur_tot - peak_al) // 2))
+                hot = [i for i in range(n) if cur_offs[i] + nb[i] > thresh]
+                if not hot:
+                    break
+                if no_imp > 10:
+                    for k in range(n):
+                        prio[k] *= 0.96
+                for u in hot:
+                    excess = (cur_offs[u] + nb[u] - peak_al) / max(1, peak_al)
+                    prio[u] += 1.0 + excess * 4.0
+                    ou = cur_offs[u]
                     for v in adj[u]:
-                        if v in sub_set and v not in keep:
-                            keep.add(v)
-                            nxt.append(v)
-                frontier = nxt
-            comps: list[list[int]] = []
-            vis: set[int] = set()
-            for u in sorted(keep):
-                if u in vis:
-                    continue
-                comp = []
-                stk = [u]
-                vis.add(u)
-                while stk:
-                    x = stk.pop()
-                    comp.append(x)
-                    for y in adj[x]:
-                        if y in keep and y not in vis:
-                            vis.add(y)
-                            stk.append(y)
-                comp.sort()
-                comps.append(comp)
-            comps.sort(key=lambda c: (-max(offs[i] + nb[i] for i in c), c[0]))
-            out = dict(offs)
-            rem_time = max(0.05, stage_deadline - time.perf_counter())
-            per_comp = rem_time / max(1, len(comps))
-            for ci, comp in enumerate(comps):
-                if len(comp) <= 2 or time.perf_counter() >= stage_deadline:
-                    continue
-                comp_deadline = min(stage_deadline, time.perf_counter() + per_comp)
-                best_d, _ = _balas_taillard_subdag(
-                    comp, nb, nb_al, adj, sub_set, out, floor_of, target_stop,
-                    max_iters, comp_deadline, seed + ci * 997, tabu_key_reversed=False,
+                        if cur_offs[v] < ou and cur_offs[v] + nb_al[v] >= ou - (8 << 20):
+                            if span[v] > span[u]:
+                                prio[v] += 0.6 + excess * 2.5
+                            elif boost_large and nb[v] >= max_nb // 8:
+                                prio[v] += 0.25 + excess
+                order = sorted(
+                    range(n),
+                    key=lambda i: (0 if span[i] >= total_span * 0.20 else 1, -prio[i], base_rank[i]),
                 )
-                for k, idx in enumerate(comp):
-                    out[idx] = best_d[k]
-            return out
+                tot, offs = _greedy_pack_order(order, nb, nb_al, adj, align_bytes)
+                cur_tot, cur_offs = tot, offs
+                if tot < best_tot:
+                    best_tot, best_offs = tot, offs
+                    no_imp = 0
+                else:
+                    no_imp += 1
+                    if no_imp >= 24:
+                        break
 
-        thr3_f = max(align_bytes, min(1 << 20, max_nb // 128))
-        big3_f = [i for i in range(n) if i not in pinned_set and nb[i] >= thr3_f]
-        rem23_f = [i for i in big3_f if i not in big2_set]
-        rem_s = max(0.2, budget_s - (time.perf_counter() - t_start))
-        t_p2 = time.perf_counter()
-        f1 = _greedy_place_above(big1, nb, span, beg, adj, pinned_offs, floor_of, align_bytes)
-        f1 = run_focused_stage(big1, f1, peak1, 2000, t_p2 + rem_s * 0.45, 42)
-        f2 = _greedy_place_above(rem12, nb, span, beg, adj, f1, floor_of, align_bytes)
-        f2 = run_focused_stage(big2, f2, peak_al, 800, t_p2 + rem_s * 0.80, 7)
-        f3 = _greedy_place_above(rem23_f, nb, span, beg, adj, f2, floor_of, align_bytes)
-        f3 = run_focused_stage(big3_f, f3, peak_al, 300, t_p2 + rem_s, 19)
-        cand_tot2, cand_offs2 = _finish_with_small_items(n, nb, span, beg, adj, f3, align_bytes)
-        if cand_tot2 < best_tot:
-            best_tot, best_offs = cand_tot2, cand_offs2
+    # Stage 2: Hole-aware Balas-Taillard DAG compaction on tight-contact hot neighborhoods.
+    # Keeps global low-floor buffers fixed via ``active_set - movable`` while optimizing all
+    # buffers >= thr_bt (plus any ceiling or >=5%-span buffers) with zero artificial floor_of.
+    if best_tot > peak_al + gap_margin and time.perf_counter() - t_start < budget_s:
+        thr_bt = max(align_bytes, min(1 << 20, max_nb // 128))
+        active_set = {
+            i for i in range(n)
+            if nb[i] >= thr_bt or best_offs[i] + nb[i] > peak_al or span[i] >= total_span * 0.05
+        }
+        frozen_set = {
+            i for i in active_set
+            if span[i] >= total_span * 0.20 and best_offs[i] + nb[i] < peak_al // 4
+        }
+        movable = sorted(active_set - frozen_set)
+        mov_set = set(movable)
+        offs_d = {i: best_offs[i] for i in active_set}
+        bt_deadline = t_start + budget_s
+        stuck: dict[int, int] = {}
+        for round_idx in range(16):
+            if time.perf_counter() >= bt_deadline or best_tot <= peak_al + gap_margin:
+                break
+            hot = [i for i in movable if offs_d[i] + nb[i] > peak_al]
+            if not hot:
+                break
+            hot.sort(key=lambda i: (0 if stuck.get(i, 0) <= round_idx else 1, -(offs_d[i] + nb[i])))
+            used: set[int] = set()
+            improved_any = False
+            max_comp = 160 if round_idx < 3 else (240 if round_idx < 7 else 320)
+            for hnode in hot:
+                if hnode in used or time.perf_counter() >= bt_deadline:
+                    continue
+                if offs_d[hnode] + nb[hnode] <= peak_al:
+                    continue
+                comp = [hnode]
+                comp_set = {hnode}
+                qi = 0
+                while qi < len(comp) and len(comp) < max_comp:
+                    u = comp[qi]
+                    qi += 1
+                    ou = offs_d[u]
+                    nbrs = [v for v in adj[u] if v in mov_set and v not in comp_set]
+                    nbrs.sort(key=lambda v: (
+                        0 if (offs_d[v] + nb_al[v] == ou or ou + nb_al[u] == offs_d[v]) else 1,
+                        -(offs_d[v] + nb[v]),
+                        -nb[v],
+                        v,
+                    ))
+                    for v in nbrs:
+                        if len(comp) >= max_comp:
+                            break
+                        comp_set.add(v)
+                        comp.append(v)
+                if len(comp) <= 2:
+                    stuck[hnode] = round_idx + 4
+                    continue
+                used.update(comp)
+                before_h = max(offs_d[i] + nb[i] for i in comp)
+                rem_t = max(0.05, bt_deadline - time.perf_counter())
+                comp_dl = min(bt_deadline, time.perf_counter() + min(0.35, rem_t))
+                best_d, after_h = _balas_taillard_subdag(
+                    comp, nb, nb_al, adj, active_set, offs_d, zero_floor, peak_al,
+                    1200, comp_dl, 42 + round_idx * 1009 + hnode,
+                    tabu_key_reversed=(round_idx % 2 == 0),
+                )
+                if after_h < before_h:
+                    for k, idx in enumerate(comp):
+                        offs_d[idx] = best_d[k]
+                    improved_any = True
+                else:
+                    stuck[hnode] = round_idx + 4
+            cand_tot, cand_offs = _finish_with_small_items(n, nb, span, beg, adj, offs_d, align_bytes)
+            if cand_tot < best_tot:
+                best_tot, best_offs = cand_tot, cand_offs
+            if not improved_any and max_comp >= 320:
+                break
 
     return best_tot, best_offs
-
 
 def _verify_flat_pool_layout(
     placed: list[tuple[int, int, int, int]],
