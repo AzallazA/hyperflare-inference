@@ -206,3 +206,135 @@ def test_runtime_patches_identity_reflects_flat_pool_compact_toggle(monkeypatch)
     id_compact_off = runtime_patches.identity()
     runtime_patches.identity.cache_clear()
     assert id_compact_on != id_compact_off
+
+
+def _assert_zero_aliasing(assignments, total, align_bytes=256):
+    placed = []
+    for blk, off in assignments:
+        sz = int(blk.symbolic_size)
+        if sz == 0:
+            assert off == 0
+            continue
+        assert off >= 0 and off % align_bytes == 0
+        assert off + sz <= total
+        placed.append((blk.live_range.begin, blk.live_range.end, off, off + sz))
+    for i in range(len(placed)):
+        b1, e1, o1, oe1 = placed[i]
+        for j in range(i + 1, len(placed)):
+            b2, e2, o2, oe2 = placed[j]
+            assert not ((b1 < e2 and b2 < e1) and (o1 < oe2 and o2 < oe1)), (
+                f"overlap: [{b1},{e1})@[{o1},{oe1}) vs [{b2},{e2})@[{o2},{oe2})"
+            )
+
+
+def test_fc27_1_sub_20_percent_span_wall_stays_floor_pinned_through_stage1_and_stage2(monkeypatch):
+    """Verify FC27-1: an 8.6%-span wall (like DS41 buf869) keeps its winning Stage-0 pin
+    threshold through Stage-1 priority promotion and Stage-2 Balas-Taillard frozen_set."""
+    b_buf869 = _fake_block(210 << 20, 100, 444)  # 344 / 4000 = 8.6% (< 20%)
+    blocks = [
+        _fake_block(9 << 20, 0, 4000),
+        _fake_block(4 << 20, 0, 3995),
+        b_buf869,
+        # Phase A [95, 115): forces unpinned buf869 mid-air to 1213 MiB under frac=0.20.
+        _fake_block(600 << 20, 95, 115),
+        _fake_block(600 << 20, 98, 114),
+        # Phase B [150, 180): 850 + 200 + 180 (+13+210 = 1453 MiB peak); unpinned buf869@1213
+        # strands 180 MiB above it (+150 MiB hole -> 1603 MiB), so Stage 0 picks frac=0.05.
+        _fake_block(850 << 20, 150, 180),
+        _fake_block(200 << 20, 150, 180),
+        _fake_block(180 << 20, 150, 180),
+        # Phase C [250, 290): <1%-span greedy trap overlapping buf869 so Stage 0 (frac=0.05)
+        # leaves a real gap (1523 > 1453 peak) that Stage 1 must solve WITHOUT unpinning buf869.
+        _fake_block(330 << 20, 250, 265),
+        _fake_block(330 << 20, 275, 290),
+        _fake_block(290 << 20, 250, 280),
+        _fake_block(290 << 20, 260, 290),
+        _fake_block(270 << 20, 260, 275),
+        _fake_block(120 << 20, 265, 280),
+    ]
+    nb = [int(b.symbolic_size) for b in blocks]
+    beg = [b.live_range.begin for b in blocks]
+    end = [b.live_range.end for b in blocks]
+    peak = memory_planning._live_peak_aligned(range(len(blocks)), nb, beg, end, 256)
+
+    # Build the exact canonical sorted index of b_buf869 inside _pack_flat_pool.
+    ordered_blocks = sorted(
+        blocks, key=lambda b: (-int(b.symbolic_size), -(b.live_range.end - b.live_range.begin), b.live_range.begin)
+    )
+    buf869_sorted_idx = next(i for i, b in enumerate(ordered_blocks) if b is b_buf869)
+
+    # Record Stage-1 iterations from starts[0] (init_frac=0.05) while bypassing Stage 2 to verify
+    # Stage 1 never unpins the 8.6%-span buf869 and compacts cleanly down to theoretical peak.
+    stage_buf869_offs = []
+    orig_pack = memory_planning._greedy_pack_order
+
+    def spy_pack(order, _nb, _nb_al, _adj, _align):
+        tot, offs = orig_pack(order, _nb, _nb_al, _adj, _align)
+        stage_buf869_offs.append(offs[buf869_sorted_idx])
+        return tot, offs
+
+    with monkeypatch.context() as mp:
+        mp.setattr(memory_planning, "_greedy_pack_order", spy_pack)
+        mp.setattr(memory_planning, "_balas_taillard_subdag", lambda *a, **k: (None, 1 << 60))
+        s1_tot, s1_asgn = memory_planning._pack_flat_pool(
+            blocks, compact=True, compact_min_bytes=0, compact_budget_s=1.5,
+        )
+    _assert_zero_aliasing(s1_asgn, s1_tot)
+    s1_offsets = {id(blk): off for blk, off in s1_asgn}
+    assert s1_tot == peak, f"Stage 1 must reach exact peak={peak >> 20} MiB, got {s1_tot >> 20} MiB"
+    assert s1_offsets[id(b_buf869)] == (13 << 20), (
+        f"8.6%-span buf869 must stay floor-pinned at 13 MiB, got {s1_offsets[id(b_buf869)] >> 20} MiB"
+    )
+    # First 10 calls are Stage 0; every Stage-1 trial from starts[0] (init_frac=0.05) must keep
+    # buf869 strictly floor-pinned at 13 MiB (under the old hardcoded 0.20, iter 0 unpinned it!).
+    assert len(stage_buf869_offs) > 10
+    assert all(off == (13 << 20) for off in stage_buf869_offs[10:20]), (
+        f"Stage 1 unpinned <20%-span buf869: {[o >> 20 for o in stage_buf869_offs[10:20]]}"
+    )
+
+    # Verify Stage 2 keeps 8.6%-span floor-pinned buf869 in frozen_set (excluded from BT comp):
+    bt_comps = []
+    orig_bt = memory_planning._balas_taillard_subdag
+
+    def spy_bt(comp, *args, **kwargs):
+        bt_comps.append(list(comp))
+        return orig_bt(comp, *args, **kwargs)
+
+    # End-to-end check with full Stage 0 + Stage 1 + Stage 2:
+    with monkeypatch.context() as mp:
+        mp.setattr(memory_planning, "_balas_taillard_subdag", spy_bt)
+        full_tot, full_asgn = memory_planning._pack_flat_pool(
+            blocks, compact=True, compact_min_bytes=0, compact_budget_s=1.5,
+        )
+    _assert_zero_aliasing(full_asgn, full_tot)
+    full_offsets = {id(blk): off for blk, off in full_asgn}
+    assert full_tot == peak
+    assert full_offsets[id(b_buf869)] == (13 << 20)
+    # Also force Stage 2 entry directly (bypassing Stage 1 improvements) to prove frozen_set holds buf869.
+    nb_s = [int(b.symbolic_size) for b in ordered_blocks]
+    beg_s = [b.live_range.begin for b in ordered_blocks]
+    end_s = [b.live_range.end for b in ordered_blocks]
+    adj_s = memory_planning._build_conflict_graph(beg_s, end_s)
+    bt_comps.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(memory_planning, "_balas_taillard_subdag", spy_bt)
+        # Run with tiny budget_s so Stage 1 exits before solving and Stage 2 enters on Stage 0's frac=0.05 layout
+        # (using deterministic call counter on perf_counter).
+        t_calls = [0]
+        def fake_clock():
+            t_calls[0] += 1
+            # Return 0.0 during Stage 0, jump past Stage 1 promo_budget (0.35s) once Stage 1 starts,
+            # stay below total budget_s=1.0 during Stage 2.
+            return 0.0 if t_calls[0] <= 2 else (0.5 if t_calls[0] <= 20 else 0.55)
+        mp.setattr(memory_planning.time, "perf_counter", fake_clock)
+        g_tot, g_asgn = memory_planning._pack_flat_pool(blocks, compact=False)
+        s2_tot, s2_asgn = memory_planning._pack_flat_pool(
+            blocks, compact=True, compact_min_bytes=0, compact_budget_s=1.0,
+        )
+    _assert_zero_aliasing(s2_asgn, s2_tot)
+    assert bt_comps, "Stage 2 Balas-Taillard should have executed"
+    assert all(buf869_sorted_idx not in comp for comp in bt_comps), (
+        f"Stage 2 must keep 8.6%-span buf869 (idx={buf869_sorted_idx}) in frozen_set, got comps={bt_comps}"
+    )
+    assert s2_tot < g_tot
+    assert {id(blk): off for blk, off in s2_asgn}[id(b_buf869)] == (13 << 20)

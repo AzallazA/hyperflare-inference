@@ -431,12 +431,13 @@ def _compact_flat_pool_offsets(
     max_nb = max(nb)
     zero_floor = [0] * n
     best_tot = greedy_tot
+    best_frac = 0.20
     best_offs = greedy_offs
     t_start = time.perf_counter()
 
     # Stage 0: Fast hole-free multi-threshold floor sweep (O(N log N) per policy).
     buf_peak = _compute_local_live_peaks(nb, beg, end)
-    candidates: list[tuple[int, list[int], list[int]]] = []
+    candidates: list[tuple[int, float, list[int], list[int]]] = []
     for frac in (0.20, 0.10, 0.05, 0.03, 0.025, 0.02, 0.015, 0.01):
         thr = total_span * frac
         pin = [i for i in range(n) if span[i] >= thr]
@@ -448,9 +449,9 @@ def _compact_flat_pool_offsets(
             + sorted(rest, key=lambda i: (-nb[i], -span[i], beg[i], i))
         )
         tot, offs = _greedy_pack_order(order, nb, nb_al, adj, align_bytes)
-        candidates.append((tot, order, offs))
+        candidates.append((tot, frac, order, offs))
         if tot < best_tot:
-            best_tot, best_offs = tot, offs
+            best_tot, best_frac, best_offs = tot, frac, offs
     for frac in (0.20, 0.02):
         thr = total_span * frac
         pin = [i for i in range(n) if span[i] >= thr]
@@ -462,18 +463,20 @@ def _compact_flat_pool_offsets(
             + sorted(rest, key=lambda i: (-buf_peak[i], -nb[i], -span[i], beg[i], i))
         )
         tot, offs = _greedy_pack_order(order, nb, nb_al, adj, align_bytes)
-        candidates.append((tot, order, offs))
+        candidates.append((tot, frac, order, offs))
         if tot < best_tot:
-            best_tot, best_offs = tot, offs
+            best_tot, best_frac, best_offs = tot, frac, offs
 
     # Stage 1: Iterative critical-ceiling priority promotion (~35% of budget, capped at 1.2s).
     # Runs two complementary promotion rules: (a) strict long-span wall promotion and
     # (b) wall + large-supporter promotion, keeping the strictly best layout.
+    # Wave 27 FC27-1: Preserve each candidate's winning Stage-0 pin threshold (`init_frac`)
+    # instead of hardcoding 0.20 so <20%-span walls (e.g. 8.6% `buf869`) stay floor-pinned.
     if best_tot > peak_al + gap_margin and candidates:
         candidates.sort(key=lambda item: item[0])
         starts = [candidates[0]]
         for cand in candidates[1:]:
-            if cand[0] != starts[0][0] or cand[1][:16] != starts[0][1][:16]:
+            if cand[0] != starts[0][0] or cand[2][:16] != starts[0][2][:16]:
                 starts.append(cand)
                 break
         promo_budget = min(1.2, budget_s * 0.35)
@@ -481,10 +484,11 @@ def _compact_flat_pool_offsets(
         if len(starts) > 1:
             promo_configs.append((starts[1], False))
         per_cfg = promo_budget / len(promo_configs)
-        for ci, ((init_tot, init_order, init_offs), boost_large) in enumerate(promo_configs):
+        for ci, ((init_tot, init_frac, init_order, init_offs), boost_large) in enumerate(promo_configs):
             if best_tot <= peak_al + gap_margin:
                 break
             cfg_deadline = t_start + per_cfg * (ci + 1)
+            pin_thr = total_span * init_frac
             prio = [0.0] * n
             base_rank = {idx: r for r, idx in enumerate(init_order)}
             cur_tot, cur_offs = init_tot, init_offs
@@ -511,12 +515,12 @@ def _compact_flat_pool_offsets(
                                 prio[v] += 0.25 + excess
                 order = sorted(
                     range(n),
-                    key=lambda i: (0 if span[i] >= total_span * 0.20 else 1, -prio[i], base_rank[i]),
+                    key=lambda i: (0 if span[i] >= pin_thr else 1, -prio[i], base_rank[i]),
                 )
                 tot, offs = _greedy_pack_order(order, nb, nb_al, adj, align_bytes)
                 cur_tot, cur_offs = tot, offs
                 if tot < best_tot:
-                    best_tot, best_offs = tot, offs
+                    best_tot, best_frac, best_offs = tot, init_frac, offs
                     no_imp = 0
                 else:
                     no_imp += 1
@@ -524,17 +528,19 @@ def _compact_flat_pool_offsets(
                         break
 
     # Stage 2: Hole-aware Balas-Taillard DAG compaction on tight-contact hot neighborhoods.
-    # Keeps global low-floor buffers fixed via ``active_set - movable`` while optimizing all
-    # buffers >= thr_bt (plus any ceiling or >=5%-span buffers) with zero artificial floor_of.
+    # Keeps global/winning-threshold low-floor buffers fixed via ``active_set - movable`` while
+    # optimizing all buffers >= thr_bt (plus ceiling/pinned-span buffers) with zero artificial floor_of.
     if best_tot > peak_al + gap_margin and time.perf_counter() - t_start < budget_s:
         thr_bt = max(align_bytes, min(1 << 20, max_nb // 128))
+        pin_thr = total_span * best_frac
+        active_span_thr = total_span * min(0.05, best_frac)
         active_set = {
             i for i in range(n)
-            if nb[i] >= thr_bt or best_offs[i] + nb[i] > peak_al or span[i] >= total_span * 0.05
+            if nb[i] >= thr_bt or best_offs[i] + nb[i] > peak_al or span[i] >= active_span_thr
         }
         frozen_set = {
             i for i in active_set
-            if span[i] >= total_span * 0.20 and best_offs[i] + nb[i] < peak_al // 4
+            if span[i] >= pin_thr and best_offs[i] + nb[i] < peak_al // 4
         }
         movable = sorted(active_set - frozen_set)
         mov_set = set(movable)
