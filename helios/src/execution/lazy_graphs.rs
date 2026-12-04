@@ -19,16 +19,18 @@
 //! (`lazy_graphs` and `lazy_spec_graphs`) so:
 //! 1. Heavy prefill graphs (~8.0 MiB measured on SM120 DS41) and compact speculative graphs
 //!    (~3.10 MiB measured across 71 DS41 spec graphs) each reserve VRAM proportional to their
-//!    own size (`10 MiB/slot` vs `3 MiB/slot`).
+//!    own size (`9 MiB/slot` vs `3 MiB/slot`).
 //! 2. Prefill/vision launches never evict active speculative decode shapes, and speculative
 //!    acceptance fluctuations never evict hot prefill graphs.
 //! 3. Both caches enforce `max_slots >= 3` while `GraphExecutor` allows at most two frames
 //!    in flight (`FRAMES == 2`), protecting the 2 most recently launched entries from eviction
 //!    so the frequency-weighted victim always satisfies `victim.last_fence <= completed` and
 //!    eviction order is 100% lockstep-deterministic across TP ranks.
-//! 4. On eviction, `cuGraphExecDestroy` (~12.5 ms) is retired off the critical path onto a
-//!    rank-local background reaper thread after `cuGraphLaunch`, with an automatic
-//!    flush + synchronous-destroy retry fallback if VRAM is too tight to hold `max_slots + 1`.
+//! 4. By default (`FLARE_LAZY_ASYNC_DESTROY=0`), evicted `CUgraphExec`s are destroyed
+//!    synchronously before instantiation so `cuGraphExecDestroy` never contends with the
+//!    execution thread on CUDA's `CUcontext` lock during live decode/ramp steps. Explicit
+//!    `FLARE_LAZY_ASYNC_DESTROY=1` still opts into the rank-local background reaper with
+//!    an automatic flush + synchronous-destroy retry fallback under tight VRAM.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -38,18 +40,19 @@ use crate::cache::Fence;
 
 /// Toggle deferred instantiation/upload for all lazy graphs (`1` default, `0` eager).
 pub const LAZY_PREFILL_GRAPHS_ENV: &str = "FLARE_LAZY_PREFILL_GRAPHS";
-/// Maximum concurrently uploaded lazy prefill/vision `CUgraphExec`s per rank (`4` default, `3..=64`).
-/// Wave 25 FC25-2: DS41 SM120 prefill graphs measure 8.0 MiB each, so 4 slots @ 10 MiB cap
-/// (40 MiB reserve) adds only +1 MiB over Wave 24's 3x13=39 MiB while reducing prefill churn.
+/// Maximum concurrently uploaded lazy prefill/vision `CUgraphExec`s per rank (`3` default, `3..=64`).
+/// Wave 26 FC26-1: With `terminal_prefill18432` eager (P3) and aged-LFU protecting `prefill18432`,
+/// 3 slots @ 9 MiB cap (27 MiB reserve) avoids prefill thrashing while reclaiming 13 MiB vs Wave 25.
 pub const LAZY_PREFILL_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_PREFILL_CACHE_SLOTS";
-pub const DEFAULT_LAZY_PREFILL_CACHE_SLOTS: usize = 4;
+pub const DEFAULT_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
 pub const MIN_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
 pub const MAX_LAZY_PREFILL_CACHE_SLOTS: usize = 64;
 
-/// Per-slot VRAM safety cap (MiB) for lazy prefill/vision graphs (`10` default, `4..=64`).
-/// Wave 25 FC25-2: Wave 24 SM120 DS41 export logs measure 7.38 MiB avg / 8.0 MiB terminal prefill.
+/// Per-slot VRAM safety cap (MiB) for lazy prefill/vision graphs (`9` default, `4..=64`).
+/// Wave 26 FC26-1: SM120 DS41 prefill graphs measure 7.38 MiB avg / 8.0 MiB max terminal prefill;
+/// 9 MiB/slot gives 27 MiB for 3 slots with synchronous destroy keeping peak live <= max_slots.
 pub const LAZY_PREFILL_SLOT_CAP_MIB_ENV: &str = "FLARE_LAZY_PREFILL_SLOT_CAP_MIB";
-pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 10;
+pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 9;
 pub const MIN_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 4;
 pub const MAX_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 64;
 
@@ -57,8 +60,10 @@ pub const MAX_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 64;
 /// startup (`1` default, `0` defer) to eliminate the ~53.5 ms Chunk 7→8 cold upload stall.
 pub const LAZY_EAGER_TERMINAL_PREFILL_ENV: &str = "FLARE_LAZY_EAGER_TERMINAL_PREFILL";
 
-/// Wave 25 FC25-2: Retire evicted lazy `CUgraphExec`s on a rank-local background thread after
-/// `cuGraphLaunch` (`1` default, `0` synchronous destroy before instantiate).
+/// Wave 26 FC26-1: Retire evicted lazy `CUgraphExec`s on a rank-local background thread after
+/// `cuGraphLaunch` (`0` default synchronous destroy before instantiate; `1`/`true`/`on`/`yes` to opt in).
+/// Default disabled after Wave 25 v5 traces showed background `cuGraphExecDestroy` holding CUDA's
+/// `CUcontext` lock for 13.7–24.8 ms and stalling concurrent `cuEventRecord` / `cuMemcpyBatchAsync_v2`.
 pub const LAZY_ASYNC_DESTROY_ENV: &str = "FLARE_LAZY_ASYNC_DESTROY";
 
 /// Wave 22A V1: Policy for deferring cold/wide `speculative` graphs:
@@ -69,14 +74,14 @@ pub const LAZY_SPEC_GRAPHS_ENV: &str = "FLARE_LAZY_SPEC_GRAPHS";
 /// Optional batch-capacity ceiling (`N >= 0`) overriding `HotOnly`: keeps speculative graphs
 /// with `batch_capacity <= N` eager and defers `batch_capacity > N`.
 pub const LAZY_SPEC_MAX_EAGER_BATCH_ENV: &str = "FLARE_LAZY_SPEC_MAX_EAGER_BATCH";
-/// Maximum concurrently uploaded lazy speculative `CUgraphExec`s per rank (`16` default, `3..=64`).
-/// Wave 25 FC25-2: 6 slots thrashed 63/213 C=16 steps evicting hot `(80, 36)`; 16 slots cover the
-/// full C=16/C=12 packed speculative working set without evictions.
+/// Maximum concurrently uploaded lazy speculative `CUgraphExec`s per rank (`12` default, `3..=64`).
+/// Wave 26 FC26-1: Holds all 9 deferred `B=16` packed shapes plus 3 neighboring ramp/drain shapes
+/// without steady-state thrashing while tightening total DS41 reserve from 74 MiB to ~54–56 MiB.
 pub const LAZY_SPEC_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_SPEC_CACHE_SLOTS";
-pub const DEFAULT_LAZY_SPEC_CACHE_SLOTS: usize = 16;
+pub const DEFAULT_LAZY_SPEC_CACHE_SLOTS: usize = 12;
 /// Per-slot VRAM safety cap (MiB) for lazy speculative graphs (`3` default, `2..=32`).
-/// Measured 3.10 MiB/graph across DS41's 71 speculative graphs (220 MiB total); 16x3=48 MiB
-/// caps extra spec reserve to <= +24 MiB over Wave 24's 6x4=24 MiB.
+/// Measured 3.10 MiB/graph across DS41's 71 speculative graphs (220 MiB total); 12x3=36 MiB ceiling
+/// (~27–28.5 MiB estimated for DS41 ~650–700-node spec graphs).
 pub const LAZY_SPEC_SLOT_CAP_MIB_ENV: &str = "FLARE_LAZY_SPEC_SLOT_CAP_MIB";
 pub const DEFAULT_LAZY_SPEC_SLOT_CAP_MIB: u64 = 3;
 pub const MIN_LAZY_SPEC_SLOT_CAP_MIB: u64 = 2;
@@ -166,17 +171,23 @@ pub(crate) fn parse_lazy_eager_terminal_prefill(value: Option<&str>) -> bool {
     parse_lazy_prefill_enabled(value)
 }
 
-/// Parse `FLARE_LAZY_ASYNC_DESTROY`: defaults ON (`true`).
+/// Parse `FLARE_LAZY_ASYNC_DESTROY`: defaults OFF (`false`); explicit `1`/`true`/`on`/`yes` enables.
 pub(crate) fn parse_lazy_async_destroy(value: Option<&str>) -> bool {
-    parse_lazy_prefill_enabled(value)
+    let Some(raw) = value else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    )
 }
 
-/// Parse `FLARE_LAZY_PREFILL_CACHE_SLOTS`: defaults to 4 and clamps to `3..=64`.
+/// Parse `FLARE_LAZY_PREFILL_CACHE_SLOTS`: defaults to 3 and clamps to `3..=64`.
 pub(crate) fn parse_lazy_prefill_cache_slots(value: Option<&str>) -> usize {
     parse_clamped_slots(value, DEFAULT_LAZY_PREFILL_CACHE_SLOTS)
 }
 
-/// Parse `FLARE_LAZY_SPEC_CACHE_SLOTS`: defaults to 16 and clamps to `3..=64`.
+/// Parse `FLARE_LAZY_SPEC_CACHE_SLOTS`: defaults to 12 and clamps to `3..=64`.
 pub(crate) fn parse_lazy_spec_cache_slots(value: Option<&str>) -> usize {
     parse_clamped_slots(value, DEFAULT_LAZY_SPEC_CACHE_SLOTS)
 }
@@ -465,7 +476,7 @@ pub(crate) fn select_deferred_graphs<'a>(
 }
 
 /// VRAM safety reservation (in bytes) held back during KV-cache sizing for deferred
-/// prefill/vision executables (`DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB = 13 MiB/slot`).
+/// prefill/vision executables (`DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB = 9 MiB/slot`).
 #[cfg(test)]
 pub(crate) fn lazy_graph_reserve_bytes(deferred_node_counts: &[usize], cache_slots: usize) -> u64 {
     lazy_graph_reserve_bytes_with_cap(
@@ -488,9 +499,9 @@ pub(crate) fn lazy_graph_reserve_bytes_with_cap(
     let mut sorted = deferred_node_counts.to_vec();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let top_nodes: u64 = sorted.iter().take(active_slots).map(|&n| n as u64).sum();
-    // Measured ~10–12 MiB per DS41 SM120 prefill graph (~2.0–2.3 KiB/node): budget 2.5 KiB/node
+    // Measured 7.38 MiB avg / 8.0 MiB max per DS41 SM120 prefill graph: budget 2.5 KiB/node
     // + 1 MiB fixed exec overhead per active cache slot + 6 MiB cushion, capped at
-    // `slot_cap_mib` MiB/slot (default 13 MiB/slot -> 39 MiB for 3 slots, down from 66 MiB).
+    // `slot_cap_mib` MiB/slot (default 9 MiB/slot -> 27 MiB for 3 slots).
     let estimate = top_nodes
         .saturating_mul(2560)
         .saturating_add((active_slots as u64).saturating_mul(1 << 20))
@@ -502,7 +513,7 @@ pub(crate) fn lazy_graph_reserve_bytes_with_cap(
 }
 
 /// VRAM safety reservation (in bytes) held back during KV-cache sizing for deferred
-/// speculative executables (`DEFAULT_LAZY_SPEC_SLOT_CAP_MIB = 4 MiB/slot`).
+/// speculative executables (`DEFAULT_LAZY_SPEC_SLOT_CAP_MIB = 3 MiB/slot`).
 #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
 pub(crate) fn lazy_spec_reserve_bytes_with_cap(
     deferred_spec_node_counts: &[usize],
@@ -516,9 +527,9 @@ pub(crate) fn lazy_spec_reserve_bytes_with_cap(
     let mut sorted = deferred_spec_node_counts.to_vec();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let top_nodes: u64 = sorted.iter().take(active_slots).map(|&n| n as u64).sum();
-    // Measured ~3.15 MiB average per DS41 SM120 speculative graph (224 MiB / 71 graphs):
+    // Measured ~3.10 MiB average per DS41 SM120 speculative graph (220 MiB / 71 graphs):
     // budget 2.25 KiB/node + 512 KiB per slot + 4 MiB cushion, capped at `slot_cap_mib`
-    // MiB/slot (default 4 MiB/slot -> 32 MiB for 8 slots vs ~25.2 MiB actual).
+    // MiB/slot (default 3 MiB/slot -> 36 MiB ceiling; ~27–28.5 MiB for 12 DS41 slots).
     let estimate = top_nodes
         .saturating_mul(2304)
         .saturating_add((active_slots as u64).saturating_mul(512 << 10))
@@ -971,10 +982,10 @@ mod tests {
 
     #[test]
     fn cache_slots_and_caps_parsing_default_and_clamp_to_safe_bounds() {
-        assert_eq!(parse_lazy_prefill_cache_slots(None), 4);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("")), 4);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("invalid")), 4);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("0")), 4);
+        assert_eq!(parse_lazy_prefill_cache_slots(None), 3);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("")), 3);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("invalid")), 3);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("0")), 3);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("1")), 3);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("2")), 3);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("3")), 3);
@@ -982,26 +993,35 @@ mod tests {
         assert_eq!(parse_lazy_prefill_cache_slots(Some("6")), 6);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("999")), 64);
 
-        assert_eq!(parse_lazy_spec_cache_slots(None), 16);
+        assert_eq!(parse_lazy_spec_cache_slots(None), 12);
         assert_eq!(parse_lazy_spec_cache_slots(Some("2")), 3);
         assert_eq!(parse_lazy_spec_cache_slots(Some("8")), 8);
         assert_eq!(parse_lazy_spec_cache_slots(Some("12")), 12);
         assert_eq!(parse_lazy_spec_cache_slots(Some("16")), 16);
         assert_eq!(parse_lazy_spec_cache_slots(Some("999")), 64);
 
-        assert_eq!(parse_slot_cap_mib(None, 10, 4, 64), 10);
-        assert_eq!(parse_slot_cap_mib(Some("1"), 10, 4, 64), 4);
-        assert_eq!(parse_slot_cap_mib(Some("22"), 10, 4, 64), 22);
-        assert_eq!(parse_slot_cap_mib(Some("200"), 10, 4, 64), 64);
+        assert_eq!(parse_slot_cap_mib(None, DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB, 4, 64), 9);
+        assert_eq!(parse_slot_cap_mib(Some("1"), DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB, 4, 64), 4);
+        assert_eq!(parse_slot_cap_mib(Some("22"), DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB, 4, 64), 22);
+        assert_eq!(parse_slot_cap_mib(Some("200"), DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB, 4, 64), 64);
 
-        assert_eq!(parse_slot_cap_mib(None, 3, 2, 32), 3);
-        assert_eq!(parse_slot_cap_mib(Some("1"), 3, 2, 32), 2);
-        assert_eq!(parse_slot_cap_mib(Some("4"), 3, 2, 32), 4);
+        assert_eq!(parse_slot_cap_mib(None, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, 2, 32), 3);
+        assert_eq!(parse_slot_cap_mib(Some("1"), DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, 2, 32), 2);
+        assert_eq!(parse_slot_cap_mib(Some("4"), DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, 2, 32), 4);
 
-        assert!(parse_lazy_async_destroy(None));
-        assert!(parse_lazy_async_destroy(Some("1")));
+        // FC26-1: async destroy defaults OFF to avoid CUcontext-lock stalls; explicit opt-in still works.
+        assert!(!parse_lazy_async_destroy(None));
+        assert!(!parse_lazy_async_destroy(Some("")));
+        assert!(!parse_lazy_async_destroy(Some("   ")));
         assert!(!parse_lazy_async_destroy(Some("0")));
+        assert!(!parse_lazy_async_destroy(Some("false")));
         assert!(!parse_lazy_async_destroy(Some("off")));
+        assert!(!parse_lazy_async_destroy(Some("no")));
+        assert!(parse_lazy_async_destroy(Some("1")));
+        assert!(parse_lazy_async_destroy(Some(" 1 ")));
+        assert!(parse_lazy_async_destroy(Some("true")));
+        assert!(parse_lazy_async_destroy(Some("ON")));
+        assert!(parse_lazy_async_destroy(Some("yes")));
     }
 
     #[test]
@@ -1188,26 +1208,31 @@ mod tests {
         let small = lazy_graph_reserve_bytes(&[512, 512], 4);
         assert_eq!(small, (10 << 20) + (512 << 10));
 
-        // DS41-scale prefill graphs cap at 10 MiB/slot (30 MiB for 3 slots, 40 MiB for 4 slots).
+        // DS41-scale prefill graphs cap at 9 MiB/slot (27 MiB for 3 slots, 36 MiB for 4 slots).
         let huge3 = lazy_graph_reserve_bytes(&[100_000; 8], 3);
-        assert_eq!(huge3, 30 << 20);
+        assert_eq!(huge3, 27 << 20);
         let huge4 = lazy_graph_reserve_bytes(&[100_000; 8], 4);
-        assert_eq!(huge4, 40 << 20);
+        assert_eq!(huge4, 36 << 20);
         // Custom override (e.g. legacy 22 MiB/slot) honored cleanly.
         assert_eq!(lazy_graph_reserve_bytes_with_cap(&[100_000; 8], 3, 22), 66 << 20);
 
-        // DS41-scale speculative cache (16 slots, 3 MiB/slot cap -> 48 MiB ceiling):
-        let spec16 = lazy_spec_reserve_bytes_with_cap(&[1800; 56], 16, 3);
-        assert_eq!(spec16, 48 << 20);
-        // DS41 ~700-node spec graphs stay proportional below cap (~36.6 MiB):
-        let spec16_ds41 = lazy_spec_reserve_bytes_with_cap(&[700; 54], 16, 3);
+        // DS41-scale speculative cache (12 slots default, 3 MiB/slot cap -> 36 MiB ceiling):
+        let spec12 = lazy_spec_reserve_bytes_with_cap(&[1800; 56], DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
+        assert_eq!(spec12, 36 << 20);
+        // DS41 ~650-700-node spec graphs + 3x9 MiB prefill stay in the tightened 52–57 MiB reserve window:
+        let spec12_ds41 = lazy_spec_reserve_bytes_with_cap(&[650; 56], DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
         assert_eq!(
-            spec16_ds41,
-            16 * 700 * 2304 + 16 * (512 << 10) + (4 << 20)
+            spec12_ds41,
+            12 * 650 * 2304 + 12 * (512 << 10) + (4 << 20)
+        );
+        let ds41_total_mib = (huge3 + spec12_ds41).div_ceil(1 << 20);
+        assert!(
+            (52..=57).contains(&ds41_total_mib),
+            "expected tightened DS41 default reserve in 52..=57 MiB, got {ds41_total_mib} MiB"
         );
         // Small speculative graphs stay proportional below cap:
         // 3 * 512 * 2304 (3.375 MiB) + 3 * 0.5 MiB (1.5 MiB) + 4 MiB = 8.875 MiB.
-        let spec_small = lazy_spec_reserve_bytes_with_cap(&[512; 3], 16, 3);
+        let spec_small = lazy_spec_reserve_bytes_with_cap(&[512; 3], 12, 3);
         assert_eq!(spec_small, 3 * 512 * 2304 + 3 * (512 << 10) + (4 << 20));
     }
 
