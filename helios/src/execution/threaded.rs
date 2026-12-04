@@ -1516,6 +1516,7 @@ mod tests {
                     Shared::layout_fixture(
                         Index {
                             tables: vec![Table {
+                                layer: 1,
                                 planes: [256, 8].map(|row_bytes| Plane {
                                     file: rank,
                                     offset: rank as u64 * 4096,
@@ -1627,6 +1628,7 @@ mod tests {
             for partitioned in [false, true] {
                 let groups: Vec<_> = (0..if partitioned { 4 } else { 1 }).map(|rank| {
                     Shared::layout_fixture(Index { tables: vec![Table {
+                        layer: 1,
                         planes: [256, 8].map(|row_bytes| Plane {
                             file: rank, offset: rank as u64 * 4096,
                             nbytes: (100 + rank) * row_bytes, row_bytes,

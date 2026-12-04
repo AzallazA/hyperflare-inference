@@ -1683,6 +1683,99 @@ fn gather_threads(bytes: usize, max_threads: usize) -> usize {
     (bytes / GATHER_BYTES_PER_THREAD).clamp(1, max_threads.max(1))
 }
 
+/// Chronological urgency key for CPU gather dispatch across Engram layers and TP ranks.
+/// Lower `(sequence, layer)` always preempts higher `(sequence, layer)`:
+/// - Within one execution step (`sequence`), earlier layers (e.g. L1) strictly preempt
+///   later layers (e.g. L14, needed ~200 ms later) so L14 never steals `GatherPool` ahead
+///   of L1 and stalls GPU execution.
+/// - Across 2-frame pipelined steps (`sequence = S` vs `S + 1`), step `S`'s L14 preempts
+///   step `S + 1`'s L1 because step `S` is currently executing on the GPU stream, which
+///   also prevents starvation across steps.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+struct GatherPriority {
+    sequence: u64,
+    layer: u32,
+}
+
+/// Row slice size used by lower-priority (`preemptible = true`, i.e. `layer > min_layer`)
+/// gathers to check whether a higher-priority (L1) waiter arrived and yield cleanly between
+/// slices. Keeps worst-case L14->L1 preemption delay under ~1 ms while L1 (`preemptible = false`)
+/// runs in a single unsliced dispatch with zero extra wake overhead.
+const PREEMPT_SLICE_ROWS: usize = 24_576;
+
+struct PriorityDispatchState {
+    held: bool,
+    next_ticket: u64,
+    waiters: Vec<(GatherPriority, u64)>,
+}
+
+struct PriorityDispatchLock {
+    state: std::sync::Mutex<PriorityDispatchState>,
+    wake: std::sync::Condvar,
+    waiter_count: std::sync::atomic::AtomicUsize,
+}
+
+struct PriorityDispatchGuard<'a> {
+    lock: &'a PriorityDispatchLock,
+}
+
+impl Drop for PriorityDispatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.lock.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.held = false;
+        if !state.waiters.is_empty() {
+            self.lock.wake.notify_all();
+        }
+    }
+}
+
+impl PriorityDispatchLock {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(PriorityDispatchState {
+                held: false,
+                next_ticket: 0,
+                waiters: Vec::with_capacity(8),
+            }),
+            wake: std::sync::Condvar::new(),
+            waiter_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn acquire(&self, priority: GatherPriority) -> PriorityDispatchGuard<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.held && state.waiters.is_empty() {
+            state.held = true;
+            return PriorityDispatchGuard { lock: self };
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        let me = (priority, ticket);
+        state.waiters.push(me);
+        self.waiter_count
+            .store(state.waiters.len(), Ordering::Release);
+        while state.held || state.waiters.iter().copied().min() != Some(me) {
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(pos) = state.waiters.iter().position(|&entry| entry == me) {
+            state.waiters.swap_remove(pos);
+        }
+        self.waiter_count
+            .store(state.waiters.len(), Ordering::Release);
+        state.held = true;
+        PriorityDispatchGuard { lock: self }
+    }
+
+    #[inline]
+    fn has_higher_priority_waiter(&self, priority: GatherPriority) -> bool {
+        if self.waiter_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.waiters.iter().any(|&(waiter, _)| waiter < priority)
+    }
+}
+
 struct GatherJob {
     data: *const u8,
     data_len: usize,
@@ -1696,6 +1789,7 @@ struct GatherJob {
     scale_row_bytes: usize,
     threads: usize,
     generation: u64,
+    shutdown: bool,
 }
 // SAFETY: Pointers inside GatherJob reference caller-owned slices whose lifetime strictly outlives
 // the dispatch barrier (`remaining == 0`) before `GatherPool::run` returns.
@@ -1710,139 +1804,169 @@ struct GatherShared {
 }
 
 struct GatherPool {
-    dispatch_lock: std::sync::Mutex<()>,
+    dispatch_lock: PriorityDispatchLock,
     shared: Arc<GatherShared>,
     workers: usize,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for GatherPool {
+    fn drop(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        {
+            let mut job = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
+            job.shutdown = true;
+            job.generation = job.generation.wrapping_add(1);
+            self.shared.wake.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl GatherPool {
     fn global() -> &'static Self {
         static POOL: std::sync::OnceLock<GatherPool> = std::sync::OnceLock::new();
-        POOL.get_or_init(|| {
-            let workers = default_gather_threads().saturating_sub(1);
-            let shared = Arc::new(GatherShared {
-                job: std::sync::Mutex::new(GatherJob {
-                    data: std::ptr::null(),
-                    data_len: 0,
-                    scales: std::ptr::null(),
-                    scales_len: 0,
-                    ids: std::ptr::null(),
-                    ids_len: 0,
-                    output: std::ptr::null_mut(),
-                    out_scales: std::ptr::null_mut(),
-                    row_bytes: 0,
-                    scale_row_bytes: 0,
-                    threads: 0,
-                    generation: 0,
-                }),
-                wake: std::sync::Condvar::new(),
-                remaining: std::sync::atomic::AtomicUsize::new(0),
-                panicked: std::sync::atomic::AtomicBool::new(false),
-            });
-            let mut spawned = 0usize;
-            for _ in 0..workers {
-                let worker_id = spawned;
-                let s = shared.clone();
-                if std::thread::Builder::new()
-                    .name(format!("flare-gather-{}", worker_id + 1))
-                    .spawn(move || {
-                        crate::os::unpin_current_thread();
-                        let mut seen = 0u64;
-                        loop {
-                            let (
-                                data,
-                                data_len,
-                                scales,
-                                scales_len,
-                                ids,
-                                ids_len,
-                                output,
-                                out_scales,
-                                row_bytes,
-                                scale_row_bytes,
-                                threads,
-                            ) = {
-                                let mut guard = s.job.lock().unwrap_or_else(|e| e.into_inner());
-                                while guard.generation == seen {
-                                    guard = s.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
-                                }
-                                seen = guard.generation;
-                                (
-                                    guard.data,
-                                    guard.data_len,
-                                    guard.scales,
-                                    guard.scales_len,
-                                    guard.ids,
-                                    guard.ids_len,
-                                    guard.output,
-                                    guard.out_scales,
-                                    guard.row_bytes,
-                                    guard.scale_row_bytes,
-                                    guard.threads,
-                                )
-                            };
-                            let chunk_idx = worker_id + 1;
-                            if chunk_idx < threads {
-                                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    let rows_per = ids_len.div_ceil(threads);
-                                    let start = chunk_idx * rows_per;
-                                    if start < ids_len {
-                                        let end = (start + rows_per).min(ids_len);
-                                        unsafe {
-                                            let data_slice = std::slice::from_raw_parts(data, data_len);
-                                            let ids_slice = std::slice::from_raw_parts(ids.add(start), end - start);
-                                            let out_slice = std::slice::from_raw_parts_mut(
-                                                output.add(start * row_bytes),
-                                                (end - start) * row_bytes,
-                                            );
-                                            if !scales.is_null() {
-                                                let scales_slice = std::slice::from_raw_parts(scales, scales_len);
-                                                let out_scales_slice = std::slice::from_raw_parts_mut(
-                                                    out_scales.add(start * scale_row_bytes),
-                                                    (end - start) * scale_row_bytes,
-                                                );
-                                                copy_rows_fused(
-                                                    data_slice,
-                                                    row_bytes,
-                                                    scales_slice,
-                                                    scale_row_bytes,
-                                                    ids_slice,
-                                                    out_slice,
-                                                    out_scales_slice,
-                                                );
-                                            } else {
-                                                copy_rows(data_slice, row_bytes, ids_slice, out_slice);
-                                            }
-                                        }
-                                    }
-                                }));
-                                if res.is_err() {
-                                    s.panicked.store(true, Ordering::Release);
-                                }
-                                s.remaining.fetch_sub(1, Ordering::Release);
-                            }
-                        }
-                    })
-                    .is_ok()
-                {
-                    spawned += 1;
-                }
-            }
-            GatherPool {
-                dispatch_lock: std::sync::Mutex::new(()),
-                shared,
-                workers: spawned,
-            }
-        })
+        POOL.get_or_init(|| Self::new_with_workers(default_gather_threads().saturating_sub(1)))
     }
 
-    fn run(&self, data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8], threads: usize) {
-        let threads = threads.min(self.workers + 1);
-        if threads <= 1 {
-            copy_rows(data, row_bytes, ids, output);
+    fn new_with_workers(workers: usize) -> Self {
+        let shared = Arc::new(GatherShared {
+            job: std::sync::Mutex::new(GatherJob {
+                data: std::ptr::null(),
+                data_len: 0,
+                scales: std::ptr::null(),
+                scales_len: 0,
+                ids: std::ptr::null(),
+                ids_len: 0,
+                output: std::ptr::null_mut(),
+                out_scales: std::ptr::null_mut(),
+                row_bytes: 0,
+                scale_row_bytes: 0,
+                threads: 0,
+                generation: 0,
+                shutdown: false,
+            }),
+            wake: std::sync::Condvar::new(),
+            remaining: std::sync::atomic::AtomicUsize::new(0),
+            panicked: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let worker_id = handles.len();
+            let s = shared.clone();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("flare-gather-{}", worker_id + 1))
+                .spawn(move || {
+                    crate::os::unpin_current_thread();
+                    let mut seen = 0u64;
+                    loop {
+                        let (
+                            data,
+                            data_len,
+                            scales,
+                            scales_len,
+                            ids,
+                            ids_len,
+                            output,
+                            out_scales,
+                            row_bytes,
+                            scale_row_bytes,
+                            threads,
+                        ) = {
+                            let mut guard = s.job.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.generation == seen && !guard.shutdown {
+                                guard = s.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if guard.shutdown {
+                                break;
+                            }
+                            seen = guard.generation;
+                            (
+                                guard.data,
+                                guard.data_len,
+                                guard.scales,
+                                guard.scales_len,
+                                guard.ids,
+                                guard.ids_len,
+                                guard.output,
+                                guard.out_scales,
+                                guard.row_bytes,
+                                guard.scale_row_bytes,
+                                guard.threads,
+                            )
+                        };
+                        let chunk_idx = worker_id + 1;
+                        if chunk_idx < threads {
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let rows_per = ids_len.div_ceil(threads);
+                                let start = chunk_idx * rows_per;
+                                if start < ids_len {
+                                    let end = (start + rows_per).min(ids_len);
+                                    unsafe {
+                                        let data_slice = std::slice::from_raw_parts(data, data_len);
+                                        let ids_slice =
+                                            std::slice::from_raw_parts(ids.add(start), end - start);
+                                        let out_slice = std::slice::from_raw_parts_mut(
+                                            output.add(start * row_bytes),
+                                            (end - start) * row_bytes,
+                                        );
+                                        if !scales.is_null() {
+                                            let scales_slice =
+                                                std::slice::from_raw_parts(scales, scales_len);
+                                            let out_scales_slice = std::slice::from_raw_parts_mut(
+                                                out_scales.add(start * scale_row_bytes),
+                                                (end - start) * scale_row_bytes,
+                                            );
+                                            copy_rows_fused(
+                                                data_slice,
+                                                row_bytes,
+                                                scales_slice,
+                                                scale_row_bytes,
+                                                ids_slice,
+                                                out_slice,
+                                                out_scales_slice,
+                                            );
+                                        } else {
+                                            copy_rows(data_slice, row_bytes, ids_slice, out_slice);
+                                        }
+                                    }
+                                }
+                            }));
+                            if res.is_err() {
+                                s.panicked.store(true, Ordering::Release);
+                            }
+                            s.remaining.fetch_sub(1, Ordering::Release);
+                        }
+                    }
+                })
+            {
+                handles.push(handle);
+            }
+        }
+        let spawned = handles.len();
+        GatherPool {
+            dispatch_lock: PriorityDispatchLock::new(),
+            shared,
+            workers: spawned,
+            handles,
+        }
+    }
+
+    fn dispatch_slice(
+        &self,
+        data: &[u8],
+        row_bytes: usize,
+        ids: &[i64],
+        output: &mut [u8],
+        threads: usize,
+    ) {
+        if ids.is_empty() {
             return;
         }
-        let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
         let rows_per = ids.len().div_ceil(threads);
         let active_chunks = ids.len().div_ceil(rows_per);
         if active_chunks <= 1 {
@@ -1885,7 +2009,7 @@ impl GatherPool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_fused(
+    fn dispatch_fused_slice(
         &self,
         weights: &[u8],
         weight_row_bytes: usize,
@@ -1896,20 +2020,9 @@ impl GatherPool {
         out_scales: &mut [u8],
         threads: usize,
     ) {
-        let threads = threads.min(self.workers + 1);
-        if threads <= 1 {
-            copy_rows_fused(
-                weights,
-                weight_row_bytes,
-                scales,
-                scale_row_bytes,
-                ids,
-                out_weights,
-                out_scales,
-            );
+        if ids.is_empty() {
             return;
         }
-        let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
         let rows_per = ids.len().div_ceil(threads);
         let active_chunks = ids.len().div_ceil(rows_per);
         if active_chunks <= 1 {
@@ -1965,6 +2078,108 @@ impl GatherPool {
             panic!("engram gather worker panicked");
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        data: &[u8],
+        row_bytes: usize,
+        ids: &[i64],
+        output: &mut [u8],
+        threads: usize,
+        priority: GatherPriority,
+        preemptible: bool,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let threads = threads.min(self.workers + 1);
+        if threads <= 1 || ids.len() <= 1 {
+            copy_rows(data, row_bytes, ids, output);
+            return;
+        }
+        let slice_rows = if preemptible && ids.len() > PREEMPT_SLICE_ROWS {
+            PREEMPT_SLICE_ROWS
+        } else {
+            ids.len()
+        };
+        let mut dispatch = self.dispatch_lock.acquire(priority);
+        let mut offset = 0usize;
+        while offset < ids.len() {
+            if offset > 0 && self.dispatch_lock.has_higher_priority_waiter(priority) {
+                drop(dispatch);
+                dispatch = self.dispatch_lock.acquire(priority);
+            }
+            let end = (offset + slice_rows).min(ids.len());
+            self.dispatch_slice(
+                data,
+                row_bytes,
+                &ids[offset..end],
+                &mut output[offset * row_bytes..end * row_bytes],
+                threads,
+            );
+            offset = end;
+        }
+        drop(dispatch);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_fused(
+        &self,
+        weights: &[u8],
+        weight_row_bytes: usize,
+        scales: &[u8],
+        scale_row_bytes: usize,
+        ids: &[i64],
+        out_weights: &mut [u8],
+        out_scales: &mut [u8],
+        threads: usize,
+        priority: GatherPriority,
+        preemptible: bool,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let threads = threads.min(self.workers + 1);
+        if threads <= 1 || ids.len() <= 1 {
+            copy_rows_fused(
+                weights,
+                weight_row_bytes,
+                scales,
+                scale_row_bytes,
+                ids,
+                out_weights,
+                out_scales,
+            );
+            return;
+        }
+        let slice_rows = if preemptible && ids.len() > PREEMPT_SLICE_ROWS {
+            PREEMPT_SLICE_ROWS
+        } else {
+            ids.len()
+        };
+        let mut dispatch = self.dispatch_lock.acquire(priority);
+        let mut offset = 0usize;
+        while offset < ids.len() {
+            if offset > 0 && self.dispatch_lock.has_higher_priority_waiter(priority) {
+                drop(dispatch);
+                dispatch = self.dispatch_lock.acquire(priority);
+            }
+            let end = (offset + slice_rows).min(ids.len());
+            self.dispatch_fused_slice(
+                weights,
+                weight_row_bytes,
+                scales,
+                scale_row_bytes,
+                &ids[offset..end],
+                &mut out_weights[offset * weight_row_bytes..end * weight_row_bytes],
+                &mut out_scales[offset * scale_row_bytes..end * scale_row_bytes],
+                threads,
+            );
+            offset = end;
+        }
+        drop(dispatch);
+    }
 }
 
 #[inline(always)]
@@ -1992,12 +2207,21 @@ fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut 
     // Prefill gathers thousands of random rows; split large gathers across persistent CPU workers.
     let threads = gather_threads(output.len(), max_threads);
     if threads > 1 {
-        GatherPool::global().run(data, row_bytes, ids, output, threads);
+        GatherPool::global().run(
+            data,
+            row_bytes,
+            ids,
+            output,
+            threads,
+            GatherPriority::default(),
+            false,
+        );
         return;
     }
     copy_rows(data, row_bytes, ids, output);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gather_resident_pair(
     weights: &Resident,
     weight_row_bytes: usize,
@@ -2006,6 +2230,8 @@ fn gather_resident_pair(
     ids: &[i64],
     output: &mut [u8],
     max_threads: usize,
+    priority: GatherPriority,
+    preemptible: bool,
 ) {
     let weight_bytes = ids.len() * weight_row_bytes;
     let scale_bytes = ids.len() * scale_row_bytes;
@@ -2022,6 +2248,8 @@ fn gather_resident_pair(
             out_weights,
             out_scales,
             threads,
+            priority,
+            preemptible,
         );
         return;
     }
@@ -2111,6 +2339,12 @@ pub(crate) struct Reader {
     stats: Arc<Stats>,
     /// Upper bound on threads one RAM-resident gather fans out across.
     gather_threads: usize,
+    /// Model layer index used to prioritize earlier Engram layers (e.g. L1 before L14)
+    /// when multiple rank/layer threads contend on `GatherPool`.
+    priority_layer: u32,
+    /// Whether large RAM gathers yield between `PREEMPT_SLICE_ROWS` slices if a higher-priority
+    /// (earlier-layer) waiter arrives while this gather holds `GatherPool`.
+    preemptible: bool,
 }
 impl Reader {
     #[cfg(test)]
@@ -2216,11 +2450,24 @@ impl Reader {
                 Data::Disk(disk)
             }
         };
-        Ok(Self { data, stats, gather_threads: 1 })
+        Ok(Self {
+            data,
+            stats,
+            gather_threads: 1,
+            priority_layer: 0,
+            preemptible: false,
+        })
     }
     /// Allow RAM-resident gathers to fan out across up to `threads` CPU threads.
     pub fn with_gather_threads(mut self, threads: usize) -> Self {
         self.gather_threads = threads.max(1);
+        self
+    }
+    /// Configure `GatherPool` dispatch priority (lower `layer` runs first within a step)
+    /// and whether large gathers may yield between slices to a higher-priority waiter.
+    pub fn with_priority_layer(mut self, layer: u32, preemptible: bool) -> Self {
+        self.priority_layer = layer;
+        self.preemptible = preemptible;
         self
     }
     /// Configured CPU gather fan-out cap for this reader.
@@ -2242,6 +2489,8 @@ impl Reader {
             data: Data::Ram(data),
             stats,
             gather_threads: default_gather_threads(),
+            priority_layer: 0,
+            preemptible: false,
         }
     }
     /// Whether any underlying disk lane is poisoned after incomplete in-flight I/O.
@@ -2282,11 +2531,25 @@ impl Reader {
     /// Gather rows into `output` without inserting row-cache misses yet.
     /// Records pre-signal staging duration in `flare_engram_gather_nanoseconds_total`;
     /// call [`Self::commit_misses`] after signaling the consumer when this returns `Ok(true)`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn gather_into_output(
         &mut self,
         planes: &[Plane; 2],
         ids: &[i64],
         output: &mut [u8],
+    ) -> Result<bool> {
+        self.gather_into_output_with_sequence(planes, ids, output, 0)
+    }
+
+    /// Gather rows for execution step `sequence`, prioritizing lower `(sequence, layer)`
+    /// requests when multiple TP ranks / layers contend on `GatherPool` (RAM mode) while
+    /// preserving identical behavior for disk and row-cached readers (`ENGRAM_RAM=0`).
+    pub fn gather_into_output_with_sequence(
+        &mut self,
+        planes: &[Plane; 2],
+        ids: &[i64],
+        output: &mut [u8],
+        sequence: u64,
     ) -> Result<bool> {
         self.clear_pending_commit();
         if output.len() != ids.len() * planes.iter().map(|p| p.row_bytes).sum::<usize>() {
@@ -2301,6 +2564,10 @@ impl Reader {
             }
         }
         let begin = Instant::now();
+        let priority = GatherPriority {
+            sequence,
+            layer: self.priority_layer,
+        };
         let result = match &mut self.data {
             Data::Disk(reader) => reader.gather(planes, ids, output).map(|()| false),
             Data::Cached(reader) => reader.gather_into_output(planes, ids, output),
@@ -2313,6 +2580,8 @@ impl Reader {
                     ids,
                     output,
                     self.gather_threads,
+                    priority,
+                    self.preemptible,
                 );
                 Ok(false)
             }
@@ -3783,5 +4052,271 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EACCES)
         );
+    }
+
+    #[test]
+    fn priority_dispatch_lock_preempts_queued_l14_for_l1_and_orders_sequences_fifo() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        let lock = Arc::new(PriorityDispatchLock::new());
+        let order = Arc::new(Mutex::new(Vec::<(u64, u32, usize)>::new()));
+        let holder = lock.acquire(GatherPriority { sequence: 1, layer: 1 });
+
+        let wait_until_waiters = |expected: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while lock.waiter_count.load(Ordering::Acquire) < expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {expected} priority dispatch waiters"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let mut threads = Vec::new();
+        // Queue 3 L14 waiters FIRST (simulating L14 stealing a plain Mutex ahead of L1-r2).
+        for rank in 0..3 {
+            let l = Arc::clone(&lock);
+            let o = Arc::clone(&order);
+            let expected = rank + 1;
+            threads.push(std::thread::spawn(move || {
+                let _g = l.acquire(GatherPriority { sequence: 1, layer: 14 });
+                o.lock().unwrap().push((1, 14, rank));
+            }));
+            wait_until_waiters(expected);
+        }
+        // Queue a next-step L1 waiter (seq=2, layer=1): must NOT preempt current-step L14 (seq=1, layer=14).
+        {
+            let l = Arc::clone(&lock);
+            let o = Arc::clone(&order);
+            threads.push(std::thread::spawn(move || {
+                let _g = l.acquire(GatherPriority { sequence: 2, layer: 1 });
+                o.lock().unwrap().push((2, 1, 0));
+            }));
+            wait_until_waiters(4);
+        }
+        assert!(
+            !lock.has_higher_priority_waiter(GatherPriority { sequence: 1, layer: 14 }),
+            "seq=2 L1 must not appear higher priority than seq=1 L14"
+        );
+        // Now queue 3 L1 waiters for current step (seq=1, layer=1) AFTER all L14 waiters.
+        for rank in 0..3 {
+            let l = Arc::clone(&lock);
+            let o = Arc::clone(&order);
+            let expected = 5 + rank;
+            threads.push(std::thread::spawn(move || {
+                let _g = l.acquire(GatherPriority { sequence: 1, layer: 1 });
+                o.lock().unwrap().push((1, 1, rank));
+            }));
+            wait_until_waiters(expected);
+        }
+        assert!(
+            lock.has_higher_priority_waiter(GatherPriority { sequence: 1, layer: 14 }),
+            "queued seq=1 L1 waiters must preempt seq=1 L14"
+        );
+        assert!(
+            !lock.has_higher_priority_waiter(GatherPriority { sequence: 1, layer: 1 }),
+            "no waiter has strictly higher priority than seq=1 L1"
+        );
+
+        drop(holder);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(lock.waiter_count.load(Ordering::Acquire), 0);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![
+                (1, 1, 0),
+                (1, 1, 1),
+                (1, 1, 2),
+                (1, 14, 0),
+                (1, 14, 1),
+                (1, 14, 2),
+                (2, 1, 0),
+            ]
+        );
+
+        // Panic safety: unwinding while holding the guard must release the lock without deadlock.
+        let lock_panic = Arc::clone(&lock);
+        let panicked = std::thread::spawn(move || {
+            let _g = lock_panic.acquire(GatherPriority { sequence: 3, layer: 1 });
+            panic!("simulated gather panic");
+        })
+        .join();
+        assert!(panicked.is_err());
+        let _recovered = lock.acquire(GatherPriority { sequence: 3, layer: 14 });
+    }
+
+    #[test]
+    fn gather_pool_l1_preempts_l14_and_preserves_bit_exact_fused_outputs() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        let pool = Arc::new(GatherPool::new_with_workers(3));
+        let rows = 512usize;
+        let w_row = 128usize;
+        let s_row = 8usize;
+        let weights: Arc<Vec<u8>> = Arc::new(
+            (0..rows * w_row)
+                .map(|i| (i.wrapping_mul(41).wrapping_add(i >> 6)) as u8)
+                .collect(),
+        );
+        let scales: Arc<Vec<u8>> = Arc::new(
+            (0..rows * s_row)
+                .map(|i| (i.wrapping_mul(83).wrapping_add(19)) as u8)
+                .collect(),
+        );
+        // > PREEMPT_SLICE_ROWS so L14 exercises multi-slice preemptible dispatch too.
+        let gather_len = PREEMPT_SLICE_ROWS + 4096;
+        let ids: Arc<Vec<i64>> = Arc::new(
+            (0..gather_len)
+                .map(|i| if i % 17 == 0 { -1 } else { ((i * 131 + 7) % rows) as i64 })
+                .collect(),
+        );
+        let mut expected_w = vec![0u8; gather_len * w_row];
+        let mut expected_s = vec![0u8; gather_len * s_row];
+        copy_rows_fused(&weights, w_row, &scales, s_row, &ids, &mut expected_w, &mut expected_s);
+
+        let finish_order = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let gate = pool
+            .dispatch_lock
+            .acquire(GatherPriority { sequence: 7, layer: 0 });
+        let wait_until = |n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pool.dispatch_lock.waiter_count.load(Ordering::Acquire) < n {
+                assert!(Instant::now() < deadline, "timed out waiting for {n} pool waiters");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let mut handles = Vec::new();
+        // Queue 3 L14 rank threads first, then 3 L1 rank threads.
+        for (idx, layer) in [14u32, 14, 14, 1, 1, 1].into_iter().enumerate() {
+            let p = Arc::clone(&pool);
+            let w = Arc::clone(&weights);
+            let s = Arc::clone(&scales);
+            let ids_c = Arc::clone(&ids);
+            let order_c = Arc::clone(&finish_order);
+            let exp_w = expected_w.clone();
+            let exp_s = expected_s.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut out_w = vec![0xEEu8; ids_c.len() * w_row];
+                let mut out_s = vec![0xDDu8; ids_c.len() * s_row];
+                p.run_fused(
+                    &w,
+                    w_row,
+                    &s,
+                    s_row,
+                    &ids_c,
+                    &mut out_w,
+                    &mut out_s,
+                    4,
+                    GatherPriority { sequence: 7, layer },
+                    layer > 1,
+                );
+                order_c.lock().unwrap().push(layer);
+                assert_eq!(out_w, exp_w, "weight mismatch on layer {layer}");
+                assert_eq!(out_s, exp_s, "scale mismatch on layer {layer}");
+            }));
+            wait_until(idx + 1);
+        }
+        drop(gate);
+        for h in handles {
+            h.join().unwrap();
+        }
+        let finished = finish_order.lock().unwrap().clone();
+        assert_eq!(
+            finished,
+            vec![1, 1, 1, 14, 14, 14],
+            "all 3 L1 gathers must complete before queued L14 gathers"
+        );
+    }
+
+    #[test]
+    fn reader_with_priority_layer_matches_across_ram_disk_and_cached_modes() {
+        let root = std::env::temp_dir().join(format!(
+            "helios-engram-priority-modes-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("table.bin");
+        let rows = 512usize;
+        let w_row = 128usize;
+        let s_row = 8usize;
+        let w_bytes = rows * w_row;
+        let s_bytes = rows * s_row;
+        let mut payload = vec![0u8; w_bytes + s_bytes];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(29).wrapping_add(i >> 5)) as u8;
+        }
+        std::fs::write(&path, &payload).unwrap();
+        let planes = [
+            Plane {
+                file: 0,
+                offset: 0,
+                nbytes: w_bytes,
+                row_bytes: w_row,
+            },
+            Plane {
+                file: 0,
+                offset: w_bytes as u64,
+                nbytes: s_bytes,
+                row_bytes: s_row,
+            },
+        ];
+        let ids: Vec<i64> = (0..2048)
+            .map(|i| if i % 13 == 0 { -1 } else { ((i * 73 + 5) % rows) as i64 })
+            .collect();
+        let mut expected = vec![0u8; ids.len() * (w_row + s_row)];
+        {
+            let (ew, es) = expected.split_at_mut(ids.len() * w_row);
+            copy_rows_fused(
+                &payload[..w_bytes],
+                w_row,
+                &payload[w_bytes..],
+                s_row,
+                &ids,
+                ew,
+                es,
+            );
+        }
+
+        let files = [Arc::new(open_file(&path).unwrap())];
+        for (resident, cache_bytes, layer, preemptible) in [
+            (true, 0usize, 1u32, false),
+            (true, 0, 14, true),
+            (false, 0, 1, false),
+            (false, 0, 14, true),
+            (false, 1 << 20, 1, false),
+            (false, 1 << 20, 14, true),
+        ] {
+            let mut reader = Reader::from_files(
+                &files,
+                &planes,
+                resident,
+                cache_bytes,
+                ids.len(),
+                Arc::default(),
+                1,
+                false,
+            )
+            .unwrap()
+            .with_gather_threads(4)
+            .with_priority_layer(layer, preemptible);
+            let mut actual = vec![0xAAu8; expected.len()];
+            if reader
+                .gather_into_output_with_sequence(&planes, &ids, &mut actual, 42)
+                .unwrap()
+            {
+                reader.commit_misses();
+            }
+            assert_eq!(
+                actual, expected,
+                "mismatch for resident={resident} cache={cache_bytes} layer={layer}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

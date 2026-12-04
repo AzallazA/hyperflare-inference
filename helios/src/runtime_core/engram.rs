@@ -383,6 +383,7 @@ pub(super) fn decode<F: super::payload::Files>(
         }
         let staged_heads = staged_heads.unwrap_or(heads);
         tables.push(Table {
+            layer: table.layer,
             planes,
             heads: staged_heads,
             per_rank: staged_heads < heads,

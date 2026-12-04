@@ -207,6 +207,7 @@ pub enum Storage {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Table {
+    pub(crate) layer: u32,
     pub(crate) planes: [Plane; 2],
     pub(crate) heads: usize,
     /// True when each rank stages only its own local head subset (e.g. 8 of 24 heads on TP3),
@@ -1128,7 +1129,7 @@ fn serve(
             return Err("n-gram request cancelled".into());
         }
         job.requests.read_into(stop, ids_buf)?;
-        let pending = reader.gather_into_output(planes, ids_buf, output)?;
+        let pending = reader.gather_into_output_with_sequence(planes, ids_buf, output, job.sequence)?;
         deliver_to_host_targets(
             host_targets,
             job.lane,
@@ -1368,7 +1369,11 @@ impl Shared {
         let mut layers = Vec::new();
         let mut read_ahead = false;
         let mut next_pin_cpu = pin_cpu_base;
+        let min_layer = index.tables.iter().map(|t| t.layer).min().unwrap_or(0);
         for (table, mut reader) in index.tables.iter().zip(readers) {
+            let priority_layer = table.layer;
+            let preemptible = priority_layer > min_layer;
+            reader = reader.with_priority_layer(priority_layer, preemptible);
             let per_rank = table.per_rank && ranks > 1;
             let lanes = if per_rank { ranks } else { 1 };
             let staging_bytes = table.staging_payload_bytes(max_tokens)?;
@@ -1413,7 +1418,8 @@ impl Shared {
                     let targets = host_targets.clone();
                     let stop = cancelled.clone();
                     let mut lane_reader = reader::Reader::resident(ram_planes.clone(), stats.clone())
-                        .with_gather_threads(gather_threads);
+                        .with_gather_threads(gather_threads)
+                        .with_priority_layer(priority_layer, preemptible);
                     let pin_cpu = next_pin_cpu;
                     next_pin_cpu += 1;
                     let max_rows = max_tokens.saturating_mul(table.heads);
@@ -1559,7 +1565,12 @@ impl Shared {
                                                 return Err("n-gram request cancelled".into());
                                             }
                                             job.requests.read_into(&stop, &mut ids_buf)?;
-                                            let pending = reader.gather_into_output(&planes, &ids_buf, output)?;
+                                            let pending = reader.gather_into_output_with_sequence(
+                                                &planes,
+                                                &ids_buf,
+                                                output,
+                                                job.sequence,
+                                            )?;
                                             deliver_to_host_targets(
                                                 &targets,
                                                 job.lane,
@@ -2074,6 +2085,7 @@ mod tests {
     #[test]
     fn staging_budget_covers_two_payloads_and_ready_flags_per_table() {
         let table = Table {
+            layer: 1,
             planes: [Plane { file: 0, offset: 0, nbytes: 1024, row_bytes: 64 },
                 Plane { file: 0, offset: 1024, nbytes: 128, row_bytes: 8 }],
             heads: 4, per_rank: false, weights: "weights".into(), scales: "scales".into(),
@@ -2086,6 +2098,7 @@ mod tests {
 
         // Per-rank compact staging multiplies staging frames by the rank count in the group.
         let compact = Table {
+            layer: 1,
             planes: [Plane { file: 0, offset: 0, nbytes: 1024, row_bytes: 256 },
                 Plane { file: 0, offset: 1024, nbytes: 32, row_bytes: 8 }],
             heads: 8, per_rank: true, weights: "weights".into(), scales: "scales".into(),
