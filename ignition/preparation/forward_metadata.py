@@ -37,9 +37,11 @@ _NON_OBJECT_NEW_TYPES = (
 
 
 def _uses_custom_object_state(value):
+    from .source_identity import is_prepared_object_module
+
     return (
         hasattr(value, '__dict__')
-        and type(value).__module__.startswith(('ignition.', 'b12x.', 'hyperflare_recipes.'))
+        and is_prepared_object_module(type(value).__module__)
         and not inspect.isclass(value)
         and not isinstance(value, _NON_OBJECT_NEW_TYPES)
     )

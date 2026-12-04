@@ -139,28 +139,24 @@ def allocate_workers(resources, counts, hosts):
 
 
 @_defer_full_collection()
-def _compile_forward(payload, device, options, path, num_threads, grad_enabled):
+def _compile_forward(payload, device, options, path, num_threads, grad_enabled, extra_roots=()):
     runtime_patches.apply()
-    from .aot import aot_forward
+    from .aot import _save_compiled_function, aot_forward
     from .device_binding import bind_device
     from .forward_metadata import loads
+    from .source_identity import source_roots as bind_source_roots
 
     torch.set_num_threads(num_threads)
     torch.set_grad_enabled(grad_enabled)
     torch.cuda.set_device(device)
-    # A lent forward's metadata names its owner's GPU; it loads bound to this worker's.
-    with bind_device(device):
-        forward = loads(payload)
-    artifact = aot_forward(forward, options=options)
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix='.tmp', delete=False) as file:
-        temporary = Path(file.name)
-    try:
-        artifact.save_compiled_function(str(temporary))
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    # Propagate bound source roots into spawned workers so guard pickling strips
+    # unguarded attributes on external recipe objects identically to the parent.
+    with bind_source_roots(extra_roots):
+        # A lent forward's metadata names its owner's GPU; it loads bound to this worker's.
+        with bind_device(device):
+            forward = loads(payload)
+        artifact = aot_forward(forward, options=options)
+    _save_compiled_function(artifact, path)
 
 
 class CompilePool:
@@ -192,6 +188,7 @@ class CompilePool:
     def submit_payload(self, payload, path):
         """Compile a forward serialized by `forward_metadata.dumps`, possibly on another rank, into `path`."""
         from torch._inductor.compile_worker.subproc_pool import SubprocKind, SubprocPool
+        from .source_identity import _EXTRA_ROOTS
 
         if self.pool is None:
             runtime_patches.apply()
@@ -199,8 +196,9 @@ class CompilePool:
                 self.pool = ProcessPoolExecutor(self.workers, mp_context=multiprocessing.get_context("spawn"))
             else:
                 self.pool = SubprocPool(self.workers, kind=SubprocKind.SPAWN)
+        extra_roots = tuple((label, str(root)) for label, root in _EXTRA_ROOTS.get())
         return self.pool.submit(_compile_forward, payload, self.device, self.options, str(path),
-                                torch.get_num_threads(), torch.is_grad_enabled())
+                                torch.get_num_threads(), torch.is_grad_enabled(), extra_roots)
 
     def __enter__(self):
         return self

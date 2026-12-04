@@ -909,15 +909,23 @@ mod stage_tests {
     }
 }
 
-#[pyfunction(signature = (roots, *, excluded_directories = None))]
+#[pyfunction(signature = (roots, *, excluded_directories = None, excluded_files = None))]
 fn export_source_identity(
     py: Python<'_>,
     roots: Vec<std::path::PathBuf>,
     excluded_directories: Option<Vec<std::path::PathBuf>>,
+    excluded_files: Option<Vec<std::path::PathBuf>>,
 ) -> PyResult<String> {
-    py.detach(|| match excluded_directories {
-        Some(excluded) => super::source_identity::source_identity_excluding(&roots, &excluded),
-        None => super::source_identity::source_identity(&roots),
+    py.detach(|| {
+        let mut excluded = excluded_directories.unwrap_or_default();
+        if let Some(files) = excluded_files {
+            excluded.extend(files);
+        }
+        if excluded.is_empty() {
+            super::source_identity::source_identity(&roots)
+        } else {
+            super::source_identity::source_identity_excluding(&roots, &excluded)
+        }
     })
     .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }

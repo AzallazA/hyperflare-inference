@@ -14,6 +14,9 @@ _EXTRA_ROOTS: contextvars.ContextVar[tuple[tuple[str, Path], ...]] = contextvars
 )
 
 
+_BASE_PREPARED_MODULE_ROOTS = ("ignition", "b12x")
+
+
 @contextmanager
 def source_roots(roots=()):
     """Bind external `(label, path)` source roots for the duration of a CLI invocation."""
@@ -23,6 +26,114 @@ def source_roots(roots=()):
         yield
     finally:
         _EXTRA_ROOTS.reset(token)
+
+
+def prepared_module_roots() -> tuple[str, ...]:
+    """Return top-level Python module prefixes for core packages and bound source roots."""
+    roots = list(_BASE_PREPARED_MODULE_ROOTS)
+    seen = set(roots)
+    for label, path in _EXTRA_ROOTS.get():
+        candidates = [label]
+        resolved_name = Path(path).name
+        if resolved_name and resolved_name != label:
+            candidates.append(resolved_name)
+        for candidate in candidates:
+            if (
+                candidate
+                and all(part.isidentifier() for part in candidate.split("."))
+                and candidate not in seen
+            ):
+                seen.add(candidate)
+                roots.append(candidate)
+    return tuple(roots)
+
+
+def is_prepared_object_module(module_name: str) -> bool:
+    """Return whether `module_name` belongs to Ignition, b12x, or a bound source root."""
+    if not module_name:
+        return False
+    return any(
+        module_name == root or module_name.startswith(f"{root}.")
+        for root in prepared_module_roots()
+    )
+
+
+def forward_source_identity(
+    ignition_root: Path,
+    flashinfer_package: Path,
+    *,
+    excluded_directories=(),
+    excluded_files=(),
+    extra_roots=(),
+) -> str:
+    """Hash Python and native execution sources for AOT forward cache keys.
+
+    Delegates directory traversal and SHA-256 hashing to
+    ``flare_heliopause.export_source_identity`` so ``.py``, ``.rs``, ``.c``,
+    ``.cpp``, ``.cu``, ``.cuh``, ``.h``, and ``.hpp`` edits across Ignition,
+    FlashInfer (including ``data/include`` and ``data/csrc``), and every bound
+    external source root invalidate compiled forward caches.
+    """
+    import flare_heliopause
+
+    ignition_root = Path(ignition_root).resolve()
+    flashinfer_package = Path(flashinfer_package).resolve()
+    data = flashinfer_package / "data"
+
+    digest = hashlib.sha256()
+
+    def mix_hex(label: str, hex_digest: str):
+        digest.update(b"\0" + label.encode("utf-8") + b"\0")
+        digest.update(bytes.fromhex(hex_digest))
+
+    mix_hex(
+        "ignition",
+        flare_heliopause.export_source_identity(
+            [ignition_root],
+            excluded_directories=[Path(path).resolve() for path in excluded_directories],
+            excluded_files=[Path(path).resolve() for path in excluded_files],
+        ),
+    )
+    mix_hex(
+        "flashinfer.python",
+        flare_heliopause.export_source_identity(
+            [flashinfer_package],
+            excluded_directories=[data],
+        ),
+    )
+    if data.exists():
+        for name in ("include", "csrc"):
+            native = (data / name).resolve()
+            if not native.is_dir():
+                raise RuntimeError(
+                    f"FlashInfer native source directory is unavailable: {data / name}; "
+                    "install the selected FlashInfer package before preparation"
+                )
+            mix_hex(
+                f"flashinfer.{name}",
+                flare_heliopause.export_source_identity([native]),
+            )
+    elif (flashinfer_package.parent / "include").is_dir() and (
+        flashinfer_package.parent / "csrc"
+    ).is_dir():
+        for name in ("include", "csrc"):
+            mix_hex(
+                f"flashinfer.{name}",
+                flare_heliopause.export_source_identity(
+                    [(flashinfer_package.parent / name).resolve()]
+                ),
+            )
+
+    for label, extra_root in extra_roots:
+        resolved = Path(extra_root).resolve()
+        if not resolved.is_dir():
+            raise ValueError(f"bound source root {label!r} does not exist: {resolved}")
+        mix_hex(
+            f"extra:{label}",
+            flare_heliopause.export_source_identity([resolved]),
+        )
+
+    return digest.hexdigest()
 
 
 def source_identity(*, extra_roots=()):

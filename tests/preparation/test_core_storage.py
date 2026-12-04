@@ -142,3 +142,28 @@ def test_scratch_pool_retire_guards_unbacked_and_materialize_syncs_with_gpudirec
     assert pool.unbacked == []
     pool.retire()
     assert pool.pool is None and emptied == [True]
+
+
+def test_warmup_pool_reuses_one_core_allocator_pool(monkeypatch):
+    from types import SimpleNamespace
+
+    created = []
+
+    class FakeMemPool:
+        def __init__(self, allocator):
+            self.allocator = allocator
+            self.id = (0, 99 + len(created))
+            created.append(self)
+
+    sentinel_alloc = object()
+    storage = CoreStorage.__new__(CoreStorage)
+    storage._allocator = SimpleNamespace(allocator=lambda: sentinel_alloc)
+    storage._preparation_pools = set()
+    monkeypatch.setattr(torch.cuda, "MemPool", FakeMemPool)
+
+    first = storage.warmup_pool()
+    second = storage.warmup_pool()
+    assert first is second
+    assert len(created) == 1
+    assert first.allocator is sentinel_alloc
+    assert first.id in storage._preparation_pools

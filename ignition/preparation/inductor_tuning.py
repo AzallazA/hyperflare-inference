@@ -18,15 +18,57 @@ import torch
 from .device_binding import _device_source, _filter_static_autotuners, _freeze_tuning_winners
 
 
-def _selected(tuner):
+def _prune_static_compile_results(tuner, *, require_single=True):
+    """Prune to the selected static launcher and reject non-static TritonCompileResult entries."""
     from torch._inductor.runtime.triton_heuristics import StaticTritonCompileResult
 
+    kernel_name = getattr(tuner, "inductor_meta", {}).get("kernel_name", "<unknown>")
+    launchers = getattr(tuner, "launchers", ())
+    if len(launchers) == 1:
+        tuner._prune_compile_results_to_launcher(launchers[0])
+    results = list(tuner.compile_results)
+    static_results = [result for result in results if isinstance(result, StaticTritonCompileResult)]
+    non_static = [
+        f"{type(result).__module__}.{type(result).__qualname__}"
+        for result in results
+        if not isinstance(result, StaticTritonCompileResult)
+    ]
+    if non_static:
+        if not require_single and static_results:
+            tuner.compile_results = static_results
+            results = static_results
+        else:
+            raise TypeError(
+                f"Inductor kernel {kernel_name!r} retained non-static compile result(s) "
+                f"{non_static}; prepared forwards require a portable StaticTritonCompileResult"
+            )
+    if require_single:
+        if len(results) != 1:
+            raise RuntimeError(
+                f"Inductor kernel {kernel_name!r} must retain one static compile result, "
+                f"got {len(results)}"
+            )
+        return results[0]
+    if not results:
+        raise TypeError(
+            f"Inductor kernel {kernel_name!r} has no static compile results; "
+            "prepared forwards require a portable StaticTritonCompileResult"
+        )
+    return results
+
+
+def _sanitize_static_bundle(bundle, *, frozen=True):
+    """Ensure no non-static TritonCompileResult survives into pickle.dumps."""
+    if bundle is None:
+        return
+    for entry in bundle.static_autotuners:
+        _prune_static_compile_results(entry.kernel, require_single=frozen)
+
+
+def _selected(tuner):
     if len(tuner.launchers) != 1:
         raise RuntimeError(f"Inductor kernel {tuner.inductor_meta['kernel_name']} has no final launcher")
-    tuner._prune_compile_results_to_launcher(tuner.launchers[0])
-    result, = tuner.compile_results
-    if not isinstance(result, StaticTritonCompileResult):
-        raise TypeError("prepared Inductor selections require a portable static kernel")
+    result = _prune_static_compile_results(tuner, require_single=True)
     result = copy.copy(result)
     result.kernel = copy.copy(result.kernel)
     result._flare_config_state = copy.deepcopy(vars(result.config))
@@ -63,6 +105,7 @@ def _install(tuner, encoded):
 
 
 def _snapshot(entry, tuner):
+    _prune_static_compile_results(tuner, require_single=True)
     state = tuner.prepare_for_pickle()
     try:
         saved = copy.deepcopy(tuner)
@@ -322,6 +365,7 @@ class InductorSelections:
         bundle = graph._triton_bundle
         if bundle is not None:
             bundle = replace(bundle, static_autotuners=snapshots)
+            _sanitize_static_bundle(bundle, frozen=True)
             _freeze_tuning_winners(bundle)
         entry, kernels, constants = pickle.loads(zlib.decompress(backend._serialized_artifact))
         entry.compiled_fw.result._triton_bundle = bundle

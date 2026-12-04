@@ -118,3 +118,137 @@ def test_first_capture_binds_workspace_from_the_recording_pool():
                     graph.reset()
     finally:
         torch.backends.cuda.preferred_blas_library(previous_blas)
+
+
+def test_export_warmup_pool_seeds_workspace_inside_core_storage(tmp_path):
+    """Run export warmup seeding in an isolated subprocess against real CoreStorage.
+
+    Subprocess isolation avoids both process-singleton CoreStorage arena reuse
+    and cross-test sharing of capture._warmup_streams[0] / cuBLASLt cache state.
+    """
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; "
+            "from tests.preparation.test_capture_cublas_workspace_cuda import check_export_warmup_pool; "
+            "check_export_warmup_pool(Path(sys.argv[1]))",
+            str(tmp_path),
+        ],
+        check=True,
+        timeout=120,
+        cwd=Path(__file__).resolve().parents[2],
+    )
+
+
+def check_export_warmup_pool(tmp_path):
+    from ignition.preparation import capture as _capture
+    from ignition.preparation.capture import capture_forwards
+    from ignition.preparation.core_storage import CoreStorage
+    from ignition.preparation.execution import GraphSignature, PreparedExecution
+    from ignition.preparation.module_images import ModuleImages
+    from ignition.preparation.runtime_core import Allocation, RuntimeCore
+
+    with ModuleImages() as images:
+        torch.cuda.set_device(0)
+        previous_blas = torch.backends.cuda.preferred_blas_library()
+        torch.backends.cuda.preferred_blas_library("cublaslt")
+        try:
+            storage = CoreStorage()
+            with storage:
+                source = torch.randn((512, 512), device="cuda", dtype=torch.bfloat16)
+                weight = torch.randn((512, 512), device="cuda", dtype=torch.bfloat16)
+                output = torch.empty_like(source)
+                frame = torch.zeros(1, device="cuda", dtype=torch.int32)
+                sequence = torch.zeros(1, device="cuda", dtype=torch.int64)
+                records = torch.zeros((2, 1, 24), device="cuda", dtype=torch.int64)
+
+                def forward():
+                    torch.mm(source, weight, out=output)
+
+                stream = torch.cuda.Stream()
+                graphs, _ = capture_forwards(
+                    {"decode": forward},
+                    {"decode": GraphSignature("decode", 1, 1)},
+                    session=SimpleNamespace(capture=nullcontext),
+                    device=0,
+                    stream=stream,
+                    pool=storage.graph_pool.id,
+                    warmup_storage=storage,
+                    retain_graphs=True,
+                    compile_decoder=False,
+                )
+                try:
+                    # Export seeding must use CoreStorage.warmup_pool(), not the unmanaged module pool.
+                    assert not _capture._warmup_pools
+                    warmup_pool = storage.warmup_pool()
+                    assert warmup_pool.id in storage._preparation_pools
+                    assert _active_pool_blocks(warmup_pool.id), (
+                        "seeded cuBLASLt workspace did not land inside CoreStorage.warmup_pool()"
+                    )
+                    warmup_segments = torch.cuda.memory_snapshot(
+                        warmup_pool.id, include_traces=False
+                    )
+                    assert warmup_segments
+                    mappings = list(storage.mappings.values())
+                    for segment in warmup_segments:
+                        addr = segment["address"]
+                        size = segment["total_size"]
+                        assert any(
+                            m.address <= addr and addr + size <= m.address + m.nbytes
+                            for m in mappings
+                        ), f"warmup segment {addr:#x}+{size} fell outside CoreStorage.mappings"
+                    assert _active_pool_blocks(storage.graph_pool.id), (
+                        "captured graph did not bind cuBLASLt workspace in storage.graph_pool"
+                    )
+                    buffers = dict(
+                        source=source,
+                        weight=weight,
+                        output=output,
+                        frame_index=frame,
+                        submission_sequence=sequence,
+                        completion_records=records,
+                    )
+                    bundle = PreparedExecution(
+                        device=0,
+                        graphs=graphs,
+                        buffers=buffers,
+                        max_active=1,
+                        signatures={"decode": GraphSignature("decode", 1, 1, ("source",))},
+                    )
+                    allocations = [
+                        Allocation(name, tensor.data_ptr(), tensor.nbytes)
+                        for name, tensor in buffers.items()
+                    ]
+                    allocations.extend(
+                        Allocation(
+                            f"graph-pool-{index}",
+                            segment["address"],
+                            segment["total_size"],
+                        )
+                        for index, segment in enumerate(
+                            storage.graph_pool.snapshot(include_traces=False)
+                        )
+                    )
+                    package = RuntimeCore(
+                        allocations=allocations,
+                        modules={},
+                        kernels=(),
+                        recorder=images.native,
+                        owners=(bundle, storage),
+                    )
+                    package.write(
+                        tmp_path / "rank.json",
+                        bundle.graphs,
+                        execution=bundle.export_manifest(),
+                        sources=True,
+                    )
+                finally:
+                    for graph in graphs.values():
+                        graph.reset()
+        finally:
+            torch.backends.cuda.preferred_blas_library(previous_blas)

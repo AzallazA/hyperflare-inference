@@ -21,7 +21,7 @@ def reference(roots):
     digest = hashlib.sha256()
     for source in roots:
         for path in sorted(source.rglob("*")):
-            if path.is_file() and path.suffix in (".py", ".rs", ".c", ".cu", ".cuh", ".h"):
+            if path.is_file() and path.suffix in (".py", ".rs", ".c", ".cpp", ".cu", ".cuh", ".h", ".hpp"):
                 digest.update(str(path.relative_to(source)).encode())
                 digest.update(path.read_bytes())
     return digest.hexdigest()
@@ -32,6 +32,7 @@ def test_native_identity_matches_pathlib_order_suffixes_and_root_order(tmp_path,
     for root in (first, second):
         (root / "nested").mkdir(parents=True)
     for name, contents in (("nested.py", b"root"), ("nested/a.py", b"child"),
+                           ("nested/ext.cpp", b"cpp"), ("nested/ext.hpp", b"hpp"),
                            (".hidden.cu", b"hidden"), ("UPPER.PY", b"excluded"),
                            ("data.bin", b"excluded"), ("μ.cuh", bytes(range(256)) * 1000)):
         (first / name).write_bytes(contents)
@@ -77,6 +78,19 @@ def test_native_exact_directory_exclusion_preserves_other_roots(tmp_path, native
     (native / "kernel.cuh").write_text("changed native source\n")
     assert native_identity([package], excluded_directories=[package / "data"]) == excluded
     assert native_identity([package, native], excluded_directories=[package / "data"]) != combined
+
+    # Exact file exclusion skips named files while keeping siblings and native sources.
+    skipped = package / "progress.py"
+    skipped.write_text("ui = 1\n")
+    before_file_excl = native_identity(
+        [package], excluded_directories=[package / "data"], excluded_files=[skipped]
+    )
+    skipped.write_text("ui = 2\n")
+    assert (
+        native_identity([package], excluded_directories=[package / "data"], excluded_files=[skipped])
+        == before_file_excl
+    )
+    assert native_identity([package], excluded_directories=[package / "data"]) != before_file_excl
 
 
 def source_trees(root, *, editable):

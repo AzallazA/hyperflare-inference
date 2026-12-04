@@ -17,8 +17,13 @@ def test_presentation_edits_preserve_forward_cache_but_execution_edits_invalidat
     core = tmp_path / "ignition"
     preparation = core / "preparation"
     preparation.mkdir(parents=True)
+    cli = core / "cli"
+    cli.mkdir()
+    (cli / "main.py").write_text("cli = 1\n")
     backend = preparation / "aot.py"
     backend.write_text("backend = 1\n")
+    kv_codec_cu = preparation / "kv_codec_gpu.cu"
+    kv_codec_cu.write_text("__global__ void kv_v1() {}\n")
     progress = core / "progress.py"
     progress.write_text("splash = 'sun'\n")
     entrypoint = core / "__main__.py"
@@ -26,13 +31,24 @@ def test_presentation_edits_preserve_forward_cache_but_execution_edits_invalidat
     publication = preparation / "core_file.py"
     publication.write_text("threads = 1\n")
     kernels = tmp_path / "flashinfer"
-    kernels.mkdir()
+    (kernels / "data" / "csrc").mkdir(parents=True)
+    (kernels / "data" / "include").mkdir(parents=True)
     operator = kernels / "operator.py"
     operator.write_text("kernel = 1\n")
+    fi_cu = kernels / "data" / "csrc" / "op.cu"
+    fi_cu.write_text("void op_v1() {}\n")
+    fi_cuh = kernels / "data" / "include" / "op.cuh"
+    fi_cuh.write_text("#define OP_VER 1\n")
     external = tmp_path / "external_recipes"
     external.mkdir()
     recipe = external / "recipe.py"
     recipe.write_text("recipe = 1\n")
+    recipe_cu = external / "kernel.cu"
+    recipe_cu.write_text("void r_v1() {}\n")
+    recipe_cpp = external / "helper.cpp"
+    recipe_cpp.write_text("int h_v1() { return 1; }\n")
+    recipe_hpp = external / "helper.hpp"
+    recipe_hpp.write_text("#define H_VER 1\n")
     monkeypatch.setattr(aot, "__file__", str(backend))
     monkeypatch.setattr(flashinfer, "__file__", str(kernels / "__init__.py"))
     monkeypatch.setattr(aot.torch.cuda, "get_device_properties", lambda device:
@@ -45,18 +61,37 @@ def test_presentation_edits_preserve_forward_cache_but_execution_edits_invalidat
     progress.write_text("splash = 'solar flare'\n")
     entrypoint.write_text("port = 8001\n")
     publication.write_text("threads = 16\n")
+    (cli / "main.py").write_text("cli = 2\n")
     assert root() == original
     backend.write_text("backend = 2\n")
     changed = root()
     assert changed != original
+    kv_codec_cu.write_text("__global__ void kv_v2() {}\n")
+    after_kv_cu = root()
+    assert after_kv_cu != changed
     operator.write_text("kernel = 2\n")
     after_kernel = root()
-    assert after_kernel != changed
+    assert after_kernel != after_kv_cu
+    fi_cu.write_text("void op_v2() {}\n")
+    after_fi_cu = root()
+    assert after_fi_cu != after_kernel
+    fi_cuh.write_text("#define OP_VER 2\n")
+    after_fi_cuh = root()
+    assert after_fi_cuh != after_fi_cu
     with source_roots((("external_recipes", external),)):
         with_external = root()
-        assert with_external != after_kernel
+        assert with_external != after_fi_cuh
         recipe.write_text("recipe = 2\n")
-        assert root() != with_external
+        after_recipe_py = root()
+        assert after_recipe_py != with_external
+        recipe_cu.write_text("void r_v2() {}\n")
+        after_recipe_cu = root()
+        assert after_recipe_cu != after_recipe_py
+        recipe_cpp.write_text("int h_v2() { return 2; }\n")
+        after_recipe_cpp = root()
+        assert after_recipe_cpp != after_recipe_cu
+        recipe_hpp.write_text("#define H_VER 2\n")
+        assert root() != after_recipe_cpp
     with source_roots((("missing", tmp_path / "does_not_exist"),)):
         with pytest.raises(ValueError, match="does not exist"):
             root()

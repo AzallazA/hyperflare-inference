@@ -348,6 +348,7 @@ def weight_views(roots):
     each field name; cycles in container ownership do not recurse indefinitely.
     """
     import torch
+    from .source_identity import is_prepared_object_module
 
     def walk(value, name, owner, ancestors):
         if isinstance(value, torch.Tensor):
@@ -368,7 +369,7 @@ def weight_views(roots):
         elif is_dataclass(value) and not isinstance(value, type):
             owner = f'{type(value).__module__}.{type(value).__qualname__}'
             children = ((f'.{field.name}', getattr(value, field.name)) for field in fields(value))
-        elif type(value).__module__.startswith(('b12x.', 'ignition.')) and hasattr(value, '__dict__'):
+        elif is_prepared_object_module(type(value).__module__) and hasattr(value, '__dict__'):
             owner = f'{type(value).__module__}.{type(value).__qualname__}'
             children = ((f'.{key}', child) for key, child in vars(value).items())
         else:

@@ -140,7 +140,9 @@ fn collect_sources(directory: &Path, files: &mut Vec<PathBuf>) {
             && path
                 .extension()
                 .and_then(|value| value.to_str())
-                .is_some_and(|value| matches!(value, "py" | "rs" | "c" | "cu" | "cuh" | "h"))
+                .is_some_and(|value| {
+                    matches!(value, "py" | "rs" | "c" | "cpp" | "cu" | "cuh" | "h" | "hpp")
+                })
         {
             println!("cargo:rerun-if-changed={}", path.display());
             files.push(path);

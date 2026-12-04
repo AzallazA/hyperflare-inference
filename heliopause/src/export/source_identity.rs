@@ -40,10 +40,13 @@ fn collect(directory: &Path, files: &mut Vec<PathBuf>, excluded: &[PathBuf]) -> 
         if entry.file_type()?.is_dir() {
             collect(&path, files, excluded)?;
         } else if path.is_file()
+            && !excluded.iter().any(|excluded_path| excluded_path == &path)
             && path
                 .extension()
                 .and_then(|value| value.to_str())
-                .is_some_and(|value| matches!(value, "py" | "rs" | "c" | "cu" | "cuh" | "h"))
+                .is_some_and(|value| {
+                    matches!(value, "py" | "rs" | "c" | "cpp" | "cu" | "cuh" | "h" | "hpp")
+                })
         {
             files.push(path);
         }
@@ -146,6 +149,38 @@ mod tests {
             source_identity(&[root]).unwrap(),
             format!("{:x}", Sha256::digest(b"link.pypayload"))
         );
+    }
+
+    #[test]
+    fn hashes_cpp_hpp_and_excludes_exact_files_and_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("pkg");
+        let skipped_dir = root.join("cli");
+        fs::create_dir_all(&skipped_dir).unwrap();
+        fs::write(root.join("kernel.cpp"), b"cpp-v1").unwrap();
+        fs::write(root.join("kernel.hpp"), b"hpp-v1").unwrap();
+        fs::write(root.join("progress.py"), b"ui-v1").unwrap();
+        fs::write(skipped_dir.join("main.py"), b"cli-v1").unwrap();
+
+        let excluded = vec![root.join("progress.py"), skipped_dir.clone()];
+        let baseline = source_identity_excluding(&[root.clone()], &excluded).unwrap();
+
+        // Excluded file and directory edits do not alter the digest.
+        fs::write(root.join("progress.py"), b"ui-v2").unwrap();
+        fs::write(skipped_dir.join("main.py"), b"cli-v2").unwrap();
+        assert_eq!(
+            source_identity_excluding(&[root.clone()], &excluded).unwrap(),
+            baseline
+        );
+
+        // Included .cpp and .hpp edits each alter the digest.
+        fs::write(root.join("kernel.cpp"), b"cpp-v2").unwrap();
+        let after_cpp = source_identity_excluding(&[root.clone()], &excluded).unwrap();
+        assert_ne!(after_cpp, baseline);
+
+        fs::write(root.join("kernel.hpp"), b"hpp-v2").unwrap();
+        let after_hpp = source_identity_excluding(&[root], &excluded).unwrap();
+        assert_ne!(after_hpp, after_cpp);
     }
 
     #[test]

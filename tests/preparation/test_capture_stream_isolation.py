@@ -264,3 +264,48 @@ def test_trim_cublas_workspaces_honors_env_disable_and_populated_pool(monkeypatc
         session=_session(), device="cuda:0", stream=stream, pool=graph_pool,
         warmup_storage=storage, compile_decoder=False)
     assert not seeded
+
+
+def test_seed_auxiliary_workspaces_uses_graph_pool_and_aux_stream(monkeypatch):
+    events = []
+    aux = SimpleNamespace(synchronize=lambda: events.append("sync"))
+    graph_pool = object()
+
+    @contextmanager
+    def fake_device(dev):
+        events.append(("device", dev))
+        yield
+
+    @contextmanager
+    def fake_stream(stream):
+        events.append(("stream", stream))
+        yield
+
+    @contextmanager
+    def fake_pool(pool):
+        events.append(("pool", pool))
+        yield
+
+    class FakeTensor:
+        def view(self, *shape):
+            return self
+
+    monkeypatch.setattr(capture.torch.cuda, "device", fake_device)
+    monkeypatch.setattr(capture.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(capture.torch.cuda, "stream", fake_stream)
+    monkeypatch.setattr(capture.torch.cuda, "use_mem_pool", fake_pool)
+    monkeypatch.setattr(capture.torch, "empty", lambda *a, **k: FakeTensor())
+    monkeypatch.setattr(capture.torch, "empty_like", lambda t: FakeTensor())
+    monkeypatch.setattr(capture.torch, "mm", lambda *a, **k: events.append("mm"))
+    monkeypatch.setattr(capture.torch, "addmm", lambda *a, **k: events.append("addmm"))
+    monkeypatch.setattr(capture.torch, "bmm", lambda *a, **k: events.append("bmm"))
+
+    capture._seed_auxiliary_workspaces(SimpleNamespace(), "cuda:0", warmup_storage=None)
+    assert events == []
+
+    session = SimpleNamespace(_scratch_arena=SimpleNamespace(_auxiliary_stream=aux))
+    storage = SimpleNamespace(graph_pool=graph_pool)
+    capture._seed_auxiliary_workspaces(session, "cuda:0", warmup_storage=storage)
+    assert ("stream", aux) in events
+    assert ("pool", graph_pool) in events
+    assert ["mm", "addmm", "bmm", "sync"] == [e for e in events if isinstance(e, str)]

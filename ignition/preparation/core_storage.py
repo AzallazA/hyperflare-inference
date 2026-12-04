@@ -71,6 +71,7 @@ class CoreStorage:
         self._persistent_total_bytes = min(properties.total_memory, self.RESERVATION_BYTES // 4)
         self._retention_scope = False
         self._retention_pool = None
+        self._warmup_pool = None
         window = (self.DEVICE_BASE, self.RESERVATION_BYTES)
         self.DEVICE_BASE += rank * self.RESERVATION_BYTES
         self.cuda = _Cuda()
@@ -333,6 +334,17 @@ class CoreStorage:
         """Own zero-initialized scratch whose physical backing can be released during compilation."""
         pool = ScratchPool(self)
         self._preparation_pools.add(pool.pool.id)
+        return pool
+
+    def warmup_pool(self):
+        """Own a persistent pool for cuBLAS warmup workspaces inside core mappings."""
+        import torch
+
+        pool = getattr(self, "_warmup_pool", None)
+        if pool is None:
+            pool = torch.cuda.MemPool(self._allocator.allocator())
+            self._warmup_pool = pool
+            self._preparation_pools.add(pool.id)
         return pool
 
     def packed_weights(self):

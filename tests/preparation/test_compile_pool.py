@@ -424,6 +424,61 @@ def test_compiler_reuses_its_budgeted_worker_pool(monkeypatch, tmp_path, integra
     assert executor.closed and compile_pool._OPTIONS["compile_threads"] == 16
 
 
+def test_compile_pool_propagates_bound_source_roots_to_workers(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+    from torch._inductor.compile_worker import subproc_pool
+    from ignition.preparation import aot, compile_pool, forward_metadata, host_memory
+    from ignition.preparation.source_identity import _EXTRA_ROOTS, source_roots
+
+    pkg_dir = tmp_path / "bound_recipe_pkg"
+    pkg_dir.mkdir()
+    captured = []
+
+    class Executor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def submit(self, function, *arguments):
+            captured.append((function, arguments))
+            future = Future()
+            future.set_result(None)
+            return future
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (48 << 30, 96 << 30))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 64 << 30)
+    monkeypatch.setattr(subproc_pool, "SubprocPool", Executor)
+    monkeypatch.setattr(compile_pool, "ProcessPoolExecutor", Executor)
+
+    with source_roots((("bound_recipe_pkg", pkg_dir),)):
+        with compile_pool.CompilePool("cuda:0", workers=1) as pool:
+            pool.submit(SimpleNamespace(), tmp_path / "out.bin")
+    assert len(captured) == 1
+    fn, args = captured[0]
+    assert fn is compile_pool._compile_forward
+    assert args[6] == (("bound_recipe_pkg", str(pkg_dir)),)
+
+    observed_roots = []
+    monkeypatch.setattr(compile_pool.runtime_patches, "apply", lambda: None)
+    monkeypatch.setattr(torch, "set_num_threads", lambda n: None)
+    monkeypatch.setattr(torch, "set_grad_enabled", lambda flag: None)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda dev: None)
+    monkeypatch.setattr(forward_metadata, "loads", lambda payload: "forward")
+
+    def fake_aot_forward(forward, *, options=None):
+        observed_roots.append(_EXTRA_ROOTS.get())
+        return "artifact"
+
+    monkeypatch.setattr(aot, "aot_forward", fake_aot_forward)
+    monkeypatch.setattr(aot, "_save_compiled_function", lambda artifact, path: None)
+    compile_pool._compile_forward(*args)
+    assert observed_roots == [(("bound_recipe_pkg", pkg_dir),)]
+    assert _EXTRA_ROOTS.get() == ()
+
+
 @pytest.mark.parametrize("integrated,workers", [(False, 2), (True, 1)])
 def test_compilation_preserves_configured_headroom(monkeypatch, integrated, workers):
     from ignition.preparation import compile_pool, host_memory

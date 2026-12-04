@@ -113,12 +113,14 @@ def _load_inductor(data, original, *, frozen=False):
     entry.compiled_fw.result.inductor_post_grad_graph_str = None
     entry.compiled_fw.result.cache_linemap = None
     relocate_inductor(entry, original, freeze_tuning=frozen)
-    if frozen and entry.compiled_fw.result._triton_bundle is not None:
-        from .inductor_tuning import _materialize_selected_cubin
+    if entry.compiled_fw.result._triton_bundle is not None:
+        from .inductor_tuning import _materialize_selected_cubin, _sanitize_static_bundle
 
-        for tuner in entry.compiled_fw.result._triton_bundle.static_autotuners:
-            for result in tuner.kernel.compile_results:
-                _materialize_selected_cubin(result)
+        _sanitize_static_bundle(entry.compiled_fw.result._triton_bundle, frozen=frozen)
+        if frozen:
+            for tuner in entry.compiled_fw.result._triton_bundle.static_autotuners:
+                for result in tuner.kernel.compile_results:
+                    _materialize_selected_cubin(result)
     serialized = zlib.compress(pickle.dumps((entry, kernels, constants)), level=1)
     compiled = deserialize_bundled_cache_entry(entry)
     serializer = getattr(compiled.serialize, "__self__", None)
@@ -209,6 +211,13 @@ class _GuardPickler(GuardsStatePickler):
             return type(self)._unpickle_tensor, args
         if isinstance(obj, JITFunction):
             return _deserialize_triton_kernel, (_serialize_triton_kernel(obj),)
+        from triton.compiler import CompiledKernel
+
+        if isinstance(obj, CompiledKernel):
+            raise TypeError(
+                "AOT forward guard cannot serialize a compiled Triton kernel; "
+                "guard on a pickleable flag instead of a CompiledKernel attribute"
+            )
         from .forward_metadata import _uses_custom_object_state
 
         if _uses_custom_object_state(obj):
@@ -903,23 +912,23 @@ class ForwardCache:
         key = hashlib.sha256(pickle.dumps((namespace, options, _b12x_forward_env(), torch_key(),
             runtime_patches.identity(), properties.name, properties.major, properties.minor,
             properties.multi_processor_count)))
-        for source in (Path(__file__).resolve().parents[1], Path(flashinfer.__file__).resolve().parent):
-            for path in sorted(source.rglob('*.py')):
-                if source.name == 'ignition' and (path.name == '__main__.py'
-                                               or path.relative_to(source).parts[0] in _COMMAND_SOURCES
-                                               or path.relative_to(source).as_posix() in _PUBLICATION_SOURCES):
-                    continue
-                key.update(str(path.relative_to(source)).encode())
-                key.update(path.read_bytes())
-        from .source_identity import _EXTRA_ROOTS
+        from .source_identity import _EXTRA_ROOTS, forward_source_identity
 
-        for label, extra_root in _EXTRA_ROOTS.get():
-            extra_root = Path(extra_root).resolve()
-            if not extra_root.is_dir():
-                raise ValueError(f"bound source root {label!r} does not exist: {extra_root}")
-            for path in sorted(extra_root.rglob('*.py')):
-                rel = f'{label}/{path.relative_to(extra_root).as_posix()}'.encode()
-                key.update(b'\0' + rel + b'\0' + hashlib.sha256(path.read_bytes()).digest())
+        ignition_root = Path(__file__).resolve().parents[1]
+        excluded_dirs = [ignition_root / entry for entry in _COMMAND_SOURCES if not entry.endswith('.py')]
+        excluded_files = [
+            ignition_root / '__main__.py',
+            *(ignition_root / entry for entry in _COMMAND_SOURCES if entry.endswith('.py')),
+            *(ignition_root / entry for entry in _PUBLICATION_SOURCES),
+        ]
+        sources_digest = forward_source_identity(
+            ignition_root,
+            Path(flashinfer.__file__).resolve().parent,
+            excluded_directories=excluded_dirs,
+            excluded_files=excluded_files,
+            extra_roots=_EXTRA_ROOTS.get(),
+        )
+        key.update(b'\0sources\0' + bytes.fromhex(sources_digest))
         root = DEFAULT_CACHE_ROOT if root is None else Path(root)
         self.root = root / 'forwards' / key.hexdigest()
 

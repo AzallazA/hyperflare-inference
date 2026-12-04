@@ -663,3 +663,93 @@ def test_register_preserves_distinct_tuners_sharing_source_key(monkeypatch):
     assert set(selections.instances[identity]) == {id(tuner_a), id(tuner_b)}
     assert tuner_a.compile_results[0].config.num_warps == selected.num_warps + 4
     assert tuner_b.compile_results[0].config.num_warps == selected.num_warps + 4
+
+
+def test_snapshot_and_freeze_prune_or_reject_non_static_triton_compile_results(monkeypatch):
+    import zlib
+    from torch._inductor.runtime.triton_heuristics import TritonCompileResult
+    from triton.compiler import CompiledKernel
+    from ignition.preparation.inductor_tuning import (
+        InductorSelections,
+        _sanitize_static_bundle,
+        _snapshot,
+    )
+
+    # Simulate a Triton 3.8 CompiledKernel whose local KernelMetadata namedtuple cannot be pickled.
+    def _make_non_static(config):
+        kernel = CompiledKernel.__new__(CompiledKernel)
+        LocalKernelMetadata = namedtuple("KernelMetadata", ["name"])
+        kernel.metadata = LocalKernelMetadata("triton_unpicklable")
+        kernel.packed_metadata = None
+        kernel.module = None
+        kernel.function = None
+        return TritonCompileResult(kernel, config, {}, {"kernel_name": "restored_reduction"})
+
+    tuner, selected = restored_reduction(monkeypatch)
+    tuner.compile_results[0].kernel.cubin_raw = b"cubin-bytes"
+    for attr in ("_precompile_worker", "_ensure_kernel_loaded", "_precompile_config", "_make_launchers"):
+        tuner.__dict__.pop(attr, None)
+    tuner.fn = SimpleNamespace(fn=None, __globals__={}, used_global_vals=None, repr=str)
+    tuner.benchmark_failure_reasons = {}
+    stored = StoredTuner()
+    stored.compile_results = list(tuner.compile_results)
+    stored.inductor_meta = dict(tuner.inductor_meta)
+    stored.triton_meta = {"device": 0}
+    stored.device_props = DeviceProperties(0)
+    losing_cfg = triton.Config({"XBLOCK": 16, "R0_BLOCK": 128}, num_warps=4, num_stages=1)
+    non_static = _make_non_static(losing_cfg)
+    tuner.compile_results.append(non_static)
+    tuner.launchers = [SimpleNamespace(config=selected)]
+
+    # When the winning launcher is static, _snapshot prunes away the non-static candidate before deepcopy/pickle.
+    entry = StoredEntry("reduction-key", stored, "restored_reduction")
+    snapped = _snapshot(entry, tuner)
+    assert len(snapped.kernel.compile_results) == 1
+    assert isinstance(snapped.kernel.compile_results[0], StaticTritonCompileResult)
+    # Pickling the snapped bundle succeeds without hitting KernelMetadata PicklingError.
+    bundle = StoredBundle(static_autotuners=[snapped], kernel_artifacts=[])
+    _sanitize_static_bundle(bundle, frozen=True)
+    _freeze_tuning_winners(bundle)
+    assert pickle.dumps(bundle)
+
+    # When the winning launcher itself is non-static, _snapshot and freeze reject it with TypeError.
+    bad_tuner, _ = restored_reduction(monkeypatch)
+    bad_tuner.compile_results = [_make_non_static(losing_cfg)]
+    bad_tuner.launchers = [SimpleNamespace(config=losing_cfg)]
+    with pytest.raises(TypeError, match="non-static compile result.*StaticTritonCompileResult"):
+        _snapshot(StoredEntry("bad-key", stored, "restored_reduction"), bad_tuner)
+
+    # Unfrozen bundle sanitization drops stray non-static entries when static entries remain,
+    # and rejects bundles whose only entry is non-static.
+    mixed_stored = StoredTuner()
+    mixed_stored.compile_results = [tuner.compile_results[0], _make_non_static(losing_cfg)]
+    mixed_stored.inductor_meta = dict(tuner.inductor_meta)
+    mixed_bundle = StoredBundle(
+        static_autotuners=[StoredEntry("mixed", mixed_stored, "restored_reduction")],
+        kernel_artifacts=[],
+    )
+    _sanitize_static_bundle(mixed_bundle, frozen=False)
+    assert len(mixed_stored.compile_results) == 1
+    assert isinstance(mixed_stored.compile_results[0], StaticTritonCompileResult)
+
+    only_bad_stored = StoredTuner()
+    only_bad_stored.compile_results = [_make_non_static(losing_cfg)]
+    only_bad_stored.inductor_meta = dict(tuner.inductor_meta)
+    only_bad_bundle = StoredBundle(
+        static_autotuners=[StoredEntry("bad", only_bad_stored, "restored_reduction")],
+        kernel_artifacts=[],
+    )
+    with pytest.raises(TypeError, match="non-static compile result"):
+        _sanitize_static_bundle(only_bad_bundle, frozen=False)
+
+    # End-to-end InductorSelections.freeze rejects a tuner retaining a non-static winner before pickle.dumps.
+    sel = InductorSelections(torch.device("cpu"))
+    fake_graph = SimpleNamespace(_triton_bundle=bundle)
+    fake_backend = SimpleNamespace(
+        _serialized_artifact=zlib.compress(pickle.dumps((SimpleNamespace(compiled_fw=SimpleNamespace(result=fake_graph)), {}, {}))),
+        _tuning_frozen=False,
+    )
+    bound = SimpleNamespace()
+    sel.forwards[id(bound)] = (fake_backend, fake_graph, {"bad-key": ("id", entry, bad_tuner)})
+    with pytest.raises(TypeError, match="non-static compile result"):
+        sel.freeze(bound)
