@@ -11,6 +11,7 @@ one rank: the reduction or gather is the rank's own values, copied into the
 output its consumers read.
 """
 
+import inspect
 import itertools
 from math import gcd, prod
 import weakref
@@ -351,7 +352,12 @@ def _fake_reduce_scatter(source, output, handle):
 
 
 def _dma_reduce_scatter_exec(owner, source, output):
-    owner.runtime.reduce_scatter(source, out=output, plan=owner.plan)
+    if owner.piece_slice is None:
+        owner.runtime.reduce_scatter(source, out=output, plan=owner.plan)
+    else:
+        owner.runtime.reduce_scatter(
+            source, out=output, plan=owner.plan, piece_slice=owner.piece_slice,
+        )
 
 
 @torch.library.custom_op("flare::pcie_reduce_scatter", mutates_args=("output",))
@@ -466,16 +472,41 @@ class PreparedReduceScatter:
     the same operation name and enters preparation together.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name):
+    def __init__(self, source, output, *, runtime, session, coordinator, name,
+                 piece_slice: tuple[int, int] | None = None):
         import torch.distributed as dist
 
+        if piece_slice is not None:
+            if not isinstance(piece_slice, (tuple, list)) or len(piece_slice) != 2:
+                raise ValueError(
+                    f"piece_slice must be a (slice_index, num_slices) pair, got {piece_slice!r}"
+                )
+            slice_index, num_slices = piece_slice
+            if (
+                isinstance(slice_index, bool)
+                or isinstance(num_slices, bool)
+                or not isinstance(slice_index, int)
+                or not isinstance(num_slices, int)
+            ):
+                raise ValueError(
+                    f"piece_slice elements must be integers, got {piece_slice!r}"
+                )
+            if num_slices < 1 or not (0 <= slice_index < num_slices):
+                raise ValueError(
+                    f"piece_slice must satisfy 0 <= slice_index < num_slices, got {piece_slice!r}"
+                )
+            piece_slice = (slice_index, num_slices)
+
         self.runtime, self.output = runtime, output
+        self.piece_slice = piece_slice
         self.dma = False
         self.concurrent_input = None
         # Traced forwards test this flag, never the runtime: compile workers see a runtime that
         # owns RDMA or IPC resources only as a placeholder.
         self.single = runtime is None
         if runtime is None:
+            if piece_slice is not None:
+                raise ValueError("piece_slice requires a PCIe DMA runtime")
             if source.shape != output.shape or source.dtype != output.dtype:
                 raise ValueError("a single-rank reduction copies its source into a matching output")
             return
@@ -491,10 +522,20 @@ class PreparedReduceScatter:
                                   runtime=runtime)
             ranks = tuple(dist.get_process_group_ranks(runtime.group))
 
-            def prepare(state):
-                return PreparedCall(run=lambda: state.run_reduce_scatter(source, out=output), output=output,
-                                    owners=(runtime,))
+            if piece_slice is None:
+                def prepare(state):
+                    return PreparedCall(run=lambda: state.run_reduce_scatter(source, out=output), output=output,
+                                        owners=(runtime,))
+            else:
+                def prepare(state):
+                    return PreparedCall(
+                        run=lambda: state.run_reduce_scatter(source, out=output, piece_slice=piece_slice),
+                        output=output,
+                        owners=(runtime,),
+                    )
         else:
+            if piece_slice is not None:
+                raise ValueError("piece_slice is only supported for PCIe DMA reduce-scatter")
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.reduce_scatter")
             ranks = tuple(dist.get_process_group_ranks(runtime._group))
 
@@ -505,6 +546,19 @@ class PreparedReduceScatter:
             collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
+
+    @staticmethod
+    def supports_piece_slice(runtime) -> bool:
+        """True when `runtime` is a PCIe DMA channel whose `reduce_scatter` accepts `piece_slice`."""
+        if runtime is None or not _dma(runtime):
+            return False
+        reduce_scatter = getattr(runtime, "reduce_scatter", None)
+        if not callable(reduce_scatter):
+            return False
+        try:
+            return "piece_slice" in inspect.signature(reduce_scatter).parameters
+        except (TypeError, ValueError):
+            return False
 
     @staticmethod
     def fits(runtime, source, output):
