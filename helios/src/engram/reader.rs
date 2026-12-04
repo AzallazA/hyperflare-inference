@@ -34,7 +34,10 @@ const DEPTH: usize = 128;
 const LOAD_CHUNK: usize = 4 << 20;
 const LOAD_READERS: usize = 4;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
-const MAX_GATHER_THREADS: usize = 16;
+/// Wave 27 PF27-3: Default cap for parallel Engram host gather threads (raised from 16 -> 36,
+/// bounded by `available_parallelism` and overridable via `FLARE_ENGRAM_GATHER_THREADS`).
+const MAX_GATHER_THREADS: usize = 36;
+const MAX_CONFIGURED_GATHER_THREADS: usize = 128;
 const PREFETCH_DISTANCE: usize = 8;
 const MAX_LOAD_READERS: usize = 64;
 
@@ -1260,11 +1263,7 @@ fn gather_thread_count(work_items: usize) -> usize {
     if work_items < PARALLEL_GATHER_MIN_ROWS {
         return 1;
     }
-    std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, MAX_GATHER_THREADS)
-        .min(work_items.div_ceil(PARALLEL_GATHER_MIN_ROWS / 2))
+    default_gather_threads().min(work_items.div_ceil(PARALLEL_GATHER_MIN_ROWS / 2))
 }
 
 struct CachedReader {
@@ -1674,8 +1673,36 @@ fn load_resident_with_progress(
     Resident::load_with_progress(file, plane, progress)
 }
 
+/// Parse `FLARE_ENGRAM_GATHER_THREADS` (`1..=128`, clamped to `available_cpus.max(1)`).
+/// Unset/empty defaults to `available_cpus.clamp(1, MAX_GATHER_THREADS)` (36 on 48-thread hosts).
+fn parse_gather_threads(value: Option<&str>, available_cpus: usize) -> usize {
+    let available = available_cpus.max(1);
+    let default_threads = available.min(MAX_GATHER_THREADS);
+    match value.map(str::trim) {
+        None | Some("") => default_threads,
+        Some(text) => match text.parse::<usize>() {
+            Ok(count) if (1..=MAX_CONFIGURED_GATHER_THREADS).contains(&count) => {
+                count.min(available)
+            }
+            _ => {
+                eprintln!(
+                    "FLARE_ENGRAM_GATHER_THREADS={text:?} is not 1..={MAX_CONFIGURED_GATHER_THREADS}; using {default_threads}"
+                );
+                default_threads
+            }
+        },
+    }
+}
+
 pub fn default_gather_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_GATHER_THREADS)
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+        parse_gather_threads(
+            std::env::var("FLARE_ENGRAM_GATHER_THREADS").ok().as_deref(),
+            available,
+        )
+    })
 }
 
 /// Threads a gather of `bytes` may use, capped by the configured `max_threads`.
@@ -2646,6 +2673,24 @@ mod tests {
         assert_eq!(gather_threads(1 << 20, 16), 8);
         // A zero cap never divides by zero or disables the copy.
         assert_eq!(gather_threads(2 << 20, 0), 1);
+        // 18K-token prefill L1 Engram gather (~9 MiB) scales to 36 threads on 48-thread CPUs.
+        assert_eq!(gather_threads(9 << 20, 36), 36);
+    }
+
+    #[test]
+    fn parse_gather_threads_defaults_to_36_and_honors_env_override_bounded_by_cpus() {
+        assert_eq!(parse_gather_threads(None, 48), 36);
+        assert_eq!(parse_gather_threads(Some(""), 48), 36);
+        assert_eq!(parse_gather_threads(None, 16), 16);
+        assert_eq!(parse_gather_threads(None, 0), 1);
+        assert_eq!(parse_gather_threads(Some("24"), 48), 24);
+        assert_eq!(parse_gather_threads(Some("42"), 48), 42);
+        // Clamped by available_parallelism even when override is larger.
+        assert_eq!(parse_gather_threads(Some("42"), 32), 32);
+        // Invalid or out-of-range values fall back to default.
+        assert_eq!(parse_gather_threads(Some("0"), 48), 36);
+        assert_eq!(parse_gather_threads(Some("999"), 48), 36);
+        assert_eq!(parse_gather_threads(Some("bad"), 48), 36);
     }
 
     #[test]
