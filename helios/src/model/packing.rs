@@ -808,7 +808,9 @@ impl Inputs {
                             values.resize(input.width, -1);
                         }
                     }
-                    GrammarEnabled => values.push(i64::from(admission.grammar_mask.is_some())),
+                    GrammarEnabled => values.push(i64::from(
+                        admission.grammar_enabled || admission.grammar_mask.is_some(),
+                    )),
                     // Legacy copy-draft inputs in existing cores receive inactive sentinels.
                     CopyTokenIds => values.resize(input.width, -1),
                     CopyTokenCount | CopyGeneration | CopyGrammarCount => values.push(0),
