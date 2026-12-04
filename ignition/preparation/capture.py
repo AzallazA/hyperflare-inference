@@ -95,14 +95,16 @@ def _seed_warmup_workspaces(stream, device, pool=None):
     stream.synchronize()
 
 
-def _seed_auxiliary_workspaces(session, device, *, warmup_storage):
+def _seed_auxiliary_workspaces(session, device, *, warmup_storage, pool=None):
     """Seed an overlap stream's cuBLAS workspace outside transient warmup storage.
 
     An auxiliary stream that runs cuBLAS ops during both eager warmups and
     graph capture cannot allocate its cached workspace from transient warmup
     storage, which is unmapped after warmup, nor from an unexported warmup pool
-    during core export. Seeding inside the exported graph pool keeps the cached
-    workspace mapped across warmups, graph capture, and native replay.
+    during core export. Seeding inside the exported graph pool (or ``pool`` when
+    explicitly provided, e.g. ``warmup_pool`` prior to cuBLAS workspace trimming)
+    keeps the cached workspace mapped across warmups without prematurely
+    populating ``graph_pool`` before ``_clear_warmup_cublas_workspaces``.
     """
     arena = getattr(session, "_scratch_arena", None)
     aux = getattr(arena, "_auxiliary_stream", None)
@@ -110,8 +112,8 @@ def _seed_auxiliary_workspaces(session, device, *, warmup_storage):
         return
     with torch.cuda.device(device):
         index = torch.cuda.current_device()
-    graph_pool = getattr(warmup_storage, "graph_pool", None)
-    pool_ctx = nullcontext() if graph_pool is None else torch.cuda.use_mem_pool(graph_pool)
+    target_pool = getattr(warmup_storage, "graph_pool", None) if pool is None else pool
+    pool_ctx = nullcontext() if target_pool is None else torch.cuda.use_mem_pool(target_pool)
     with torch.cuda.device(index), torch.cuda.stream(aux), pool_ctx:
         operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
         bias = torch.empty((512,), dtype=torch.bfloat16, device=device)
@@ -337,8 +339,11 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     else:
         # Keep the 2-argument call for non-export callers and existing test stubs.
         _seed_warmup_workspaces(warm, device)
-    _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
     trim_cublas = _should_trim_cublas_workspaces(warmup_storage, pool)
+    if trim_cublas and warmup_pool is not None:
+        _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage, pool=warmup_pool)
+    else:
+        _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
     side_streams = set()
     with ExitStack() as capture_scope:
         if compile_decoder:
@@ -372,7 +377,13 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 warm.synchronize()
                 if trim_cublas:
                     side_streams.update(_active_cublas_workspace_streams(device, (warm, stream)))
-                _clear_warmup_cublas_workspaces(warm, device, pool, warmup_pool)
+                if _clear_warmup_cublas_workspaces(warm, device, pool, warmup_pool):
+                    if trim_cublas and warmup_pool is not None:
+                        _seed_auxiliary_workspaces(
+                            session, device, warmup_storage=warmup_storage, pool=warmup_pool,
+                        )
+                    else:
+                        _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
             with phase(progress, "Release serialized compiler state", total=len(compiled)) as stage:
                 released, counted = 0, set()
                 for forward in compiled.values():
