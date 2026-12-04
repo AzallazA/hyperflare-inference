@@ -409,7 +409,7 @@ impl Core {
             return Ok(());
         };
         let descriptor = self.scopes[&scope].valid.descriptor.clone();
-        if m.packed.is_some() && descriptor.ranks.len() >= 2 {
+        if m.packed.is_some() && self.sessions[&sid].ranks.is_some() {
             self.put_refusal(
                 sid,
                 put_id,

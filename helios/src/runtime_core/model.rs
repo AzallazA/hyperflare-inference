@@ -1093,8 +1093,16 @@ impl NativeModel {
                 .sum::<u64>();
             let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
             let phase = progress.phase("Prepare kernels", Some(kernels + modules));
+            let reserve_codec_partition = options.prefix_cache.enabled()
+                && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;
             model.parallel(&cores, &files, |rank, core, path| {
-                rank.prepare_kernels(path, core, &phase, codec_gpu_module.as_deref())
+                rank.prepare_kernels(
+                    path,
+                    core,
+                    &phase,
+                    codec_gpu_module.as_deref(),
+                    reserve_codec_partition,
+                )
             })?;
             match options.cuda_stack_limit {
                 None => phase.finish(format!("{kernels} kernels")),
@@ -1299,7 +1307,7 @@ impl NativeModel {
         let contexts: Vec<_> = self
             .ranks
             .iter()
-            .map(|rank| (rank.execution_context() as usize, rank.device))
+            .map(|rank| (rank.offload_context() as usize, rank.device))
             .collect();
         let contract: crate::model::PreparedContract =
             serde_json::from_value(self.server_config["model_contract"].clone())

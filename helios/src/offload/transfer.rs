@@ -45,6 +45,8 @@ use flare_selene::{
 
 mod codec;
 mod gpu_codec;
+#[cfg(test)]
+pub(crate) use gpu_codec::GpuRankCodec;
 use crate::cuda::{Event, Stream};
 
 pub use crate::cuda::{BATCH_BYTES, BATCH_ENTRIES};

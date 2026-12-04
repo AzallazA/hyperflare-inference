@@ -404,7 +404,7 @@ impl NativeResources {
             owner.reserve(&core)?;
             owner.allocate(&core, &phase)?;
             owner.load_payload(files, &core, &phase, 1)?;
-            owner.prepare_kernels(files, &core, &phase, None)?;
+            owner.prepare_kernels(files, &core, &phase, None, false)?;
             owner.prepare_graphs(files, &core, &phase)?;
         }
         phase.finish("");
@@ -857,6 +857,7 @@ impl NativeResources {
         core: &Core,
         phase: &Phase,
         skip_module: Option<&str>,
+        reserve_codec_partition: bool,
     ) -> Result<()> {
         let driver = self.driver.clone();
         let mut stack_needs = HashMap::new();
@@ -874,12 +875,19 @@ impl NativeResources {
                         &driver,
                         self.device,
                         worker.worker_sm_count,
+                        reserve_codec_partition,
                     )?;
-                    let (worker_context, compute_context) =
-                        (partition.worker_context, partition.compute_context);
+                    let (worker_context, compute_context, codec_context) = (
+                        partition.worker_context,
+                        partition.compute_context,
+                        partition.codec_context,
+                    );
                     self.green_partition = Some(partition);
                     apply_context_settings(&driver, self.device, worker_context, &core.context)?;
                     apply_context_settings(&driver, self.device, compute_context, &core.context)?;
+                    if !codec_context.is_null() {
+                        apply_context_settings(&driver, self.device, codec_context, &core.context)?;
+                    }
                 }
             }
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
@@ -1696,6 +1704,19 @@ impl NativeResources {
             .map_or(self.context, |partition| partition.compute_context)
     }
 
+    /// CUDA context for host prefix-cache offload streams and GPU codec kernels.
+    ///
+    /// Persistent-worker cores with GPU compression reserve a disjoint codec green
+    /// context so codec kernels never contend with cooperative compute SMs. Without
+    /// a codec partition, offload uses the rank's base context so DMA-only transfers
+    /// do not bind to the compute green context.
+    pub(super) fn offload_context(&self) -> Handle {
+        self.green_partition
+            .as_ref()
+            .filter(|partition| !partition.codec_context.is_null())
+            .map_or(self.context, |partition| partition.codec_context)
+    }
+
     /// Launch the prepared persistent worker graph once on its green-context worker stream.
     /// No-op when the core declares no persistent worker or the worker is already running.
     pub fn start_persistent_worker(&self) -> Result<()> {
@@ -1916,7 +1937,10 @@ impl NativeResources {
             }
             let mut previous_destroyed = false;
             if let Some(mut partition) = self.green_partition.take() {
-                if previous == partition.worker_context || previous == partition.compute_context {
+                if previous == partition.worker_context
+                    || previous == partition.compute_context
+                    || (!partition.codec_context.is_null() && previous == partition.codec_context)
+                {
                     previous_destroyed = true;
                 }
                 partition.destroy_green_contexts(&self.driver);

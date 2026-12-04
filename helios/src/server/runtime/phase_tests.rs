@@ -2415,6 +2415,69 @@ fn shutdown_retains_the_store_when_its_drain_panics() {
     assert_eq!(drops.load(Ordering::Relaxed), 0);
 }
 
+#[test]
+fn early_startup_close_store_preserves_drain_and_slab_retention_contract() {
+    // 1. Clean drain closes and drops the pre-opened store.
+    let store = FakeStore::new(None);
+    let close_calls = store.close_calls.clone();
+    let drops = store.drops.clone();
+    let mut shutdown = Shutdown {
+        drained: true,
+        error: Some(Error::from("executor startup failed")),
+    };
+    close_store(Some(Box::new(store)), &mut shutdown);
+    assert!(shutdown.drained);
+    assert_eq!(shutdown.error.unwrap().to_string(), "executor startup failed");
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+    // 2. Store drain error marks shutdown undrained and retains the store.
+    let mut store = FakeStore::new(None);
+    store.close_error = Some("offload thread stuck".into());
+    let close_calls = store.close_calls.clone();
+    let drops = store.drops.clone();
+    let mut shutdown = Shutdown {
+        drained: true,
+        error: Some(Error::from("executor startup failed")),
+    };
+    close_store(Some(Box::new(store)), &mut shutdown);
+    assert!(!shutdown.drained);
+    assert_eq!(shutdown.error.unwrap().to_string(), "executor startup failed");
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+    // 3. Undrained executor skips store.close() and retains the store.
+    let store = FakeStore::new(None);
+    let close_calls = store.close_calls.clone();
+    let drops = store.drops.clone();
+    let mut shutdown = Shutdown {
+        drained: false,
+        error: Some(Error::from("executor drain failed")),
+    };
+    close_store(Some(Box::new(store)), &mut shutdown);
+    assert!(!shutdown.drained);
+    assert_eq!(shutdown.error.unwrap().to_string(), "executor drain failed");
+    assert_eq!(close_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+    // 4. Panic inside store.close() leaves drained=false and retains the store.
+    let mut store = FakeStore::new(None);
+    store.close_panics = true;
+    let close_calls = store.close_calls.clone();
+    let drops = store.drops.clone();
+    let mut shutdown = Shutdown {
+        drained: true,
+        error: None,
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        close_store(Some(Box::new(store)), &mut shutdown);
+    }));
+    assert!(result.is_err());
+    assert!(!shutdown.drained);
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+}
+
 /// A store that cannot account for its transfers stops the worker, so ids and
 /// pins held by those transfers are never reused or released.
 #[test]

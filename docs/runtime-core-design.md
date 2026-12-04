@@ -645,32 +645,44 @@ When a single-rank core declares an entry in `Execution.persistent_workers`
 multi-host cluster cores declaring a persistent worker are rejected),
 `NativeResources` resolves the CUDA driver Green Context entrypoints optionally
 at driver load (failing load explicitly only when a core requires them on an
-unsupported driver), retains the device's primary context, partitions device
-SMs with `cuDevSmResourceSplit` into two explicit structured SM resource groups
-(a worker green context aligned to the device's co-scheduled SM alignment and a
-compute green context preserving co-scheduled SM alignment for multi-CTA
-cluster launches), applies the core's recorded CUDA context limits and cache
-configuration to the primary context and both green contexts, and opens
-non-blocking streams for each. All modules, kernels, and graph executables are
-loaded, instantiated under their partition's green context (clamping
-cooperative grids to that partition's SM count), and uploaded on their
-partition's non-blocking stream before the persistent worker starts; the
-executor launches the worker graph once on its worker stream only after startup
-completes, while compute graphs replay on the compute green context. When the
-entry also declares an optional mapped-host `metrics` reference with positive
-`metrics_count`, Helios validates that the range is 8-byte aligned and in bounds
-for `metrics_count` 64-bit counters and exposes read-only atomic snapshots of
-worker state and counter values to Prometheus `/metrics`, `GET /v1/worker`, and
-the serving dashboard without synchronizing GPU streams. Shutdown
-drains compute and copy streams first, writes `1u32` (release) to the
-mapped-host `stop_flag` reference, and polls `cuStreamQuery` on the worker
-stream against a bounded drain timeout with context save/restore (returning
-`ExecutionError::Drain` and retaining GPU resources on timeout). Resource
-teardown stops any still-running worker, synchronizes the primary context,
-drains active telemetry counter readers before unmapping allocations, and
-only after context synchronization succeeds destroys worker and compute
-streams, executables, modules, mappings, green contexts, virtual-address
-reservations, and the primary context.
+unsupported driver), retains the device's primary context, and partitions device
+SMs with `cuDevSmResourceSplit` into disjoint structured SM resource groups:
+two groups (a `worker` green context aligned to the device's co-scheduled SM
+alignment and a `compute` backfill green context preserving co-scheduled SM
+alignment for multi-CTA cluster launches) when prefix-cache offload does not use
+GPU compression, or three groups (`worker`, one minimal aligned `codec` green
+context, and `compute` backfill) when prefix-cache offload is enabled with
+`--lossless-kv-compression gpu` (failing load explicitly if remaining SMs cannot
+form a structured compute partition). Helios applies the core's recorded CUDA
+context limits and cache configuration to the primary context and every created
+green context (`worker`, `compute`, and `codec` when present), and opens
+non-blocking streams for the worker and compute contexts. Offload transfers and
+GPU KV-codec kernels bind the `codec` green context when present and the rank's
+base context otherwise, while host slab registration remains portable
+(`CU_MEMHOSTREGISTER_PORTABLE`) on the base context. All modules, kernels, graph
+executables, and host prefix-store GPU codec modules are loaded, instantiated
+under their partition's green context (clamping cooperative grids to that
+partition's SM count), and uploaded on their partition's non-blocking stream
+before the persistent worker starts; `ModelRuntime` opens the host prefix store
+before constructing `RankExecutor` so `cuModuleLoadData` for embedded GPU codec
+kernels finishes before any worker graph launches. The executor launches the
+worker graph once on its worker stream only after startup completes, while
+compute graphs replay on the compute green context. When the entry also declares
+an optional mapped-host `metrics` reference with positive `metrics_count`,
+Helios validates that the range is 8-byte aligned and in bounds for
+`metrics_count` 64-bit counters and exposes read-only atomic snapshots of worker
+state and counter values to Prometheus `/metrics`, `GET /v1/worker`, and the
+serving dashboard without synchronizing GPU streams. Shutdown drains compute and
+copy streams first, writes `1u32` (release) to the mapped-host `stop_flag`
+reference, and polls `cuStreamQuery` on the worker stream against a bounded
+drain timeout with context save/restore (returning `ExecutionError::Drain` and
+retaining GPU resources on timeout). Resource teardown stops any still-running
+worker, synchronizes the primary context, drains active telemetry counter
+readers before unmapping allocations, and only after context synchronization
+succeeds destroys worker and compute streams, executables, modules, mappings,
+all created green contexts (worker, compute, and optional codec, clearing rather
+than restoring the caller's current context if it referred to any destroyed
+green context), virtual-address reservations, and the primary context.
 
 Before CUDA initialization or serving worker threads, Flare restricts
 `CUDA_VISIBLE_DEVICES` to `--gpus`, resolving indices within an inherited mask.

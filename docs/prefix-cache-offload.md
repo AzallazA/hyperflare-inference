@@ -56,11 +56,15 @@ tier: `--prefix-cache-memory`, `--prefix-cache-disk`, or `--prefix-cache-pool`):
   predictor, 4-lane bit packing, 32-way warp-interleaved 12-bit static rANS,
   on-GPU packet assembly, and parallel GPU CRC32 directly on each rank's
   lowest-priority CUDA transfer stream using a compact 3-buffer aliased
-  per-rank GPU workspace budgeted before KV cache sizing. Only compressed bytes
-  cross PCIe during capture and GPU-decoded restores, while small non-matrix
-  restores (< 256 KiB) or mutex-contended restores decode on the bounded CPU
-  worker pool over async HtoD DMA, with zero external runtime libraries beyond
-  `libcuda.so.1`.
+  per-rank GPU workspace budgeted before KV cache sizing. On cores that declare
+  a persistent worker, Helios reserves a third disjoint CUDA Green Context SM
+  partition for GPU codec execution so codec kernels never share SMs with
+  cooperative compute graphs, and opens the host prefix store (calling
+  `cuModuleLoadData`) before starting the persistent worker graph. Only
+  compressed bytes cross PCIe during capture and GPU-decoded restores, while
+  small non-matrix restores (< 256 KiB) or mutex-contended restores decode on
+  the bounded CPU worker pool over async HtoD DMA, with zero external runtime
+  libraries beyond `libcuda.so.1`.
 
 Both modes compress at the VRAM-to-DRAM boundary and keep compressed bytes
 across local DRAM (`MemoryStore`), local disk (`DiskStore`, standalone or
@@ -82,10 +86,12 @@ emit a standard raw v3 file). Shared-memory, TCP, and RDMA readers advertising
 a matching profile can claim packed records from both manager DRAM and NVMe.
 
 Both `cpu` and `gpu` modes advertise `[ZKV1, GKV1]` receive profiles across
-single-process local tiers, single-process `selene-manager` pools, and
-standalone multi-host `--rank` local disk (the profile handshake rejects
-mismatched rank modes at startup, and multi-host `--rank` +
-`--prefix-cache-pool` rejects active compression at startup):
+single-process local tiers, single-process `selene-manager` pools (including
+single-host TP>=2), and standalone multi-host `--rank` local disk (the profile
+handshake rejects mismatched rank modes at startup, and multi-host `--rank` +
+`--prefix-cache-pool` rejects active compression at startup while
+`selene-manager` negotiates raw-only and excludes packed records for
+multi-process sessions):
 
 - In `gpu` mode, new captures encode on GPU as `GKV1`, matrix-predictor and
   large-page (>= 256 KiB) `GKV1` restores decode on GPU (falling back to the
