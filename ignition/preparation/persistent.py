@@ -80,8 +80,33 @@ def persistent_full(shape, fill_value, dtype, device, *, stride=None, alignment=
     return persistent_empty(shape, dtype, device, stride=stride, alignment=alignment).fill_(fill_value)
 
 
+def _in_active_host_region(tensor, storage):
+    if storage is None or tensor.numel() == 0:
+        return False
+    regions = getattr(storage, "host_regions", None)
+    if not regions:
+        return False
+    ptr = tensor.data_ptr()
+    _, _, nbytes = _layout(tensor.shape, tensor.dtype, tensor.stride())
+    end = ptr + nbytes
+    return any(
+        not getattr(region, "closed", False)
+        and region.address <= ptr
+        and end <= region.address + region.extent
+        for region in regions
+    )
+
+
 def persistent_copy(tensor, *, alignment=256):
-    """Copy a final tensor into packed storage while preserving its shape and strides."""
+    """Copy a final tensor into packed storage while preserving its shape and strides.
+
+    Tensors already backed by an active ``CoreStorage`` ``MappedHost`` region
+    (e.g. ``FLARE_DS41_HISTOGRAM_HOST=1``) are retained in place rather than
+    copied back into device VRAM.
+    """
+    storage = active_core_storage()
+    if _in_active_host_region(tensor, storage):
+        return tensor
     return persistent_empty(tensor.shape, tensor.dtype, tensor.device,
                             stride=tensor.stride(), alignment=alignment).copy_(tensor)
 

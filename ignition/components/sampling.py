@@ -11,6 +11,7 @@ Recipes own model history and supply vocabulary size and EOS token IDs.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -26,13 +27,27 @@ from .flashinfer_sampling import (
     probability_filter_workspace,
     sample_probabilities_out,
 )
-from ignition.preparation.persistent import persistent_copy, persistent_empty
+from ignition.preparation.persistent import active_core_storage, persistent_copy, persistent_empty
 from ignition.preparation.scratch import bind_scratch
 
 EOS_CAPACITY = 8
 INACTIVE, RUNNING, FINISHED, ERROR = 0, 1, 2, 3
 INVALID_DISTRIBUTION, UNCONSUMED_PENDING, INVALID_CONSUMPTION, DUPLICATE_SLOT = 1, 2, 3, 4
 INVALID_ADMISSION = 5
+
+ENV_HISTOGRAM_HOST = "FLARE_DS41_HISTOGRAM_HOST"
+
+
+def histogram_host_enabled(env=None) -> bool:
+    """Return True when ``DeviceRequestState.histogram`` opts into MappedHost memory (Wave 30 FC30-4).
+
+    Keeping ``int32`` counts in MappedHost preserves 100% lossless counts (>32K tokens) while
+    reclaiming ``capacity * vocab_size * 4`` bytes (~7.89 MiB on DS4.1 C=16) of device VRAM.
+    Opt-in via ``FLARE_DS41_HISTOGRAM_HOST=1`` (default off).
+    """
+    mapping = os.environ if env is None else env
+    raw = mapping.get(ENV_HISTOGRAM_HOST, "0").strip().lower()
+    return raw in ("1", "true", "on", "yes")
 
 
 @dataclass(frozen=True)
@@ -101,7 +116,7 @@ class DeviceRequestState:
     @classmethod
     def allocate(cls, device, *, vocab_size: int,
                  consumed_tokens: torch.Tensor | None = None, capacity: int = 4,
-                 steering: bool = False) -> DeviceRequestState:
+                 steering: bool = False, host_allocator=None) -> DeviceRequestState:
         """Allocate physical request slots for the supplied vocabulary.
 
         ``parameters`` columns are temperature, top-p, min-p, repetition,
@@ -109,6 +124,11 @@ class DeviceRequestState:
         column seven. Grammar words are little-bit-order int32 words: bit
         ``token % 32`` of word ``token // 32`` permits that token. Seeds and
         counters are uint64. Other field dtypes are explicit in this allocator.
+
+        When ``FLARE_DS41_HISTOGRAM_HOST=1`` and either ``host_allocator`` or an
+        active ``CoreStorage`` with ``host_allocate`` is available on CUDA,
+        ``histogram`` is placed in zero-copy ``MappedHost`` memory as ``int32``
+        (100% lossless >32K counts, reclaiming VRAM).
         """
         if type(vocab_size) is not int or not 1 <= vocab_size <= 2**31 - 1:
             raise ValueError("vocab_size must be a positive int32 value")
@@ -124,11 +144,24 @@ class DeviceRequestState:
         if consumed.stride(0) <= 0:
             raise ValueError("consumed_tokens requires positive row stride")
         parameter_count = 7 if steering else 6
+        histogram = None
+        if histogram_host_enabled():
+            alloc = host_allocator
+            if alloc is None and actual_device.type == "cuda":
+                storage = active_core_storage()
+                if storage is not None and hasattr(storage, "host_allocate"):
+                    alloc = storage.host_allocate
+            if alloc is not None:
+                region = alloc("request_histogram", (capacity, vocab_size), torch.int32)
+                region.host_view.zero_()
+                histogram = region.device_view
+        if histogram is None:
+            histogram = zeros((capacity, vocab_size), torch.int32)
         return cls(zeros(capacity), consumed, zeros(capacity),
             torch.full((capacity,), -1, dtype=torch.int64, device=device),
             zeros(capacity, torch.int32), zeros(capacity, torch.int32),
             zeros(capacity, torch.uint64), zeros(capacity, torch.uint64),
-            zeros((capacity, vocab_size), torch.int32), zeros((capacity, parameter_count), torch.float32),
+            histogram, zeros((capacity, parameter_count), torch.float32),
             zeros(capacity, torch.int32), zeros(capacity),
             torch.full((capacity, EOS_CAPACITY), -1, dtype=torch.int64, device=device),
             zeros(capacity, torch.int32),
