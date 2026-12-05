@@ -8292,16 +8292,15 @@ fn terminal_prefill_pipelines_behind_nonfeedback_prefill_and_blocks_following() 
     assert!(s.plan().is_none(), "grammar-constrained prefill must not pipeline");
     complete(&mut s, &g1, fg1, 0, false);
 
-    // 4) Stale cost on TerminalPrefill MUST require an empty queue behind non-feedback Prefill.
+    // 4) Wave 28 PF28-2: Stale ordinary TerminalPrefill cost does NOT drain the prefill pipeline
+    //    behind a non-feedback Prefill (CUDA events isolate GPU duration even when queued), while
+    //    an explicit probe (`RefreshStart`) still requires an empty queue.
     let mut s = make_scheduler();
     let h_stale = add(&mut s, 3, 8192, 16);
     initialize(&mut s, h_stale);
     let sp1 = s.plan().unwrap();
     let sf1 = Fence(s.submitted.0 + 1);
     s.commit(&sp1, sf1).unwrap();
-    // Advance past cost TTL so TerminalPrefill cost becomes stale while sp1 is still in flight
-    // (construct a fresh TerminalPrefill plan after advancing clock beyond TTL on an empty queue first,
-    // or verify via cost expiry on a second request).
     complete(&mut s, &sp1, sf1, 0, false);
     let ttl_ns = 60_000 * MS;
     s.advance_to(s.now_ns + ttl_ns).unwrap();
@@ -8319,11 +8318,22 @@ fn terminal_prefill_pipelines_behind_nonfeedback_prefill_and_blocks_following() 
     assert!(!s.plan_requires_feedback(&p_live));
     let pf = Fence(s.submitted.0 + 1);
     s.commit(&p_live, pf).unwrap();
-    let stale_term = s.phase_plan(GraphKind::TerminalPrefill, Some(h_stale));
+    // Prewarm hints predict the remaining TerminalPrefill tail for h_other2 while Prefill is in flight.
+    let hints = s.prefill_prewarm_hints();
+    assert!(
+        hints.iter().any(|h| h.kind == GraphKind::TerminalPrefill && h.token_capacity == 4096),
+        "expected TerminalPrefill(4096) prewarm hint while Prefill is in flight, got {hints:?}"
+    );
+    let mut stale_term = s.phase_plan(GraphKind::TerminalPrefill, Some(h_stale));
     assert_eq!(stale_term.kind, GraphKind::TerminalPrefill);
     assert!(
+        !s.plan_requires_empty_queue(&stale_term),
+        "PF28-2: stale ordinary TerminalPrefill should chain behind Prefill without draining"
+    );
+    stale_term.origin = PlanOrigin::RefreshStart(cost::Key::from_step(&stale_term));
+    assert!(
         s.plan_requires_empty_queue(&stale_term),
-        "stale TerminalPrefill cost must drain queue for clean timing measurement"
+        "probe TerminalPrefill must still drain queue for isolated probe timing"
     );
     assert!(s.commit(&stale_term, Fence(pf.0 + 1)).is_err());
 }

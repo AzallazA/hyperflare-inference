@@ -101,6 +101,18 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
+    fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        match self {
+            Self::Local(executor) => {
+                let safe_completed = executor.completed_fence();
+                executor.prewarm_lazy_graph(graph_index, safe_completed)
+            }
+            Self::Parallel(executor) => executor.prewarm_lazy_graph(graph_index),
+            Self::Threaded(executor) => executor.prewarm_lazy_graph(graph_index),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -206,6 +218,11 @@ impl RankExecutor {
     #[cfg(feature = "server")]
     pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
         self.inner.zero_kv_pages(pages)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        self.inner.prewarm_lazy_graph(graph_index)
     }
 
     pub(crate) fn close(&mut self) -> Shutdown {

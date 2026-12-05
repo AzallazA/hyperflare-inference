@@ -2187,6 +2187,94 @@ impl GraphExecutor {
         Ok(())
     }
 
+    /// True when `graph_index` is a deferred lazy graph whose executable is not yet cached and
+    /// can be pre-instantiated without blocking on any in-flight frame (`victim.last_fence <= safe_completed`).
+    pub(crate) fn can_prewarm_lazy_graph(&self, graph_index: usize, safe_completed: Fence) -> bool {
+        if self.poison.is_some() || self.shutdown.is_some() {
+            return false;
+        }
+        let Some(resources) = self.resources.as_ref() else {
+            return false;
+        };
+        let Some(graph) = self.manifest.graphs.get(graph_index) else {
+            return false;
+        };
+        let Some(_template) = self.manifest.lazy_graphs.get(graph_index).copied().flatten() else {
+            return false;
+        };
+        let cache = if graph.kind == GraphKind::Speculative {
+            &resources.lazy_spec_graphs
+        } else {
+            &resources.lazy_graphs
+        };
+        cache.can_prewarm(graph_index, safe_completed)
+    }
+
+    /// Pre-instantiate and upload a deferred lazy graph on this rank's execution thread while
+    /// another frame is in flight on the GPU, avoiding cold instantiation stalls on the next chunk.
+    ///
+    /// Never calls stream synchronization and preserves synchronous victim destruction when
+    /// `FLARE_LAZY_ASYNC_DESTROY=0`.
+    pub(crate) fn prewarm_lazy_graph(
+        &mut self,
+        graph_index: usize,
+        safe_completed: Fence,
+    ) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        let Some(resources) = self.resources.as_mut() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        let Some(graph) = self.manifest.graphs.get(graph_index) else {
+            return Ok(false);
+        };
+        let Some(template) = self.manifest.lazy_graphs.get(graph_index).copied().flatten() else {
+            return Ok(false);
+        };
+        let model = &resources.model;
+        let destroyer = resources.lazy_destroyer.as_ref();
+        let cache = if graph.kind == GraphKind::Speculative {
+            &mut resources.lazy_spec_graphs
+        } else {
+            &mut resources.lazy_graphs
+        };
+        let result = if let Some(destroyer) = destroyer {
+            match cache.prewarm_deferred(
+                graph_index,
+                safe_completed,
+                // SAFETY: The template handle is validated by the manifest and owned by
+                // `NativeResources` for the entire lifetime of `GraphExecutor`.
+                || unsafe { model.instantiate_and_upload_graph(template.template, template.flags) },
+                || destroyer.flush(),
+                // SAFETY: `prewarm_deferred` only evicts victims with `last_fence <= safe_completed`.
+                |exec| unsafe { model.destroy_graph_exec(exec) },
+            ) {
+                Ok((warmed, evicted)) => {
+                    if let Some(victim) = evicted {
+                        destroyer.retire(victim)?;
+                    }
+                    Ok(warmed)
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            cache.prewarm(
+                graph_index,
+                safe_completed,
+                // SAFETY: The template handle is validated by the manifest and owned by
+                // `NativeResources` for the entire lifetime of `GraphExecutor`.
+                || unsafe { model.instantiate_and_upload_graph(template.template, template.flags) },
+                // SAFETY: `prewarm` only evicts victims with `last_fence <= safe_completed`.
+                |exec| unsafe { model.destroy_graph_exec(exec) },
+            )
+        };
+        if let Err(error) = &result {
+            self.poison = Some(error.clone());
+        }
+        result
+    }
+
     pub fn close(&mut self) -> Shutdown {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();

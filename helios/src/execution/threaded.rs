@@ -159,6 +159,13 @@ enum DispatchEvent {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RankEvent {
+    Step,
+    Prewarm(u64, usize, Fence),
+    Drain,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DecisionEvent {
     Commit,
     Cancel,
@@ -197,6 +204,9 @@ struct DispatchRing {
     prepare_epoch: CacheAligned<AtomicU64>,
     peer_ack: [CacheAligned<AtomicU64>; MAX_RANKS],
     decision: CacheAligned<AtomicU64>,
+    prewarm_safe_completed: CacheAligned<AtomicU64>,
+    prewarm_request: CacheAligned<AtomicU64>,
+    prewarm_ack: [CacheAligned<AtomicU64>; MAX_RANKS],
     drain: CacheAligned<AtomicBool>,
     peer_exited: CacheAligned<AtomicBool>,
     parked: CacheAligned<AtomicUsize>,
@@ -220,6 +230,9 @@ impl DispatchRing {
             prepare_epoch: CacheAligned(AtomicU64::new(0)),
             peer_ack: std::array::from_fn(|_| CacheAligned(AtomicU64::new(0))),
             decision: CacheAligned(AtomicU64::new(0)),
+            prewarm_safe_completed: CacheAligned(AtomicU64::new(0)),
+            prewarm_request: CacheAligned(AtomicU64::new(0)),
+            prewarm_ack: std::array::from_fn(|_| CacheAligned(AtomicU64::new(0))),
             drain: CacheAligned(AtomicBool::new(false)),
             peer_exited: CacheAligned(AtomicBool::new(false)),
             parked: CacheAligned(AtomicUsize::new(0)),
@@ -411,6 +424,172 @@ impl DispatchRing {
         self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch
     }
 
+    fn request_prewarm(&self, prewarm_epoch: u64, graph_index: usize, safe_completed: Fence) {
+        debug_assert!(graph_index <= 0xFFFF);
+        self.prewarm_safe_completed
+            .0
+            .store(safe_completed.0, Ordering::Relaxed);
+        let packed = (prewarm_epoch << 16) | ((graph_index as u64) & 0xFFFF);
+        self.prewarm_request.0.store(packed, Ordering::SeqCst);
+        if self.parked.0.load(Ordering::SeqCst) != 0 {
+            let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.idle_wake.notify_all();
+        }
+    }
+
+    fn poll_prewarm(&self, next_prewarm_epoch: u64) -> Option<(u64, usize, Fence)> {
+        let packed = self.prewarm_request.0.load(Ordering::Acquire);
+        let epoch = packed >> 16;
+        if epoch >= next_prewarm_epoch {
+            let graph = (packed & 0xFFFF) as usize;
+            let safe_completed = Fence(self.prewarm_safe_completed.0.load(Ordering::Relaxed));
+            Some((epoch, graph, safe_completed))
+        } else {
+            None
+        }
+    }
+
+    fn has_prewarm(&self, next_prewarm_epoch: u64) -> bool {
+        (self.prewarm_request.0.load(Ordering::Acquire) >> 16) >= next_prewarm_epoch
+    }
+
+    fn mark_peer_prewarm_ack(&self, peer_index: usize, prewarm_epoch: u64) {
+        self.prewarm_ack[peer_index]
+            .0
+            .store(prewarm_epoch, Ordering::Release);
+    }
+
+    fn poll_prewarm_acks(
+        &self,
+        peer_count: usize,
+        target_epoch: u64,
+    ) -> Option<std::result::Result<(), WaitPeersError>> {
+        if self.peer_exited() {
+            return Some(Err(WaitPeersError::PeerExited));
+        }
+        if (0..peer_count)
+            .all(|index| self.prewarm_ack[index].0.load(Ordering::Acquire) >= target_epoch)
+        {
+            if self.peer_exited() {
+                return Some(Err(WaitPeersError::PeerExited));
+            }
+            return Some(Ok(()));
+        }
+        if self.peer_exited() {
+            return Some(Err(WaitPeersError::PeerExited));
+        }
+        None
+    }
+
+    fn wait_prewarm_acks(
+        &self,
+        peer_count: usize,
+        target_epoch: u64,
+        timeout: Duration,
+    ) -> std::result::Result<(), WaitPeersError> {
+        let first_pending = || {
+            (0..peer_count)
+                .find(|&index| self.prewarm_ack[index].0.load(Ordering::Acquire) < target_epoch)
+        };
+        for _ in 0..32 {
+            if let Some(status) = self.poll_prewarm_acks(peer_count, target_epoch) {
+                return status;
+            }
+            std::hint::spin_loop();
+        }
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self.poll_prewarm_acks(peer_count, target_epoch) {
+                return status;
+            }
+            if started.elapsed() > timeout {
+                return Err(WaitPeersError::Timeout);
+            }
+            #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
+            {
+                if let Some(pending_peer) = first_pending() {
+                    let seen = self.prewarm_ack[pending_peer].0.load(Ordering::Acquire);
+                    if seen < target_epoch && !self.peer_exited() {
+                        let _ = super::transport::host_wait::wait_u64_change(
+                            &self.prewarm_ack[pending_peer].0,
+                            seen,
+                            25,
+                        );
+                    }
+                }
+            }
+            #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
+            {
+                let _ = first_pending;
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    fn poll_next_or_prewarm(
+        &self,
+        next_epoch: u64,
+        next_prewarm_epoch: u64,
+    ) -> Option<RankEvent> {
+        if self.drain.0.load(Ordering::Acquire) {
+            return Some(RankEvent::Drain);
+        }
+        if self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch {
+            return Some(RankEvent::Step);
+        }
+        if let Some((epoch, graph, safe_completed)) = self.poll_prewarm(next_prewarm_epoch) {
+            return Some(RankEvent::Prewarm(epoch, graph, safe_completed));
+        }
+        None
+    }
+
+    fn wait_next_or_prewarm(&self, next_epoch: u64, next_prewarm_epoch: u64) -> RankEvent {
+        for _ in 0..32 {
+            if let Some(event) = self.poll_next_or_prewarm(next_epoch, next_prewarm_epoch) {
+                return event;
+            }
+            std::hint::spin_loop();
+        }
+        let started = Instant::now();
+        let expected_prev = next_epoch - 1;
+        while started.elapsed() < HANDOFF_POLL {
+            if let Some(event) = self.poll_next_or_prewarm(next_epoch, next_prewarm_epoch) {
+                return event;
+            }
+            #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
+            {
+                let _ = super::transport::host_wait::wait_u64_change(
+                    &self.prepare_epoch.0,
+                    expected_prev,
+                    25,
+                );
+            }
+            #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
+            {
+                let _ = expected_prev;
+                std::hint::spin_loop();
+            }
+        }
+        let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.parked.0.fetch_add(1, Ordering::SeqCst);
+        loop {
+            if self.drain.0.load(Ordering::SeqCst) {
+                self.parked.0.fetch_sub(1, Ordering::Release);
+                return RankEvent::Drain;
+            }
+            if self.prepare_epoch.0.load(Ordering::SeqCst) >= next_epoch {
+                self.parked.0.fetch_sub(1, Ordering::Release);
+                return RankEvent::Step;
+            }
+            if let Some((epoch, graph, safe_completed)) = self.poll_prewarm(next_prewarm_epoch) {
+                self.parked.0.fetch_sub(1, Ordering::Release);
+                return RankEvent::Prewarm(epoch, graph, safe_completed);
+            }
+            guard = self.idle_wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
     fn poll_next(&self, next_epoch: u64) -> Option<DispatchEvent> {
         // Safe to check `drain` first here: rank zero cannot commit `next_epoch` until
         // every peer has already observed `prepare_epoch >= next_epoch` and signalled ready.
@@ -423,6 +602,7 @@ impl DispatchRing {
         None
     }
 
+    #[cfg(test)]
     fn wait_next(&self, next_epoch: u64) -> DispatchEvent {
         // Fast spin before touching the monotonic clock so back-to-back handoffs incur zero vDSO reads.
         for _ in 0..32 {
@@ -913,6 +1093,8 @@ pub(crate) struct ThreadedExecutor {
     watchdog: Option<RankWedgeWatchdog>,
     started: bool,
     next_epoch: u64,
+    next_prewarm_epoch: u64,
+    all_ranks_completed: Fence,
     pending: VecDeque<InFlightFrame>,
     poison: Option<Error>,
     shutdown: Option<Shutdown>,
@@ -965,6 +1147,8 @@ impl ThreadedExecutor {
             watchdog: None,
             started: false,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
+            all_ranks_completed: Fence(0),
             pending: VecDeque::with_capacity(2),
             poison: None,
             shutdown: None,
@@ -1278,6 +1462,9 @@ impl ThreadedExecutor {
         }
         root.timing.queued = frame.queued;
         root.timing.wall_ns = frame.dispatched.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        if root.fence > self.all_ranks_completed {
+            self.all_ranks_completed = root.fence;
+        }
         Ok(Some(root))
     }
     #[cfg(feature = "server")]
@@ -1318,6 +1505,70 @@ impl ThreadedExecutor {
                 Ok(())
             }
             Err(error) => {
+                self.poison = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+    /// Pre-instantiate and upload a deferred lazy graph in lockstep across all local ranks while
+    /// another frame (e.g. a long `Prefill` chunk) is running on the GPUs.
+    ///
+    /// Fast no-op (`Ok(false)`) when `graph_index` is eager, already cached, or no safely
+    /// completed eviction victim exists. All ranks execute instantiation concurrently on their own
+    /// execution threads (zero CUDA context race) and remain lockstep-synchronized before return.
+    #[cfg(feature = "server")]
+    pub(crate) fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        if graph_index > 0xFFFF {
+            return Ok(false);
+        }
+        let safe_completed = self.all_ranks_completed;
+        if !self.local.can_prewarm_lazy_graph(graph_index, safe_completed) {
+            return Ok(false);
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
+        let prewarm_epoch = self.next_prewarm_epoch;
+        self.next_prewarm_epoch += 1;
+        self.ring
+            .request_prewarm(prewarm_epoch, graph_index, safe_completed);
+        let local_result = self.local.prewarm_lazy_graph(graph_index, safe_completed);
+        let peer_result = match self
+            .ring
+            .wait_prewarm_acks(self.peers.len(), prewarm_epoch, TIMEOUT)
+        {
+            Ok(()) => Ok(()),
+            Err(WaitPeersError::PeerExited) => {
+                // Drain any peer error reply so the root cause propagates cleanly.
+                let mut err = None;
+                for peer in &self.peers {
+                    while let Ok(reply) = peer.receiver.try_recv() {
+                        if let Err(peer_err) = reply {
+                            err.get_or_insert(peer_err);
+                        }
+                    }
+                }
+                Err(err.unwrap_or_else(|| invalid("rank thread exited during lazy graph prewarm")))
+            }
+            Err(WaitPeersError::Timeout) => {
+                Err(invalid("rank lazy graph prewarm deadline expired"))
+            }
+        };
+        let combined = match (local_result, peer_result) {
+            (Ok(warmed), Ok(())) => Ok(warmed),
+            (Err(err), _) | (_, Err(err)) => Err(err),
+        };
+        match combined {
+            Ok(warmed) => {
+                self.watchdog_state.record_progress();
+                Ok(warmed)
+            }
+            Err(error) => {
+                self.ring.request_drain();
                 self.poison = Some(error.clone());
                 Err(error)
             }
@@ -1595,14 +1846,34 @@ fn rank_loop(
     }
     // Serving phase: lock-free Prepare -> Ready -> Commit/Cancel step dispatch over DispatchRing.
     let mut next_epoch = 1u64;
+    let mut next_prewarm_epoch = 1u64;
     loop {
         let event = if executor.outstanding() == 0 {
-            Some(ring.wait_next(next_epoch))
+            Some(ring.wait_next_or_prewarm(next_epoch, next_prewarm_epoch))
         } else {
-            ring.poll_next(next_epoch)
+            ring.poll_next_or_prewarm(next_epoch, next_prewarm_epoch)
         };
         match event {
-            Some(DispatchEvent::Step) => {
+            Some(RankEvent::Prewarm(prewarm_epoch, graph, safe_completed)) => {
+                if let Err(error) = executor.prewarm_lazy_graph(graph, safe_completed) {
+                    let _ = replies.send(Err(error.clone()));
+                    ring.mark_peer_exited();
+                    let _ = drain_outstanding_frames(
+                        executor,
+                        |exec| exec.outstanding(),
+                        |exec| exec.poll(),
+                        &mut started,
+                        TIMEOUT,
+                        |completion| {
+                            let _ = send(Reply::Complete(completion));
+                        },
+                    );
+                    return Err(error);
+                }
+                ring.mark_peer_prewarm_ack(peer_index, prewarm_epoch);
+                next_prewarm_epoch = prewarm_epoch + 1;
+            }
+            Some(RankEvent::Step) => {
                 // SAFETY: `ring` published `prepare_epoch >= next_epoch`; this borrow ends
                 // before signalling readiness or advancing past `next_epoch`.
                 let (fence, graph, grammar, validated) = {
@@ -1664,7 +1935,7 @@ fn rank_loop(
                     }
                 }
             }
-            Some(DispatchEvent::Drain) => {
+            Some(RankEvent::Drain) => {
                 return drain_rank(executor, &mut started, &send);
             }
             None => {}
@@ -1676,7 +1947,10 @@ fn rank_loop(
         if started.front().is_some_and(|time| time.elapsed() > TIMEOUT) {
             return Err(invalid("rank graph completion deadline expired"));
         }
-        if executor.outstanding() != 0 && !ring.has_step(next_epoch) {
+        if executor.outstanding() != 0
+            && !ring.has_step(next_epoch)
+            && !ring.has_prewarm(next_prewarm_epoch)
+        {
             if !executor.park() {
                 std::hint::spin_loop();
                 thread::yield_now();
@@ -4183,6 +4457,46 @@ mod tests {
             "unexpected wedge reason: {reason:?}"
         );
         watchdog.stop_and_join();
+    }
+
+    #[test]
+    fn dispatch_ring_coordinates_lockstep_prewarm_across_multiple_peers() {
+        let ring = Arc::new(DispatchRing::new(64, 4));
+        let mut handles = Vec::new();
+        for peer_index in 0..2 {
+            let peer_ring = ring.clone();
+            handles.push(thread::spawn(move || {
+                let mut seen = Vec::new();
+                let mut next_prewarm = 1u64;
+                loop {
+                    match peer_ring.wait_next_or_prewarm(1, next_prewarm) {
+                        RankEvent::Prewarm(epoch, graph, safe_completed) => {
+                            seen.push((epoch, graph, safe_completed));
+                            peer_ring.mark_peer_prewarm_ack(peer_index, epoch);
+                            next_prewarm = epoch + 1;
+                        }
+                        RankEvent::Drain => break,
+                        RankEvent::Step => panic!("unexpected step"),
+                    }
+                }
+                seen
+            }));
+        }
+
+        ring.request_prewarm(1, 17, Fence(42));
+        ring.wait_prewarm_acks(2, 1, Duration::from_secs(2))
+            .unwrap();
+        ring.request_prewarm(2, 23, Fence(43));
+        ring.wait_prewarm_acks(2, 2, Duration::from_secs(2))
+            .unwrap();
+        ring.request_drain();
+
+        for handle in handles {
+            assert_eq!(
+                handle.join().unwrap(),
+                vec![(1, 17, Fence(42)), (2, 23, Fence(43))]
+            );
+        }
     }
 }
 

@@ -1566,6 +1566,9 @@ impl<'a> Worker<'a> {
             if let Some(step) = step {
                 progress |= self.submit(executor, &step)?;
             }
+            if !progress && executor.outstanding() > 0 {
+                progress |= self.prewarm_next_prefill_graph(executor)?;
+            }
             if progress {
                 self.metrics.scheduler(self.scheduler.stats());
                 self.metrics
@@ -1738,6 +1741,47 @@ impl<'a> Worker<'a> {
             executor.zero_kv_pages(&pages)?;
         }
         Ok(())
+    }
+
+    /// Wave 28 PF28-2: While a `Prefill` chunk is executing on the GPU and no immediate step can
+    /// be submitted, pre-instantiate and upload the next predicted lazy prefill/tail graph across
+    /// all ranks so the CPU work overlaps behind the in-flight GPU chunk instead of stalling the
+    /// next chunk by 49-56 ms.
+    fn prewarm_next_prefill_graph(&self, executor: &mut RankExecutor) -> Result<bool> {
+        if !crate::execution::lazy_prewarm_prefill_enabled() {
+            return Ok(false);
+        }
+        let hints = self.scheduler.prefill_prewarm_hints();
+        if hints.is_empty() {
+            return Ok(false);
+        }
+        for hint in hints {
+            let graph = {
+                let manifest = executor.manifest();
+                let Ok(base_graph) = crate::model::catalog::select_shape_with_drafts(
+                    self.config,
+                    manifest,
+                    hint.kind,
+                    1,
+                    hint.token_capacity,
+                    0,
+                    0,
+                    0,
+                    SamplingMode::General,
+                ) else {
+                    continue;
+                };
+                crate::model::catalog::select_context_variant(
+                    manifest,
+                    base_graph,
+                    hint.start_position,
+                )
+            };
+            if executor.prewarm_lazy_graph(graph)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     #[cfg(test)]

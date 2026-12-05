@@ -63,6 +63,12 @@ pub const MAX_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 64;
 /// `terminal_prefill18432` that eliminates cold upload stalls and cost poisoning on 18K chunks.
 pub const LAZY_EAGER_TERMINAL_PREFILL_ENV: &str = "FLARE_LAZY_EAGER_TERMINAL_PREFILL";
 
+/// Wave 28 PF28-2: Pre-instantiate and upload the next known lazy prefill/tail bucket across all
+/// ranks while a long `Prefill` chunk is executing on the GPU, and avoid draining the 2-frame
+/// prefill pipeline purely for `!costs.is_fresh()` when the tail bucket is already known
+/// (`1` default, `0`/`false`/`off`/`no` disables).
+pub const LAZY_PREWARM_PREFILL_ENV: &str = "FLARE_LAZY_PREWARM_PREFILL";
+
 /// Wave 26 FC26-1: Retire evicted lazy `CUgraphExec`s on a rank-local background thread after
 /// `cuGraphLaunch` (`0` default synchronous destroy before instantiate; `1`/`true`/`on`/`yes` to opt in).
 /// Default disabled after Wave 25 v5 traces showed background `cuGraphExecDestroy` holding CUDA's
@@ -175,6 +181,21 @@ pub(crate) fn parse_lazy_eager_terminal_prefill(value: Option<&str>) -> bool {
     parse_lazy_prefill_enabled(value)
 }
 
+/// Parse `FLARE_LAZY_PREWARM_PREFILL`: defaults ON (`true`).
+pub(crate) fn parse_lazy_prewarm_prefill(value: Option<&str>) -> bool {
+    let Some(raw) = value else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
 /// Parse `FLARE_LAZY_ASYNC_DESTROY`: defaults OFF (`false`); explicit `1`/`true`/`on`/`yes` enables.
 pub(crate) fn parse_lazy_async_destroy(value: Option<&str>) -> bool {
     let Some(raw) = value else {
@@ -280,6 +301,15 @@ pub(crate) fn lazy_async_destroy_enabled() -> bool {
     *ASYNC_DESTROY.get_or_init(|| {
         let value = std::env::var(LAZY_ASYNC_DESTROY_ENV).ok();
         parse_lazy_async_destroy(value.as_deref())
+    })
+}
+
+/// Whether lazy prefill remainder buckets pre-instantiate behind in-flight prefill chunks.
+pub(crate) fn lazy_prewarm_prefill_enabled() -> bool {
+    static PREWARM: OnceLock<bool> = OnceLock::new();
+    *PREWARM.get_or_init(|| {
+        let value = std::env::var(LAZY_PREWARM_PREFILL_ENV).ok();
+        parse_lazy_prewarm_prefill(value.as_deref())
     })
 }
 
@@ -602,6 +632,115 @@ impl<H: Copy> LazyGraphCache<H> {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// True if `graph_index` already has an instantiated executable cached.
+    pub(crate) fn contains(&self, graph_index: usize) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.graph_index == graph_index)
+    }
+
+    /// True if `graph_index` is uncached and can be prewarmed without blocking on any in-flight
+    /// frame (either a free slot exists, or the deterministic victim has `last_fence <= safe_completed`).
+    pub(crate) fn can_prewarm(&self, graph_index: usize, safe_completed: Fence) -> bool {
+        if self.max_slots == 0 || self.contains(graph_index) {
+            return false;
+        }
+        if self.entries.len() < self.max_slots {
+            return true;
+        }
+        let victim_pos = self.select_victim_pos();
+        self.entries[victim_pos].last_fence <= safe_completed
+    }
+
+    /// Pre-instantiate and cache `graph_index` ahead of launch while another frame is in-flight,
+    /// destroying any evicted victim synchronously *before* instantiating (respecting
+    /// `FLARE_LAZY_ASYNC_DESTROY=0`) and NEVER calling stream synchronization.
+    ///
+    /// Inserts the prewarmed entry at `last_fence = Fence(0)` so it never displaces the 2
+    /// in-flight frames from `PIPELINE_PROTECTED_RECENT`. Returns `Ok(true)` if instantiated,
+    /// `Ok(false)` if already cached or skipped because no completed victim is evictable.
+    pub(crate) fn prewarm<E, Inst, Destroy>(
+        &mut self,
+        graph_index: usize,
+        safe_completed: Fence,
+        instantiate: Inst,
+        destroy: Destroy,
+    ) -> std::result::Result<bool, E>
+    where
+        Inst: FnOnce() -> std::result::Result<H, E>,
+        Destroy: FnOnce(H) -> std::result::Result<(), E>,
+    {
+        if !self.can_prewarm(graph_index, safe_completed) {
+            return Ok(false);
+        }
+        if self.entries.len() >= self.max_slots {
+            let victim_pos = self.select_victim_pos();
+            let victim = self.entries.swap_remove(victim_pos);
+            self.age_entries();
+            destroy(victim.handle)?;
+        }
+        let handle = instantiate()?;
+        self.entries.push(CacheEntry {
+            graph_index,
+            handle,
+            last_fence: Fence(0),
+            hits: 1,
+        });
+        Ok(true)
+    }
+
+    /// Deferred-destroy variant of [`Self::prewarm`] for explicit `FLARE_LAZY_ASYNC_DESTROY=1`.
+    pub(crate) fn prewarm_deferred<E, Inst, FlushFn, Destroy>(
+        &mut self,
+        graph_index: usize,
+        safe_completed: Fence,
+        mut instantiate: Inst,
+        mut flush_deferred: FlushFn,
+        destroy_sync: Destroy,
+    ) -> std::result::Result<(bool, Option<H>), E>
+    where
+        Inst: FnMut() -> std::result::Result<H, E>,
+        FlushFn: FnMut(),
+        Destroy: FnOnce(H) -> std::result::Result<(), E>,
+    {
+        if !self.can_prewarm(graph_index, safe_completed) {
+            return Ok((false, None));
+        }
+        let evicted = if self.entries.len() >= self.max_slots {
+            let victim_pos = self.select_victim_pos();
+            let victim = self.entries.swap_remove(victim_pos);
+            self.age_entries();
+            Some(victim.handle)
+        } else {
+            None
+        };
+        match instantiate() {
+            Ok(handle) => {
+                self.entries.push(CacheEntry {
+                    graph_index,
+                    handle,
+                    last_fence: Fence(0),
+                    hits: 1,
+                });
+                Ok((true, evicted))
+            }
+            Err(_) => {
+                flush_deferred();
+                if let Some(victim_handle) = evicted {
+                    destroy_sync(victim_handle)?;
+                }
+                let handle = instantiate()?;
+                self.entries.push(CacheEntry {
+                    graph_index,
+                    handle,
+                    last_fence: Fence(0),
+                    hits: 1,
+                });
+                Ok((true, None))
+            }
+        }
     }
 
     /// Deterministically choose a victim slot outside the 2 most recently launched entries.
@@ -1689,5 +1828,107 @@ mod tests {
         destroyer.shutdown().unwrap();
         assert_eq!(*reaped.lock().unwrap(), vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(max_active.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn parse_lazy_prewarm_prefill_defaults_on_and_disables_cleanly() {
+        assert!(parse_lazy_prewarm_prefill(None));
+        assert!(parse_lazy_prewarm_prefill(Some("")));
+        assert!(parse_lazy_prewarm_prefill(Some("1")));
+        assert!(parse_lazy_prewarm_prefill(Some("true")));
+        assert!(!parse_lazy_prewarm_prefill(Some("0")));
+        assert!(!parse_lazy_prewarm_prefill(Some("false")));
+        assert!(!parse_lazy_prewarm_prefill(Some("OFF")));
+        assert!(!parse_lazy_prewarm_prefill(Some("no")));
+    }
+
+    #[test]
+    fn prewarm_instantiates_cold_graph_without_displacing_inflight_frames_and_hits_on_resolve() {
+        let mut cache = LazyGraphCache::<usize>::new(3);
+        let mut created = Vec::new();
+        let mut destroyed = Vec::new();
+
+        // Populate 3 slots at fences 1, 2, 3 (fence 2 & 3 still in flight, completed == 1).
+        for (idx, fence) in [(10, Fence(1)), (11, Fence(2)), (12, Fence(3))] {
+            cache
+                .resolve::<&str, _, _, _>(
+                    idx,
+                    fence,
+                    Fence(1),
+                    || {
+                        created.push(idx);
+                        Ok(idx * 10)
+                    },
+                    || Ok(()),
+                    |h| {
+                        destroyed.push(h);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(cache.len(), 3);
+
+        // If completed == 0, victim (idx 10 at Fence(1)) is still > completed -> prewarm skips cleanly!
+        assert!(!cache.can_prewarm(13, Fence(0)));
+        let skipped = cache
+            .prewarm::<&str, _, _>(
+                13,
+                Fence(0),
+                || {
+                    created.push(13);
+                    Ok(130)
+                },
+                |h| {
+                    destroyed.push(h);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(!skipped);
+        assert!(destroyed.is_empty());
+
+        // Once safe_completed == Fence(1), victim (idx 10) is safely completed while 11 & 12 are protected.
+        assert!(cache.can_prewarm(13, Fence(1)));
+        let warmed = cache
+            .prewarm::<&str, _, _>(
+                13,
+                Fence(1),
+                || {
+                    created.push(13);
+                    Ok(130)
+                },
+                |h| {
+                    destroyed.push(h);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(warmed);
+        assert_eq!(destroyed, vec![100]);
+        assert!(cache.contains(13));
+        assert!(cache.contains(11));
+        assert!(cache.contains(12));
+
+        // Re-prewarming an already-warm graph is a no-op.
+        assert!(!cache.can_prewarm(13, Fence(1)));
+
+        // Subsequent resolve at Fence(4) is a warm hit (zero extra instantiate calls!).
+        let before = created.len();
+        let handle = cache
+            .resolve::<&str, _, _, _>(
+                13,
+                Fence(4),
+                Fence(2),
+                || {
+                    created.push(999);
+                    Ok(999)
+                },
+                || Ok(()),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(handle, 130);
+        assert_eq!(created.len(), before);
     }
 }

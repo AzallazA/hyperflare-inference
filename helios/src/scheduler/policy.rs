@@ -661,6 +661,86 @@ impl RequestScheduler {
         best.map(|(capacity, _)| capacity)
     }
 
+    /// Predict the upcoming prefill/terminal-prefill remainder bucket(s) for requests that
+    /// currently have a `Prefill` chunk executing on the GPU, so the runtime can pre-instantiate
+    /// and upload cold lazy executables behind the in-flight chunk.
+    pub fn prefill_prewarm_hints(&self) -> Vec<super::PrefillPrewarmHint> {
+        let mut hints = Vec::new();
+        if !self
+            .submissions
+            .values()
+            .any(|step| step.kind == GraphKind::Prefill)
+        {
+            return hints;
+        }
+        let mut seen_slots = 0u64;
+        for submission in self.submissions.values() {
+            if submission.kind != GraphKind::Prefill {
+                continue;
+            }
+            for lane in &submission.lanes {
+                let slot = lane.request.slot as usize;
+                let bit = 1u64 << (slot & 63);
+                if (seen_slots & bit) != 0 {
+                    continue;
+                }
+                seen_slots |= bit;
+                let Some(request) = self
+                    .slots
+                    .get(slot)
+                    .and_then(|entry| entry.request.as_ref())
+                    .filter(|req| req.handle == lane.request && req.phase == RequestPhase::Prefill)
+                else {
+                    continue;
+                };
+                let mut cursor = Self::prefill_cursor(request);
+                let limit = request.prefill_limit().min(request.prompt_tokens);
+                let catalog = self.prefill_catalog_for_terminal(request.prefill_kind(), false);
+                for lookahead in 0..2 {
+                    if cursor >= limit {
+                        break;
+                    }
+                    let cut = if lookahead == 0 {
+                        self.checkpoint_cut(request)
+                    } else {
+                        None
+                    };
+                    let mut best: Option<(GraphKind, usize, usize)> = None;
+                    for &capacity in catalog {
+                        let work = self.prefill_work_from(request, cursor, capacity, cut);
+                        if work == 0 {
+                            continue;
+                        }
+                        let kind =
+                            self.resolve_prefill_kind_from(request, cursor, capacity, work, cut);
+                        if self.costs.duration(kind, 1, capacity).is_none() {
+                            continue;
+                        }
+                        if best.is_none_or(|(_, _, best_work)| work > best_work) {
+                            best = Some((kind, capacity, work));
+                        }
+                    }
+                    let Some((kind, token_capacity, work)) = best else {
+                        break;
+                    };
+                    let hint = super::PrefillPrewarmHint {
+                        kind,
+                        token_capacity,
+                        start_position: cursor as u64,
+                    };
+                    if !hints.contains(&hint) {
+                        hints.push(hint);
+                    }
+                    cursor = cursor.saturating_add(work);
+                    if kind != GraphKind::Prefill || hints.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        hints
+    }
+
     fn prefill_slot_state(
         &self,
         slot_plans: &mut [PrefillSlotPlan; REQUEST_LANES],

@@ -332,6 +332,11 @@ impl TensorParallelExecutor {
         result
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn prewarm_lazy_graph(&mut self, _graph_index: usize) -> Result<bool> {
+        Ok(false)
+    }
+
     pub fn next_fence(&self) -> Result<Fence> {
         if let Some(error) = &self.poison {
             return Err(error.clone());

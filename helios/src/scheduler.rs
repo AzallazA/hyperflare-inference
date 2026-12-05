@@ -501,6 +501,13 @@ impl ScheduledStep {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefillPrewarmHint {
+    pub kind: GraphKind,
+    pub token_capacity: usize,
+    pub start_position: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CostFreshness {
     #[default]
@@ -1379,6 +1386,8 @@ impl RequestScheduler {
             plan.packed_token_capacity,
             plan.prefill_capacity(),
         );
+        let prefill_stale_blocks = !crate::execution::lazy_prewarm_prefill_enabled()
+            && !self.costs.is_fresh(cost::Key::from_step(plan));
         match plan.kind {
             GraphKind::TerminalPrefill => {
                 !self
@@ -1397,7 +1406,7 @@ impl RequestScheduler {
                                 || request.checkpoint_capture.is_some()
                         })
                     })
-                    || !self.costs.is_fresh(cost::Key::from_step(plan))
+                    || prefill_stale_blocks
                     || plan.origin.is_probe()
             }
             GraphKind::Prefill if self.plan_requires_feedback(plan) => {
@@ -1417,7 +1426,7 @@ impl RequestScheduler {
                                 || request.checkpoint_capture.is_some()
                         })
                     })
-                    || !self.costs.is_fresh(cost::Key::from_step(plan))
+                    || prefill_stale_blocks
                     || plan.origin.is_probe()
             }
             GraphKind::Init | GraphKind::Resume => {
