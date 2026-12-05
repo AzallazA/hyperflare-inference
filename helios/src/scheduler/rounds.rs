@@ -875,10 +875,21 @@ impl RequestScheduler {
         for &(slot, length, _) in &offers {
             if mask & (1 << slot) != 0 { host_lengths[slot] = length; }
         }
+        let unpenalized_rate = ValueRate::new(shape.nanos, value, age);
+        let cold_penalty = if shape.nanos > 0 {
+            self.effective_cold_spec_penalty_ns(shape.batch, shape.drafts, shape.width, shape.tokens)
+        } else {
+            0
+        };
+        let rate = if cold_penalty > 0 {
+            ValueRate::new(shape.nanos.saturating_add(cold_penalty), value, age)
+        } else {
+            unpenalized_rate
+        };
         Some(Candidate { host_lengths: Some(host_lengths), draft_tokens: shape.drafts, kind: GraphKind::Speculative,
             mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
             prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: shape.nanos,
-            rate: ValueRate::new(shape.nanos, value, age), feedback: false })
+            rate, unpenalized_rate, feedback: false })
     }
 
     #[cfg(test)]
@@ -1050,10 +1061,26 @@ impl RequestScheduler {
                 }
             }
             if let Some((mask, value, host_lengths)) = best {
+                let unpenalized_rate = ValueRate::new(nanos, value, age);
+                let cold_penalty = if !optimistic && nanos > 0 {
+                    self.effective_cold_spec_penalty_ns(
+                        shape.batch,
+                        shape.drafts,
+                        shape.width,
+                        shape.tokens,
+                    )
+                } else {
+                    0
+                };
+                let rate = if cold_penalty > 0 {
+                    ValueRate::new(nanos.saturating_add(cold_penalty), value, age)
+                } else {
+                    unpenalized_rate
+                };
                 output.push(Candidate { host_lengths, draft_tokens: shape.drafts, kind: GraphKind::Speculative,
                     mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
                     prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: nanos,
-                    rate: ValueRate::new(nanos, value, age), feedback: false,
+                    rate, unpenalized_rate, feedback: false,
                     });
             }
         }

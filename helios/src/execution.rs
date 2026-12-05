@@ -39,12 +39,12 @@ mod tests;
 pub use lazy_graphs::{
     COMPACT_LAZY_SPEC_CACHE_SLOTS, COMPACT_LAZY_SPEC_GRAPH_THRESHOLD,
     DEFAULT_LAZY_PREFILL_CACHE_SLOTS, DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
-    DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, HOT_ONLY_MIN_SPEC_GRAPHS,
-    LAZY_ASYNC_DESTROY_ENV, LAZY_EAGER_TERMINAL_PREFILL_ENV, LAZY_PREFILL_CACHE_SLOTS_ENV,
-    LAZY_PREFILL_GRAPHS_ENV, LAZY_PREFILL_SLOT_CAP_MIB_ENV, LAZY_PREWARM_PREFILL_ENV,
-    LAZY_SPEC_CACHE_SLOTS_ENV,
-    LAZY_SPEC_GRAPHS_ENV, LAZY_SPEC_MAX_EAGER_BATCH_ENV, LAZY_SPEC_SLOT_CAP_MIB_ENV,
-    LazyGraphTemplate, LazySpecPolicy, MAX_LAZY_PREFILL_CACHE_SLOTS,
+    DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_COLD_PENALTY_US,
+    DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, HOT_ONLY_MIN_SPEC_GRAPHS, LAZY_ASYNC_DESTROY_ENV,
+    LAZY_EAGER_TERMINAL_PREFILL_ENV, LAZY_PREFILL_CACHE_SLOTS_ENV, LAZY_PREFILL_GRAPHS_ENV,
+    LAZY_PREFILL_SLOT_CAP_MIB_ENV, LAZY_PREWARM_PREFILL_ENV, LAZY_SPEC_CACHE_SLOTS_ENV,
+    LAZY_SPEC_COLD_PENALTY_US_ENV, LAZY_SPEC_GRAPHS_ENV, LAZY_SPEC_MAX_EAGER_BATCH_ENV,
+    LAZY_SPEC_SLOT_CAP_MIB_ENV, LazyGraphTemplate, LazySpecPolicy, MAX_LAZY_PREFILL_CACHE_SLOTS,
     MIN_LAZY_PREFILL_CACHE_SLOTS,
 };
 #[cfg_attr(not(feature = "runtime-core"), allow(unused_imports))]
@@ -52,8 +52,8 @@ pub(crate) use lazy_graphs::{
     DeferredDestroyer, LazyGraphCache, LazyGraphSpec, lazy_async_destroy_enabled,
     lazy_eager_terminal_prefill, lazy_graph_reserve_bytes_with_cap, lazy_prefill_cache_slots,
     lazy_prefill_graphs_enabled, lazy_prefill_slot_cap_mib, lazy_prewarm_prefill_enabled,
-    lazy_spec_cache_slots_for, lazy_spec_policy, lazy_spec_reserve_bytes_with_cap,
-    lazy_spec_slot_cap_mib, select_deferred_graphs,
+    lazy_spec_cache_slots_for, lazy_spec_cold_penalty_ns, lazy_spec_policy,
+    lazy_spec_reserve_bytes_with_cap, lazy_spec_slot_cap_mib, select_deferred_graphs,
 };
 pub use manifest::{
     ABI_VERSION, BufferDescriptor, CollectiveHealth, Dtype, ExecutionManifest,

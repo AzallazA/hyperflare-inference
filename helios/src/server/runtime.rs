@@ -1113,6 +1113,7 @@ impl ModelRuntime {
                     let _ = ready_tx.send(Err(error));
                     return shutdown;
                 }
+                sync_cold_spec_shapes(&mut scheduler, &executor);
                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
                 let graph_cost_cache = if cost_cache::cost_cache_enabled() {
                     graph_cost_cache.and_then(|(root, core, rank_devices)| {
@@ -3431,6 +3432,13 @@ impl<'a> Worker<'a> {
                 });
             }
         }
+        let was_cold_spec = step.kind == GraphKind::Speculative
+            && self.scheduler.is_cold_spec_shape(
+                step.batch_capacity,
+                step.draft_tokens,
+                step.token_capacity,
+                step.packed_token_capacity,
+            );
         if executor.submit(
             graph,
             &uploads,
@@ -3439,6 +3447,9 @@ impl<'a> Worker<'a> {
         )? != Some(fence)
         {
             return Err("executor refused a reserved scheduler submission".into());
+        }
+        if was_cold_spec {
+            sync_cold_spec_shapes(&mut self.scheduler, executor);
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         self.metrics
@@ -4319,6 +4330,32 @@ fn validate_sampling_admissions(
             .ok_or("sampling submission lacks its matching admission")?;
     }
     Ok(())
+}
+
+/// Wave 30 FC30-1: Synchronize the scheduler's cold (non-resident) lazy speculative shape set
+/// from the rank-0 executor's deterministic lazy speculative cache.
+fn sync_cold_spec_shapes(scheduler: &mut RequestScheduler, executor: &RankExecutor) {
+    let manifest = executor.manifest();
+    if manifest.lazy_graphs.is_empty() {
+        scheduler.set_cold_spec_shapes(std::iter::empty());
+        return;
+    }
+    let cold = manifest
+        .graphs
+        .iter()
+        .enumerate()
+        .filter(|&(index, graph)| {
+            graph.kind == GraphKind::Speculative && !executor.is_graph_resident(index)
+        })
+        .map(|(_, graph)| {
+            (
+                graph.batch_capacity,
+                graph.draft_tokens,
+                graph.token_capacity,
+                graph.packed_token_capacity,
+            )
+        });
+    scheduler.set_cold_spec_shapes(cold);
 }
 
 fn observe_submission(

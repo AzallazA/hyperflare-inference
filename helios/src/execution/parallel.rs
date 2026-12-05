@@ -333,6 +333,11 @@ impl TensorParallelExecutor {
     }
 
     #[cfg(feature = "server")]
+    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
+        self.local.is_graph_resident(graph_index)
+    }
+
+    #[cfg(feature = "server")]
     pub(crate) fn prewarm_lazy_graph(&mut self, _graph_index: usize) -> Result<bool> {
         Ok(false)
     }

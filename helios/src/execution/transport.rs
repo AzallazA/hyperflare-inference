@@ -2188,6 +2188,26 @@ impl GraphExecutor {
         Ok(())
     }
 
+    /// True when `graph_index` is either eagerly instantiated or currently cached in its
+    /// rank-local lazy executable cache (0 ms cold instantiation cost).
+    #[cfg(feature = "server")]
+    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
+        let Some(graph) = self.manifest.graphs.get(graph_index) else {
+            return true;
+        };
+        if self.manifest.lazy_graphs.get(graph_index).copied().flatten().is_none() {
+            return true;
+        }
+        let Some(resources) = self.resources.as_ref() else {
+            return false;
+        };
+        if graph.kind == GraphKind::Speculative {
+            resources.lazy_spec_graphs.contains(graph_index)
+        } else {
+            resources.lazy_graphs.contains(graph_index)
+        }
+    }
+
     /// True when `graph_index` is a deferred lazy graph whose executable is not yet cached and
     /// can be pre-instantiated without blocking on any in-flight frame (`victim.last_fence <= safe_completed`).
     pub(crate) fn can_prewarm_lazy_graph(&self, graph_index: usize, safe_completed: Fence) -> bool {

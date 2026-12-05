@@ -91,7 +91,7 @@ fn equal_counts_from_different_cohorts_and_different_logical_prefixes_are_not_pr
     ready(&mut s, &handles);
     let candidate = Candidate { host_lengths: None, draft_tokens: 0, kind: GraphKind::Speculative, mask: 1 << handles[0].slot,
         batch: 1, capacity: 1, packed_token_capacity: 1, prefill_capacity: 0, prefill_slot: None,
-        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), feedback: true,
+        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), unpenalized_rate: ValueRate::new(MS, 1.0, 0.0), feedback: true,
         };
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, capacity: 4, draft_tokens: 3, packed_token_capacity: 16, ..candidate }));
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, packed_token_capacity: 4, mask: 1 << handles[1].slot, ..candidate }));
@@ -9506,6 +9506,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
         work: 2048,
         duration_ns: 239 * MS,
         rate: ValueRate::new(239 * MS, 1.0, age_price),
+        unpenalized_rate: ValueRate::new(239 * MS, 1.0, age_price),
         feedback: true,
     };
     let plan = s
@@ -9724,6 +9725,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
         work: 128,
         duration_ns: 76 * MS,
         rate: ValueRate::new(76 * MS, 1.0, age_price),
+        unpenalized_rate: ValueRate::new(76 * MS, 1.0, age_price),
         feedback: true,
     };
     let plan = s
@@ -10824,4 +10826,126 @@ fn mixed_candidates_price_fill_and_kv_context_per_prompt_and_decode_only() {
     let est = plan.estimated_duration_ns();
     assert!((est as i64 - (2 * MS) as i64).abs() < 100_000, "est={est}");
     assert_eq!(s.estimated_duration_ns(&plan), Some(est));
+}
+
+#[test]
+fn fc30_cold_spec_penalty_prefers_resident_superset_and_admits_on_sustained_demand() {
+    let mut s = engine(4, true);
+    let mut graphs = super::tests::duration_graphs(4);
+    for g in &mut graphs {
+        g.estimated_duration_ns = if g.kind == GraphKind::Speculative {
+            100 * MS
+        } else {
+            MS
+        };
+    }
+    let template = graphs[0].clone();
+    let push_packed = |graphs: &mut Vec<crate::execution::GraphDescriptor>,
+                       name: &str,
+                       tokens: usize,
+                       ns: u64| {
+        graphs.push(crate::execution::GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Speculative,
+            handle: 1,
+            batch_capacity: 4,
+            token_capacity: 4,
+            prefill_capacity: 0,
+            packed_token_capacity: tokens,
+            draft_tokens: 3,
+            sampling_mode: crate::execution::SamplingMode::General,
+            estimated_duration_ns: ns,
+            ..template.clone()
+        });
+    };
+    // Smaller cold shape (P=12, 14 ms) vs resident superset (P=16, 15 ms).
+    graphs.retain(|g| !(g.kind == GraphKind::Speculative && g.batch_capacity == 4 && g.token_capacity == 4));
+    push_packed(&mut graphs, "packed-speculative4x4-drafts3-tokens12", 12, 14 * MS);
+    push_packed(&mut graphs, "packed-speculative4x4-drafts3-tokens16", 16, 15 * MS);
+    s.graph_durations(&graphs).unwrap();
+    s.speculative_graphs(&[(1, 1), (4, 1), (4, 4)]).unwrap();
+    s.enable_speculation(&[1, 4]).unwrap();
+    // Seed measured costs (as persisted by FLARE_COST_CACHE or after warmup):
+    // P=12 takes 14 ms, P=16 takes 15 ms, all other shapes 100 ms.
+    for g in graphs.iter().filter(|g| g.kind == GraphKind::Speculative) {
+        let ns = if g.batch_capacity == 4 && g.token_capacity == 4 && g.packed_token_capacity == 12 {
+            14 * MS
+        } else if g.batch_capacity == 4 && g.token_capacity == 4 && g.packed_token_capacity == 16 {
+            15 * MS
+        } else {
+            100 * MS
+        };
+        let step = ScheduledStep {
+            kind: GraphKind::Speculative,
+            batch_capacity: g.batch_capacity,
+            token_capacity: g.token_capacity,
+            packed_token_capacity: g.packed_token_capacity,
+            draft_tokens: g.draft_tokens,
+            mixed: None,
+            lanes: Vec::new(),
+            requires_feedback: false,
+        };
+        s.costs.observe(&step, gpu_time(ns));
+    }
+
+    let handles: Vec<_> = (0..4).map(|id| add(&mut s, id, 64, 128)).collect();
+    for &h in &handles {
+        let req = s.request_mut(h).unwrap();
+        req.phase = RequestPhase::Decode;
+        req.consumed_tokens = 64;
+        req.scheduled_consumed = 64;
+        // Limit each lane to 3 tokens (4*3 = 12) so P=12 and P=16 carry identical value.
+        req.max_new_tokens = 3;
+    }
+
+    // Mark P=12 cold with 6 ms penalty; P=16 is resident.
+    s.set_lazy_spec_cold_penalty_ns(6 * MS);
+    s.set_cold_spec_shapes([(4, 3, 4, 12)]);
+
+    let packed_records = |s: &RequestScheduler, plan: &ScheduledPlan, fence: Fence| {
+        let mut recs = completion_records(s, plan, fence, 0);
+        for lane in &plan.lanes {
+            if let Some(vec) = recs[lane.request.slot as usize].vector.as_mut() {
+                vec.offered_drafts = (lane.tokens - 1) as i64;
+            }
+        }
+        recs
+    };
+
+    // Step 1 (streak 0 -> +6 ms penalty): resident P=16 must NOT be padding-pruned by cold P=12,
+    // and wins (15 ms vs 20 ms).
+    let plan1 = s.plan().unwrap();
+    assert_eq!(plan1.kind, GraphKind::Speculative);
+    assert_eq!(plan1.packed_token_capacity, 16);
+    assert_eq!(plan1.cold_spec_demand, Some((4, 3, 4, 12)));
+    s.commit(&plan1, Fence(100)).unwrap();
+
+    let recs1 = packed_records(&s, &plan1, Fence(100));
+    s.complete(Fence(100), &recs1, gpu_time(15 * MS)).unwrap();
+    for &h in &handles {
+        s.request_mut(h).unwrap().max_new_tokens = 4; // still 3 tokens left (1 generated)
+    }
+
+    // Step 2 (streak 1 -> +3 ms penalty): 14 + 3 = 17 ms > 15 ms -> resident P=16 still wins,
+    // advancing streak to 2.
+    let plan2 = s.plan().unwrap();
+    assert_eq!(plan2.packed_token_capacity, 16);
+    assert_eq!(plan2.cold_spec_demand, Some((4, 3, 4, 12)));
+    s.commit(&plan2, Fence(101)).unwrap();
+    let recs2 = packed_records(&s, &plan2, Fence(101));
+    s.complete(Fence(101), &recs2, gpu_time(15 * MS)).unwrap();
+    for &h in &handles {
+        s.request_mut(h).unwrap().max_new_tokens = 5; // still 3 tokens left
+    }
+
+    // Step 3 (streak 2 -> 0 ms penalty): sustained demand admits P=12 cleanly!
+    let plan3 = s.plan().unwrap();
+    assert_eq!(plan3.packed_token_capacity, 12);
+
+    // Setting cold penalty to 0 disables resident-aware penalization immediately.
+    s.set_cold_spec_shapes([(4, 3, 4, 12)]);
+    s.cold_spec_streak = None;
+    s.set_lazy_spec_cold_penalty_ns(0);
+    let plan_off = s.plan().unwrap();
+    assert_eq!(plan_off.packed_token_capacity, 12);
 }

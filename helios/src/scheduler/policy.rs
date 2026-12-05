@@ -305,6 +305,7 @@ pub(super) struct Candidate {
     pub work: usize,
     pub duration_ns: u64,
     pub rate: ValueRate,
+    pub unpenalized_rate: ValueRate,
     pub feedback: bool,
     pub host_lengths: Option<[usize; REQUEST_LANES]>,
 }
@@ -355,6 +356,25 @@ impl RequestScheduler {
             return false;
         }
         if smaller.kind == GraphKind::Speculative {
+            // Wave 30 FC30-1: Never allow a non-resident (cold) lazy speculative graph to
+            // padding-prune an already-resident superset speculative graph before cold
+            // instantiation penalties are compared.
+            if self.lazy_spec_cold_penalty_ns > 0
+                && self.is_cold_spec_shape(
+                    smaller.batch,
+                    smaller.draft_tokens,
+                    smaller.capacity,
+                    smaller.packed_token_capacity,
+                )
+                && !self.is_cold_spec_shape(
+                    larger.batch,
+                    larger.draft_tokens,
+                    larger.capacity,
+                    larger.packed_token_capacity,
+                )
+            {
+                return false;
+            }
             let short = short();
             let long = long();
             let gpu = self.gpu_prefix_allocation(smaller.batch, smaller.draft_tokens, smaller.capacity,
@@ -2048,6 +2068,7 @@ impl RequestScheduler {
                 work,
                 duration_ns,
                 rate,
+                unpenalized_rate: rate,
                 feedback,
             });
             return;
@@ -2092,7 +2113,7 @@ impl RequestScheduler {
             || bits(selected).any(|slot| {
                 self.slots[slot].request.as_ref().unwrap().grammar_constrained
             });
-        let (selected, rate) = self
+        let (selected, unpenalized_rate) = self
             .continuation_candidate(
                 kind,
                 batch,
@@ -2104,6 +2125,20 @@ impl RequestScheduler {
                 curves,
             )
             .unwrap_or_else(|| (selected, ValueRate::new(duration_ns, expected, age_price)));
+        let cold_penalty = if kind == GraphKind::Speculative && duration_ns > 0 {
+            self.effective_cold_spec_penalty_ns(batch, drafts, capacity, packed)
+        } else {
+            0
+        };
+        let rate = if cold_penalty > 0 {
+            ValueRate::new(
+                duration_ns.saturating_add(cold_penalty),
+                expected,
+                age_price,
+            )
+        } else {
+            unpenalized_rate
+        };
         output.push(Candidate { host_lengths: None, draft_tokens: drafts, packed_token_capacity: packed,
             kind,
             mask: selected,
@@ -2114,6 +2149,7 @@ impl RequestScheduler {
             work: 0,
             duration_ns,
             rate,
+            unpenalized_rate,
             feedback,
         });
     }
@@ -2296,6 +2332,7 @@ impl RequestScheduler {
                             work: 0,
                             duration_ns: decode_ns,
                             rate: ValueRate::new(decode_ns, decode_expected, age_price),
+                            unpenalized_rate: ValueRate::new(decode_ns, decode_expected, age_price),
                             feedback: true,
                         });
                     }
@@ -2333,6 +2370,7 @@ impl RequestScheduler {
                         work: 0,
                         duration_ns,
                         rate,
+                        unpenalized_rate: rate,
                         feedback: true,
                     });
                 }
@@ -2431,6 +2469,7 @@ impl RequestScheduler {
                     work: 0,
                     duration_ns,
                     rate: ValueRate::new(duration_ns, expected, age_price),
+                    unpenalized_rate: ValueRate::new(duration_ns, expected, age_price),
                     feedback: true,
                 });
             }
@@ -2467,6 +2506,45 @@ impl RequestScheduler {
                 .then(b.mask.cmp(&a.mask))
         };
         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
+        let cold_spec_demand = if ordinary.kind == GraphKind::Speculative
+            && self.lazy_spec_cold_penalty_ns > 0
+            && !self.cold_spec_shapes.is_empty()
+            && !self.is_cold_spec_shape(
+                ordinary.batch,
+                ordinary.draft_tokens,
+                ordinary.capacity,
+                ordinary.packed_token_capacity,
+            )
+        {
+            candidates[..ordinary_count]
+                .iter()
+                .filter(|c| {
+                    c.kind == GraphKind::Speculative
+                        && c.duration_ns > 0
+                        && self.is_cold_spec_shape(
+                            c.batch,
+                            c.draft_tokens,
+                            c.capacity,
+                            c.packed_token_capacity,
+                        )
+                        && c.unpenalized_rate.compare(ordinary.unpenalized_rate).is_gt()
+                })
+                .max_by(|a, b| {
+                    a.unpenalized_rate
+                        .compare(b.unpenalized_rate)
+                        .then_with(|| compare(a, b))
+                })
+                .map(|c| {
+                    (
+                        c.batch,
+                        c.draft_tokens,
+                        c.capacity,
+                        c.packed_token_capacity,
+                    )
+                })
+        } else {
+            None
+        };
         let ordinary_unmeasured = ordinary.rate.duration_ns == 0
             || self
                 .costs
@@ -2514,6 +2592,19 @@ impl RequestScheduler {
                     if candidate.cost_key() != target {
                         return false;
                     }
+                    // Wave 30 FC30-1: Do not evict a warm speculative slot purely for a
+                    // background cost-refresh probe on a non-resident lazy speculative graph.
+                    if candidate.kind == GraphKind::Speculative
+                        && self.lazy_spec_cold_penalty_ns > 0
+                        && self.is_cold_spec_shape(
+                            candidate.batch,
+                            candidate.draft_tokens,
+                            candidate.capacity,
+                            candidate.packed_token_capacity,
+                        )
+                    {
+                        return false;
+                    }
                     if matches!(candidate.kind, GraphKind::Prefill | GraphKind::TerminalPrefill) {
                         let slot = bits(candidate.mask).next().unwrap();
                         let request = self.slots[slot].request.as_ref().unwrap();
@@ -2546,7 +2637,9 @@ impl RequestScheduler {
                 return self.available_plan(candidate, &values, age_price, log_scale, PlanOrigin::AcceptanceStart(ordinary.duration_ns));
             }
         }
-        self.available_plan(ordinary, &values, age_price, log_scale, PlanOrigin::Ordinary)
+        let mut plan = self.available_plan(ordinary, &values, age_price, log_scale, PlanOrigin::Ordinary)?;
+        plan.cold_spec_demand = cold_spec_demand;
+        Some(plan)
     }
 
     /// Rounds that advance `r` itself: its prompt alone or as the mixed prompt row, or its
@@ -2842,6 +2935,7 @@ impl RequestScheduler {
             estimated_duration_ns: candidate.duration_ns,
             selection_value_rate: candidate.rate.score,
             selection_log_scale: log_scale,
+            cold_spec_demand: None,
             step: ScheduledStep { draft_tokens: candidate.draft_tokens, packed_token_capacity: candidate.packed_token_capacity,
                 kind: candidate.kind,
                 batch_capacity: candidate.batch,

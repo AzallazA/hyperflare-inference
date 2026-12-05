@@ -1515,6 +1515,11 @@ impl ThreadedExecutor {
             }
         }
     }
+    #[cfg(feature = "server")]
+    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
+        self.local.is_graph_resident(graph_index)
+    }
+
     /// Pre-instantiate and upload a deferred lazy graph in lockstep across all local ranks while
     /// another frame (e.g. a long `Prefill` chunk) is running on the GPUs.
     ///

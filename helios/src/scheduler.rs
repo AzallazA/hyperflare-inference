@@ -25,7 +25,7 @@ mod rounds;
 #[cfg(test)]
 mod valuation;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::cache::{
@@ -545,6 +545,9 @@ struct SelectedCost {
     selected_at_ns: u64,
 }
 
+/// Shape identity for a speculative execution graph: `(batch, draft_tokens, token_capacity, packed_token_capacity)`.
+pub type SpecShapeKey = (usize, usize, usize, usize);
+
 /// An immutable selection with frozen estimates. Commit rechecks request state,
 /// feedback barriers, and refresh eligibility without rerunning selection.
 #[derive(Clone, Debug)]
@@ -558,6 +561,9 @@ pub struct ScheduledPlan {
     origin: PlanOrigin,
     selected_cost: SelectedCost,
     checkpoint_plans: Vec<checkpoints::CapturePlan>,
+    /// Best cold (non-resident) lazy speculative shape that beat the chosen resident shape on
+    /// unpenalized GPU rate, used by `commit()` to advance consecutive-demand streak tracking.
+    cold_spec_demand: Option<SpecShapeKey>,
 }
 
 impl ScheduledPlan {
@@ -725,6 +731,14 @@ pub struct RequestScheduler {
     ttft_interleave: u32,
     /// `TtftOrder::Shortest`: the next guarded round belongs to the oldest overdue request.
     ttft_owe_oldest: bool,
+    /// Wave 30 FC30-1: Cold instantiation penalty (ns) for non-resident lazy speculative graphs.
+    lazy_spec_cold_penalty_ns: u64,
+    /// Speculative graph shapes currently deferred and not resident in the lazy spec LRU cache.
+    cold_spec_shapes: HashSet<SpecShapeKey>,
+    /// Consecutive committed speculative rounds where the same cold lazy speculative shape beat
+    /// the chosen resident shape on unpenalized GPU rate; decays the cold penalty so sustained
+    /// steady-state regime shifts admit cleanly while 1-shot ramp/drain shapes reuse resident graphs.
+    cold_spec_streak: Option<(SpecShapeKey, u32)>,
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -826,6 +840,9 @@ impl RequestScheduler {
             admissions: 0,
             ttft_interleave: 0,
             ttft_owe_oldest: false,
+            lazy_spec_cold_penalty_ns: crate::execution::lazy_spec_cold_penalty_ns(),
+            cold_spec_shapes: HashSet::new(),
+            cold_spec_streak: None,
         })
     }
 
@@ -899,6 +916,66 @@ impl RequestScheduler {
                 .into_iter()
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// Wave 30 FC30-1: Update the set of currently non-resident (cold) lazy speculative graph
+    /// shapes `(batch, draft_tokens, token_capacity, packed_token_capacity)`.
+    pub fn set_cold_spec_shapes(&mut self, shapes: impl IntoIterator<Item = SpecShapeKey>) {
+        self.cold_spec_shapes.clear();
+        self.cold_spec_shapes.extend(shapes);
+        if let Some((shape, _)) = self.cold_spec_streak
+            && !self.cold_spec_shapes.contains(&shape)
+        {
+            self.cold_spec_streak = None;
+        }
+    }
+
+    /// True if `(batch, drafts, width, packed)` is currently deferred and not resident on the GPU.
+    pub fn is_cold_spec_shape(
+        &self,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> bool {
+        self.cold_spec_shapes
+            .contains(&(batch, drafts, width, packed))
+    }
+
+    /// Configure the cold instantiation penalty (ns) applied to non-resident lazy speculative
+    /// graphs (`0` disables resident-aware cold penalization).
+    pub fn set_lazy_spec_cold_penalty_ns(&mut self, penalty_ns: u64) {
+        self.lazy_spec_cold_penalty_ns = penalty_ns;
+    }
+
+    /// Effective cold instantiation penalty (ns) for a speculative shape:
+    /// - `0` when disabled or already resident;
+    /// - full penalty on first demand (`streak == 0`);
+    /// - half penalty on second consecutive demand (`streak == 1`);
+    /// - `0` after `>= 2` consecutive unpenalized demands so sustained regime shifts admit cleanly.
+    pub(super) fn effective_cold_spec_penalty_ns(
+        &self,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> u64 {
+        if self.lazy_spec_cold_penalty_ns == 0 {
+            return 0;
+        }
+        let key = (batch, drafts, width, packed);
+        if !self.cold_spec_shapes.contains(&key) {
+            return 0;
+        }
+        let streak = match self.cold_spec_streak {
+            Some((tracked, count)) if tracked == key => count,
+            _ => 0,
+        };
+        match streak {
+            0 => self.lazy_spec_cold_penalty_ns,
+            1 => self.lazy_spec_cold_penalty_ns / 2,
+            _ => 0,
+        }
     }
 
     /// TP3 fork: the runtime ran a prefill chunk of `tokens` prompt tokens on a context variant.
@@ -2889,6 +2966,26 @@ impl RequestScheduler {
             .now_ns
             .saturating_add(self.window_remaining().unwrap_or(0))
             .saturating_add(plan.estimated_duration_ns);
+        if step.kind == GraphKind::Speculative {
+            let committed_key = (
+                step.batch_capacity,
+                step.draft_tokens,
+                step.token_capacity,
+                step.packed_token_capacity,
+            );
+            if let Some(demanded) = plan.cold_spec_demand
+                && demanded != committed_key
+                && self.cold_spec_shapes.contains(&demanded)
+            {
+                let next_streak = match self.cold_spec_streak {
+                    Some((prev, count)) if prev == demanded => count.saturating_add(1),
+                    _ => 1,
+                };
+                self.cold_spec_streak = Some((demanded, next_streak));
+            } else {
+                self.cold_spec_streak = None;
+            }
+        }
         self.submissions.insert(
             fence,
             Submission {
