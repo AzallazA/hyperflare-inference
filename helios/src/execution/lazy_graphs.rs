@@ -100,11 +100,11 @@ pub const COMPACT_LAZY_SPEC_GRAPH_THRESHOLD: usize = 30;
 pub const LAZY_SPEC_COLD_PENALTY_US_ENV: &str = "FLARE_LAZY_SPEC_COLD_PENALTY_US";
 pub const DEFAULT_LAZY_SPEC_COLD_PENALTY_US: u64 = 6_000;
 pub const MAX_LAZY_SPEC_COLD_PENALTY_US: u64 = 100_000;
-/// Per-slot VRAM safety cap (MiB) for lazy speculative graphs (`3` default, `2..=32`).
-/// Measured 3.10 MiB/graph across DS41's 71 speculative graphs (220 MiB total); 20x3=60 MiB ceiling
-/// (~43 MiB estimated for DS41 ~650–700-node spec graphs).
+/// Per-slot VRAM safety cap (MiB) for lazy speculative graphs (`4` default, `2..=32`).
+/// Measured 3.10 MiB/graph across DS41's 71 speculative graphs (220 MiB total); 24x4=96 MiB ceiling
+/// (~83 MiB estimated for 24 DS41 ~650-node spec slots so 8 prefill + 24 spec slots never OOM).
 pub const LAZY_SPEC_SLOT_CAP_MIB_ENV: &str = "FLARE_LAZY_SPEC_SLOT_CAP_MIB";
-pub const DEFAULT_LAZY_SPEC_SLOT_CAP_MIB: u64 = 3;
+pub const DEFAULT_LAZY_SPEC_SLOT_CAP_MIB: u64 = 4;
 pub const MIN_LAZY_SPEC_SLOT_CAP_MIB: u64 = 2;
 pub const MAX_LAZY_SPEC_SLOT_CAP_MIB: u64 = 32;
 
@@ -700,14 +700,14 @@ pub(crate) fn lazy_spec_reserve_bytes_with_cap(
     let mut sorted = deferred_spec_node_counts.to_vec();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let top_nodes: u64 = sorted.iter().take(active_slots).map(|&n| n as u64).sum();
-    // Wave 30 FC30-1: DS41 SM120 speculative graphs measure ~1.4 MiB/slot post-aux-trim:
-    // budget 1.5 KiB/node + 384 KiB per slot + 4 MiB cushion (~37.4 MiB for 24x650-node DS41
-    // slots, safely above 24*1.4=33.6 MiB), still capped at `slot_cap_mib` MiB/slot (default
-    // 3 MiB/slot -> 72 MiB ceiling for large ~1800-node catalogs).
+    // Empirically measured ~3.10 MiB/slot across DS41 SM120 speculative graphs:
+    // budget 3 KiB/node + 1.25 MiB per slot + 8 MiB cushion (~83 MiB for 24x650-node DS41
+    // slots, safely covering 24*3.10=74.4 MiB + driver fragmentation), capped at
+    // `slot_cap_mib` MiB/slot (default 4 MiB/slot -> 96 MiB ceiling for large catalogs).
     let estimate = top_nodes
-        .saturating_mul(1536)
-        .saturating_add((active_slots as u64).saturating_mul(384 << 10))
-        .saturating_add(4 << 20);
+        .saturating_mul(3072)
+        .saturating_add((active_slots as u64).saturating_mul(1280 << 10))
+        .saturating_add(8 << 20);
     let cap = (active_slots as u64)
         .saturating_mul(slot_cap_mib << 20)
         .min(256 << 20);
@@ -1307,7 +1307,7 @@ mod tests {
         assert_eq!(parse_slot_cap_mib(Some("22"), DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB, 4, 64), 22);
         assert_eq!(parse_slot_cap_mib(Some("200"), DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB, 4, 64), 64);
 
-        assert_eq!(parse_slot_cap_mib(None, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, 2, 32), 3);
+        assert_eq!(parse_slot_cap_mib(None, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, 2, 32), 4);
         assert_eq!(parse_slot_cap_mib(Some("1"), DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, 2, 32), 2);
         assert_eq!(parse_slot_cap_mib(Some("4"), DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, 2, 32), 4);
 
@@ -1553,30 +1553,29 @@ mod tests {
         // Custom override (e.g. legacy 22 MiB/slot) honored cleanly.
         assert_eq!(lazy_graph_reserve_bytes_with_cap(&[100_000; 8], 3, 22), 66 << 20);
 
-        // DS41-scale speculative cache (24 slots default, 3 MiB/slot cap -> 72 MiB ceiling):
+        // DS41-scale speculative cache (24 slots default, 4 MiB/slot cap -> 96 MiB ceiling):
         let spec24 = lazy_spec_reserve_bytes_with_cap(&[1800; 63], DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
-        assert_eq!(spec24, 72 << 20);
-        // DS41 ~650-node spec graphs (24 slots ~36 MiB) + 8x9 MiB prefill (72 MiB) -> ~108 MiB:
+        assert_eq!(spec24, 96 << 20);
+        // DS41 ~650-node spec graphs (24 slots ~83 MiB) + 8x9 MiB prefill (72 MiB) -> ~155 MiB:
         let spec24_ds41 = lazy_spec_reserve_bytes_with_cap(&[650; 63], DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
         assert_eq!(
             spec24_ds41,
-            24 * 650 * 1536 + 24 * (384 << 10) + (4 << 20)
+            24 * 650 * 3072 + 24 * (1280 << 10) + (8 << 20)
         );
         let ds41_total_mib = (huge8 + spec24_ds41).div_ceil(1 << 20);
         assert!(
-            (105..=112).contains(&ds41_total_mib),
-            "expected Wave 30 DS41 default reserve in 105..=112 MiB, got {ds41_total_mib} MiB"
+            (152..=160).contains(&ds41_total_mib),
+            "expected Wave 30 DS41 default reserve in 152..=160 MiB, got {ds41_total_mib} MiB"
         );
         let spec10_compact = lazy_spec_reserve_bytes_with_cap(&[650; 28], COMPACT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
         let ds41_compact_mib = (huge8 + spec10_compact).div_ceil(1 << 20);
         assert!(
-            (88..=94).contains(&ds41_compact_mib),
-            "expected Wave 30 compact DS41 reserve in 88..=94 MiB, got {ds41_compact_mib} MiB"
+            (108..=116).contains(&ds41_compact_mib),
+            "expected Wave 30 compact DS41 reserve in 108..=116 MiB, got {ds41_compact_mib} MiB"
         );
         // Small speculative graphs stay proportional below cap:
-        // 3 * 512 * 1536 (2.25 MiB) + 3 * 384 KiB (1.125 MiB) + 4 MiB = 7.375 MiB.
-        let spec_small = lazy_spec_reserve_bytes_with_cap(&[512; 3], 24, 3);
-        assert_eq!(spec_small, 3 * 512 * 1536 + 3 * (384 << 10) + (4 << 20));
+        let spec_small = lazy_spec_reserve_bytes_with_cap(&[512; 3], 24, 4);
+        assert_eq!(spec_small, (3 * 512 * 3072 + 3 * (1280 << 10) + (8 << 20)).min(3 * (4 << 20)));
     }
 
     #[test]
