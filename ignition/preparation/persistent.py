@@ -75,6 +75,11 @@ def persistent_zeros(shape, dtype, device, *, stride=None, alignment=256):
     return persistent_empty(shape, dtype, device, stride=stride, alignment=alignment).zero_()
 
 
+def persistent_full(shape, fill_value, dtype, device, *, stride=None, alignment=256):
+    """Allocate and fill a final tensor destination."""
+    return persistent_empty(shape, dtype, device, stride=stride, alignment=alignment).fill_(fill_value)
+
+
 def persistent_copy(tensor, *, alignment=256):
     """Copy a final tensor into packed storage while preserving its shape and strides."""
     return persistent_empty(tensor.shape, tensor.dtype, tensor.device,

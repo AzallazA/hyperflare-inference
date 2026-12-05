@@ -204,17 +204,19 @@ impl PrefixCacheOffload {
         };
         // Pool copy streams and events are fixed headroom. Hello's shared regions or
         // remote data staging are budgeted separately before sizing GPU caches.
+        let margin = self.store_device_margin_bytes();
         let tiers = if capture.is_some() || memory != 0 || disk {
-            mapped.div_ceil(512) + STORE_DEVICE_MARGIN_BYTES
+            mapped.div_ceil(512) + margin
         } else {
             0
         };
-        let pool = if self.pool.is_some() {
-            STORE_DEVICE_MARGIN_BYTES
-        } else {
-            0
-        };
+        let pool = if self.pool.is_some() { margin } else { 0 };
         Ok((tiers + pool, host))
+    }
+
+    fn store_device_margin_bytes(&self) -> u64 {
+        let raw = std::env::var(STORE_DEVICE_MARGIN_MIB_ENV).ok();
+        parse_store_device_margin_bytes(raw.as_deref(), self.compression)
     }
 }
 
@@ -253,9 +255,33 @@ fn target_intake_slots(
     }
 }
 
-/// Transfer streams, events, and their driver allocations on each GPU; eight streams
-/// take 4 MiB.
-const STORE_DEVICE_MARGIN_BYTES: u64 = 16 << 20;
+/// Environment override (in MiB, clamped to `4..=64`) for per-GPU store transfer
+/// stream/event device headroom.
+pub const STORE_DEVICE_MARGIN_MIB_ENV: &str = "FLARE_STORE_DEVICE_MARGIN_MIB";
+
+/// Transfer streams, events, and their driver allocations on each GPU for uncompressed
+/// or CPU-compressed offload; eight streams take 4 MiB, leaving 2 MiB of headroom.
+const STORE_DEVICE_MARGIN_BYTES: u64 = 6 << 20;
+
+/// GPU-codec offload retains a wider per-GPU margin for codec scratch/streams.
+const GPU_CODEC_STORE_DEVICE_MARGIN_BYTES: u64 = 16 << 20;
+
+const MIN_STORE_DEVICE_MARGIN_MIB: u64 = 4;
+const MAX_STORE_DEVICE_MARGIN_MIB: u64 = 64;
+
+fn parse_store_device_margin_bytes(raw: Option<&str>, compression: KvCompression) -> u64 {
+    if let Some(mib) = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        return mib.clamp(MIN_STORE_DEVICE_MARGIN_MIB, MAX_STORE_DEVICE_MARGIN_MIB) << 20;
+    }
+    match compression {
+        KvCompression::Gpu => GPU_CODEC_STORE_DEVICE_MARGIN_BYTES,
+        KvCompression::Off | KvCompression::Cpu => STORE_DEVICE_MARGIN_BYTES,
+    }
+}
 
 /// Parse a byte count with an optional binary K, M, G, or T suffix, with or
 /// without a trailing `B` or `iB`, as the Ignition configuration does.

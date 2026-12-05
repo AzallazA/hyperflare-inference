@@ -26,7 +26,7 @@ from .flashinfer_sampling import (
     probability_filter_workspace,
     sample_probabilities_out,
 )
-from ignition.preparation.persistent import persistent_copy, persistent_empty
+from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_full, persistent_zeros
 from ignition.preparation.scratch import bind_scratch
 
 EOS_CAPACITY = 8
@@ -115,24 +115,27 @@ class DeviceRequestState:
         if type(steering) is not bool:
             raise TypeError("steering must be a boolean")
         def zeros(shape, dtype=torch.int64):
-            return torch.zeros(shape, dtype=dtype, device=device)
+            return persistent_zeros(shape, dtype, device)
         if type(capacity) is not int or not 1 <= capacity <= MAX_CONCURRENCY:
             raise ValueError(f"request capacity must be an integer in [1, {MAX_CONCURRENCY}]")
-        consumed = zeros(capacity) if consumed_tokens is None else consumed_tokens
-        actual_device = torch.empty(0, device=device).device
-        _check_tensor(consumed, (capacity,), torch.int64, actual_device, "consumed_tokens", contiguous=False)
-        if consumed.stride(0) <= 0:
-            raise ValueError("consumed_tokens requires positive row stride")
+        if consumed_tokens is None:
+            consumed = zeros(capacity)
+        else:
+            consumed = consumed_tokens
+            actual_device = torch.empty(0, device=device).device
+            _check_tensor(consumed, (capacity,), torch.int64, actual_device, "consumed_tokens", contiguous=False)
+            if consumed.stride(0) <= 0:
+                raise ValueError("consumed_tokens requires positive row stride")
         parameter_count = 7 if steering else 6
         return cls(zeros(capacity), consumed, zeros(capacity),
-            torch.full((capacity,), -1, dtype=torch.int64, device=device),
+            persistent_full((capacity,), -1, torch.int64, device),
             zeros(capacity, torch.int32), zeros(capacity, torch.int32),
             zeros(capacity, torch.uint64), zeros(capacity, torch.uint64),
             zeros((capacity, vocab_size), torch.int32), zeros((capacity, parameter_count), torch.float32),
             zeros(capacity, torch.int32), zeros(capacity),
-            torch.full((capacity, EOS_CAPACITY), -1, dtype=torch.int64, device=device),
+            persistent_full((capacity, EOS_CAPACITY), -1, torch.int64, device),
             zeros(capacity, torch.int32),
-            torch.full((capacity, triton.cdiv(vocab_size, 32)), -1, dtype=torch.int32, device=device),
+            persistent_full((capacity, triton.cdiv(vocab_size, 32)), -1, torch.int32, device),
             zeros(capacity, torch.int32))
 
     @property
@@ -221,15 +224,15 @@ class AdmissionBuffers:
         if type(steering) is not bool:
             raise TypeError("steering must be a boolean")
         def zeros(shape, dtype=torch.int32):
-            return torch.zeros(shape, dtype=dtype, device=device)
+            return persistent_zeros(shape, dtype, device)
         parameter_count = 7 if steering else 6
-        return cls(zeros(1), torch.full((capacity,), -1, dtype=torch.int32, device=device),
+        return cls(zeros(1), persistent_full((capacity,), -1, torch.int32, device),
             zeros(capacity, torch.int64), zeros(capacity, torch.int64),
             zeros((capacity, parameter_count), torch.float32),
             zeros(capacity), zeros(capacity, torch.int64),
-            torch.full((capacity, 8), -1, dtype=torch.int64, device=device), zeros(capacity),
+            persistent_full((capacity, 8), -1, torch.int64, device), zeros(capacity),
             zeros((capacity, vocab_size)),
-            torch.full((capacity, triton.cdiv(vocab_size, 32)), -1, dtype=torch.int32, device=device), zeros(capacity))
+            persistent_full((capacity, triton.cdiv(vocab_size, 32)), -1, torch.int32, device), zeros(capacity))
 
     def stage(self, row: int, slot: int, admission: RequestAdmission, prompt_ids) -> None:
         """Populate one row for qualification; production uses native H2D uploads.

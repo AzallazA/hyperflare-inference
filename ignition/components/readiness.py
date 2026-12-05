@@ -12,6 +12,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import globaltimer
 
+from ignition.preparation.persistent import persistent_zeros
+
 BARRIER_SHAPE = (1, 8)
 BARRIER_DTYPE = torch.bfloat16
 
@@ -56,7 +58,7 @@ class ReadinessTimings:
                 or type(intervals) is not int or not 0 < intervals <= 64):
             raise ValueError("readiness timings require a CUDA int32 frame index and 1 to 64 intervals")
         self.frame = frame
-        self.timestamps = torch.zeros((2, 3 * intervals), dtype=torch.int64, device=frame.device)
+        self.timestamps = persistent_zeros((2, 3 * intervals), torch.int64, frame.device)
 
     @classmethod
     def allocate(cls, frame, intervals):
@@ -90,8 +92,6 @@ class PreparedReadinessWait:
         self.barrier = barrier
         if barrier is None or getattr(barrier, "single", False):
             self.handle = 0
-            from ignition.preparation.persistent import persistent_zeros
-
             self._dummy_in = persistent_zeros((1,), torch.bfloat16, timings.frame.device)
             self._dummy_out = persistent_zeros((1,), torch.bfloat16, timings.frame.device)
         else:

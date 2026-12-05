@@ -309,3 +309,155 @@ def test_seed_auxiliary_workspaces_uses_graph_pool_and_aux_stream(monkeypatch):
     assert ("stream", aux) in events
     assert ("pool", graph_pool) in events
     assert ["mm", "addmm", "bmm", "sync"] == [e for e in events if isinstance(e, str)]
+
+
+def test_trim_cublas_defers_unused_aux_stream_when_warmup_pool_and_empty_graph_pool(monkeypatch):
+    stream, warm, _, _ = _capture_streams(monkeypatch)
+    stream.cuda_stream = 101
+    warm.cuda_stream = 202
+    aux = SimpleNamespace(cuda_stream=303, synchronize=lambda: None)
+    ws_size = 8 << 20
+    graph_pool = SimpleNamespace(id=(0, 7))
+    ws_pool = SimpleNamespace(id=(0, 11))
+    warm_pool = SimpleNamespace(id=(0, 13))
+    events = []
+
+    @contextmanager
+    def fake_retain():
+        events.append("retain_enter")
+        yield
+        events.append("retain_exit")
+
+    storage = SimpleNamespace(
+        graph_pool=graph_pool,
+        transient=nullcontext,
+        retain_transient_backing=fake_retain,
+        cublas_workspace_pool=lambda: ws_pool,
+        warmup_pool=lambda: warm_pool,
+    )
+    aux_seeded = []
+    seeded = []
+
+    def fake_snapshot(pool_id=None, include_traces=False):
+        if pool_id is None:
+            # Only warm stream has an active cuBLAS block; aux ran zero cuBLAS ops.
+            return [
+                {"device": 0, "stream": warm.cuda_stream, "blocks": [{"state": "active_allocated", "requested_size": ws_size}]},
+            ]
+        assert pool_id == (0, 7)
+        return [{"blocks": [{"state": "inactive"}]}]
+
+    monkeypatch.setattr(capture, "_cublas_workspace_sizes", lambda: {ws_size})
+    monkeypatch.setattr(capture.torch.cuda, "memory_snapshot", fake_snapshot)
+    monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device: events.append(("sync", device)))
+    monkeypatch.setattr(capture.torch._C, "_cuda_clearCublasWorkspaces", lambda: events.append("clear"))
+    monkeypatch.setattr(capture.torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda s, device, pool=None: events.append(("seed_warm", pool is warm_pool)))
+    monkeypatch.setattr(capture, "_seed_auxiliary_workspaces", lambda *a, **kw: aux_seeded.append((a, kw)))
+    monkeypatch.setattr(
+        capture,
+        "_seed_capture_cublas_workspaces",
+        lambda cap_stream, side_handles, device, target_pool, *, scratch_pool=None: (
+            events.append(("seed_capture", side_handles, target_pool is ws_pool, scratch_pool is warm_pool)),
+            seeded.append((cap_stream, side_handles, device, target_pool, scratch_pool)),
+        ),
+    )
+
+    session = SimpleNamespace(
+        namespace=SimpleNamespace(to_dict=lambda: {}),
+        capture=nullcontext,
+        _scratch_arena=SimpleNamespace(_auxiliary_stream=aux),
+    )
+    capture.capture_forwards(
+        {"decode": _Forward()}, {"decode": SimpleNamespace(kind="decode")},
+        session=session, device="cuda:0", stream=stream, pool=graph_pool,
+        warmup_storage=storage, compile_decoder=False)
+
+    assert aux_seeded == []
+    assert seeded == [(stream, (), "cuda:0", ws_pool, warm_pool)]
+    # Clear happens inside retain_transient_backing() before unmap; capture seeding runs after exit.
+    assert events.index("retain_enter") < events.index("clear") < events.index("retain_exit")
+    assert events.index("retain_exit") < events.index(("seed_capture", (), True, True))
+
+
+def test_trim_cublas_detects_and_seeds_aux_stream_when_forward_uses_cublas(monkeypatch):
+    stream, warm, _, _ = _capture_streams(monkeypatch)
+    stream.cuda_stream = 101
+    warm.cuda_stream = 202
+    aux_handle = 303
+    ws_size = 8 << 20
+    graph_pool = SimpleNamespace(id=(0, 7))
+    ws_pool = SimpleNamespace(id=(0, 11))
+    warm_pool = SimpleNamespace(id=(0, 13))
+    aux_active = [False]
+    seeded = []
+
+    class AuxCublasForward(_Forward):
+        def __call__(self):
+            aux_active[0] = True
+
+    def fake_snapshot(pool_id=None, include_traces=False):
+        if pool_id is None:
+            segs = [{"device": 0, "stream": warm.cuda_stream, "blocks": [{"state": "active_allocated", "requested_size": ws_size}]}]
+            if aux_active[0]:
+                segs.append({"device": 0, "stream": aux_handle, "blocks": [{"state": "active_allocated", "requested_size": ws_size}]})
+            return segs
+        assert pool_id == (0, 7)
+        return [{"blocks": [{"state": "inactive"}]}]
+
+    storage = SimpleNamespace(
+        graph_pool=graph_pool,
+        transient=nullcontext,
+        retain_transient_backing=nullcontext,
+        cublas_workspace_pool=lambda: ws_pool,
+        warmup_pool=lambda: warm_pool,
+    )
+    monkeypatch.setattr(capture, "_cublas_workspace_sizes", lambda: {ws_size})
+    monkeypatch.setattr(capture.torch.cuda, "memory_snapshot", fake_snapshot)
+    monkeypatch.setattr(capture.torch._C, "_cuda_clearCublasWorkspaces", lambda: None)
+    monkeypatch.setattr(capture.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda s, device, pool=None: None)
+    monkeypatch.setattr(capture, "_seed_auxiliary_workspaces", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected eager aux seed")))
+    monkeypatch.setattr(
+        capture,
+        "_seed_capture_cublas_workspaces",
+        lambda cap_stream, side_handles, device, target_pool, *, scratch_pool=None: seeded.append(
+            (cap_stream, side_handles, target_pool, scratch_pool)
+        ),
+    )
+
+    capture.capture_forwards(
+        {"decode": AuxCublasForward()}, {"decode": SimpleNamespace(kind="decode")},
+        session=_session(), device="cuda:0", stream=stream, pool=graph_pool,
+        warmup_storage=storage, compile_decoder=False)
+
+    assert seeded == [(stream, (aux_handle,), ws_pool, warm_pool)]
+
+
+def test_trim_cublas_keeps_eager_aux_seed_when_graph_pool_populated(monkeypatch):
+    stream, warm, _, _ = _capture_streams(monkeypatch)
+    graph_pool = SimpleNamespace(id=(0, 7))
+    warm_pool = SimpleNamespace(id=(0, 13))
+    storage = SimpleNamespace(
+        graph_pool=graph_pool,
+        transient=nullcontext,
+        retain_transient_backing=nullcontext,
+        cublas_workspace_pool=lambda: SimpleNamespace(id=(0, 11)),
+        warmup_pool=lambda: warm_pool,
+    )
+    aux_pools = []
+    monkeypatch.setattr(
+        capture.torch.cuda,
+        "memory_snapshot",
+        lambda pool_id=None, include_traces=False: [{"blocks": [{"state": "active_allocated"}]}],
+    )
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda s, device, pool=None: None)
+    monkeypatch.setattr(capture, "_seed_auxiliary_workspaces", lambda s, d, *, warmup_storage, pool=None: aux_pools.append(pool))
+    monkeypatch.setattr(capture.torch.cuda, "empty_cache", lambda: None)
+
+    capture.capture_forwards(
+        {"decode": _Forward()}, {"decode": SimpleNamespace(kind="decode")},
+        session=_session(), device="cuda:0", stream=stream, pool=graph_pool,
+        warmup_storage=storage, compile_decoder=False)
+
+    assert aux_pools == [warm_pool]

@@ -347,3 +347,62 @@ def test_device_request_state_vocab_ids_records_numeric_tensor():
         ids = state.vocab_ids
     assert ids.dtype == torch.int64 and ids.shape == (32,)
     assert numeric.ranges() == [(ids.data_ptr(), ids.data_ptr() + ids.numel() * ids.element_size())]
+
+
+def test_fixed_component_allocations_pack_into_single_persistent_arena(monkeypatch):
+    from b12x.sequence._shared import disk_table
+    from ignition.components.completion import CompletionOutputs
+    from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
+    from ignition.components.state_transfer import StateCommands
+    from ignition.components.vision_state import PrefillVisionInputs
+
+    original_view = disk_table._tensor_from_pointer
+    monkeypatch.setattr(disk_table, "_tensor_from_pointer", lambda pointer, **kwargs:
+        original_view(pointer, **dict(kwargs, device=torch.device("cpu"))))
+    memory = Memory(capacity=65536)
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device, storage.rank, storage.world = 0, 0, 1
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: SimpleNamespace(cuda_stream=0x1234))
+    storage.cuda, storage.granularity, storage.gpudirect = memory, 4096, True
+    storage.DEVICE_BASE = memory.address
+    storage.RESERVATION_BYTES = memory.capacity * 2
+    storage._device_cursor = memory.address
+    storage._persistent_total_bytes = memory.capacity
+    storage.persistent_regions, storage.dynamic_regions, storage.host_regions = [], [], []
+    storage._persistent_arena, storage._persistent_closed = None, False
+    storage._persistent_model_owned = False
+    storage._context_tokens = []
+    storage._scope, storage.numeric_storage = nullcontext(), NumericStorage()
+    storage.library = SimpleNamespace(flare_core_error=lambda: None)
+    storage._preparation_pools = set()
+    storage._weight_arenas = []
+    storage._snapshot = lambda: {"mappings": {}}
+
+    with storage:
+        completion = CompletionOutputs.allocate((2, 2, 18), device="cuda:0", generation_logprobs=False)
+        requests = DeviceRequestState.allocate("cuda:0", vocab_size=32, capacity=2)
+        admission = AdmissionBuffers.allocate("cuda:0", vocab_size=32, capacity=2)
+        commands = StateCommands.allocate("cuda:0", capacity=2)
+        vision = PrefillVisionInputs.allocate(4, "cuda:0")
+
+    base = memory.address
+    limit = base + storage._persistent_arena.used
+    tensors = [
+        completion.records, completion.speculative_survival,
+        requests.generation, requests.pending_token, requests.histogram, requests.grammar_mask,
+        admission.admission_count, admission.admission_slots, admission.admission_histogram,
+        commands.request_slots, commands.operation, commands.num_ops,
+        vision.vision_token_indices, vision.vision_feature_slot,
+    ]
+    assert len(storage.persistent_regions) == 1
+    assert all(base <= t.data_ptr() and t.data_ptr() + t.nbytes <= limit for t in tensors)
+    assert all(t.data_ptr() % 256 == 0 for t in tensors)
+    assert completion.records.eq(0).all()
+    assert completion.speculative_survival.eq(-1.).all()
+    assert requests.pending_token.eq(-1).all()
+    assert requests.grammar_mask.eq(-1).all()
+    assert admission.admission_slots.eq(-1).all()
+    assert commands.request_slots.eq(-1).all()
+    assert vision.vision_token_indices.eq(-1).all()
+    assert storage.numeric_storage.ranges() == []
+    storage.close()

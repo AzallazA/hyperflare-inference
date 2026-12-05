@@ -1531,3 +1531,53 @@ fn capture_headroom_decouples_warm_retention_from_disk_streaming_reserve() {
     assert_eq!(capture_headroom_slots(&layout, 100), 10);
     assert_eq!(capture_headroom_slots(&layout, 600), 48);
 }
+
+#[test]
+fn store_device_margin_scales_by_codec_and_env_override() {
+    assert_eq!(
+        parse_store_device_margin_bytes(None, KvCompression::Off),
+        6 << 20
+    );
+    assert_eq!(
+        parse_store_device_margin_bytes(None, KvCompression::Cpu),
+        6 << 20
+    );
+    assert_eq!(
+        parse_store_device_margin_bytes(None, KvCompression::Gpu),
+        16 << 20
+    );
+    assert_eq!(
+        parse_store_device_margin_bytes(Some("12"), KvCompression::Cpu),
+        12 << 20
+    );
+    assert_eq!(
+        parse_store_device_margin_bytes(Some("1"), KvCompression::Cpu),
+        4 << 20
+    );
+    assert_eq!(
+        parse_store_device_margin_bytes(Some("999"), KvCompression::Gpu),
+        64 << 20
+    );
+    assert_eq!(
+        parse_store_device_margin_bytes(Some("not-a-number"), KvCompression::Cpu),
+        6 << 20
+    );
+
+    let layout = Layout::new(&[crate::testing::geometry(64, &[("kv", 4096)], 4096)]).unwrap();
+    let cpu = PrefixCacheOffload {
+        compression: KvCompression::Cpu,
+        memory_bytes: Some(1 << 30),
+        ..Default::default()
+    };
+    let gpu = PrefixCacheOffload {
+        compression: KvCompression::Gpu,
+        ..cpu.clone()
+    };
+    let (cpu_dev, _) = cpu
+        .headroom_with_inputs(1, &layout, inputs(1), None)
+        .unwrap();
+    let (gpu_dev, _) = gpu
+        .headroom_with_inputs(1, &layout, inputs(1), None)
+        .unwrap();
+    assert_eq!(gpu_dev - cpu_dev, 10 << 20);
+}

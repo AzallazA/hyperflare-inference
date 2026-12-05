@@ -16,7 +16,7 @@ from b12x.sequence.engram._kernels import hash_op, lookup_op
 
 from ignition.components.ngram_delivery import publish_advisory_requests, publish_requests
 from ignition.components.readiness import PreparedReadinessWait, ReadinessTimings, wait_for_readiness
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import persistent_copy, persistent_full, persistent_zeros
 from ignition.preparation.tuning import declare, register_finalizer
 
 
@@ -193,9 +193,9 @@ class EngramInputs:
         ready.record(torch.cuda.current_stream(device))
         # Staged rows: 256 FP8 bytes, or 128 bytes of packed MXFP4 / int4 pairs; scales: 8 E8M0 bytes, or 16 bytes of
         # eight FP16 scales (exp/ds41-exl3 int4 rows).
-        return cls(torch.zeros((tokens * heads, 128 if packed_fp4 else 256), dtype=torch.uint8, device=device),
-                   torch.zeros((tokens * heads, scale_bytes), dtype=torch.uint8, device=device),
-                   torch.full((tokens, heads), -1, dtype=torch.int64, device=device), ready, timings, interval)
+        return cls(persistent_zeros((tokens * heads, 128 if packed_fp4 else 256), torch.uint8, device),
+                   persistent_zeros((tokens * heads, scale_bytes), torch.uint8, device),
+                   persistent_full((tokens, heads), -1, torch.int64, device), ready, timings, interval)
 
     def buffers(self, layer):
         return {f"engram_{layer}_{name}": getattr(self, name) for name in ("weights", "scales", "hashes")}
