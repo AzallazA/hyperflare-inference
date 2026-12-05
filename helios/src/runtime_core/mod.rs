@@ -1043,19 +1043,57 @@ impl NativeResources {
         Ok(())
     }
 
-    unsafe fn load_payload<F: payload::Files>(
+    unsafe fn load_device_payload<F: payload::Files>(
         &mut self,
         files: &F,
         core: &Core,
         phase: &Phase,
         ranks: usize,
     ) -> Result<()> {
-        let driver = self.driver.clone();
         let peer_intervals = peer_address_intervals(&self.allocations);
         unsafe {
-            driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
-            let peer_tables = payload::load(self, files, core, phase, ranks, &peer_intervals)?;
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            let peer_tables =
+                payload::load_device(self, files, core, phase, ranks, &peer_intervals)?;
             self.peer_table_allocations.extend(peer_tables);
+        }
+        Ok(())
+    }
+
+    unsafe fn load_mapped_host_payload<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+        phase: &Phase,
+        ranks: usize,
+    ) -> Result<()> {
+        let peer_intervals = peer_address_intervals(&self.allocations);
+        let (chunks, readers) = payload::collect_mapped_host_chunks(self, files, core, ranks)?;
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let alloc_names: Vec<String> = core.allocations.iter().map(|a| a.name.clone()).collect();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let peer_tables = unsafe {
+            payload::load_mapped_host_chunks(
+                &chunks,
+                &alloc_names,
+                files.path(),
+                phase,
+                readers,
+                &cancel,
+                &peer_intervals,
+            )?
+        };
+        self.peer_table_allocations.extend(peer_tables);
+        Ok(())
+    }
+
+    unsafe fn apply_payload_relocations(&mut self, core: &Core) -> Result<()> {
+        let driver = self.driver.clone();
+        unsafe {
+            driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
             for allocation in &core.allocations {
                 for relocation in &allocation.relocations {
                     let address =
@@ -1074,6 +1112,20 @@ impl NativeResources {
             }
         }
         Ok(())
+    }
+
+    unsafe fn load_payload<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+        phase: &Phase,
+        ranks: usize,
+    ) -> Result<()> {
+        unsafe {
+            self.load_device_payload(files, core, phase, ranks)?;
+            self.load_mapped_host_payload(files, core, phase, ranks)?;
+            self.apply_payload_relocations(core)
+        }
     }
 
     unsafe fn prepare_kernels<F: payload::Files>(

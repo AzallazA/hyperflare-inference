@@ -28,6 +28,8 @@ pub struct NativeModel {
     gpu_codec_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
+    #[cfg(feature = "server")]
+    preloaded_frontend: Option<crate::server::PreloadedFrontend>,
 }
 
 /// The rank this host serves of a model whose ranks run on separate hosts.
@@ -868,7 +870,22 @@ impl NativeModel {
             gpu_codec_cubins,
             cluster,
             roce,
+            #[cfg(feature = "server")]
+            preloaded_frontend: None,
         };
+        #[cfg(feature = "server")]
+        let frontend_preload = model
+            .cluster
+            .as_ref()
+            .is_none_or(|c| c.rank == 0)
+            .then(|| {
+                let snapshot = model.server_config.clone();
+                thread::Builder::new()
+                    .name("flare-frontend-preload".into())
+                    .spawn(move || crate::server::preload_frontend(&snapshot).ok())
+                    .ok()
+            })
+            .flatten();
         unsafe {
             let before_contexts = if matches!(
                 options.memory_limit,
@@ -971,20 +988,33 @@ impl NativeModel {
                     .collect::<Result<Vec<_>>>()?,
             };
             model.check_memory_limit(&cores, options, &initial, embedding_host_bytes)?;
-            let (mut gpu_bytes, mut host_bytes, mut payload_bytes) = (0u64, 0u64, 0u64);
+            let (
+                mut gpu_bytes,
+                mut host_bytes,
+                mut device_payload_bytes,
+                mut host_payload_bytes,
+                mut has_peer_memory,
+            ) = (0u64, 0u64, 0u64, 0u64, false);
             for allocation in cores.iter().flat_map(|core| &core.allocations) {
+                let stored = allocation.stored_bytes() as u64;
                 match allocation.memory {
                     Memory::Device => {
                         let device =
                             super::mixed_device_bytes(allocation).unwrap_or(allocation.nbytes);
                         gpu_bytes += device as u64;
                         host_bytes += (allocation.nbytes - device) as u64;
+                        device_payload_bytes += stored;
                     }
-                    Memory::MappedHost => host_bytes += allocation.nbytes as u64,
-                    Memory::Peer => {}
+                    Memory::MappedHost => {
+                        host_bytes += allocation.nbytes as u64;
+                        host_payload_bytes += stored;
+                    }
+                    Memory::Peer => {
+                        has_peer_memory = true;
+                    }
                 }
-                payload_bytes += allocation.stored_bytes() as u64;
             }
+            let payload_bytes = device_payload_bytes + host_payload_bytes;
             let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
             // Reservations cover all ranks and must exist before parallel mapping.
             model.ranks[0].reserve(&cores[0])?;
@@ -1127,221 +1157,360 @@ impl NativeModel {
                 EngramBgGuard(None)
             };
 
-            let phase = progress.phase("Load weights", Some(payload_bytes));
-            phase.advance_bytes(0);
-            model.parallel(&cores, &files, |rank, core, path| {
-                rank.load_payload(path, core, &phase, devices.len())
-            })?;
-            phase.finish(format!(
-                "{:.1} GiB",
-                payload_bytes as f64 / (1u64 << 30) as f64
-            ));
-            let kernels = cores
-                .iter()
-                .map(|p| p.functions.len() as u64)
-                .sum::<u64>();
-            let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
-            let phase = progress.phase("Prepare kernels", Some(kernels + modules));
-            model.parallel(&cores, &files, |rank, core, path| {
-                rank.prepare_kernels(
-                    path,
-                    core,
-                    &phase,
-                    codec_gpu_module.as_deref(),
-                    reserve_codec_partition,
-                )
-            })?;
-            match options.cuda_stack_limit {
-                None => phase.finish(format!("{kernels} kernels")),
-                Some(limit) => {
-                    let mut largest = 0;
-                    for rank in &model.ranks {
-                        largest = largest.max(rank.check_stack_limit(limit)?);
+            let load_phase = progress.phase("Load weights", Some(payload_bytes));
+            load_phase.advance_bytes(0);
+            if device_payload_bytes > 0 {
+                model.parallel(&cores, &files, |rank, core, path| {
+                    rank.load_device_payload(path, core, &load_phase, devices.len())
+                })?;
+            }
+            let mut prepare_runtime = |model: &mut Self,
+                                       cores: &mut [Core],
+                                       stage_progress: &StartupProgress,
+                                       engram_loader: EngramBgGuard|
+             -> Result<()> {
+                let kernels = cores
+                    .iter()
+                    .map(|p| p.functions.len() as u64)
+                    .sum::<u64>();
+                let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
+                let phase = stage_progress.phase("Prepare kernels", Some(kernels + modules));
+                model.parallel(cores, &files, |rank, core, path| {
+                    rank.prepare_kernels(
+                        path,
+                        core,
+                        &phase,
+                        codec_gpu_module.as_deref(),
+                        reserve_codec_partition,
+                    )
+                })?;
+                match options.cuda_stack_limit {
+                    None => phase.finish(format!("{kernels} kernels")),
+                    Some(limit) => {
+                        let mut largest = 0;
+                        for rank in &model.ranks {
+                            largest = largest.max(rank.check_stack_limit(limit)?);
+                        }
+                        let recorded = recorded_stack_limit
+                            .map_or("none".to_owned(), |bytes| format!("{bytes} B"));
+                        phase.finish(format!(
+                            "{kernels} kernels · CUDA stack limit {limit} B per thread (recorded {recorded}, largest kernel stack {largest} B)"
+                        ));
                     }
-                    let recorded = recorded_stack_limit
-                        .map_or("none".to_owned(), |bytes| format!("{bytes} B"));
-                    phase.finish(format!(
-                        "{kernels} kernels · CUDA stack limit {limit} B per thread (recorded {recorded}, largest kernel stack {largest} B)"
-                    ));
                 }
-            }
-            let nodes = cores
-                .iter()
-                .flat_map(|p| &p.graphs)
-                .map(|graph| graph.node_count as u64 + 1)
-                .sum();
-            let phase = progress.phase("Prepare execution", Some(nodes));
-            model.parallel(&cores, &files, |rank, core, files| {
-                rank.prepare_graphs(files, core, &phase)
-            })?;
-            let has_peer_copy_nodes = model
-                .ranks
-                .iter()
-                .any(NativeResources::has_any_peer_copy_graphs);
-            let has_peer_access_graphs = model
-                .ranks
-                .iter()
-                .any(NativeResources::has_any_peer_access_graphs);
-            let (gate_peer_access, enable_copy_gate) = copy_gate_policy(
-                model.ranks.len(),
-                all_nvlink_p2p(&pci_bus_ids),
-                has_peer_copy_nodes,
-                has_peer_access_graphs,
-            );
-            if gate_peer_access {
-                for rank in &mut model.ranks {
-                    rank.set_gate_peer_access(true);
-                }
-            }
-            model.copy_gate = enable_copy_gate
-                .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
-            let lazy_prefill = model
-                .ranks
-                .first()
-                .map_or(0, NativeResources::lazy_prefill_count);
-            let lazy_spec = model
-                .ranks
-                .first()
-                .map_or(0, NativeResources::lazy_spec_count);
-            if lazy_prefill > 0 || lazy_spec > 0 {
-                let prefill_slots = crate::execution::lazy_prefill_cache_slots();
-                let spec_slots = crate::execution::lazy_spec_cache_slots();
-                let reserve_mib = model
+                let nodes = cores
+                    .iter()
+                    .flat_map(|p| &p.graphs)
+                    .map(|graph| graph.node_count as u64 + 1)
+                    .sum();
+                let phase = stage_progress.phase("Prepare execution", Some(nodes));
+                model.parallel(cores, &files, |rank, core, files| {
+                    rank.prepare_graphs(files, core, &phase)
+                })?;
+                let has_peer_copy_nodes = model
                     .ranks
                     .iter()
-                    .map(NativeResources::lazy_graph_reserve_bytes)
-                    .max()
-                    .unwrap_or(0)
-                    .div_ceil(1 << 20);
-                if lazy_spec > 0 {
-                    phase.finish(format!(
-                        "concurrency {active} · {lazy_prefill} prefill ({prefill_slots} cached) + {lazy_spec} spec ({spec_slots} cached) lazy graphs ({reserve_mib} MiB reserve)"
-                    ));
-                } else {
-                    phase.finish(format!(
-                        "concurrency {active} · {lazy_prefill} lazy graphs ({prefill_slots} cached, {reserve_mib} MiB reserve)"
-                    ));
-                }
-            } else {
-                phase.finish(format!("concurrency {active}"));
-            }
-            if has_engram {
-                // Disk-only progress guard: only attach a byte total and advance_bytes
-                // when resident bytes > 0 (pure disk tables without resident scales stay
-                // indeterminate rather than displaying 0.0 GiB).
-                let progress_total = (resident_bytes != 0).then_some(resident_bytes);
-                let phase = progress.phase("Prepare embedding tables", progress_total);
-                let initial_loaded = if resident_bytes != 0 {
-                    let loaded = engram_loaded_bytes.load(std::sync::atomic::Ordering::Relaxed);
-                    phase.advance_bytes(loaded);
-                    loaded
-                } else {
-                    0
-                };
-                let loaded_groups = engram_loader.finish()?;
-                if resident_bytes != 0 {
-                    let final_loaded =
-                        engram_loaded_bytes.load(std::sync::atomic::Ordering::Relaxed);
-                    phase.advance_bytes(final_loaded.saturating_sub(initial_loaded));
-                }
-                let mut bindings = Vec::new();
-                // Rank 0 runs on CPU 1 and ranks 1..N-1 on CPUs 2..N, leaving CPU 0 free for OS IRQs.
-                // Each Engram reader group (including per-rank sharded groups) receives disjoint CPUs.
-                let mut next_engram_cpu = 1 + devices.len();
-                for (position, (ranks, tokens, prepared)) in loaded_groups.into_iter().enumerate() {
-                    let first = ranks[0];
-                    let pin_cpu_base = next_engram_cpu;
-                    next_engram_cpu += table_storage[position].len();
-                    let shared = crate::engram::Shared::attach_readers(
-                        prepared,
-                        ranks.len(),
-                        tokens,
-                        model.ranks[first].context as usize,
-                        devices[first],
-                        pin_cpu_base,
-                        embedding_table_prefetch,
-                    )?;
-                    for (delivery_rank, local) in ranks.into_iter().enumerate() {
-                        bindings.push((local, shared.clone(), delivery_rank));
-                    }
-                }
-                bindings.sort_by_key(|(local, _, _)| *local);
-                model.engram = bindings
-                    .into_iter()
-                    .map(|(_, shared, rank)| (shared, rank))
-                    .collect();
-                let describe = |storage: crate::engram::Storage| match storage {
-                    crate::engram::Storage::Disk if embedding_table_resident_scales => {
-                        "disk weights, RAM scales"
-                    }
-                    crate::engram::Storage::Disk => "disk",
-                    crate::engram::Storage::Ram => "RAM",
-                };
-                // Uniform layouts keep the single label; mixed layouts list each group (or table).
-                let uniform = table_storage
+                    .any(NativeResources::has_any_peer_copy_graphs);
+                let has_peer_access_graphs = model
+                    .ranks
                     .iter()
-                    .flatten()
-                    .all(|s| *s == table_storage[0][0]);
-                let label = if uniform {
-                    describe(table_storage[0][0]).to_owned()
-                } else {
-                    table_storage
+                    .any(NativeResources::has_any_peer_access_graphs);
+                let (gate_peer_access, enable_copy_gate) = copy_gate_policy(
+                    model.ranks.len(),
+                    all_nvlink_p2p(&pci_bus_ids),
+                    has_peer_copy_nodes,
+                    has_peer_access_graphs,
+                );
+                if gate_peer_access {
+                    for rank in &mut model.ranks {
+                        rank.set_gate_peer_access(true);
+                    }
+                }
+                model.copy_gate = enable_copy_gate
+                    .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
+                let lazy_prefill = model
+                    .ranks
+                    .first()
+                    .map_or(0, NativeResources::lazy_prefill_count);
+                let lazy_spec = model
+                    .ranks
+                    .first()
+                    .map_or(0, NativeResources::lazy_spec_count);
+                if lazy_prefill > 0 || lazy_spec > 0 {
+                    let prefill_slots = crate::execution::lazy_prefill_cache_slots();
+                    let spec_slots = crate::execution::lazy_spec_cache_slots();
+                    let reserve_mib = model
+                        .ranks
                         .iter()
-                        .enumerate()
-                        .flat_map(|(group, tables)| {
-                            if tables.iter().all(|s| *s == tables[0]) {
-                                vec![format!("group {group} {}", describe(tables[0]))]
-                            } else {
-                                tables
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(table, storage)| {
-                                        format!("{group}.{table} {}", describe(*storage))
-                                    })
-                                    .collect()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                };
-                let cache_bytes: u64 = model
-                    .engram
+                        .map(NativeResources::lazy_graph_reserve_bytes)
+                        .max()
+                        .unwrap_or(0)
+                        .div_ceil(1 << 20);
+                    if lazy_spec > 0 {
+                        phase.finish(format!(
+                            "concurrency {active} · {lazy_prefill} prefill ({prefill_slots} cached) + {lazy_spec} spec ({spec_slots} cached) lazy graphs ({reserve_mib} MiB reserve)"
+                        ));
+                    } else {
+                        phase.finish(format!(
+                            "concurrency {active} · {lazy_prefill} lazy graphs ({prefill_slots} cached, {reserve_mib} MiB reserve)"
+                        ));
+                    }
+                } else {
+                    phase.finish(format!("concurrency {active}"));
+                }
+                if has_engram {
+                    // Disk-only progress guard: only attach a byte total and advance_bytes
+                    // when resident bytes > 0 (pure disk tables without resident scales stay
+                    // indeterminate rather than displaying 0.0 GiB).
+                    let progress_total = (resident_bytes != 0).then_some(resident_bytes);
+                    let phase =
+                        stage_progress.phase("Prepare embedding tables", progress_total);
+                    let initial_loaded = if resident_bytes != 0 {
+                        let loaded =
+                            engram_loaded_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                        phase.advance_bytes(loaded);
+                        loaded
+                    } else {
+                        0
+                    };
+                    let loaded_groups = engram_loader.finish()?;
+                    if resident_bytes != 0 {
+                        let final_loaded =
+                            engram_loaded_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                        phase.advance_bytes(final_loaded.saturating_sub(initial_loaded));
+                    }
+                    let mut bindings = Vec::new();
+                    // Rank 0 runs on CPU 1 and ranks 1..N-1 on CPUs 2..N, leaving CPU 0 free for OS IRQs.
+                    // Each Engram reader group (including per-rank sharded groups) receives disjoint CPUs.
+                    let mut next_engram_cpu = 1 + devices.len();
+                    for (position, (ranks, tokens, prepared)) in
+                        loaded_groups.into_iter().enumerate()
+                    {
+                        let first = ranks[0];
+                        let pin_cpu_base = next_engram_cpu;
+                        next_engram_cpu += table_storage[position].len();
+                        let shared = crate::engram::Shared::attach_readers(
+                            prepared,
+                            ranks.len(),
+                            tokens,
+                            model.ranks[first].context as usize,
+                            devices[first],
+                            pin_cpu_base,
+                            embedding_table_prefetch,
+                        )?;
+                        for (delivery_rank, local) in ranks.into_iter().enumerate() {
+                            bindings.push((local, shared.clone(), delivery_rank));
+                        }
+                    }
+                    bindings.sort_by_key(|(local, _, _)| *local);
+                    model.engram = bindings
+                        .into_iter()
+                        .map(|(_, shared, rank)| (shared, rank))
+                        .collect();
+                    let describe = |storage: crate::engram::Storage| match storage {
+                        crate::engram::Storage::Disk if embedding_table_resident_scales => {
+                            "disk weights, RAM scales"
+                        }
+                        crate::engram::Storage::Disk => "disk",
+                        crate::engram::Storage::Ram => "RAM",
+                    };
+                    // Uniform layouts keep the single label; mixed layouts list each group (or table).
+                    let uniform = table_storage
+                        .iter()
+                        .flatten()
+                        .all(|s| *s == table_storage[0][0]);
+                    let label = if uniform {
+                        describe(table_storage[0][0]).to_owned()
+                    } else {
+                        table_storage
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(group, tables)| {
+                                if tables.iter().all(|s| *s == tables[0]) {
+                                    vec![format!("group {group} {}", describe(tables[0]))]
+                                } else {
+                                    tables
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(table, storage)| {
+                                            format!("{group}.{table} {}", describe(*storage))
+                                        })
+                                        .collect()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    };
+                    let cache_bytes: u64 = model
+                        .engram
+                        .iter()
+                        .filter(|(_, rank)| *rank == 0)
+                        .map(|(shared, _)| shared.cache_bytes())
+                        .sum();
+                    let prefetch_note = if embedding_table_prefetch && has_prefetch_mailbox {
+                        " · lookahead prefetch"
+                    } else {
+                        ""
+                    };
+                    let resident_note = if resident_bytes != 0 {
+                        format!(" · {:.1} GiB", resident_bytes as f64 / (1u64 << 30) as f64)
+                    } else {
+                        String::new()
+                    };
+                    phase.finish(if cache_bytes == 0 {
+                        format!("{label}{resident_note}")
+                    } else {
+                        format!(
+                            "{label}{resident_note} · {:.0} MiB row cache{prefetch_note}",
+                            cache_bytes as f64 / (1u64 << 20) as f64
+                        )
+                    });
+                }
+                Files::release_page_cache(&files);
+                let planned_offload_host = model.allocate_caches(
+                    cores,
+                    stage_progress,
+                    active,
+                    agree,
+                    options,
+                    &initial,
+                    embedding_host_bytes,
+                )?;
+                model.prepare_offload(options, stage_progress, active, planned_offload_host)?;
+                Ok(())
+            };
+            if host_payload_bytes > 0 && !has_peer_memory {
+                // MappedHost weight loading makes zero CUDA calls and streams directly via
+                // O_DIRECT into already-registered host allocations, allowing kernel, graph,
+                // Engram, cache, and host prefix cache setup to finish in parallel.
+                let rank_chunks: Vec<(Vec<super::payload::Chunk>, usize)> = model
+                    .ranks
                     .iter()
-                    .filter(|(_, rank)| *rank == 0)
-                    .map(|(shared, _)| shared.cache_bytes())
-                    .sum();
-                let prefetch_note = if embedding_table_prefetch && has_prefetch_mailbox {
-                    " · lookahead prefetch"
-                } else {
-                    ""
-                };
-                let resident_note = if resident_bytes != 0 {
-                    format!(" · {:.1} GiB", resident_bytes as f64 / (1u64 << 30) as f64)
-                } else {
-                    String::new()
-                };
-                phase.finish(if cache_bytes == 0 {
-                    format!("{label}{resident_note}")
-                } else {
-                    format!(
-                        "{label}{resident_note} · {:.0} MiB row cache{prefetch_note}",
-                        cache_bytes as f64 / (1u64 << 20) as f64
-                    )
+                    .zip(&cores)
+                    .map(|(rank, core)| {
+                        super::payload::collect_mapped_host_chunks(rank, &files, core, devices.len())
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let (bg_progress, bg_observation) = StartupProgress::observed();
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let payload_path = files.path().to_path_buf();
+                let (host_load_result, runtime_result) = thread::scope(|scope| {
+                    let load_phase_ref = &load_phase;
+                    let cancel_ref = &cancel;
+                    let host_loader = thread::Builder::new()
+                        .name("flare-host-payload".into())
+                        .spawn_scoped(scope, move || {
+                            thread::scope(|inner| -> Result<()> {
+                                let mut workers = Vec::with_capacity(rank_chunks.len());
+                                for (rank_idx, (chunks, readers)) in
+                                    rank_chunks.iter().enumerate()
+                                {
+                                    let path = payload_path.as_path();
+                                    workers.push(
+                                        thread::Builder::new()
+                                            .name(format!("flare-host-rank-{rank_idx}"))
+                                            .spawn_scoped(inner, move || {
+                                                super::payload::load_mapped_host_chunks(
+                                                    chunks,
+                                                    &[],
+                                                    path,
+                                                    load_phase_ref,
+                                                    *readers,
+                                                    cancel_ref,
+                                                    &[],
+                                                )
+                                                .map(|_| ())
+                                            })
+                                            .map_err(|e| e.to_string())?,
+                                    );
+                                }
+                                let mut first_err = None;
+                                for worker in workers {
+                                    match worker.join() {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(error)) => {
+                                            cancel_ref.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                            if first_err.is_none() {
+                                                first_err = Some(error);
+                                            }
+                                        }
+                                        Err(_) => {
+                                            cancel_ref.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                            if first_err.is_none() {
+                                                first_err =
+                                                    Some(invalid("host payload loader panicked"));
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(error) = first_err {
+                                    return Err(error);
+                                }
+                                Ok(())
+                            })
+                        });
+                    let runtime_result =
+                        prepare_runtime(&mut model, &mut cores, &bg_progress, engram_loader);
+                    if runtime_result.is_err() {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let host_load_result = match host_loader {
+                        Ok(handle) => match handle.join() {
+                            Ok(result) => result,
+                            Err(_) => Err(invalid("host payload coordinator panicked")),
+                        },
+                        Err(error) => Err(error.to_string().into()),
+                    };
+                    (host_load_result, runtime_result)
                 });
+                host_load_result?;
+                runtime_result?;
+                model.parallel(&cores, &files, |rank, core, _| {
+                    rank.apply_payload_relocations(core)
+                })?;
+                if model.ranks.iter().any(|rank| rank.integrated) {
+                    Files::release_page_cache(&files);
+                }
+                load_phase.finish(format!(
+                    "{:.1} GiB",
+                    payload_bytes as f64 / (1u64 << 30) as f64
+                ));
+                progress.replay_completed(&bg_observation.completed_phases());
+            } else {
+                if host_payload_bytes > 0 {
+                    model.parallel(&cores, &files, |rank, core, path| {
+                        rank.load_mapped_host_payload(path, core, &load_phase, devices.len())
+                    })?;
+                }
+                model.parallel(&cores, &files, |rank, core, _| {
+                    rank.apply_payload_relocations(core)
+                })?;
+                if model.ranks.iter().any(|rank| rank.integrated) {
+                    Files::release_page_cache(&files);
+                }
+                load_phase.finish(format!(
+                    "{:.1} GiB",
+                    payload_bytes as f64 / (1u64 << 30) as f64
+                ));
+                prepare_runtime(&mut model, &mut cores, progress, engram_loader)?;
             }
-            Files::release_page_cache(&files);
-            let planned_offload_host = model.allocate_caches(
-                &mut cores,
-                progress,
-                active,
-                agree,
-                options,
-                &initial,
-                embedding_host_bytes,
-            )?;
-            model.prepare_offload(options, progress, active, planned_offload_host)?;
+        }
+        #[cfg(feature = "server")]
+        if let Some(handle) = frontend_preload {
+            model.preloaded_frontend = handle.join().ok().flatten();
         }
         Ok(model)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn take_preloaded_frontend(&mut self) -> Option<crate::server::PreloadedFrontend> {
+        self.preloaded_frontend.take()
     }
 
     /// Resolve the host prefix store configuration, map and register its
@@ -1802,6 +1971,8 @@ mod tests {
             cluster: None,
             roce: Vec::new(),
             gpu_codec_cubins: Vec::new(),
+            #[cfg(feature = "server")]
+            preloaded_frontend: None,
         };
         for prefix_cache in [
             crate::offload::PrefixCacheOffload::default(),
