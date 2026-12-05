@@ -313,7 +313,13 @@ class ScratchArena:
                 self._recorded_views = None
             ranks = [None] * dist.get_world_size(group)
             dist.all_gather_object(ranks, (self.nbytes, layouts), group=group)
-            shared = _shared_views([views for _, views in ranks])
+            try:
+                shared = _shared_views([views for _, views in ranks])
+            except ValueError:
+                # Asymmetric TP row-sharding (e.g. PF30-1 13,12,11): rank-local ops may select
+                # distinct scratch layouts per rank; still equalize arena capacity across ranks
+                # and rebind each rank with its own recorded views when the backing tensor grows.
+                shared = layouts
             required = max((sum((prod(shape) * dtype.itemsize + 255) // 256 * 256
                                 for shape, dtype in views) for views in shared), default=0)
             before = self.tensor
