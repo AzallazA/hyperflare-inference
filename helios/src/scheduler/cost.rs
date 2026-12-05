@@ -73,6 +73,58 @@ const PREFILL_CTX_STRATA: usize = 4;
 const PREFILL_STRATA: usize = PREFILL_FILL_STRATA * PREFILL_CTX_STRATA;
 const PREFILL_CTX_SCALE: f64 = 4096.0;
 const PREFILL_MAX_UPWARD_EXTRAPOLATION: f64 = 4.0;
+/// Context-length boundary separating shallow (`<64K`) and deep (`>=64K`) speculative decode bins.
+const SPEC_DEEP_CONTEXT_THRESHOLD: u64 = 65_536;
+
+fn spec_context_bin(step: &ScheduledStep) -> usize {
+    let max_pos = step
+        .lanes
+        .iter()
+        .map(|lane| lane.start_position)
+        .max()
+        .unwrap_or(0);
+    usize::from(max_pos >= SPEC_DEEP_CONTEXT_THRESHOLD)
+}
+
+/// Enforces monotonic non-decreasing durations per `(kind, batch)` ordered by
+/// `(tokens, packed, prefill, drafts)` via backward-min clamping across positive
+/// (measured) entries satisfying the work dominance order (`a.tokens <= b.tokens &&
+/// a.packed <= b.packed && a.prefill <= b.prefill`). Unmeasured (`0`) entries stay `0`.
+#[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+fn enforce_monotonic_durations(items: &mut [(Key, u64)]) {
+    let mut groups: std::collections::HashMap<(GraphKind, usize), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, (key, _)) in items.iter().enumerate() {
+        groups.entry((key.kind, key.batch)).or_default().push(idx);
+    }
+    for mut group in groups.into_values() {
+        group.sort_unstable_by_key(|&idx| {
+            let k = items[idx].0;
+            (k.tokens, k.packed, k.prefill, k.drafts)
+        });
+        for pos in (0..group.len()).rev() {
+            let idx = group[pos];
+            let (cur_key, cur_ns) = items[idx];
+            if cur_ns == 0 {
+                continue;
+            }
+            let mut upper = cur_ns;
+            for &wider_idx in &group[(pos + 1)..] {
+                let (wider_key, wider_ns) = items[wider_idx];
+                if wider_ns == 0 {
+                    continue;
+                }
+                if cur_key.tokens <= wider_key.tokens
+                    && cur_key.packed <= wider_key.packed
+                    && cur_key.prefill <= wider_key.prefill
+                {
+                    upper = upper.min(wider_ns);
+                }
+            }
+            items[idx].1 = upper;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FullChunkAffine {
@@ -568,6 +620,13 @@ enum ObservationState {
 struct Estimate {
     nanos: u64,
     replays: ReplayTimes,
+    /// Two-bin context stratification for `GraphKind::Speculative`:
+    /// index `0` = shallow context (`<64K` tokens), index `1` = deep context (`>=64K` tokens).
+    spec_bins: [ReplayTimes; 2],
+    spec_bin_nanos: [u64; 2],
+    spec_bin_observed_at_ns: [u64; 2],
+    spec_bin_state: [ObservationState; 2],
+    last_spec_bin: usize,
     prefill: Option<PrefillCostModel>,
     observed_at_ns: u64,
     last_attempt_ns: u64,
@@ -603,6 +662,12 @@ impl Estimate {
             && !self.seeded
             && self.state != ObservationState::StaleSingleSample
             && now_ns.saturating_sub(self.observed_at_ns) < ttl_ns
+    }
+
+    fn spec_bin_fresh(&self, bin: usize, now_ns: u64, ttl_ns: u64) -> bool {
+        self.spec_bin_nanos[bin] != 0
+            && self.spec_bin_state[bin] != ObservationState::StaleSingleSample
+            && now_ns.saturating_sub(self.spec_bin_observed_at_ns[bin]) < ttl_ns
     }
 }
 
@@ -666,6 +731,13 @@ impl ActionCosts {
         let estimate = &mut self.entries[self.index[&key]].1;
         estimate.nanos = nanos;
         estimate.replays.observe(nanos, false);
+        if key.kind == GraphKind::Speculative {
+            estimate.spec_bins[0].observe(nanos, false);
+            estimate.spec_bin_nanos[0] = nanos;
+            estimate.spec_bin_observed_at_ns[0] = self.now_ns;
+            estimate.spec_bin_state[0] = ObservationState::Confirmed;
+            estimate.last_spec_bin = 0;
+        }
         if let Some(model) = estimate.prefill.as_mut() {
             model.reset_with_full(nanos);
         }
@@ -698,6 +770,11 @@ impl ActionCosts {
                 Estimate {
                     nanos: 0,
                     replays: ReplayTimes::default(),
+                    spec_bins: [ReplayTimes::default(), ReplayTimes::default()],
+                    spec_bin_nanos: [0, 0],
+                    spec_bin_observed_at_ns: [0, 0],
+                    spec_bin_state: [ObservationState::Unmeasured; 2],
+                    last_spec_bin: 0,
                     prefill: if key.kind.is_prefill() {
                         Some(PrefillCostModel::new(key.tokens))
                     } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
@@ -739,18 +816,62 @@ impl ActionCosts {
     }
 
     #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+    fn persistent_duration(&self, key: Key, estimate: &Estimate) -> u64 {
+        if estimate.nanos == 0 {
+            return 0;
+        }
+        if key.kind == GraphKind::Speculative {
+            // Persist the shallow-context (<64K) baseline when observed so deep (>=64K)
+            // decode samples cannot invert smaller shallow buckets in the cost cache.
+            if estimate.spec_bin_nanos[0] > 0 {
+                return estimate.spec_bin_nanos[0];
+            }
+            return estimate.nanos;
+        }
+        if key.kind.is_prefill() && key.batch == 1 {
+            if let Some(mut predictor) = estimate.prefill.as_ref().and_then(|model| model.predictor)
+                && !predictor.has_deep_context()
+                && let Some(theta2) =
+                    self.borrowed_prefill_context_slope_for_persistence(key.kind, key.tokens)
+            {
+                predictor = predictor.with_borrowed_context_slope(theta2);
+                return predictor.predict(key.tokens, 0);
+            }
+        } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
+            if let Some(mut predictor) = estimate.prefill.as_ref().and_then(|model| model.predictor)
+                && !predictor.has_deep_context()
+                && let Some(theta2) = self.borrowed_mixed_context_slope_for_persistence(
+                    key.batch,
+                    key.tokens,
+                    key.prefill,
+                )
+            {
+                predictor = predictor.with_borrowed_context_slope(theta2);
+                return predictor.predict(key.prefill, 0);
+            }
+        }
+        estimate.nanos
+    }
+
+    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
     pub(super) fn retained_durations(&self) -> Vec<(String, u64)> {
-        let mut records: Vec<_> = self
+        let mut smoothed: Vec<(Key, u64)> = self
             .entries
             .iter()
-            .map(|(key, estimate)| (Self::persistent_key(*key), estimate.nanos))
+            .map(|(key, estimate)| (*key, self.persistent_duration(*key, estimate)))
+            .collect();
+        enforce_monotonic_durations(&mut smoothed);
+        let mut records: Vec<_> = smoothed
+            .into_iter()
+            .map(|(key, nanos)| (Self::persistent_key(key), nanos))
             .collect();
         records.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         records
     }
 
     /// Load only a complete, matching physical catalog. Zero remains unknown;
-    /// nonzero priors rank normally but remain stale until replaced by fresh live execution.
+    /// nonzero priors rank normally (after monotonic backward-min smoothing)
+    /// but remain stale until replaced by fresh live execution.
     #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
     pub(super) fn restore_durations(&mut self, records: &[(String, u64)]) -> Result<usize> {
         let expected = self.retained_durations();
@@ -766,9 +887,14 @@ impl ActionCosts {
             .iter()
             .map(|(key, nanos)| (key.as_str(), *nanos))
             .collect();
+        let mut smoothed: Vec<(Key, u64)> = self
+            .entries
+            .iter()
+            .map(|(key, _)| (*key, by_key[Self::persistent_key(*key).as_str()]))
+            .collect();
+        enforce_monotonic_durations(&mut smoothed);
         let mut restored = 0;
-        for (key, estimate) in &mut self.entries {
-            let nanos = by_key[Self::persistent_key(*key).as_str()];
+        for ((_, estimate), (_, nanos)) in self.entries.iter_mut().zip(smoothed) {
             if nanos != 0 {
                 estimate.nanos = nanos;
                 if let Some(model) = estimate.prefill.as_mut() {
@@ -996,6 +1122,36 @@ impl ActionCosts {
             .map(|&(_, slope, _)| slope * capacity.max(1) as f64)
     }
 
+    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+    fn borrowed_prefill_context_slope_for_persistence(
+        &self,
+        kind: GraphKind,
+        capacity: usize,
+    ) -> Option<f64> {
+        if let Some(theta2) = self.borrowed_prefill_context_slope(kind, capacity) {
+            return Some(theta2);
+        }
+        let slot = prefill_kind_slot(kind)?;
+        if let Some(theta2) = self.prefill_context_slopes[slot]
+            .iter()
+            .find(|&&(peer_cap, slope, _)| peer_cap > capacity && slope > 0.0)
+            .map(|&(_, slope, _)| slope * capacity.max(1) as f64)
+        {
+            return Some(theta2);
+        }
+        if kind == GraphKind::TerminalPrefill {
+            return self
+                .borrowed_prefill_context_slope(GraphKind::Prefill, capacity)
+                .or_else(|| {
+                    self.prefill_context_slopes[prefill_kind_slot(GraphKind::Prefill)?]
+                        .iter()
+                        .find(|&&(peer_cap, slope, _)| peer_cap > capacity && slope > 0.0)
+                        .map(|&(_, slope, _)| slope * capacity.max(1) as f64)
+                });
+        }
+        None
+    }
+
     fn borrowed_mixed_context_slope(
         &self,
         batch: usize,
@@ -1012,6 +1168,27 @@ impl ActionCosts {
                     && self.now_ns.saturating_sub(observed_at_ns) < self.ttl_ns
             })
             .map(|&(_, _, _, slope, _)| slope * prefill.max(1) as f64)
+    }
+
+    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+    fn borrowed_mixed_context_slope_for_persistence(
+        &self,
+        batch: usize,
+        width: usize,
+        prefill: usize,
+    ) -> Option<f64> {
+        self.borrowed_mixed_context_slope(batch, width, prefill)
+            .or_else(|| {
+                self.mixed_context_slopes
+                    .iter()
+                    .find(|&&(peer_batch, peer_width, peer_prefill, slope, _)| {
+                        peer_batch == batch
+                            && peer_width == width
+                            && peer_prefill > prefill
+                            && slope > 0.0
+                    })
+                    .map(|&(_, _, _, slope, _)| slope * prefill.max(1) as f64)
+            })
     }
 
     fn refresh_prefill_context_slopes(&mut self) {
@@ -1179,6 +1356,16 @@ impl ActionCosts {
                 start_position,
             );
         }
+        if step.kind == GraphKind::Speculative && !step.lanes.is_empty() {
+            let bin = spec_context_bin(step);
+            return self.entry(Key::from_step(step)).map(|estimate| {
+                if estimate.spec_bin_nanos[bin] > 0 {
+                    estimate.spec_bin_nanos[bin]
+                } else {
+                    estimate.nanos
+                }
+            });
+        }
         self.duration_key(Key::from_step(step))
     }
 
@@ -1198,7 +1385,12 @@ impl ActionCosts {
                 .first()
                 .map_or((step.token_capacity, 0), |lane| (lane.tokens, lane.start_position))
         };
-        self.observe_key_with_prefill(Key::from_step(step), timing, Some(prefill));
+        let spec_bin = if step.kind == GraphKind::Speculative {
+            spec_context_bin(step)
+        } else {
+            0
+        };
+        self.observe_key_with_prefill(Key::from_step(step), timing, Some(prefill), spec_bin);
     }
 
     fn observe_key_with_prefill(
@@ -1206,6 +1398,7 @@ impl ActionCosts {
         key: Key,
         timing: ExecutionTiming,
         prefill: Option<(usize, u64)>,
+        spec_bin: usize,
     ) {
         let raw_sample = if timing.cold_graph_build {
             // Cold lazy-graph instantiation/destroy/upload introduces asymmetric per-rank
@@ -1237,13 +1430,19 @@ impl ActionCosts {
                 estimate.nanos = model.observe(sample, work, start_position, fresh);
                 estimate.state = ObservationState::Confirmed;
             } else if key.kind == GraphKind::Speculative {
+                let bin = spec_bin.min(1);
+                let bin_fresh = estimate.spec_bin_fresh(bin, self.now_ns, self.ttl_ns);
+                let bin_state = estimate.spec_bin_state[bin];
+                let bin_prev = estimate.spec_bin_nanos[bin];
                 let (keep_window, next_state) =
-                    if estimate.state == ObservationState::StaleSingleSample {
+                    if bin_state == ObservationState::StaleSingleSample
+                        || estimate.state == ObservationState::StaleSingleSample
+                    {
                         (false, ObservationState::Confirmed)
-                    } else if !fresh {
+                    } else if !bin_fresh {
                         (false, ObservationState::SingleSample)
-                    } else if estimate.state == ObservationState::SingleSample
-                        && u128::from(sample) * 4 < u128::from(estimate.nanos) * 3
+                    } else if bin_state == ObservationState::SingleSample
+                        && u128::from(sample) * 4 < u128::from(bin_prev) * 3
                     {
                         // Discard an unconfirmed cold-start first replay when the follow-up replay
                         // is substantially faster so the spike does not bias the two-sample median.
@@ -1251,7 +1450,12 @@ impl ActionCosts {
                     } else {
                         (true, ObservationState::Confirmed)
                     };
-                estimate.nanos = estimate.replays.observe(sample, keep_window);
+                let median = estimate.spec_bins[bin].observe(sample, keep_window);
+                estimate.spec_bin_nanos[bin] = median;
+                estimate.spec_bin_observed_at_ns[bin] = self.now_ns;
+                estimate.spec_bin_state[bin] = next_state;
+                estimate.last_spec_bin = bin;
+                estimate.nanos = median;
                 estimate.state = next_state;
             } else {
                 estimate.nanos = estimate.replays.observe(sample, fresh);
@@ -1261,7 +1465,7 @@ impl ActionCosts {
             estimate.seeded = false;
             let warm_nanos = estimate.nanos;
             if estimate.state == ObservationState::Confirmed && key.kind == GraphKind::Speculative {
-                self.mark_cold_siblings_stale(key, warm_nanos);
+                self.mark_cold_siblings_stale(key, warm_nanos, spec_bin.min(1));
             }
             self.refresh_packed_durations();
             if key.kind.is_prefill() || key.kind == GraphKind::Mixed {
@@ -1271,24 +1475,45 @@ impl ActionCosts {
     }
 
     /// Marks unconfirmed single-sample speculative siblings in the same batch stale when a
-    /// confirmed warm sibling is substantially faster, and also invalidates confirmed strictly
-    /// narrower siblings that are >10% slower than a confirmed wider sibling in the same batch
-    /// (e.g., after switching from a heavier routing domain), allowing funded refresh to
-    /// re-measure them without waiting for the full freshness TTL.
-    fn mark_cold_siblings_stale(&mut self, warm_key: Key, warm_nanos: u64) {
+    /// confirmed warm sibling is substantially faster, and invalidates confirmed strictly
+    /// narrower siblings that are >2% slower (`*50 > *51`) than a confirmed wider sibling
+    /// in the same batch and context bin with immediate upper-bound clamping.
+    fn mark_cold_siblings_stale(&mut self, warm_key: Key, warm_nanos: u64, bin: usize) {
         let now_ns = self.now_ns;
         let ttl_ns = self.ttl_ns;
         for (other_key, other) in &mut self.entries {
             if *other_key == warm_key
                 || other_key.kind != GraphKind::Speculative
                 || other_key.batch != warm_key.batch
-                || !other.fresh(now_ns, ttl_ns)
             {
                 continue;
             }
             let strictly_narrower = other_key.tokens <= warm_key.tokens
                 && other_key.packed <= warm_key.packed
                 && (other_key.tokens < warm_key.tokens || other_key.packed < warm_key.packed);
+            if other.seeded {
+                if strictly_narrower && other.nanos > warm_nanos {
+                    other.nanos = warm_nanos;
+                }
+                continue;
+            }
+            // If the sibling's active estimate came from the other context bin, do not let
+            // deep (>=64K) samples invalidate shallow (<64K) baselines; when shifting back to
+            // a bin where the sibling already has a baseline, restore it clamped to `warm_nanos`.
+            if other.last_spec_bin != bin {
+                if strictly_narrower && other.nanos > warm_nanos {
+                    if other.spec_bin_nanos[bin] > 0 {
+                        other.nanos = other.spec_bin_nanos[bin].min(warm_nanos);
+                        other.last_spec_bin = bin;
+                    } else if bin == 0 {
+                        other.nanos = warm_nanos;
+                    }
+                }
+                continue;
+            }
+            if !other.fresh(now_ns, ttl_ns) {
+                continue;
+            }
             let anomalous = match other.state {
                 ObservationState::SingleSample => {
                     if other_key.tokens <= warm_key.tokens && other_key.packed <= warm_key.packed {
@@ -1298,12 +1523,17 @@ impl ActionCosts {
                     }
                 }
                 ObservationState::Confirmed if strictly_narrower => {
-                    u128::from(other.nanos) * 10 > u128::from(warm_nanos) * 11
+                    u128::from(other.nanos) * 50 > u128::from(warm_nanos) * 51
                 }
                 _ => false,
             };
             if anomalous {
                 other.state = ObservationState::StaleSingleSample;
+                other.spec_bin_state[bin] = ObservationState::StaleSingleSample;
+                if strictly_narrower && other.nanos > warm_nanos {
+                    other.nanos = warm_nanos;
+                    other.spec_bin_nanos[bin] = warm_nanos;
+                }
             }
         }
     }
@@ -2471,18 +2701,244 @@ mod tests {
         assert!(costs.is_fresh(key(2)));
         assert_eq!(costs.get(&speculative_step(2)), Some(30 * MS));
 
-        // Wider width 4 confirms at 25 ms (>10% faster than width 2's 30 ms).
+        // Wider width 4 confirms at 25 ms (>2% faster than width 2's 30 ms):
+        // width 2 is marked stale AND immediately upper-bound clamped to 25 ms.
         costs.advance_to(85 * MS, ttl);
         costs.observe(&speculative_step(4), gpu_timing(25 * MS));
         costs.advance_to(110 * MS, ttl);
         costs.observe(&speculative_step(4), gpu_timing(25 * MS));
         assert!(!costs.is_fresh(key(2)));
-        assert_eq!(costs.get(&speculative_step(2)), Some(30 * MS));
+        assert_eq!(costs.get(&speculative_step(2)), Some(25 * MS));
 
         // Refresh replaces width 2's stale cost with the current 21 ms measurement.
         costs.advance_to(131 * MS, ttl);
         costs.observe(&speculative_step(2), gpu_timing(21 * MS));
         assert!(costs.is_fresh(key(2)));
         assert_eq!(costs.get(&speculative_step(2)), Some(21 * MS));
+    }
+
+    #[test]
+    fn monotonic_smoothing_on_save_and_load_eliminates_inversions_and_preserves_zeros() {
+        const MS: u64 = 1_000_000;
+        let make_packed = |batch, packed| GraphDescriptor {
+            name: format!("b{batch}w6p{packed}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 5,
+            draft_tokens: 5,
+            handle: packed,
+            batch_capacity: batch,
+            token_capacity: 6,
+            packed_token_capacity: packed,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let make_prefill = |cap| GraphDescriptor {
+            name: format!("p{cap}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: cap,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let graphs = vec![
+            make_packed(16, 17),
+            make_packed(16, 32),
+            make_packed(16, 47),
+            make_packed(16, 64),
+            make_packed(16, 96),
+            make_prefill(4096),
+            make_prefill(8192),
+            make_prefill(18432),
+        ];
+        let mut source = ActionCosts::prepared(&graphs, 8).unwrap();
+        // Inject an inverted curve directly (e.g. p17=19ms, p32=0 unmeasured, p47=16ms, p64=18ms, p96=15ms).
+        source.entries[0].1.nanos = 19 * MS;
+        source.entries[1].1.nanos = 0;
+        source.entries[2].1.nanos = 16 * MS;
+        source.entries[3].1.nanos = 18 * MS;
+        source.entries[4].1.nanos = 15 * MS;
+        source.entries[5].1.nanos = 220 * MS;
+        source.entries[6].1.nanos = 0;
+        source.entries[7].1.nanos = 180 * MS;
+
+        let saved = source.retained_durations();
+        let saved_map: std::collections::HashMap<_, _> = saved.iter().cloned().collect();
+        assert_eq!(saved_map["Speculative:16:5:6:0:17"], 15 * MS);
+        assert_eq!(saved_map["Speculative:16:5:6:0:32"], 0);
+        assert_eq!(saved_map["Speculative:16:5:6:0:47"], 15 * MS);
+        assert_eq!(saved_map["Speculative:16:5:6:0:64"], 15 * MS);
+        assert_eq!(saved_map["Speculative:16:5:6:0:96"], 15 * MS);
+        assert_eq!(saved_map["Prefill:1:0:4096:0:0"], 180 * MS);
+        assert_eq!(saved_map["Prefill:1:0:8192:0:0"], 0);
+        assert_eq!(saved_map["Prefill:1:0:18432:0:0"], 180 * MS);
+
+        // Restoring a non-monotonic on-disk cache file must also clamp inversions on load.
+        let mut raw_inverted = saved.clone();
+        for (k, v) in &mut raw_inverted {
+            match k.as_str() {
+                "Speculative:16:5:6:0:17" => *v = 21 * MS,
+                "Speculative:16:5:6:0:47" => *v = 14 * MS,
+                "Speculative:16:5:6:0:64" => *v = 17 * MS,
+                "Speculative:16:5:6:0:96" => *v = 16 * MS,
+                "Prefill:1:0:4096:0:0" => *v = 250 * MS,
+                "Prefill:1:0:18432:0:0" => *v = 190 * MS,
+                _ => {}
+            }
+        }
+        let mut dest = ActionCosts::prepared(&graphs, 8).unwrap();
+        assert_eq!(dest.restore_durations(&raw_inverted).unwrap(), 6);
+        assert_eq!(dest.duration_key(dest.entries[0].0), Some(14 * MS));
+        assert_eq!(dest.duration_key(dest.entries[1].0), Some(0));
+        assert_eq!(dest.duration_key(dest.entries[2].0), Some(14 * MS));
+        assert_eq!(dest.duration_key(dest.entries[3].0), Some(16 * MS));
+        assert_eq!(dest.duration_key(dest.entries[4].0), Some(16 * MS));
+        assert_eq!(dest.prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(190 * MS));
+        assert_eq!(dest.prefill_duration(GraphKind::Prefill, 8192, 8192, 0), Some(0));
+        assert_eq!(dest.prefill_duration(GraphKind::Prefill, 18432, 18432, 0), Some(190 * MS));
+    }
+
+    #[test]
+    fn speculative_two_bin_context_stratification_and_two_percent_clamp() {
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+        const MS: u64 = 1_000_000;
+        let graphs: Vec<_> = [1, 2, 4, 8].into_iter().map(speculative_graph).collect();
+        let ttl = super::super::PolicyConfig::default().estimate_ttl_ns;
+        let step_at = |width: usize, start_position: u64| ScheduledStep {
+            draft_tokens: width - 1,
+            kind: GraphKind::Speculative,
+            batch_capacity: 1,
+            token_capacity: width,
+            packed_token_capacity: width,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position,
+                tokens: width,
+            }],
+            requires_feedback: false,
+        };
+        let key = |w| super::Key::from_step(&speculative_step(w));
+
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        // Shallow (<64K) baseline: w2 = 12ms, w4 = 14ms, w8 = 16ms.
+        costs.advance_to(10 * MS, ttl);
+        for _ in 0..2 {
+            costs.observe(&step_at(2, 16_384), gpu_timing(12 * MS));
+            costs.observe(&step_at(4, 16_384), gpu_timing(14 * MS));
+            costs.observe(&step_at(8, 16_384), gpu_timing(16 * MS));
+        }
+
+        // Deep (>=64K) 128K observation on w2 = 25ms must stay in deep bin, NOT poison
+        // shallow queries or persisted baseline!
+        costs.advance_to(50 * MS, ttl);
+        costs.observe(&step_at(2, 131_072), gpu_timing(25 * MS));
+        costs.observe(&step_at(2, 131_072), gpu_timing(25 * MS));
+        assert_eq!(costs.get(&step_at(2, 16_384)), Some(12 * MS));
+        assert_eq!(costs.get(&step_at(2, 131_072)), Some(25 * MS));
+
+        // Persisted durations must save shallow baseline (12ms, 14ms, 16ms) rather than 25ms.
+        let saved: std::collections::HashMap<_, _> =
+            costs.retained_durations().into_iter().collect();
+        assert_eq!(saved["Speculative:1:1:2:0:2"], 12 * MS);
+        assert_eq!(saved["Speculative:1:3:4:0:4"], 14 * MS);
+        assert_eq!(saved["Speculative:1:7:8:0:8"], 16 * MS);
+
+        // Verify tightened >2% threshold (*50 > *51) with immediate upper-bound clamping:
+        // w4 confirmed at 14.0ms, then w8 confirms at 13.5ms (14.0/13.5 = +3.7% > 2%).
+        costs.advance_to(100 * MS, ttl);
+        costs.observe(&step_at(8, 16_384), gpu_timing(13_500_000));
+        costs.observe(&step_at(8, 16_384), gpu_timing(13_500_000));
+        costs.observe(&step_at(8, 16_384), gpu_timing(13_500_000));
+        assert!(!costs.is_fresh(key(4)), "w4 (+3.7% > 2%) must be marked stale");
+        assert_eq!(
+            costs.get(&step_at(4, 16_384)),
+            Some(13_500_000),
+            "stale narrower sibling must be immediately upper-bound clamped"
+        );
+    }
+
+    #[test]
+    fn deep_only_prefill_back_projects_to_zero_context_on_persistence() {
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+        const MS: u64 = 1_000_000;
+        let make_prefill = |kind, cap: usize| GraphDescriptor {
+            name: format!("{kind:?}{cap}"),
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: cap,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let step = |kind, cap: usize, work: usize, start_position: u64| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+        let graphs = vec![
+            make_prefill(GraphKind::Prefill, 4096),
+            make_prefill(GraphKind::Prefill, 18432),
+            make_prefill(GraphKind::TerminalPrefill, 4096),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        let ttl = super::super::PolicyConfig::default().estimate_ttl_ns;
+        costs.advance_to(10 * MS, ttl);
+
+        // Large peer observes shallow (start=0 -> 400ms) and deep (start=131072 -> 800ms),
+        // establishing a 400ms context delta over h=32 (12.5ms per 4K ctx for 18432 tokens).
+        costs.observe(&step(GraphKind::Prefill, 18432, 18432, 0), gpu_timing(400 * MS));
+        costs.observe(&step(GraphKind::Prefill, 18432, 18432, 131_072), gpu_timing(800 * MS));
+
+        // Smaller Prefill(4096) and TerminalPrefill(4096) ONLY observe deep context (131072) at 200ms.
+        // Borrowed shift for 4096 tokens at h=32 is 400ms * (4096 / 18432) ~= 88.89ms,
+        // so back-projected h=0 persistence must be ~111.1ms instead of raw 200ms.
+        costs.observe(&step(GraphKind::Prefill, 4096, 4096, 131_072), gpu_timing(200 * MS));
+        costs.observe(
+            &step(GraphKind::TerminalPrefill, 4096, 4096, 131_072),
+            gpu_timing(200 * MS),
+        );
+
+        let saved: std::collections::HashMap<_, _> =
+            costs.retained_durations().into_iter().collect();
+        let p4096 = saved["Prefill:1:0:4096:0:0"];
+        let tp4096 = saved["TerminalPrefill:1:0:4096:0:0"];
+        let p18432 = saved["Prefill:1:0:18432:0:0"];
+        assert!(
+            (p4096 as i64 - 111_111_111).abs() < 3 * MS as i64,
+            "deep-only Prefill(4096) must back-project to h=0 (~111ms), got {p4096}"
+        );
+        assert!(
+            (tp4096 as i64 - 111_111_111).abs() < 3 * MS as i64,
+            "deep-only TerminalPrefill(4096) must back-project to h=0 (~111ms), got {tp4096}"
+        );
+        assert!(
+            (p18432 as i64 - 400 * MS as i64).abs() < 3 * MS as i64,
+            "Prefill(18432) h=0 must remain ~400ms, got {p18432}"
+        );
     }
 }

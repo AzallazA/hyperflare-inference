@@ -1114,34 +1114,38 @@ impl ModelRuntime {
                     return shutdown;
                 }
                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
-                let graph_cost_cache = graph_cost_cache.and_then(|(root, core, rank_devices)| {
-                    match cost_cache::Cache::new(
-                        root,
-                        core,
-                        &rank_devices,
-                        &worker_config,
-                        executor.manifest(),
-                    ) {
-                        Ok(cache) => {
-                            match cache.load(&mut scheduler) {
-                                Ok(n) if n > 0 && log_to_stderr => {
-                                    eprintln!("Scheduler graph costs restored: {n}")
+                let graph_cost_cache = if cost_cache::cost_cache_enabled() {
+                    graph_cost_cache.and_then(|(root, core, rank_devices)| {
+                        match cost_cache::Cache::new(
+                            root,
+                            core,
+                            &rank_devices,
+                            &worker_config,
+                            executor.manifest(),
+                        ) {
+                            Ok(cache) => {
+                                match cache.load(&mut scheduler) {
+                                    Ok(n) if n > 0 && log_to_stderr => {
+                                        eprintln!("Scheduler graph costs restored: {n}")
+                                    }
+                                    Err(error) if log_to_stderr => {
+                                        eprintln!("warning: scheduler graph cost cache: {error}")
+                                    }
+                                    _ => {}
                                 }
-                                Err(error) if log_to_stderr => {
-                                    eprintln!("warning: scheduler graph cost cache: {error}")
+                                Some(cache)
+                            }
+                            Err(error) => {
+                                if log_to_stderr {
+                                    eprintln!("warning: scheduler graph cost cache: {error}");
                                 }
-                                _ => {}
+                                None
                             }
-                            Some(cache)
                         }
-                        Err(error) => {
-                            if log_to_stderr {
-                                eprintln!("warning: scheduler graph cost cache: {error}");
-                            }
-                            None
-                        }
-                    }
-                });
+                    })
+                } else {
+                    None
+                };
                 let mut worker = Worker::new(
                     &worker_config,
                     &frontend,
@@ -1180,14 +1184,22 @@ impl ModelRuntime {
                     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
                     if error.is_none() && shutdown.error.is_none() {
                         if let Some(cache) = graph_cost_cache {
-                            match cache.save(&worker.scheduler) {
-                                Ok(n) if n > 0 && log_to_stderr => {
-                                    eprintln!("Scheduler graph costs saved: {n}")
+                            if cost_cache::profiler_active() {
+                                if log_to_stderr {
+                                    eprintln!(
+                                        "Scheduler graph cost cache save skipped: profiler environment detected"
+                                    );
                                 }
-                                Err(error) if log_to_stderr => {
-                                    eprintln!("warning: scheduler graph cost cache: {error}")
+                            } else {
+                                match cache.save(&worker.scheduler) {
+                                    Ok(n) if n > 0 && log_to_stderr => {
+                                        eprintln!("Scheduler graph costs saved: {n}")
+                                    }
+                                    Err(error) if log_to_stderr => {
+                                        eprintln!("warning: scheduler graph cost cache: {error}")
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }

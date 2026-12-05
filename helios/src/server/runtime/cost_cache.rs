@@ -21,6 +21,44 @@ use std::{
 type CacheResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SCHEMA: u32 = 2;
 const MAX_BYTES: u64 = 1024 * 1024;
+pub(crate) const COST_CACHE_ENV: &str = "FLARE_COST_CACHE";
+pub(super) const PROFILER_ENV_VARS: [&str; 3] = [
+    "NSYS_PROFILING_SESSION_ID",
+    "CUDA_INJECTION64_PATH",
+    "NVTX_INJECTION64_PATH",
+];
+
+fn parse_cost_cache_enabled(value: Option<&str>) -> bool {
+    let Some(raw) = value else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "none" | "no"
+    )
+}
+
+pub(super) fn cost_cache_enabled() -> bool {
+    let value = std::env::var(COST_CACHE_ENV).ok();
+    parse_cost_cache_enabled(value.as_deref())
+}
+
+fn profiler_active_in_env<F>(mut get_var: F) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    PROFILER_ENV_VARS
+        .iter()
+        .any(|name| get_var(name).is_some_and(|v| !v.trim().is_empty()))
+}
+
+pub(super) fn profiler_active() -> bool {
+    profiler_active_in_env(|name| std::env::var(name).ok())
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Scope {
@@ -203,8 +241,19 @@ impl Cache {
         Ok(count)
     }
 
+    fn write_records_if_unprofiled(
+        &self,
+        costs: &[(String, u64)],
+        profiled: bool,
+    ) -> CacheResult<usize> {
+        if profiled {
+            return Ok(0);
+        }
+        self.write_records(costs)
+    }
+
     pub(super) fn save(&self, scheduler: &RequestScheduler) -> CacheResult<usize> {
-        self.write_records(&scheduler.retained_graph_costs())
+        self.write_records_if_unprofiled(&scheduler.retained_graph_costs(), profiler_active())
     }
 }
 
@@ -303,5 +352,37 @@ mod tests {
         assert!(cache.read_records().is_err());
         fs::write(&cache.path, vec![0; MAX_BYTES as usize + 1]).unwrap();
         assert!(cache.read_records().is_err());
+    }
+
+    #[test]
+    fn cost_cache_env_opt_out_and_profiler_auto_skip() {
+        assert!(parse_cost_cache_enabled(None));
+        assert!(parse_cost_cache_enabled(Some("")));
+        assert!(parse_cost_cache_enabled(Some("1")));
+        assert!(parse_cost_cache_enabled(Some("true")));
+        assert!(!parse_cost_cache_enabled(Some("0")));
+        assert!(!parse_cost_cache_enabled(Some("false")));
+        assert!(!parse_cost_cache_enabled(Some("OFF")));
+        assert!(!parse_cost_cache_enabled(Some("none")));
+        assert!(!parse_cost_cache_enabled(Some("no")));
+
+        assert!(!profiler_active_in_env(|_| None));
+        assert!(!profiler_active_in_env(|_| Some("   ".into())));
+        for var in PROFILER_ENV_VARS {
+            assert!(
+                profiler_active_in_env(|name| (name == var).then(|| "1".into())),
+                "{var} must trigger profiler auto-skip"
+            );
+        }
+
+        let (_directory, cache) = fixture();
+        let baseline = vec![("Decode:1".into(), 100)];
+        assert_eq!(cache.write_records_if_unprofiled(&baseline, false).unwrap(), 1);
+        assert_eq!(cache.read_records().unwrap(), Some(baseline.clone()));
+
+        // Under profiler, save must auto-skip and leave the clean baseline untouched.
+        let inflated = vec![("Decode:1".into(), 999)];
+        assert_eq!(cache.write_records_if_unprofiled(&inflated, true).unwrap(), 0);
+        assert_eq!(cache.read_records().unwrap(), Some(baseline));
     }
 }
