@@ -912,7 +912,7 @@ class ForwardCache:
         key = hashlib.sha256(pickle.dumps((namespace, options, _b12x_forward_env(), torch_key(),
             runtime_patches.identity(), properties.name, properties.major, properties.minor,
             properties.multi_processor_count)))
-        from .source_identity import _EXTRA_ROOTS, forward_source_identity
+        from .source_identity import current_source_roots, forward_source_identity
 
         ignition_root = Path(__file__).resolve().parents[1]
         excluded_dirs = [ignition_root / entry for entry in _COMMAND_SOURCES if not entry.endswith('.py')]
@@ -926,7 +926,7 @@ class ForwardCache:
             Path(flashinfer.__file__).resolve().parent,
             excluded_directories=excluded_dirs,
             excluded_files=excluded_files,
-            extra_roots=_EXTRA_ROOTS.get(),
+            extra_roots=current_source_roots(),
         )
         key.update(b'\0sources\0' + bytes.fromhex(sources_digest))
         root = DEFAULT_CACHE_ROOT if root is None else Path(root)
@@ -985,9 +985,9 @@ class ForwardCache:
         returned as a ``DeferredCompiledForward`` instead of retaining every
         compiled graph, guard tree, and CUDA module in host memory at once.
         """
-        # Compiler workers own parallel compilation; artifact binding needs no second worker pool.
+        # Allow fallback/binding compilation to parallelize up to the host CPU budget.
         lock = nullcontext() if _locked else self._publication_lock(coordinator)
-        with lock, torch._inductor.config.patch(compile_threads=1):
+        with lock, torch._inductor.config.patch(compile_threads=min(24, os.cpu_count() or 1)):
             return self._prepare_many(functions, signatures, progress=progress,
                                       coordinator=coordinator, materialize=materialize, warmup=warmup,
                                       before_run=before_run, stream=stream)

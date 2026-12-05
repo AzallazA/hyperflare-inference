@@ -180,9 +180,9 @@ def prepare_recipe(prepare, snapshot, plan, **options):
         values = {field.name: getattr(root, field.name) for field in fields(root) if field.name != "recipe"}
         values["checkpoint"] = replace(plan.checkpoint,
             scale_compressed_device_bytes=dict(plan.checkpoint.scale_compressed_device_bytes))
-        from .source_identity import _EXTRA_ROOTS
+        from .source_identity import current_source_roots
 
-        extra_roots = _EXTRA_ROOTS.get()
+        extra_roots = current_source_roots()
         try:
             for replica in range(1, replicas):
                 gpus = plan.tuning_gpus[replica * plan.world_size:(replica + 1) * plan.world_size]

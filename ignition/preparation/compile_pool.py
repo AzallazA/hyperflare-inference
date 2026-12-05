@@ -21,8 +21,8 @@ from .host_memory import COMPILE_HEADROOM_BYTES, cpu_workers, device_memory_info
 
 # Device memory one compiler worker can hold: its CUDA context plus Inductor's constant folding.
 _WORKER_DEVICE_BYTES = 2 << 30
-# A discrete GPU's worker holds only device memory, about 0.7 GiB for Kimi K3's 93-layer forwards.
-_DISCRETE_WORKER_DEVICE_BYTES = 1 << 30
+# A discrete GPU worker holds only device memory (~672 MiB measured for CUDA context and Inductor constant folding).
+_DISCRETE_WORKER_DEVICE_BYTES = 704 << 20
 _DEFAULT_MAX_WORKERS = 8
 
 
@@ -66,9 +66,15 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     shared = torch.cuda.get_device_properties(device).is_integrated
     device_bytes = _WORKER_DEVICE_BYTES if shared else (_DISCRETE_WORKER_DEVICE_BYTES
         if forward_worker_device_bytes is None else forward_worker_device_bytes)
-    # Compiler workers exit before graph capture begins; when the TP3 fork explicitly
-    # sizes discrete-GPU worker VRAM, do not subtract post-compile chunk-capture headroom.
-    device_headroom = headroom_bytes if (shared or forward_worker_device_bytes is None) else min(headroom_bytes, 256 << 20)
+    # Integrated GPUs share physical memory with the host; discrete compile workers exit before
+    # runtime allocations, so cap their device-side reserve at 1 GiB (or 256 MiB when the TP3
+    # fork explicitly sizes discrete-GPU worker VRAM).
+    if shared:
+        device_headroom = headroom_bytes
+    elif forward_worker_device_bytes is not None:
+        device_headroom = min(headroom_bytes, 256 << 20)
+    else:
+        device_headroom = min(headroom_bytes, 1024 << 20)
     forward = host_memory.FORWARD_WORKER_BYTES if forward_worker_bytes is None else forward_worker_bytes
     worker_bytes = forward + (device_bytes if shared else 0)
     headroom = max(compile_headroom_bytes, headroom_bytes if shared else 0)
@@ -177,8 +183,14 @@ class CompilePool:
         if type(workers) is not int or workers < 1:
             raise ValueError("forward compiler pool requires a positive admitted worker count")
         self.workers = workers
-        # Nested Inductor pools would escape the host's admitted process budget.
-        self.options = dict(options, compile_threads=1)
+        # Partition CPU compile threads across admitted workers and use Inductor's subprocess
+        # pool on POSIX because CompilePool workers run inside spawned SubprocPool processes.
+        cpu_count = os.cpu_count() if hasattr(os, "cpu_count") else None
+        inner_threads = max(1, min(8, (cpu_count or 1) // max(1, self.workers)))
+        worker_options = dict(options, compile_threads=inner_threads)
+        if os.name != "nt":
+            worker_options["worker_start_method"] = "subprocess"
+        self.options = worker_options
 
     def submit(self, forward, path):
         from .forward_metadata import dumps
@@ -188,7 +200,7 @@ class CompilePool:
     def submit_payload(self, payload, path):
         """Compile a forward serialized by `forward_metadata.dumps`, possibly on another rank, into `path`."""
         from torch._inductor.compile_worker.subproc_pool import SubprocKind, SubprocPool
-        from .source_identity import _EXTRA_ROOTS
+        from .source_identity import current_source_roots
 
         if self.pool is None:
             runtime_patches.apply()
@@ -196,7 +208,7 @@ class CompilePool:
                 self.pool = ProcessPoolExecutor(self.workers, mp_context=multiprocessing.get_context("spawn"))
             else:
                 self.pool = SubprocPool(self.workers, kind=SubprocKind.SPAWN)
-        extra_roots = tuple((label, str(root)) for label, root in _EXTRA_ROOTS.get())
+        extra_roots = tuple((label, str(root)) for label, root in current_source_roots())
         return self.pool.submit(_compile_forward, payload, self.device, self.options, str(path),
                                 torch.get_num_threads(), torch.is_grad_enabled(), extra_roots)
 
