@@ -2020,12 +2020,19 @@ impl Transfers {
             unsafe {
                 if let Some((free_gpu, _)) = &transfer.host_free {
                     // Signal CPU reader once inputs_ready completes so mapped-host delivery
-                    // never overwrites tables still read by the preceding graph.
-                    transfer.stream.write_value(*free_gpu, sequence as u32)?;
+                    // never overwrites tables still read by the preceding graph, then wait
+                    // for staged rows in one batched stream MemOp submission when supported.
+                    transfer.stream.write_then_wait_value(
+                        *free_gpu,
+                        sequence as u32,
+                        transfer.flags[frame],
+                        generation,
+                    )?;
+                } else {
+                    transfer
+                        .stream
+                        .wait_value(transfer.flags[frame], generation)?;
                 }
-                transfer
-                    .stream
-                    .wait_value(transfer.flags[frame], generation)?;
                 if !transfer.weights_host {
                     transfer.stream.upload(
                         transfer.weights,

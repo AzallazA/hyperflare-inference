@@ -1273,17 +1273,26 @@ impl Transfers {
             })
             .map_err(|_| "host embedding gather worker disconnected")?;
 
+        // SAFETY: `stream_free_word` (when present), `ready_frames[frame]`, and `ready_event`
+        // remain owned until `drain()` synchronizes `self.stream`.
         if let Some((free_gpu, _)) = &self.stream_free_word {
             self.stream.wait(inputs_ready)?;
-            // SAFETY: `stream_free_word` stays alive until `drain()` synchronizes `self.stream`.
             unsafe {
-                self.stream.write_value(*free_gpu, sequence as u32)?;
+                self.stream.write_then_wait_value(
+                    *free_gpu,
+                    sequence as u32,
+                    self.ready_frames[frame].gpu_addr,
+                    generation,
+                )?;
+            }
+        } else {
+            unsafe {
+                self.stream
+                    .wait_value(self.ready_frames[frame].gpu_addr, generation)?;
             }
         }
-        // SAFETY: `ready_frames[frame]` and `ready_event` remain owned until drain completes.
+        // SAFETY: `ready_event` remains owned until drain completes.
         unsafe {
-            self.stream
-                .wait_value(self.ready_frames[frame].gpu_addr, generation)?;
             // The consuming graph is launched on `model` immediately after this call, before
             // any subsequent submission can re-record `ready_event`.
             self.stream.record_borrowed(self.ready_event)?;

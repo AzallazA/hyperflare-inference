@@ -5,7 +5,7 @@
  */
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use libloading::Library;
 
@@ -34,6 +34,7 @@ type EventRecord = unsafe extern "C" fn(Handle, Handle) -> c_int;
 type EventElapsed = unsafe extern "C" fn(*mut f32, Handle, Handle) -> c_int;
 type StreamWait = unsafe extern "C" fn(Handle, Handle, c_uint) -> c_int;
 type WaitValue = unsafe extern "C" fn(Handle, u64, u32, c_uint) -> c_int;
+type BatchMemOp = unsafe extern "C" fn(Handle, c_uint, *mut StreamBatchMemOpParams, c_uint) -> c_int;
 type HostPointer = unsafe extern "C" fn(*mut u64, Handle, c_uint) -> c_int;
 type PointerAttribute = unsafe extern "C" fn(*mut c_void, c_int, u64) -> c_int;
 type StreamCreatePriority = unsafe extern "C" fn(*mut Handle, c_uint, c_int) -> c_int;
@@ -148,6 +149,98 @@ struct AccessDescriptor {
 const SOURCE_ORDER_STREAM: c_int = 1;
 /// `CU_MEMHOSTREGISTER_PORTABLE`: the registration is visible to every context.
 const HOST_REGISTER_PORTABLE: c_uint = 0x1;
+
+const CU_STREAM_MEM_OP_WAIT_VALUE_32: c_uint = 1;
+const CU_STREAM_MEM_OP_WRITE_VALUE_32: c_uint = 2;
+const CU_STREAM_WAIT_VALUE_GEQ: c_uint = 1;
+const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0;
+const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
+const BATCH_MEMOP_HANDSHAKE_ENV: &str = "FLARE_BATCH_MEMOP_HANDSHAKE";
+
+/// `CUstreamMemOpWaitValueParams_st` / `CUstreamMemOpWriteValueParams_st` inside
+/// `CUstreamBatchMemOpParams_v1`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StreamBatchMemOpWaitWrite {
+    operation: c_uint,
+    _pad0: c_uint,
+    address: u64,
+    value: u64,
+    flags: c_uint,
+    _pad1: c_uint,
+    alias: u64,
+}
+
+/// `CUstreamBatchMemOpParams_v1` (`cuda.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+union StreamBatchMemOpParams {
+    wait_write: StreamBatchMemOpWaitWrite,
+    pad: [u64; 6],
+}
+
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<StreamBatchMemOpWaitWrite>() == 40);
+    assert!(align_of::<StreamBatchMemOpWaitWrite>() == 8);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, operation) == 0);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, address) == 8);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, value) == 16);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, flags) == 24);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, alias) == 32);
+    assert!(size_of::<StreamBatchMemOpParams>() == 48);
+    assert!(align_of::<StreamBatchMemOpParams>() == 8);
+};
+
+fn build_write_then_wait_batch(
+    write_word: usize,
+    write_value: u32,
+    wait_flag: usize,
+    wait_generation: u32,
+) -> [StreamBatchMemOpParams; 2] {
+    [
+        StreamBatchMemOpParams {
+            wait_write: StreamBatchMemOpWaitWrite {
+                operation: CU_STREAM_MEM_OP_WRITE_VALUE_32,
+                _pad0: 0,
+                address: write_word as u64,
+                value: u64::from(write_value),
+                flags: CU_STREAM_WRITE_VALUE_DEFAULT,
+                _pad1: 0,
+                alias: 0,
+            },
+        },
+        StreamBatchMemOpParams {
+            wait_write: StreamBatchMemOpWaitWrite {
+                operation: CU_STREAM_MEM_OP_WAIT_VALUE_32,
+                _pad0: 0,
+                address: wait_flag as u64,
+                value: u64::from(wait_generation),
+                flags: CU_STREAM_WAIT_VALUE_GEQ,
+                _pad1: 0,
+                alias: 0,
+            },
+        },
+    ]
+}
+
+fn parse_batch_memop_handshake(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+fn batch_memop_handshake_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var(BATCH_MEMOP_HANDSHAKE_ENV).ok();
+        parse_batch_memop_handshake(raw.as_deref())
+    })
+}
 /// `CU_DEVICE_ATTRIBUTE_INTEGRATED`: 1 when the GPU shares host memory and SoC power.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const ATTRIBUTE_INTEGRATED: c_int = 18;
@@ -203,6 +296,7 @@ struct Driver {
     stream_wait: StreamWait,
     wait_value: WaitValue,
     write_value: WaitValue,
+    batch_mem_op: Option<BatchMemOp>,
     host_pointer: HostPointer,
     pointer_attribute: PointerAttribute,
     stream_create_priority: StreamCreatePriority,
@@ -283,6 +377,10 @@ impl Driver {
                 stream_wait: symbol!("cuStreamWaitEvent"),
                 wait_value: symbol!("cuStreamWaitValue32_v2"),
                 write_value: symbol!("cuStreamWriteValue32_v2"),
+                batch_mem_op: library
+                    .get::<BatchMemOp>(b"cuStreamBatchMemOp_v2\0")
+                    .ok()
+                    .map(|f| *f),
                 host_pointer: symbol!("cuMemHostGetDevicePointer_v2"),
                 pointer_attribute: symbol!("cuPointerGetAttribute"),
                 stream_create_priority: symbol!("cuStreamCreateWithPriority"),
@@ -1102,6 +1200,39 @@ impl Stream {
         self.driver.check("cuStreamWriteValue32_v2", unsafe {
             (self.driver.write_value)(self.handle as Handle, word as u64, value, 0)
         })
+    }
+
+    /// Coalesce a stream-ordered 32-bit write followed by a 32-bit `GEQ` wait into one
+    /// `cuStreamBatchMemOp_v2` submission when supported and enabled by
+    /// `FLARE_BATCH_MEMOP_HANDSHAKE` (default on), falling back to sequential
+    /// `write_value` + `wait_value` with identical stream ordering.
+    /// Both mapped addresses must remain allocated until this stream drains.
+    pub(crate) unsafe fn write_then_wait_value(
+        &self,
+        write_word: usize,
+        write_value: u32,
+        wait_flag: usize,
+        wait_generation: u32,
+    ) -> Result<()> {
+        if batch_memop_handshake_enabled()
+            && let Some(batch) = self.driver.batch_mem_op
+        {
+            let mut ops =
+                build_write_then_wait_batch(write_word, write_value, wait_flag, wait_generation);
+            // SAFETY: `ops` matches `CUstreamBatchMemOpParams_v1`, `count = 2 < 256`,
+            // `flags = 0`, and both addresses remain mapped until this stream drains.
+            let status = unsafe { batch(self.handle as Handle, 2, ops.as_mut_ptr(), 0) };
+            if status == 0 {
+                return Ok(());
+            }
+            if status != CUDA_ERROR_NOT_SUPPORTED {
+                return self.driver.check("cuStreamBatchMemOp_v2", status);
+            }
+        }
+        unsafe {
+            self.write_value(write_word, write_value)?;
+            self.wait_value(wait_flag, wait_generation)
+        }
     }
 
     pub(crate) fn mapped_address(&self, host: &PinnedHost) -> Result<usize> {
@@ -2016,5 +2147,38 @@ mod tests {
                 .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn batch_memop_write_then_wait_matches_cuda_driver_abi() {
+        let ops = build_write_then_wait_batch(0x1122_3344_5566_7780, 42, 0x8899_aabb_ccdd_ee00, 9);
+        // SAFETY: `build_write_then_wait_batch` initializes the `wait_write` union variant.
+        unsafe {
+            let write = ops[0].wait_write;
+            assert_eq!(write.operation, CU_STREAM_MEM_OP_WRITE_VALUE_32);
+            assert_eq!(write.address, 0x1122_3344_5566_7780);
+            assert_eq!(write.value, 42);
+            assert_eq!(write.flags, CU_STREAM_WRITE_VALUE_DEFAULT);
+            assert_eq!(write.alias, 0);
+
+            let wait = ops[1].wait_write;
+            assert_eq!(wait.operation, CU_STREAM_MEM_OP_WAIT_VALUE_32);
+            assert_eq!(wait.address, 0x8899_aabb_ccdd_ee00);
+            assert_eq!(wait.value, 9);
+            assert_eq!(wait.flags, CU_STREAM_WAIT_VALUE_GEQ);
+            assert_eq!(wait.alias, 0);
+        }
+    }
+
+    #[test]
+    fn batch_memop_handshake_env_defaults_on_and_honors_disable() {
+        assert!(parse_batch_memop_handshake(None));
+        assert!(parse_batch_memop_handshake(Some("")));
+        assert!(parse_batch_memop_handshake(Some("1")));
+        assert!(parse_batch_memop_handshake(Some("true")));
+        assert!(!parse_batch_memop_handshake(Some("0")));
+        assert!(!parse_batch_memop_handshake(Some("false")));
+        assert!(!parse_batch_memop_handshake(Some("OFF")));
+        assert!(!parse_batch_memop_handshake(Some(" no ")));
     }
 }
