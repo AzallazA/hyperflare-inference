@@ -673,6 +673,7 @@ pub struct RequestScheduler {
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
+    reclaimed_snapshot_pages: Vec<u32>,
     /// Released alias pages whose bytes are snapshot rows, not KV, until cleared.
     page_holds_row_bytes: Vec<bool>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
@@ -777,6 +778,7 @@ impl RequestScheduler {
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
+            reclaimed_snapshot_pages: Vec::new(),
             page_holds_row_bytes: vec![false; limits.pages as usize],
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             retired: Vec::new(),

@@ -1544,18 +1544,24 @@ impl<'a> Worker<'a> {
             .and_then(|binding| ReadAhead::new(&binding.shared, self.config.limits.max_active));
         let mut idle_polls = 0u32;
         while !self.stop.load(Ordering::Acquire) {
-            let std::ops::ControlFlow::Continue(mut progress) = self.admit()? else {
+            let std::ops::ControlFlow::Continue(mut progress) =
+                self.admit_with_executor(Some(executor))?
+            else {
                 return Ok(());
             };
             if let Some(completion) = executor.poll()? {
                 let kind = executor.manifest().graphs[completion.graph_index].kind;
                 // TP3 fork: an encoder-only twin completes its Prefill step (checked in `complete`).
                 self.complete(kind, completion)?;
+                self.zero_reclaimed_kv_pages(executor)?;
                 progress = true;
             }
             progress |= self.publish()?;
+            self.zero_reclaimed_kv_pages(executor)?;
             progress |= self.service_store()?;
+            self.zero_reclaimed_kv_pages(executor)?;
             let (step, planned) = self.plan()?;
+            self.zero_reclaimed_kv_pages(executor)?;
             progress |= planned;
             if let Some(step) = step {
                 progress |= self.submit(executor, &step)?;
@@ -1726,7 +1732,23 @@ impl<'a> Worker<'a> {
         Ok(progress)
     }
 
+    fn zero_reclaimed_kv_pages(&mut self, executor: &mut RankExecutor) -> Result<()> {
+        let pages = self.scheduler.take_reclaimed_snapshot_pages();
+        if !pages.is_empty() {
+            executor.zero_kv_pages(&pages)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
+        self.admit_with_executor(None)
+    }
+
+    fn admit_with_executor(
+        &mut self,
+        mut executor: Option<&mut RankExecutor>,
+    ) -> Result<std::ops::ControlFlow<(), bool>> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         let mut progress = self.complete_image_preparation()?;
@@ -1778,6 +1800,9 @@ impl<'a> Worker<'a> {
                 self.scheduler.cancel(active.request)?;
                 progress = true;
             }
+        }
+        if let Some(executor) = executor.as_deref_mut() {
+            self.zero_reclaimed_kv_pages(executor)?;
         }
         while self.scheduler.has_available_slot() {
             let now = std::time::Instant::now();
@@ -1858,11 +1883,22 @@ impl<'a> Worker<'a> {
                 incoming.prompt.grammar.is_some() && (!unmasked_reasoning || !speculative);
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
+            let mut zero_error = None;
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
+                let mut zero_pages = |pages: &[u32]| {
+                    if let Some(executor) = executor.as_deref_mut()
+                        && let Err(error) = executor.zero_kv_pages(pages)
+                    {
+                        zero_error = Some(error.clone());
+                        return Err(error);
+                    }
+                    Ok(())
+                };
                 admit_with_host_store(
                     &mut self.scheduler,
+                    &mut zero_pages,
                     store.as_mut(),
                     HostAdmissionProbe {
                         spec,
@@ -1893,6 +1929,9 @@ impl<'a> Worker<'a> {
                     checkpoint_accounting,
                 )
             };
+            if let Some(error) = zero_error {
+                return Err(error);
+            }
             let handle = match admission {
                 Ok(handle) => handle,
                 // Pages are short: wait for running requests to finish or yield theirs.
@@ -2068,6 +2107,9 @@ impl<'a> Worker<'a> {
                 pending_grammar_park: None,
             });
             progress = true;
+        }
+        if let Some(executor) = executor.as_deref_mut() {
+            self.zero_reclaimed_kv_pages(executor)?;
         }
         if self.preparing_image.is_none() {
             if let Some(preparation) = &self.image_preparation {
@@ -3164,6 +3206,7 @@ impl<'a> Worker<'a> {
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
         self.reserve_and_pack(step, fence)?;
+        self.zero_reclaimed_kv_pages(executor)?;
         let graph = crate::model::catalog::select_shape_with_drafts(
             self.config,
             executor.manifest(),
@@ -3864,6 +3907,7 @@ struct HostAdmissionProbe<'a> {
 /// checkpoint, and start a restore when the transfer beats recomputation.
 fn admit_with_host_store(
     scheduler: &mut RequestScheduler,
+    mut zero_kv_pages: impl FnMut(&[u32]) -> Result<()>,
     store: &mut dyn flare_selene::HostStore,
     probe: HostAdmissionProbe<'_>,
     prefill_rate: f64,
@@ -4002,6 +4046,10 @@ fn admit_with_host_store(
         let key = ticket.key;
         let row_only = hit.pages == 0;
         let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
+        let reclaimed = scheduler.take_reclaimed_snapshot_pages();
+        if !reclaimed.is_empty() {
+            zero_kv_pages(&reclaimed)?;
+        }
         if row_only {
             row_restore_latency.start(key, source);
         }
