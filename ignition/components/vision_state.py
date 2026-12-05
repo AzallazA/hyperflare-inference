@@ -7,8 +7,6 @@ from dataclasses import dataclass
 
 import torch
 
-from ignition.preparation.persistent import persistent_full, persistent_zeros
-
 
 @dataclass(frozen=True)
 class PrefillVisionInputs:
@@ -17,8 +15,8 @@ class PrefillVisionInputs:
 
     @classmethod
     def allocate(cls, tokens, device):
-        return cls(persistent_full((tokens,), -1, torch.int32, device),
-                   persistent_full((1,), -1, torch.int32, device))
+        return cls(torch.full((tokens,), -1, dtype=torch.int32, device=device),
+                   torch.full((1,), -1, dtype=torch.int32, device=device))
 
     def buffers(self):
         return {name: getattr(self, name) for name in self.__dataclass_fields__}
@@ -32,10 +30,10 @@ class VisionState:
         from .capacity import image_capacity
 
         self.feature_slot = prefill.vision_feature_slot
-        self.arena = persistent_zeros((image_capacity(requests.capacity, image_slots), features, hidden),
-                                      torch.bfloat16, device)
-        self.generation = persistent_zeros(requests.capacity, torch.int64, device)
-        self.count = persistent_zeros(requests.capacity, torch.int32, device)
+        self.arena = torch.zeros((image_capacity(requests.capacity, image_slots), features, hidden),
+                                 dtype=torch.bfloat16, device=device)
+        self.generation = torch.zeros(requests.capacity, dtype=torch.int64, device=device)
+        self.count = torch.zeros(requests.capacity, dtype=torch.int32, device=device)
 
     def validate_prefill(self, tokens, lengths):
         b = self.inputs

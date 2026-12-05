@@ -10,7 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ignition.preparation.persistent import persistent_empty, persistent_full, persistent_zeros
+from ignition.preparation.persistent import persistent_empty
 
 from .capacity import MAX_CONCURRENCY
 from .sampling import _check_tensor, _compile
@@ -50,13 +50,13 @@ class StateCommands:
     def allocate(cls, device, *, capacity=4):
         if type(capacity) is not int or not 1 <= capacity <= MAX_CONCURRENCY:
             raise ValueError(f"state command capacity must be an integer in [1, {MAX_CONCURRENCY}]")
-        return cls(persistent_full((capacity,), -1, torch.int64, device),
-                   persistent_full((capacity,), -1, torch.int64, device),
-                   persistent_full((capacity,), -1, torch.int64, device),
-                   persistent_zeros(capacity, torch.int32, device),
-                   persistent_full((capacity,), -1, torch.int64, device),
-                   persistent_zeros(1, torch.int32, device),
-                   persistent_zeros(capacity, torch.int32, device))
+        return cls(torch.full((capacity,), -1, dtype=torch.int64, device=device),
+                   torch.full((capacity,), -1, dtype=torch.int64, device=device),
+                   torch.full((capacity,), -1, dtype=torch.int64, device=device),
+                   torch.zeros(capacity, dtype=torch.int32, device=device),
+                   torch.full((capacity,), -1, dtype=torch.int64, device=device),
+                   torch.zeros(1, dtype=torch.int32, device=device),
+                   torch.zeros(capacity, dtype=torch.int32, device=device))
 
     def buffers(self):
         """Fixed native upload names; validation errors are device-owned output."""

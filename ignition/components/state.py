@@ -11,8 +11,6 @@ import torch
 import triton
 import triton.language as tl
 
-from ignition.preparation.persistent import persistent_empty
-
 
 @dataclass(frozen=True)
 class StateRegion:
@@ -88,9 +86,7 @@ class StateStorage:
         backing = (torch.zeros((slots, layout.row_bytes), dtype=torch.uint8, device=device) if storage is None else
             storage.device_allocate("continuations", (slots, layout.row_bytes), torch.uint8, group="STATE_ROWS",
                                     maximum=maximum_slots, units=backed_slots))
-        memory_capacity = persistent_empty((2,), torch.int64, device)
-        memory_capacity.copy_(torch.tensor([backed_slots, 0], dtype=torch.int64))
-        return cls(backing, layout, memory_capacity)
+        return cls(backing, layout, torch.tensor([backed_slots, 0], dtype=torch.int64, device=device))
 
     def region(self, name):
         region = self.layout.region(name)

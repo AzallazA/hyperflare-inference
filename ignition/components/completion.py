@@ -10,7 +10,7 @@ import torch
 
 from ignition.components.capacity import completion_token_capacity
 from ignition.preparation.disposable import storage_ranges
-from ignition.preparation.persistent import persistent_full, persistent_zeros
+from ignition.preparation.persistent import persistent_zeros
 
 MAX_TOP_LOGPROBS = 20
 MAX_LOGPROB_TOKEN_IDS = 128
@@ -57,12 +57,12 @@ class CompletionOutputs:
         if type(generation_logprobs) is not bool:
             raise TypeError("generation_logprobs must be a boolean")
         logprob = generation_logprobs
-        return cls(persistent_zeros(shape, torch.int64, device),
-            persistent_zeros((frames, slots, tokens, LOGPROB_FIELDS), torch.int32, device) if logprob else None,
-            persistent_zeros(slots, torch.int32, device) if logprob else None,
-            persistent_zeros((slots, MAX_LOGPROB_TOKEN_IDS), torch.int32, device) if logprob else None,
-            persistent_zeros(slots, torch.int32, device) if logprob else None,
-            persistent_full((frames, slots, tokens - 1), -1., torch.float32, device) if tokens > 1 else None)
+        return cls(torch.zeros(shape, dtype=torch.int64, device=device),
+            torch.zeros((frames, slots, tokens, LOGPROB_FIELDS), dtype=torch.int32, device=device) if logprob else None,
+            torch.zeros(slots, dtype=torch.int32, device=device) if logprob else None,
+            torch.zeros((slots, MAX_LOGPROB_TOKEN_IDS), dtype=torch.int32, device=device) if logprob else None,
+            torch.zeros(slots, dtype=torch.int32, device=device) if logprob else None,
+            torch.full((frames, slots, tokens - 1), -1., dtype=torch.float32, device=device) if tokens > 1 else None)
 
     @property
     def token_capacity(self):
