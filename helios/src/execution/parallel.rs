@@ -337,6 +337,11 @@ impl TensorParallelExecutor {
         Ok(false)
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
     pub fn next_fence(&self) -> Result<Fence> {
         if let Some(error) = &self.poison {
             return Err(error.clone());

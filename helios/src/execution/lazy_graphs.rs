@@ -40,12 +40,12 @@ use crate::cache::Fence;
 
 /// Toggle deferred instantiation/upload for all lazy graphs (`1` default, `0` eager).
 pub const LAZY_PREFILL_GRAPHS_ENV: &str = "FLARE_LAZY_PREFILL_GRAPHS";
-/// Maximum concurrently uploaded lazy prefill/vision `CUgraphExec`s per rank (`3` default, `3..=64`).
-/// Wave 28 FC28-1 / PF28-2: With `prefill18432` pinned eager and async remainder prewarming behind
-/// in-flight prefill chunks, 3 lazy prefill slots @ 9 MiB cap (27 MiB reserve) covers hot tails
-/// while saving 9 MiB/GPU vs Wave 27's 4 slots. Tunable via `FLARE_LAZY_PREFILL_CACHE_SLOTS`.
+/// Maximum concurrently uploaded lazy prefill/vision `CUgraphExec`s per rank (`4` default, `3..=64`).
+/// Wave 29 FC29-2: 4 lazy prefill slots @ 9 MiB cap (36 MiB reserve) ensures 3 warm slots + 1
+/// idle-evicted free slot so in-flight `prewarm()` NEVER calls synchronous `cuGraphExecDestroy`
+/// while a GPU graph is running. Tunable via `FLARE_LAZY_PREFILL_CACHE_SLOTS`.
 pub const LAZY_PREFILL_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_PREFILL_CACHE_SLOTS";
-pub const DEFAULT_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
+pub const DEFAULT_LAZY_PREFILL_CACHE_SLOTS: usize = 4;
 pub const MIN_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
 pub const MAX_LAZY_PREFILL_CACHE_SLOTS: usize = 64;
 
@@ -83,14 +83,15 @@ pub const LAZY_SPEC_GRAPHS_ENV: &str = "FLARE_LAZY_SPEC_GRAPHS";
 /// Optional batch-capacity ceiling (`N >= 0`) overriding `HotOnly`: keeps speculative graphs
 /// with `batch_capacity <= N` eager and defers `batch_capacity > N`.
 pub const LAZY_SPEC_MAX_EAGER_BATCH_ENV: &str = "FLARE_LAZY_SPEC_MAX_EAGER_BATCH";
-/// Maximum concurrently uploaded lazy speculative `CUgraphExec`s per rank (`12` default, `10`
+/// Maximum concurrently uploaded lazy speculative `CUgraphExec`s per rank (`18` default, `10`
 /// compact default when `<= 30` deferred speculative graphs; `3..=64` via
 /// `FLARE_LAZY_SPEC_CACHE_SLOTS`).
-/// Wave 28 FC28-1: With persisted learned graph costs (`#301`) and compact Wave 28 speculative
-/// budgets preventing cold thrashing, 12 slots (10 for compact `<= 30` deferred catalogs) saves
-/// 24–28 MiB/GPU vs Wave 27's 77–79 MiB reserve while keeping `FLARE_LAZY_ASYNC_DESTROY=0`.
+/// Wave 29 PF29-3: Raise default to 18 slots for full catalogs (`> 30` deferred spec graphs, e.g.
+/// DS41 124-graph / 54 lazy spec graphs) to eliminate `C=16` lazy spec eviction thrash while
+/// keeping `COMPACT_LAZY_SPEC_CACHE_SLOTS = 10` for compact `<= 30` deferred catalogs and
+/// `FLARE_LAZY_ASYNC_DESTROY=0`.
 pub const LAZY_SPEC_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_SPEC_CACHE_SLOTS";
-pub const DEFAULT_LAZY_SPEC_CACHE_SLOTS: usize = 12;
+pub const DEFAULT_LAZY_SPEC_CACHE_SLOTS: usize = 18;
 pub const COMPACT_LAZY_SPEC_CACHE_SLOTS: usize = 10;
 pub const COMPACT_LAZY_SPEC_GRAPH_THRESHOLD: usize = 30;
 /// Per-slot VRAM safety cap (MiB) for lazy speculative graphs (`3` default, `2..=32`).
@@ -659,32 +660,52 @@ impl<H: Copy> LazyGraphCache<H> {
             .any(|entry| entry.graph_index == graph_index)
     }
 
-    /// True if `graph_index` is uncached and can be prewarmed without blocking on any in-flight
-    /// frame (either a free slot exists, or the deterministic victim has `last_fence <= safe_completed`).
-    pub(crate) fn can_prewarm(&self, graph_index: usize, safe_completed: Fence) -> bool {
-        if self.max_slots == 0 || self.contains(graph_index) {
-            return false;
-        }
-        if self.entries.len() < self.max_slots {
-            return true;
-        }
-        let victim_pos = self.select_victim_pos();
-        self.entries[victim_pos].last_fence <= safe_completed
+    /// True if `graph_index` is uncached and a free slot exists so prewarming will NEVER call
+    /// synchronous `cuGraphExecDestroy` while a GPU graph is running (Wave 29 FC29-2).
+    pub(crate) fn can_prewarm(&self, graph_index: usize, _safe_completed: Fence) -> bool {
+        self.max_slots > 0 && self.entries.len() < self.max_slots && !self.contains(graph_index)
     }
 
-    /// Pre-instantiate and cache `graph_index` ahead of launch while another frame is in-flight,
-    /// destroying any evicted victim synchronously *before* instantiating (respecting
-    /// `FLARE_LAZY_ASYNC_DESTROY=0`) and NEVER calling stream synchronization.
+    /// True if the cache is full (`len >= max_slots`) and should proactively evict one
+    /// LRU/aged-LFU victim while the GPU is completely idle (`outstanding == 0`) so the next
+    /// in-flight `prewarm()` always has a free slot without blocking on `cuGraphExecDestroy`.
+    pub(crate) fn needs_idle_evict(&self) -> bool {
+        self.max_slots > 0 && self.entries.len() >= self.max_slots
+    }
+
+    /// Proactively evict one LRU/aged-LFU victim (`max_slots -> max_slots - 1`) while the GPU
+    /// is idle (`outstanding == 0`), destroying its handle synchronously. Returns `Ok(true)` if
+    /// a victim was evicted, or `Ok(false)` when a free slot already exists.
+    pub(crate) fn evict_one_idle<E, Destroy>(
+        &mut self,
+        destroy: Destroy,
+    ) -> std::result::Result<bool, E>
+    where
+        Destroy: FnOnce(H) -> std::result::Result<(), E>,
+    {
+        if !self.needs_idle_evict() {
+            return Ok(false);
+        }
+        let victim_pos = self.select_victim_pos();
+        let victim = self.entries.swap_remove(victim_pos);
+        self.age_entries();
+        destroy(victim.handle)?;
+        Ok(true)
+    }
+
+    /// Pre-instantiate and cache `graph_index` ahead of launch while another frame is in-flight.
     ///
+    /// Wave 29 FC29-2: Only runs when a free slot already exists (`entries.len() < max_slots`),
+    /// so `prewarm()` NEVER calls synchronous `cuGraphExecDestroy` while a GPU graph is executing.
     /// Inserts the prewarmed entry at `last_fence = Fence(0)` so it never displaces the 2
     /// in-flight frames from `PIPELINE_PROTECTED_RECENT`. Returns `Ok(true)` if instantiated,
-    /// `Ok(false)` if already cached or skipped because no completed victim is evictable.
+    /// `Ok(false)` if already cached or skipped because no free slot exists.
     pub(crate) fn prewarm<E, Inst, Destroy>(
         &mut self,
         graph_index: usize,
         safe_completed: Fence,
         instantiate: Inst,
-        destroy: Destroy,
+        _destroy: Destroy,
     ) -> std::result::Result<bool, E>
     where
         Inst: FnOnce() -> std::result::Result<H, E>,
@@ -693,12 +714,7 @@ impl<H: Copy> LazyGraphCache<H> {
         if !self.can_prewarm(graph_index, safe_completed) {
             return Ok(false);
         }
-        if self.entries.len() >= self.max_slots {
-            let victim_pos = self.select_victim_pos();
-            let victim = self.entries.swap_remove(victim_pos);
-            self.age_entries();
-            destroy(victim.handle)?;
-        }
+        debug_assert!(self.entries.len() < self.max_slots);
         let handle = instantiate()?;
         self.entries.push(CacheEntry {
             graph_index,
@@ -710,13 +726,14 @@ impl<H: Copy> LazyGraphCache<H> {
     }
 
     /// Deferred-destroy variant of [`Self::prewarm`] for explicit `FLARE_LAZY_ASYNC_DESTROY=1`.
+    /// Also gated on a free slot (`entries.len() < max_slots`) so no victim is evicted in flight.
     pub(crate) fn prewarm_deferred<E, Inst, FlushFn, Destroy>(
         &mut self,
         graph_index: usize,
         safe_completed: Fence,
         mut instantiate: Inst,
         mut flush_deferred: FlushFn,
-        destroy_sync: Destroy,
+        _destroy_sync: Destroy,
     ) -> std::result::Result<(bool, Option<H>), E>
     where
         Inst: FnMut() -> std::result::Result<H, E>,
@@ -726,14 +743,7 @@ impl<H: Copy> LazyGraphCache<H> {
         if !self.can_prewarm(graph_index, safe_completed) {
             return Ok((false, None));
         }
-        let evicted = if self.entries.len() >= self.max_slots {
-            let victim_pos = self.select_victim_pos();
-            let victim = self.entries.swap_remove(victim_pos);
-            self.age_entries();
-            Some(victim.handle)
-        } else {
-            None
-        };
+        debug_assert!(self.entries.len() < self.max_slots);
         match instantiate() {
             Ok(handle) => {
                 self.entries.push(CacheEntry {
@@ -742,13 +752,10 @@ impl<H: Copy> LazyGraphCache<H> {
                     last_fence: Fence(0),
                     hits: 1,
                 });
-                Ok((true, evicted))
+                Ok((true, None))
             }
             Err(_) => {
                 flush_deferred();
-                if let Some(victim_handle) = evicted {
-                    destroy_sync(victim_handle)?;
-                }
                 let handle = instantiate()?;
                 self.entries.push(CacheEntry {
                     graph_index,
@@ -1155,10 +1162,10 @@ mod tests {
 
     #[test]
     fn cache_slots_and_caps_parsing_default_and_clamp_to_safe_bounds() {
-        assert_eq!(parse_lazy_prefill_cache_slots(None), 3);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("")), 3);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("invalid")), 3);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("0")), 3);
+        assert_eq!(parse_lazy_prefill_cache_slots(None), 4);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("")), 4);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("invalid")), 4);
+        assert_eq!(parse_lazy_prefill_cache_slots(Some("0")), 4);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("1")), 3);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("2")), 3);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("3")), 3);
@@ -1166,10 +1173,11 @@ mod tests {
         assert_eq!(parse_lazy_prefill_cache_slots(Some("6")), 6);
         assert_eq!(parse_lazy_prefill_cache_slots(Some("999")), 64);
 
-        assert_eq!(parse_lazy_spec_cache_slots(None), 12);
+        assert_eq!(parse_lazy_spec_cache_slots(None), 18);
         assert_eq!(parse_lazy_spec_cache_slots_for(None, 28), 10);
         assert_eq!(parse_lazy_spec_cache_slots_for(None, 30), 10);
-        assert_eq!(parse_lazy_spec_cache_slots_for(None, 56), 12);
+        assert_eq!(parse_lazy_spec_cache_slots_for(None, 54), 18);
+        assert_eq!(parse_lazy_spec_cache_slots_for(None, 56), 18);
         assert_eq!(parse_lazy_spec_cache_slots_for(Some("16"), 28), 16);
         assert_eq!(parse_lazy_spec_cache_slots(Some("2")), 3);
         assert_eq!(parse_lazy_spec_cache_slots(Some("8")), 8);
@@ -1428,26 +1436,26 @@ mod tests {
         // Custom override (e.g. legacy 22 MiB/slot) honored cleanly.
         assert_eq!(lazy_graph_reserve_bytes_with_cap(&[100_000; 8], 3, 22), 66 << 20);
 
-        // DS41-scale speculative cache (12 slots default, 3 MiB/slot cap -> 36 MiB ceiling):
-        let spec12 = lazy_spec_reserve_bytes_with_cap(&[1800; 56], DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
-        assert_eq!(spec12, 36 << 20);
-        // DS41 ~650-700-node spec graphs (12 slots ~28 MiB) + 3x9 MiB prefill (27 MiB) -> 55 MiB
-        // (saving 24 MiB/GPU vs Wave 27's 79 MiB; compact 10 slots saves 28 MiB/GPU -> 51 MiB):
-        let spec12_ds41 = lazy_spec_reserve_bytes_with_cap(&[650; 56], DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
+        // DS41-scale speculative cache (18 slots default, 3 MiB/slot cap -> 54 MiB ceiling):
+        let spec18 = lazy_spec_reserve_bytes_with_cap(&[1800; 56], DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
+        assert_eq!(spec18, 54 << 20);
+        // DS41 ~650-node spec graphs (18 slots ~39 MiB) + 4x9 MiB prefill (36 MiB) -> ~75 MiB
+        // (compact 10 slots + 4x9 MiB prefill -> ~60 MiB):
+        let spec18_ds41 = lazy_spec_reserve_bytes_with_cap(&[650; 56], DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
         assert_eq!(
-            spec12_ds41,
-            12 * 650 * 2304 + 12 * (512 << 10) + (4 << 20)
+            spec18_ds41,
+            18 * 650 * 2304 + 18 * (512 << 10) + (4 << 20)
         );
-        let ds41_total_mib = (huge3 + spec12_ds41).div_ceil(1 << 20);
+        let ds41_total_mib = (huge4 + spec18_ds41).div_ceil(1 << 20);
         assert!(
-            (53..=57).contains(&ds41_total_mib),
-            "expected Wave 28 DS41 default reserve in 53..=57 MiB, got {ds41_total_mib} MiB"
+            (72..=77).contains(&ds41_total_mib),
+            "expected Wave 29 DS41 default reserve in 72..=77 MiB, got {ds41_total_mib} MiB"
         );
         let spec10_compact = lazy_spec_reserve_bytes_with_cap(&[650; 28], COMPACT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
-        let ds41_compact_mib = (huge3 + spec10_compact).div_ceil(1 << 20);
+        let ds41_compact_mib = (huge4 + spec10_compact).div_ceil(1 << 20);
         assert!(
-            (49..=53).contains(&ds41_compact_mib),
-            "expected Wave 28 compact DS41 reserve in 49..=53 MiB, got {ds41_compact_mib} MiB"
+            (58..=62).contains(&ds41_compact_mib),
+            "expected Wave 29 compact DS41 reserve in 58..=62 MiB, got {ds41_compact_mib} MiB"
         );
         // Small speculative graphs stay proportional below cap:
         // 3 * 512 * 2304 (3.375 MiB) + 3 * 0.5 MiB (1.5 MiB) + 4 MiB = 8.875 MiB.
@@ -1872,18 +1880,21 @@ mod tests {
     }
 
     #[test]
-    fn prewarm_instantiates_cold_graph_without_displacing_inflight_frames_and_hits_on_resolve() {
-        let mut cache = LazyGraphCache::<usize>::new(3);
+    fn prewarm_requires_free_slot_never_destroys_inflight_and_idle_evict_opens_slot() {
+        let mut cache = LazyGraphCache::<usize>::new(DEFAULT_LAZY_PREFILL_CACHE_SLOTS);
+        assert_eq!(DEFAULT_LAZY_PREFILL_CACHE_SLOTS, 4);
+        assert_eq!(DEFAULT_LAZY_SPEC_CACHE_SLOTS, 18);
+        assert_eq!(COMPACT_LAZY_SPEC_CACHE_SLOTS, 10);
         let mut created = Vec::new();
         let mut destroyed = Vec::new();
 
-        // Populate 3 slots at fences 1, 2, 3 (fence 2 & 3 still in flight, completed == 1).
-        for (idx, fence) in [(10, Fence(1)), (11, Fence(2)), (12, Fence(3))] {
+        // Populate all 4 slots at fences 1..=4 -> cache is now full.
+        for (idx, fence) in [(10, Fence(1)), (11, Fence(2)), (12, Fence(3)), (13, Fence(4))] {
             cache
                 .resolve::<&str, _, _, _>(
                     idx,
                     fence,
-                    Fence(1),
+                    Fence(fence.0.saturating_sub(2)),
                     || {
                         created.push(idx);
                         Ok(idx * 10)
@@ -1896,59 +1907,68 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.len(), 4);
+        assert!(cache.needs_idle_evict());
 
-        // If completed == 0, victim (idx 10 at Fence(1)) is still > completed -> prewarm skips cleanly!
-        assert!(!cache.can_prewarm(13, Fence(0)));
+        // Even when safe_completed == Fence(4) (all frames completed), a FULL cache must NOT
+        // prewarm in-flight so `cuGraphExecDestroy` is never called while a GPU graph is running!
+        assert!(!cache.can_prewarm(14, Fence(4)));
         let skipped = cache
             .prewarm::<&str, _, _>(
-                13,
-                Fence(0),
+                14,
+                Fence(4),
                 || {
-                    created.push(13);
-                    Ok(130)
+                    created.push(14);
+                    Ok(140)
                 },
-                |h| {
-                    destroyed.push(h);
-                    Ok(())
-                },
+                |_| panic!("prewarm must NEVER invoke synchronous destroy"),
             )
             .unwrap();
         assert!(!skipped);
         assert!(destroyed.is_empty());
 
-        // Once safe_completed == Fence(1), victim (idx 10) is safely completed while 11 & 12 are protected.
-        assert!(cache.can_prewarm(13, Fence(1)));
+        // While idle (outstanding == 0), proactive idle eviction frees 1 slot (4 -> 3)
+        // by evicting LRU victim (idx 10 -> handle 100) while keeping 11, 12, 13 warm.
+        assert!(cache.evict_one_idle::<&str, _>(|h| {
+            destroyed.push(h);
+            Ok(())
+        }).unwrap());
+        assert_eq!(cache.len(), 3);
+        assert_eq!(destroyed, vec![100]);
+        assert!(!cache.needs_idle_evict());
+        // Calling idle eviction again when a free slot already exists is a no-op.
+        assert!(!cache.evict_one_idle::<&str, _>(|_| panic!("must not evict below max_slots - 1")).unwrap());
+
+        // Now a free slot exists -> in-flight prewarm instantiates idx 14 with ZERO destroy calls!
+        assert!(cache.can_prewarm(14, Fence(2)));
         let warmed = cache
             .prewarm::<&str, _, _>(
-                13,
-                Fence(1),
+                14,
+                Fence(2),
                 || {
-                    created.push(13);
-                    Ok(130)
+                    created.push(14);
+                    Ok(140)
                 },
-                |h| {
-                    destroyed.push(h);
-                    Ok(())
-                },
+                |_| panic!("prewarm must NEVER invoke synchronous destroy"),
             )
             .unwrap();
         assert!(warmed);
-        assert_eq!(destroyed, vec![100]);
-        assert!(cache.contains(13));
-        assert!(cache.contains(11));
+        assert_eq!(cache.len(), 4);
+        assert!(cache.contains(14));
         assert!(cache.contains(12));
+        assert!(cache.contains(13));
+        assert!(cache.needs_idle_evict());
 
         // Re-prewarming an already-warm graph is a no-op.
-        assert!(!cache.can_prewarm(13, Fence(1)));
+        assert!(!cache.can_prewarm(14, Fence(2)));
 
-        // Subsequent resolve at Fence(4) is a warm hit (zero extra instantiate calls!).
+        // Subsequent resolve at Fence(5) is a warm hit (zero extra instantiate calls!).
         let before = created.len();
         let handle = cache
             .resolve::<&str, _, _, _>(
-                13,
-                Fence(4),
-                Fence(2),
+                14,
+                Fence(5),
+                Fence(3),
                 || {
                     created.push(999);
                     Ok(999)
@@ -1957,7 +1977,7 @@ mod tests {
                 |_| Ok(()),
             )
             .unwrap();
-        assert_eq!(handle, 130);
+        assert_eq!(handle, 140);
         assert_eq!(created.len(), before);
     }
 }

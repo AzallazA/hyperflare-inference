@@ -8366,6 +8366,33 @@ fn terminal_prefill_pipelines_behind_nonfeedback_prefill_and_blocks_following() 
         "probe TerminalPrefill must still drain queue for isolated probe timing"
     );
     assert!(s.commit(&stale_term, Fence(pf.0 + 1)).is_err());
+
+    // 5) Wave 29 FC29-2: `prefill_prewarm_hints` only emits `lookahead=0` (immediate next chunk),
+    //    never jumping ahead to `lookahead=1` while `lookahead=0` is awaiting launch!
+    let mut s = make_scheduler();
+    // 12288 prompt -> 3 chunks of 4096: Chunk 1 Prefill(0..4096), Chunk 2 Prefill(4096..8192),
+    // Chunk 3 TerminalPrefill(8192..12288).
+    let h_multi = add(&mut s, 5, 12288, 16);
+    initialize(&mut s, h_multi);
+    let c1 = s.phase_plan(GraphKind::Prefill, Some(h_multi));
+    let fc1 = Fence(s.submitted.0 + 1);
+    s.commit(&c1, fc1).unwrap();
+    let hints_c1 = s.prefill_prewarm_hints();
+    assert_eq!(
+        hints_c1.len(),
+        1,
+        "must only emit lookahead=0 (Chunk 2 Prefill), never lookahead=1 (Chunk 3 TerminalPrefill): {hints_c1:?}"
+    );
+    assert_eq!(hints_c1[0].kind, GraphKind::Prefill);
+    assert_eq!(hints_c1[0].start_position, 4096);
+    // Once Chunk 2 is submitted into frame 2, Chunk 3 (TerminalPrefill) becomes lookahead=0!
+    let c2 = s.phase_plan(GraphKind::Prefill, Some(h_multi));
+    let fc2 = Fence(fc1.0 + 1);
+    s.commit(&c2, fc2).unwrap();
+    let hints_c2 = s.prefill_prewarm_hints();
+    assert_eq!(hints_c2.len(), 1);
+    assert_eq!(hints_c2[0].kind, GraphKind::TerminalPrefill);
+    assert_eq!(hints_c2[0].start_position, 8192);
 }
 
 #[test]

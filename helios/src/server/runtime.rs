@@ -1710,6 +1710,12 @@ impl<'a> Worker<'a> {
                 } else {
                     idle_polls = 0;
                     self.scheduler.assert_idle()?;
+                    // Wave 29 FC29-2: Proactively evict one LRU prefill victim while idle
+                    // (`outstanding == 0`) so the next in-flight prewarm has a free slot
+                    // without ever calling synchronous `cuGraphExecDestroy` during execution.
+                    if crate::execution::lazy_prewarm_prefill_enabled() {
+                        let _ = executor.evict_idle_prefill()?;
+                    }
                     let wait = self.idle_wait();
                     match self.receiver.recv_timeout(wait) {
                         Ok(request) => self.enqueue(request),

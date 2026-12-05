@@ -2276,6 +2276,48 @@ impl GraphExecutor {
         result
     }
 
+    /// True when the GPU is completely idle (`outstanding() == 0`) and the lazy prefill cache is
+    /// full (`len >= max_slots`) so one victim should be proactively evicted (`max_slots -> max_slots - 1`)
+    /// to keep a free slot ready for the next in-flight `prewarm()` without `cuGraphExecDestroy`.
+    pub(crate) fn can_evict_idle_prefill(&self) -> bool {
+        if self.poison.is_some() || self.shutdown.is_some() || self.outstanding() > 0 {
+            return false;
+        }
+        self.resources
+            .as_ref()
+            .is_some_and(|resources| resources.lazy_graphs.needs_idle_evict())
+    }
+
+    /// Proactively evict one LRU/aged-LFU lazy prefill victim while the GPU is idle
+    /// (`outstanding() == 0`). Returns `Ok(true)` if a victim was destroyed, `Ok(false)` otherwise.
+    pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.outstanding() > 0 {
+            return Ok(false);
+        }
+        let Some(resources) = self.resources.as_mut() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        if !resources.lazy_graphs.needs_idle_evict() {
+            return Ok(false);
+        }
+        if let Some(destroyer) = resources.lazy_destroyer.as_ref() {
+            destroyer.flush();
+        }
+        let model = &resources.model;
+        let result = resources.lazy_graphs.evict_one_idle(|exec| {
+            // SAFETY: `outstanding() == 0` guarantees every prior frame on this rank has
+            // completed on the GPU, so destroying the victim cannot race with any execution.
+            unsafe { model.destroy_graph_exec(exec) }
+        });
+        if let Err(error) = &result {
+            self.poison = Some(error.clone());
+        }
+        result
+    }
+
     pub fn close(&mut self) -> Shutdown {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();

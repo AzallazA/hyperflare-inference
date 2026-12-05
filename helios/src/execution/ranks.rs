@@ -113,6 +113,15 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
+    fn evict_idle_prefill(&mut self) -> Result<bool> {
+        match self {
+            Self::Local(executor) => executor.evict_idle_prefill(),
+            Self::Parallel(executor) => executor.evict_idle_prefill(),
+            Self::Threaded(executor) => executor.evict_idle_prefill(),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -223,6 +232,11 @@ impl RankExecutor {
     #[cfg(feature = "server")]
     pub(crate) fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
         self.inner.prewarm_lazy_graph(graph_index)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
+        self.inner.evict_idle_prefill()
     }
 
     pub(crate) fn close(&mut self) -> Shutdown {

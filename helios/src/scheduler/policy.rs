@@ -693,18 +693,16 @@ impl RequestScheduler {
                 else {
                     continue;
                 };
-                let mut cursor = Self::prefill_cursor(request);
+                let cursor = Self::prefill_cursor(request);
                 let limit = request.prefill_limit().min(request.prompt_tokens);
                 let catalog = self.prefill_catalog_for_terminal(request.prefill_kind(), false);
-                for lookahead in 0..2 {
-                    if cursor >= limit {
-                        break;
-                    }
-                    let cut = if lookahead == 0 {
-                        self.checkpoint_cut(request)
-                    } else {
-                        None
-                    };
+                // Wave 29 FC29-2: Only emit the immediate next unsubmitted chunk (`lookahead=0`)
+                // after all in-flight chunks. Never trigger `lookahead=1` prewarm while
+                // `lookahead=0` is already eager/cached and awaiting launch (preventing Chunk 7
+                // starvation by Chunk 8 tail prewarm; Chunk 8 becomes `lookahead=0` as soon as
+                // Chunk 7 is submitted).
+                if cursor < limit {
+                    let cut = self.checkpoint_cut(request);
                     let mut best: Option<(GraphKind, usize, usize)> = None;
                     for &capacity in catalog {
                         let work = self.prefill_work_from(request, cursor, capacity, cut);
@@ -720,20 +718,18 @@ impl RequestScheduler {
                             best = Some((kind, capacity, work));
                         }
                     }
-                    let Some((kind, token_capacity, work)) = best else {
-                        break;
-                    };
-                    let hint = super::PrefillPrewarmHint {
-                        kind,
-                        token_capacity,
-                        start_position: cursor as u64,
-                    };
-                    if !hints.contains(&hint) {
-                        hints.push(hint);
-                    }
-                    cursor = cursor.saturating_add(work);
-                    if kind != GraphKind::Prefill || hints.len() >= 4 {
-                        break;
+                    if let Some((kind, token_capacity, _work)) = best {
+                        let hint = super::PrefillPrewarmHint {
+                            kind,
+                            token_capacity,
+                            start_position: cursor as u64,
+                        };
+                        if !hints.contains(&hint) {
+                            hints.push(hint);
+                        }
+                        if hints.len() >= 4 {
+                            return hints;
+                        }
                     }
                 }
             }

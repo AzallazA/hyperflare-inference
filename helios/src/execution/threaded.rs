@@ -200,6 +200,10 @@ enum WaitPeersError {
 ///    for `epoch - 2` inside `executor.submit()` (or after observing `Cancel(epoch - 2)`) before
 ///    advancing to `epoch - 1` and releasing `peer_ack >= (epoch - 1) << 1`. This holds even if
 ///    `epoch - 1` is cancelled while `epoch - 2`'s GPU frame is still in flight.
+/// Sentinel packed into `DispatchRing::prewarm_request` to coordinate lockstep idle prefill
+/// eviction (`max_slots -> max_slots - 1`) across all local TP ranks while `outstanding == 0`.
+const PREWARM_IDLE_EVICT_SENTINEL: usize = 0xFFFF;
+
 struct DispatchRing {
     slots: [CacheAligned<UnsafeCell<StepSlot>>; 2],
     prepare_epoch: CacheAligned<AtomicU64>,
@@ -1525,7 +1529,7 @@ impl ThreadedExecutor {
         if self.shutdown.is_some() {
             return Err(invalid("rank executor is closed"));
         }
-        if graph_index > 0xFFFF {
+        if graph_index >= PREWARM_IDLE_EVICT_SENTINEL {
             return Ok(false);
         }
         let safe_completed = self.all_ranks_completed;
@@ -1567,6 +1571,67 @@ impl ThreadedExecutor {
             Ok(warmed) => {
                 self.watchdog_state.record_progress();
                 Ok(warmed)
+            }
+            Err(error) => {
+                self.ring.request_drain();
+                self.poison = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Wave 29 FC29-2: When all ranks are completely idle (`outstanding == 0`) and the lazy
+    /// prefill cache is full, proactively evict one deterministic LRU/aged-LFU victim across all
+    /// local ranks in lockstep (`max_slots -> max_slots - 1`) so the next in-flight `prewarm()`
+    /// has a free slot and never calls synchronous `cuGraphExecDestroy` while a GPU graph runs.
+    #[cfg(feature = "server")]
+    pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        if self.outstanding() > 0 || !self.local.can_evict_idle_prefill() {
+            return Ok(false);
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
+        let prewarm_epoch = self.next_prewarm_epoch;
+        self.next_prewarm_epoch += 1;
+        let safe_completed = self.all_ranks_completed;
+        self.ring
+            .request_prewarm(prewarm_epoch, PREWARM_IDLE_EVICT_SENTINEL, safe_completed);
+        let local_result = self.local.evict_idle_prefill();
+        let peer_result = match self
+            .ring
+            .wait_prewarm_acks(self.peers.len(), prewarm_epoch, TIMEOUT)
+        {
+            Ok(()) => Ok(()),
+            Err(WaitPeersError::PeerExited) => {
+                let mut err = None;
+                for peer in &self.peers {
+                    while let Ok(reply) = peer.receiver.try_recv() {
+                        if let Err(peer_err) = reply {
+                            err.get_or_insert(peer_err);
+                        }
+                    }
+                }
+                Err(err.unwrap_or_else(|| {
+                    invalid("rank thread exited during idle lazy prefill eviction")
+                }))
+            }
+            Err(WaitPeersError::Timeout) => {
+                Err(invalid("rank idle lazy prefill eviction deadline expired"))
+            }
+        };
+        let combined = match (local_result, peer_result) {
+            (Ok(evicted), Ok(())) => Ok(evicted),
+            (Err(err), _) | (_, Err(err)) => Err(err),
+        };
+        match combined {
+            Ok(evicted) => {
+                self.watchdog_state.record_progress();
+                Ok(evicted)
             }
             Err(error) => {
                 self.ring.request_drain();
@@ -1856,7 +1921,12 @@ fn rank_loop(
         };
         match event {
             Some(RankEvent::Prewarm(prewarm_epoch, graph, safe_completed)) => {
-                if let Err(error) = executor.prewarm_lazy_graph(graph, safe_completed) {
+                let outcome = if graph == PREWARM_IDLE_EVICT_SENTINEL {
+                    executor.evict_idle_prefill()
+                } else {
+                    executor.prewarm_lazy_graph(graph, safe_completed)
+                };
+                if let Err(error) = outcome {
                     let _ = replies.send(Err(error.clone()));
                     ring.mark_peer_exited();
                     let _ = drain_outstanding_frames(
@@ -4487,15 +4557,22 @@ mod tests {
         ring.request_prewarm(1, 17, Fence(42));
         ring.wait_prewarm_acks(2, 1, Duration::from_secs(2))
             .unwrap();
-        ring.request_prewarm(2, 23, Fence(43));
+        ring.request_prewarm(2, PREWARM_IDLE_EVICT_SENTINEL, Fence(43));
         ring.wait_prewarm_acks(2, 2, Duration::from_secs(2))
+            .unwrap();
+        ring.request_prewarm(3, 23, Fence(43));
+        ring.wait_prewarm_acks(2, 3, Duration::from_secs(2))
             .unwrap();
         ring.request_drain();
 
         for handle in handles {
             assert_eq!(
                 handle.join().unwrap(),
-                vec![(1, 17, Fence(42)), (2, 23, Fence(43))]
+                vec![
+                    (1, 17, Fence(42)),
+                    (2, PREWARM_IDLE_EVICT_SENTINEL, Fence(43)),
+                    (3, 23, Fence(43)),
+                ]
             );
         }
     }
