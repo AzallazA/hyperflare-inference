@@ -2348,6 +2348,8 @@ mod tests {
                             node_count: 1,
                             edge_count: 0,
                             functions: vec![],
+                            min_compute_sms: 0,
+                            max_cluster_size: 0,
                         }],
                         ..Default::default()
                     },
@@ -2484,6 +2486,8 @@ mod tests {
                             node_count: 1,
                             edge_count: 0,
                             functions: vec![0],
+                            min_compute_sms: 0,
+                            max_cluster_size: 0,
                         }],
                         allocations: vec![wire::Allocation {
                             name: "device-0".into(),
@@ -2862,6 +2866,8 @@ mod tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             events: vec![],
             peers: vec![],

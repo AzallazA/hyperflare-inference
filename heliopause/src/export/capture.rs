@@ -533,6 +533,34 @@ fn function_layout(cuda: &Cuda, function: usize) -> ExportResult<Vec<(usize, usi
 
 const KERNEL_ATTRIBUTES: [c_int; 10] = [1, 2, 4, 5, 8, 9, 10, 11, 13, 14];
 
+fn kernel_cluster_size(kernel: &wire::Kernel) -> ExportResult<u32> {
+    let Some(attribute) = kernel
+        .attributes
+        .iter()
+        .find(|attr| attr.id == helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION)
+    else {
+        return Ok(0);
+    };
+    let Some(blob) = attribute.value.as_ref() else {
+        return Ok(0);
+    };
+    helios_core::runtime_core::kernel_cluster_size_from_bytes(&blob.data)
+        .map_err(|error| invalid(error.to_string()))
+}
+
+fn graph_sm_requirements(
+    nodes: &[wire::Node],
+    declared_min_compute_sms: u32,
+) -> ExportResult<(u32, u32)> {
+    let mut max_cluster_size = 0u32;
+    for node in nodes {
+        if let Some(wire::node::Operation::Kernel(kernel)) = &node.operation {
+            max_cluster_size = max_cluster_size.max(kernel_cluster_size(kernel)?);
+        }
+    }
+    Ok((declared_min_compute_sms, max_cluster_size))
+}
+
 #[derive(Debug)]
 struct RecordedKernel {
     function: usize,
@@ -3683,6 +3711,8 @@ pub(crate) fn capture_rank(
                 _ => None,
             })
             .collect();
+        let (min_compute_sms, max_cluster_size) =
+            graph_sm_requirements(&nodes, graph.min_compute_sms)?;
         output.index.ranks[0].graphs.push(wire::GraphIndex {
             name: graph.name.clone(),
             flags,
@@ -3690,6 +3720,8 @@ pub(crate) fn capture_rank(
             node_count: nodes.len() as u64,
             edge_count: edges.len() as u64,
             functions: functions.into_iter().collect(),
+            min_compute_sms,
+            max_cluster_size,
         });
         let source = file_source(path)?;
         graph_bytes += source.nbytes;
@@ -6223,6 +6255,50 @@ mod tests {
         assert!(encode_copy_node(&allocations, 0xc000_0000_0000, 0xc000_0000_1000, 4096).is_err());
         // MappedHost -> Peer (H2P) is rejected.
         assert!(encode_copy_node(&allocations, 0xc000_0000_0000, 0x9000_0000_0000, 4096).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn graph_sm_requirements_extracts_cluster_dimension_and_preserves_unspecified_zero() -> ExportResult<()>
+    {
+        let mut cluster_bytes = vec![0u8; 64];
+        cluster_bytes[0..4].copy_from_slice(&4u32.to_ne_bytes());
+        cluster_bytes[4..8].copy_from_slice(&2u32.to_ne_bytes());
+        cluster_bytes[8..12].copy_from_slice(&1u32.to_ne_bytes());
+
+        let nodes = vec![
+            wire::Node {
+                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                    function: 0,
+                    grid: vec![8, 1, 1],
+                    block: vec![128, 1, 1],
+                    shared: 0,
+                    arguments: vec![],
+                    attributes: vec![],
+                })),
+            },
+            wire::Node {
+                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                    function: 1,
+                    grid: vec![8, 16, 1],
+                    block: vec![128, 1, 1],
+                    shared: 0,
+                    arguments: vec![],
+                    attributes: vec![wire::Attribute {
+                        id: helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+                        value: Some(wire::Blob {
+                            data: cluster_bytes,
+                            relocations: vec![],
+                        }),
+                    }],
+                })),
+            },
+        ];
+
+        assert_eq!(graph_sm_requirements(&nodes, 0)?, (0, 8));
+        assert_eq!(graph_sm_requirements(&nodes, 128)?, (128, 8));
+        assert_eq!(graph_sm_requirements(&nodes[..1], 0)?, (0, 0));
+        assert_eq!(graph_sm_requirements(&[], 0)?, (0, 0));
         Ok(())
     }
 }

@@ -818,7 +818,11 @@ normalization and projection examples. Autotuning uses private seeded fixtures.
 `ignition.preparation.scratch.ScratchArena` supplies byte storage for kernel
 preparation and candidate measurement. `arena.views(*shapes_and_dtypes)` returns
 contiguous typed views with 256-byte-aligned, nonoverlapping regions.
-`register_parallel(*plans)` declares preparation workspaces that must coexist.
+`register_parallel(*plans, reserve_sms=0)` declares preparation workspaces that
+must coexist and optionally enforces a cooperative SM reservation floor alongside
+`register_cooperative_plan(plan, reserve_sms=...)`, `require_reserve_sms`, and
+`resolve_reserve_sms` so overlapping cooperative plans leave headroom for
+concurrent auxiliary-stream collectives.
 The arena reserves the maximum requirement across sequential operations and
 concurrent groups in the complete candidate envelope. After selection and CUDA
 synchronization, `trim(nbytes)` sizes that storage from the selected plans, and

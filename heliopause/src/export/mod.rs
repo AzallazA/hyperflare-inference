@@ -114,6 +114,8 @@ pub(crate) struct GraphHandle {
     pub instantiate_flags: Option<u64>,
     #[serde(default)]
     pub recorded: usize,
+    #[serde(default)]
+    pub min_compute_sms: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

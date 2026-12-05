@@ -111,20 +111,30 @@ execution. Each `PersistentWorker` carries:
   without GPU synchronization and drains active telemetry readers before
   unmapping allocations during teardown.
 
-`NativeResources` retains the device's primary CUDA context, partitions SMs
-through `cuDevSmResourceSplit` into explicit structured worker and compute
-green contexts (preserving co-scheduled SM alignment on the compute partition),
-applies the core's recorded CUDA context limits and cache configuration to the
-primary context and both green contexts, and loads all modules and instantiates
-and uploads every graph executable under its partition's green context and
-non-blocking stream (clamping cooperative launch grids to that partition's SM
-count) before the persistent worker starts. Serving and copy streams open on
-the compute green context obtained through `cuCtxFromGreenCtx`, while the
-worker graph launches once on a dedicated non-blocking stream created inside
-the worker green context after startup tuning finishes
-(`GraphExecutor::finish_startup` or `NativeResources::start_persistent_worker`).
-Launch is idempotent and zeroes the stop flag with release semantics before
-invoking `cuGraphLaunch`.
+`NativeResources` retains the device's primary CUDA context whenever a core
+declares a persistent worker or GPU prefix-cache compression is enabled. It
+partitions SMs through `cuDevSmResourceSplit` (or `cuDevSmResourceSplitByCount`
+on CUDA 13.0 drivers that do not export `cuDevSmResourceSplit`, placing compute
+in `result[0]` and splitting three-way remainders via a temporary green context)
+into disjoint green contexts: 2-way `(worker, compute)` for persistent-worker
+cores without GPU compression, 2-way `(codec, compute)` for non-worker cores
+with GPU compression, or 3-way `(worker, codec, compute)` when both are enabled.
+The compute partition preserves driver-reported co-scheduled SM alignment and
+satisfies the maximum `min_compute_sms` and `max_cluster_size` declared across
+non-worker graphs in the rank bundle (`0` means unspecified for backward
+compatibility with older cores). Helios applies the core's recorded CUDA context limits and cache
+configuration to the primary context and every active green context, loads all
+modules, and instantiates and uploads every graph executable under its
+partition's green context and non-blocking stream—clamping cooperative launch
+grids to that partition's SM count and validating kernel cluster dimensions
+against the partition's SM count and co-scheduled alignment—before any
+persistent worker starts. Serving and copy streams open on the compute green
+context obtained through `cuCtxFromGreenCtx`, GPU KV-codec streams open on the
+codec green context, and the worker graph launches once on a dedicated
+non-blocking stream created inside the worker green context after startup
+tuning finishes (`GraphExecutor::finish_startup` or
+`NativeResources::start_persistent_worker`). Launch is idempotent and zeroes
+the stop flag with release semantics before invoking `cuGraphLaunch`.
 
 During shutdown, `GraphExecutor::close` drains the compute and copy streams
 first, then signals `1u32` (release) to the stop flag and polls `cuStreamQuery`
@@ -135,7 +145,7 @@ CUDA driver error, shutdown returns `ExecutionError::Drain` and marks the
 worker `WorkerState::FailedDrain`. Resource teardown stops any still-running
 worker, synchronizes the primary context, destroys worker and compute streams
 only after context synchronization succeeds, destroys executables, modules, and
-mappings, and destroys both green contexts before releasing virtual-address
+mappings, and destroys all created green contexts before releasing virtual-address
 reservations and the primary context. A failed worker drain follows the
 standard failed-drain invariant: the driver and GPU resources remain retained
 until process exit.
@@ -447,7 +457,8 @@ The index is limited to 128 MiB. The `ModelIndex` includes:
 - Allocations with packed payload spans, or runtime sizing by continuation rows
   and KV pages with fixed virtual bases and maximum virtual extents.
 - Modules, globals, function symbols, parameter sizes, and function attributes.
-- Graph declarations, function dependencies, and graph-body resource spans.
+- Graph declarations, function dependencies, per-graph `min_compute_sms` and
+  `max_cluster_size` SM-budget bounds, and graph-body resource spans.
 - Serving configuration, typed sampling and frontend settings, and tokenizer/chat-template resource spans.
 - Offloaded Engram geometry, encoding, table spans, compact input names, and
   named external event waits.

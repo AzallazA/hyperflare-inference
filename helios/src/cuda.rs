@@ -16,6 +16,7 @@ type GetContext = unsafe extern "C" fn(*mut Handle) -> c_int;
 type SetContext = unsafe extern "C" fn(Handle) -> c_int;
 type GetDevice = unsafe extern "C" fn(*mut c_int) -> c_int;
 type StreamCreate = unsafe extern "C" fn(*mut Handle, c_uint) -> c_int;
+type StreamGetGreenCtx = unsafe extern "C" fn(Handle, *mut Handle) -> c_int;
 type StreamOperation = unsafe extern "C" fn(Handle) -> c_int;
 type GraphLaunch = unsafe extern "C" fn(Handle, Handle) -> c_int;
 type GraphInstantiate = unsafe extern "C" fn(*mut Handle, Handle, u64) -> c_int;
@@ -213,6 +214,7 @@ struct Driver {
     device_uuid: DeviceUuid,
     event_synchronize: StreamOperation,
     memcpy_batch: Option<MemcpyBatch>,
+    stream_get_green_ctx: Option<StreamGetGreenCtx>,
     address_reserve: AddressReserve,
     address_free: AddressFree,
     memory_create: MemoryCreate,
@@ -293,6 +295,10 @@ impl Driver {
                 event_synchronize: symbol!("cuEventSynchronize"),
                 memcpy_batch: library
                     .get::<MemcpyBatch>(b"cuMemcpyBatchAsync_v2\0")
+                    .ok()
+                    .map(|f| *f),
+                stream_get_green_ctx: library
+                    .get::<StreamGetGreenCtx>(b"cuStreamGetGreenCtx\0")
                     .ok()
                     .map(|f| *f),
                 address_reserve: symbol!("cuMemAddressReserve"),
@@ -711,6 +717,7 @@ pub(crate) struct Stream {
     driver: Arc<Driver>,
     context: usize,
     handle: usize,
+    is_green_ctx: bool,
 }
 
 /// Thread-safe handle for calling `cuGraphExecDestroy` on a rank's exact `CUcontext`
@@ -796,6 +803,21 @@ impl Stream {
         Ok(driver)
     }
 
+    fn query_is_green_ctx(driver: &Driver, handle: Handle) -> bool {
+        let Some(get_green_ctx) = driver.stream_get_green_ctx else {
+            return false;
+        };
+        let mut green_ctx: Handle = std::ptr::null_mut();
+        // SAFETY: `handle` is a live CUDA stream handle and `green_ctx` is a valid output pointer.
+        let status = unsafe { get_green_ctx(handle, &mut green_ctx) };
+        status == 0 && !green_ctx.is_null()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_green_ctx(&self) -> bool {
+        self.is_green_ctx
+    }
+
     pub(crate) fn open(context: usize, expected_device: i32) -> Result<Self> {
         let driver = Self::bind(context, expected_device)?;
         let mut handle = std::ptr::null_mut();
@@ -803,10 +825,12 @@ impl Stream {
         driver.check("cuStreamCreate", unsafe {
             (driver.stream_create)(&mut handle, STREAM_NON_BLOCKING)
         })?;
+        let is_green_ctx = Self::query_is_green_ctx(&driver, handle);
         Ok(Self {
             driver,
             context,
             handle: handle as usize,
+            is_green_ctx,
         })
     }
 
@@ -835,10 +859,12 @@ impl Stream {
         driver.check("cuStreamCreateWithPriority", unsafe {
             (driver.stream_create_priority)(&mut handle, STREAM_NON_BLOCKING, least)
         })?;
+        let is_green_ctx = Self::query_is_green_ctx(&driver, handle);
         Ok(Self {
             driver,
             context,
             handle: handle as usize,
+            is_green_ctx,
         })
     }
 
@@ -862,7 +888,12 @@ impl Stream {
         if sizes.is_empty() {
             return Ok(());
         }
-        if let Some(memcpy_batch) = self.driver.memcpy_batch {
+        // R580 drivers segfault inside `cuMemcpyBatchAsync_v2` when copying from
+        // `cuMemHostGetDevicePointer` into a `cuMemMap` VMM range on a Green Context
+        // stream; route Green Context streams through `cuMemcpyAsync`.
+        if !self.is_green_ctx
+            && let Some(memcpy_batch) = self.driver.memcpy_batch
+        {
             let attributes = CopyAttributes {
                 source_order: SOURCE_ORDER_STREAM,
                 source_location: [0; 2],

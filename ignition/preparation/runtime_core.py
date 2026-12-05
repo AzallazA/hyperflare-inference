@@ -308,12 +308,17 @@ def instantiate_graph(graph):
 def _graphs(graphs, *, recorder=None):
     result = []
     for name, graph in graphs.items():
+        raw_min_sms = getattr(graph, "_flare_min_compute_sms", None)
+        min_compute_sms = 0 if raw_min_sms is None else raw_min_sms
+        if type(min_compute_sms) is not int or min_compute_sms < 0:
+            raise ValueError(f"graph {name!r} min_compute_sms must be a nonnegative integer")
+        extra = {"min_compute_sms": min_compute_sms} if min_compute_sms > 0 else {}
         if isinstance(graph, RecordedExportGraph):
             if graph.recorder is not recorder:
                 raise ValueError(f"graph {name!r} metadata belongs to another native module recorder")
             if not graph.recorded:
                 raise ValueError(f"graph {name!r} export metadata has been released")
-            result.append(dict(name=name, recorded=graph.recorded))
+            result.append(dict(name=name, recorded=graph.recorded, **extra))
             continue
         flags = getattr(graph, "_flare_instantiation_flags", None)
         if flags is not None:
@@ -322,13 +327,13 @@ def _graphs(graphs, *, recorder=None):
             template = int(graph.raw_cuda_graph())
             if not template:
                 raise ValueError("graph instantiation flags require a retained CUDA graph template")
-            result.append(dict(name=name, graph=template, instantiate_flags=flags))
+            result.append(dict(name=name, graph=template, instantiate_flags=flags, **extra))
             continue
         executable = int(graph.raw_cuda_graph_exec())
         metadata = getattr(graph, "_flare_graph_metadata", None)
         template = (0 if metadata is not None and metadata.executable and metadata.executable == executable
                     else int(graph.raw_cuda_graph()))
-        result.append(dict(name=name, graph=template, executable=executable))
+        result.append(dict(name=name, graph=template, executable=executable, **extra))
     return result
 
 

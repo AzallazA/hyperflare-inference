@@ -256,7 +256,9 @@ workspace through an explicit pending record. The fork waits for input
 production. The join receives the pending operands and the main-stream result
 that must precede it, then waits for the auxiliary stream. Custom operators
 declare these dependencies so Inductor keeps storage live through the join.
-`ScratchArena.register_parallel` sizes simultaneous preparation workspaces.
+`ScratchArena.register_parallel` sizes simultaneous preparation workspaces and
+enforces cooperative SM reservation floors (`reserve_sms`) against plans
+registered with `register_cooperative_plan`.
 Serving overlap uses invocation-local tensors.
 
 Capture serialized graph variants with the same CUDA graph pool through

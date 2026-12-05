@@ -1255,7 +1255,13 @@ impl Core {
                 self.pack_shares(key);
             }
             let r = self.index[key].location.replication;
-            if r.pages || r.row {
+            let packed_dedup = self.index[key].location.packed.as_ref().is_some_and(|p| {
+                p.pages.iter().any(|(u, _)| !u.replicas.is_empty())
+                    || p.row
+                        .as_ref()
+                        .is_some_and(|rows| rows.iter().any(|(u, _)| !u.replicas.is_empty()))
+            });
+            if r.pages || r.row || packed_dedup {
                 self.stats.packed_records[0] += 1;
             } else {
                 self.stats.per_rank_records[0] += 1;
@@ -2414,12 +2420,33 @@ fn encode_host_task(
                     })
                     .collect();
                 let mut writes: Vec<(usize, usize, usize)> = Vec::with_capacity(cur_jobs);
-                for (idx, res) in results.into_iter().enumerate() {
-                    let (unit, used) = res?;
-                    stored_bytes += unit.stored_length;
-                    page_dir.push((unit, out_offset));
-                    writes.push((idx, out_offset, used));
-                    out_offset += used;
+                let mut page_kept: Vec<(usize, PackedUnit, usize)> = Vec::with_capacity(ranks);
+                let mut results_iter = results.into_iter().enumerate();
+                for _ in wave_start..wave_end {
+                    page_kept.clear();
+                    for _ in 0..ranks {
+                        let (idx, res) = results_iter.next().unwrap();
+                        let (unit, used) = res?;
+                        if ranks > 1
+                            && let Some((_, existing, _)) =
+                                page_kept.iter_mut().find(|(k_idx, k_unit, k_used)| {
+                                    *k_used == used
+                                        && crate::codec_copy::units_metadata_match(k_unit, &unit)
+                                        && scratch.page_out[*k_idx][..*k_used]
+                                            == scratch.page_out[idx][..used]
+                                })
+                        {
+                            crate::codec_copy::merge_replicas(existing, &unit);
+                        } else {
+                            page_kept.push((idx, unit, used));
+                        }
+                    }
+                    for (idx, unit, used) in page_kept.drain(..) {
+                        stored_bytes += unit.stored_length;
+                        page_dir.push((unit, out_offset));
+                        writes.push((idx, out_offset, used));
+                        out_offset += used;
+                    }
                 }
                 debug_assert!(out_offset <= wave_end * slab_bytes);
                 writes.par_iter().for_each(|&(idx, start, used)| {
@@ -2481,8 +2508,17 @@ fn encode_host_task(
                     .row
                     .encode_capture(base, &encoder.profile, &row_raw, &mut row_buf, Some(pool))
                     .map_err(|e| e.to_string())?;
-                stored_bytes += unit.stored_length;
-                encoded_rows.push((unit, row_buf[..used].to_vec()));
+                if ranks > 1
+                    && let Some((existing, _)) = encoded_rows.iter_mut().find(|(k_unit, k_bytes)| {
+                        crate::codec_copy::units_metadata_match(k_unit, &unit)
+                            && k_bytes.as_slice() == &row_buf[..used]
+                    })
+                {
+                    crate::codec_copy::merge_replicas(existing, &unit);
+                } else {
+                    stored_bytes += unit.stored_length;
+                    encoded_rows.push((unit, row_buf[..used].to_vec()));
+                }
             }
             drop(row_raw);
             drop(row_buf);
@@ -7350,5 +7386,187 @@ mod tests {
         events.clear();
         core.settle(&mut events);
         assert!(core.stats().inbound_rate != INITIAL_MEMORY_RATE);
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn packed_multi_rank_mla_capture_deduplicates_slabs_stats_and_pool_export() {
+        use crate::shared::{
+            codec::{Encoding, Field, Plan},
+            packed::Layout as PackedLayout,
+            record::RankSizes,
+            wire::{
+                PackedUnit,
+                packed_unit::{Kind, Representation},
+            },
+        };
+        use crate::store::TierStore;
+
+        const RANKS: usize = 4;
+        const RANK_PAGE: u64 = 16_384;
+        const RANK_ROW: u64 = 16_384;
+        let geometry: Vec<_> = (0..RANKS)
+            .map(|_| geometry(PT, &[("kv", RANK_PAGE)], RANK_ROW))
+            .collect();
+        let layout = Layout::new(&geometry).unwrap();
+        let page_plan = Arc::new(
+            Plan::new(
+                RANK_PAGE as usize,
+                &[Field {
+                    offset: 0,
+                    length: RANK_PAGE as usize,
+                    encoding: Encoding::Bfloat16,
+                }],
+            )
+            .unwrap(),
+        );
+        let row_plan = Arc::new(
+            Plan::new(
+                RANK_ROW as usize,
+                &[Field {
+                    offset: 0,
+                    length: RANK_ROW as usize,
+                    encoding: Encoding::Bfloat16,
+                }],
+            )
+            .unwrap(),
+        );
+        let profile = [0x44u8; 32];
+
+        // Multi-rank direct slab capture (matching `--lossless-kv-compression gpu`) pushing
+        // identical MLA packets across all 4 ranks must deduplicate 4:1, release excess DRAM
+        // slabs, increment `packed_records`, keep `replication` clear for pool announcements,
+        // and emit a valid 4-rank PackedOffer.
+        struct DirectMultiRankCopier {
+            layout: Layout,
+            profile: [u8; 32],
+            page_plan: Arc<Plan>,
+            row_plan: Arc<Plan>,
+            replies: Vec<Reply>,
+        }
+        impl crate::copier::PageCopier for DirectMultiRankCopier {
+            fn layout(&self) -> &Layout {
+                &self.layout
+            }
+            fn codec_profile(&self) -> Option<[u8; 32]> {
+                Some(self.profile)
+            }
+            fn submit(&mut self, job: Job) -> Result<()> {
+                let win = job.codec.as_ref().expect("packed direct capture window");
+                let cap = win.capture.as_ref().expect("direct capture target");
+                let mut buf = vec![0u8; self.page_plan.max_packet().max(self.row_plan.max_packet())];
+                let mut bytes = 0u64;
+                for (i, _) in job.pages.iter().enumerate() {
+                    let raw: Vec<u8> = (0..RANK_PAGE as usize)
+                        .map(|b| ((i * 13 + (b % 37)) & 0xff) as u8)
+                        .collect();
+                    for rank in 0..RANKS as u32 {
+                        let base = PackedUnit {
+                            kind: Kind::Page as i32,
+                            logical_index: win.first + i as u64,
+                            stored_rank: rank,
+                            original_length: RANK_PAGE,
+                            ..Default::default()
+                        };
+                        let (unit, n) = self
+                            .page_plan
+                            .encode_capture(base, &self.profile, &raw, &mut buf, None)
+                            .unwrap();
+                        assert_eq!(unit.representation, Representation::Packet as i32);
+                        cap.push_slice(unit, &buf[..n]);
+                        bytes += n as u64;
+                    }
+                }
+                if job.row.is_some() {
+                    let raw = vec![0x3Cu8; RANK_ROW as usize];
+                    for rank in 0..RANKS as u32 {
+                        let base = PackedUnit {
+                            kind: Kind::Row as i32,
+                            logical_index: 0,
+                            stored_rank: rank,
+                            original_length: RANK_ROW,
+                            ..Default::default()
+                        };
+                        let (unit, n) = self
+                            .row_plan
+                            .encode_capture(base, &self.profile, &raw, &mut buf, None)
+                            .unwrap();
+                        cap.push_slice(unit, &buf[..n]);
+                        bytes += n as u64;
+                    }
+                }
+                self.replies.push(Reply {
+                    id: job.id,
+                    window: job.window,
+                    direction: job.direction,
+                    result: Ok(()),
+                    bytes,
+                    elapsed: Duration::from_micros(1),
+                });
+                Ok(())
+            }
+            fn poll(&mut self, out: &mut Vec<Reply>) {
+                out.append(&mut self.replies);
+            }
+            fn in_flight(&self) -> usize {
+                self.replies.len()
+            }
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let copier: SharedCopier = Arc::new(std::sync::Mutex::new(DirectMultiRankCopier {
+            layout: layout.clone(),
+            profile,
+            page_plan: page_plan.clone(),
+            row_plan: row_plan.clone(),
+            replies: Vec::new(),
+        }));
+        let pool = SlabPool::new(layout.page_record_bytes, 32, 0).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+        store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
+        let h = history(PT * 8, 99);
+        let cp = published(&h, PT * 8, None, 0, 1);
+        assert_eq!(store.store(&cp).unwrap(), StoreOutcome::Queued);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Stored { result: Ok(_), .. })
+        });
+        let rec = store.record(&cp.key).unwrap();
+        let packed = rec.packed.as_ref().expect("packed direct capture");
+        assert_eq!(packed.page_count, 8);
+        assert_eq!(packed.pages.len(), 8, "4 identical ranks must collapse to 1 unit/page");
+        for (u, _) in &packed.pages {
+            assert_eq!(u.stored_rank, 0);
+            assert_eq!(u.replicas, vec![1, 2, 3]);
+        }
+        let row_units = packed.row.as_ref().expect("packed row");
+        assert_eq!(row_units.len(), 1);
+        assert_eq!(row_units[0].0.stored_rank, 0);
+        assert_eq!(row_units[0].0.replicas, vec![1, 2, 3]);
+        assert!(
+            rec.pages.len() <= 2,
+            "deduplicated packed pages should release excess slabs, kept {}",
+            rec.pages.len()
+        );
+        assert_eq!(rec.replication, Default::default());
+        assert_eq!(store.stats().packed_records, [1, 0]);
+        assert_eq!(store.stats().per_rank_records, [0, 0]);
+
+        let pin = store.pin_export(PoolTier::Dram, cp.key, 0, true).unwrap();
+        let offer = pin.packed_offer().expect("pool export packed offer");
+        assert_eq!(offer.units.len(), 9);
+        let rank_sizes = vec![
+            RankSizes {
+                planes: vec![RANK_PAGE],
+                row_bytes: RANK_ROW,
+            };
+            RANKS
+        ];
+        PackedLayout::new(offer, &rank_sizes, 0, 8).unwrap();
+        drop(pin);
+        assert_clean_slots(&store.core);
+        store.close().unwrap();
     }
 }

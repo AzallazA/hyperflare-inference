@@ -472,3 +472,77 @@ def test_export_resources_accept_recorded_graphs_and_executable_tuners(monkeypat
     recorded.reset()
     with pytest.raises(ValueError, match="released"):
         bundle._validate_resources(export_graphs=True)
+
+
+def test_capture_forwards_records_min_compute_sms_and_emits_only_when_nonzero(monkeypatch, recorder):
+    from b12x._lib.utils.device import record_min_compute_sms
+
+    stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
+    storage = SimpleNamespace(
+        pool=SimpleNamespace(id=(0, 1)),
+        graph_pool=SimpleNamespace(id=(0, 2)),
+        transient=nullcontext,
+        retain_transient_backing=nullcontext,
+    )
+
+    class ExportGraph(Graph):
+        def pools(self):
+            return [(0, 2)]
+
+    @contextmanager
+    def graph_scope(graph, **kwargs):
+        yield
+        graph.capture_end()
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", ExportGraph)
+    for name, value in dict(current_stream=lambda device: stream, stream=lambda stream: nullcontext(),
+                            synchronize=lambda device: None, graph=graph_scope,
+                            mem_get_info=lambda device: (1024, 2048), memory_allocated=lambda device: 0,
+                            memory_reserved=lambda device: 0).items():
+        monkeypatch.setattr(torch.cuda, name, value)
+    monkeypatch.setattr(capture, "_warmup_stream", lambda device: stream)
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda stream, device: None)
+
+    def clustered_forward():
+        record_min_compute_sms(8)
+        record_min_compute_sms(32)
+        record_min_compute_sms(16)
+
+    graphs, _ = capture.capture_forwards(
+        {"plain": lambda: None, "clustered": clustered_forward},
+        {"plain": SimpleNamespace(kind="decode"), "clustered": SimpleNamespace(kind="decode")},
+        session=SimpleNamespace(capture=nullcontext),
+        device="cpu",
+        stream=stream,
+        pool=(0, 2),
+        compile_decoder=False,
+        retain_graphs=True,
+        warmup_storage=storage,
+    )
+    assert not hasattr(graphs["plain"], "_flare_min_compute_sms")
+    assert graphs["clustered"]._flare_min_compute_sms == 32
+    expected_flags = (
+        CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+        | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+    )
+    assert _graphs(graphs) == [
+        dict(name="plain", graph=11, instantiate_flags=expected_flags),
+        dict(name="clustered", graph=11, instantiate_flags=expected_flags, min_compute_sms=32),
+    ]
+
+    recorded = RecordedExportGraph(recorder, 7, 100, ())
+    recorded._flare_min_compute_sms = 24
+    assert _graphs({"rec": recorded}, recorder=recorder) == [
+        dict(name="rec", recorded=7, min_compute_sms=24)
+    ]
+    recorded_zero = RecordedExportGraph(recorder, 8, 100, ())
+    assert _graphs({"zero": recorded_zero}, recorder=recorder) == [
+        dict(name="zero", recorded=8)
+    ]
+
+    graphs["plain"]._flare_min_compute_sms = -1
+    with pytest.raises(ValueError, match="min_compute_sms must be a nonnegative integer"):
+        _graphs({"plain": graphs["plain"]})
+    graphs["plain"]._flare_min_compute_sms = True
+    with pytest.raises(ValueError, match="min_compute_sms must be a nonnegative integer"):
+        _graphs({"plain": graphs["plain"]})

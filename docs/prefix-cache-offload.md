@@ -56,11 +56,14 @@ tier: `--prefix-cache-memory`, `--prefix-cache-disk`, or `--prefix-cache-pool`):
   predictor, 4-lane bit packing, 32-way warp-interleaved 12-bit static rANS,
   on-GPU packet assembly, and parallel GPU CRC32 directly on each rank's
   lowest-priority CUDA transfer stream using a compact 3-buffer aliased
-  per-rank GPU workspace budgeted before KV cache sizing. On cores that declare
-  a persistent worker, Helios reserves a third disjoint CUDA Green Context SM
-  partition for GPU codec execution so codec kernels never share SMs with
-  cooperative compute graphs, and opens the host prefix store (calling
-  `cuModuleLoadData`) before starting the persistent worker graph. Only
+  per-rank GPU workspace budgeted before KV cache sizing. Helios reserves a
+  disjoint CUDA Green Context SM partition for GPU codec execution—a 2-way
+  `(codec, compute)` split on standard cores or a 3-way
+  `(worker, codec, compute)` split on cores declaring a persistent worker—so
+  codec kernels never share SMs with cooperative compute graphs, validates each
+  graph's `min_compute_sms` and `max_cluster_size` bounds against the compute
+  partition, and opens the host prefix store (calling `cuModuleLoadData`)
+  before starting any persistent worker graph. Only
   compressed bytes cross PCIe during capture and GPU-decoded restores, while
   small non-matrix restores (< 256 KiB) or mutex-contended restores decode on
   the bounded CPU worker pool over async HtoD DMA, with zero external runtime
@@ -70,7 +73,11 @@ Both modes compress at the VRAM-to-DRAM boundary and keep compressed bytes
 across local DRAM (`MemoryStore`), local disk (`DiskStore`, standalone or
 composite `--prefix-cache-memory` + `--prefix-cache-disk`), manager DRAM
 (`selene-manager` arena), NVMe record files, shared-memory windows, TCP
-streams, and RDMA claims. After capturing a packed record into local DRAM
+streams, and RDMA claims. On multi-rank deployments, byte-identical per-rank
+packed units (such as replicated MLA pages) are deduplicated across ranks into
+one stored payload with `PackedUnit.replicas` populated before compacting DRAM
+slabs, spilling to disk, or exporting to `selene-manager`. After capturing a
+packed record into local DRAM
 slabs, `MemoryStore` compacts the compressed payloads and releases unused
 trailing slabs; `CompositeStore` spills those compressed units verbatim into v4
 `.ckpt` files on `--prefix-cache-disk` and promotes v4 `.ckpt` files back into

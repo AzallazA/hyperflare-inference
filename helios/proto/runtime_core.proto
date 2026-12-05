@@ -745,6 +745,10 @@ message GraphIndex {
   uint64 node_count = 4;
   uint64 edge_count = 5;
   repeated uint64 functions = 6;
+  // Minimum compute SMs required for resident execution of this graph; 0 means unspecified.
+  uint32 min_compute_sms = 7;
+  // Maximum CTA cluster size declared by kernel nodes in this graph; 0 means unspecified.
+  uint32 max_cluster_size = 8;
 }
 
 

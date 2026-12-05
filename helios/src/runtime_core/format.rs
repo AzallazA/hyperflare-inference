@@ -226,6 +226,31 @@ pub(super) struct Graph {
     pub node_count: usize,
     pub edge_count: usize,
     pub functions: Vec<usize>,
+    pub min_compute_sms: u32,
+    pub max_cluster_size: u32,
+}
+
+/// `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`: 3D CTA cluster dimensions `(x, y, z)` in `u32` words.
+pub const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: i32 = 4;
+
+/// Decode raw `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` bytes into total CTAs per cluster.
+///
+/// Returns `Ok(0)` when all three dimensions are zero (unspecified cluster dimension), and an
+/// error if fewer than 12 bytes are provided or the 3D product overflows `u32`.
+pub fn kernel_cluster_size_from_bytes(bytes: &[u8]) -> Result<u32> {
+    if bytes.len() < 12 {
+        return Err(invalid("kernel cluster dimension attribute is truncated"));
+    }
+    let x = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+    let y = u32::from_ne_bytes(bytes[4..8].try_into().unwrap());
+    let z = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());
+    if x == 0 && y == 0 && z == 0 {
+        return Ok(0);
+    }
+    x.max(1)
+        .checked_mul(y.max(1))
+        .and_then(|xy| xy.checked_mul(z.max(1)))
+        .ok_or_else(|| invalid("kernel cluster dimension overflows u32"))
 }
 
 pub(super) struct Dependencies {
@@ -736,6 +761,8 @@ mod tests {
                 node_count: 2,
                 edge_count: 0,
                 functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
         }
     }

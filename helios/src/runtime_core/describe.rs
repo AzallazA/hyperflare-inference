@@ -539,6 +539,8 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
             "estimated_duration_ns": g.estimated_duration_ns,
             "node_count": bundle.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.node_count),
             "edge_count": bundle.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.edge_count),
+            "min_compute_sms": bundle.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.min_compute_sms),
+            "max_cluster_size": bundle.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.max_cluster_size),
         })).collect::<Vec<_>>()).unwrap_or_default(),
         "roce": bundle.roce.as_ref().map(|r| json!({
             "world": r.world, "rank": r.rank, "proxy_abi": r.proxy_abi,
@@ -783,6 +785,8 @@ fn payload_rank_json(
             "estimated_duration_ns": g.estimated_duration_ns,
             "node_count": core.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.node_count as u64),
             "edge_count": core.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.edge_count as u64),
+            "min_compute_sms": core.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.min_compute_sms),
+            "max_cluster_size": core.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.max_cluster_size),
         })).collect::<Vec<_>>()).unwrap_or_default(),
         "roce": body.roce.as_ref().map(|r| json!({
             "world": r.world, "rank": r.rank, "proxy_abi": r.proxy_abi,

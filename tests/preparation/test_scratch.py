@@ -543,3 +543,72 @@ def test_priming_owners_retain_arena_instead_of_transient_views():
     assert prime_owners(scratch, scratch, binding) == (scratch, binding)
     assert prime_owners(None, scratch, binding) == (scratch, binding)
     assert prime_owners(None) == ()
+
+
+def test_arena_reserve_sms_floor_and_bidirectional_parallel_enforcement():
+    arena = ScratchArena("cpu", min_reserve_sms=2)
+    assert arena.reserve_sms_floor == 2
+    assert arena.resolve_reserve_sms(0) == 2
+    assert arena.resolve_reserve_sms(6) == 6
+
+    plan_a, plan_b, plan_c = SimpleNamespace(name="a"), SimpleNamespace(name="b"), SimpleNamespace(name="c")
+    # Parallel overlap before cooperative registration raises the floor and rejects undersized plans.
+    arena.register_parallel(plan_a, plan_b, reserve_sms=4)
+    assert arena.reserve_sms_floor == 4
+    assert arena.resolve_reserve_sms(0) == 4
+    with pytest.raises(ValueError, match="requires reserve_sms >= 4"):
+        arena.register_cooperative_plan(plan_a, reserve_sms=2)
+    arena.register_cooperative_plan(plan_a, reserve_sms=4)
+
+    # Multiple cooperative ops sharing a plan keep the weakest-link headroom.
+    plan_d = SimpleNamespace(name="d")
+    arena.register_cooperative_plan(plan_d, reserve_sms=8)
+    arena.register_cooperative_plan(plan_d, reserve_sms=4)
+    with pytest.raises(ValueError, match="requires at least 6 reserved SMs"):
+        arena.register_parallel(plan_d, plan_b, reserve_sms=6)
+
+    # Cooperative registration before parallel overlap fails closed when a later overlap needs more SMs.
+    arena.register_cooperative_plan(plan_c, reserve_sms=4)
+    arena.register_parallel(plan_c, plan_b, reserve_sms=0)
+    arena.register_parallel(plan_c, plan_b, reserve_sms=4)
+    with pytest.raises(ValueError, match="requires at least 8 reserved SMs"):
+        arena.register_parallel(plan_c, plan_b, reserve_sms=8)
+
+    # Raising the arena-wide floor also rejects existing undersized cooperative plans.
+    with pytest.raises(ValueError, match="below required floor 6"):
+        arena.require_reserve_sms(6)
+    arena.require_reserve_sms(4)
+    assert arena.reserve_sms_floor == 4
+
+    arena.freeze()
+    with pytest.raises(RuntimeError, match="frozen"):
+        arena.require_reserve_sms(4)
+    with pytest.raises(RuntimeError, match="frozen"):
+        arena.register_cooperative_plan(SimpleNamespace(), reserve_sms=4)
+    arena.finalize()
+    arena.release_preparation()
+    assert not arena._cooperative_plans and not arena._parallel_reserve_sms
+    assert arena.reserve_sms_floor == 0
+
+
+def test_arena_reserve_sms_validation_and_serial_mode():
+    serial = ScratchArena("cpu", overlap=False, min_reserve_sms=4)
+    assert serial.reserve_sms_floor == 0
+    assert serial.resolve_reserve_sms(0) == 0
+    assert serial.resolve_reserve_sms(3) == 3
+    serial.register_cooperative_plan(SimpleNamespace(), reserve_sms=0)
+    with pytest.raises(RuntimeError, match="stream overlap is disabled"):
+        serial.require_reserve_sms(2)
+
+    arena = ScratchArena("cpu")
+    for bad in (-1, True, False, 1.5, "4"):
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            ScratchArena("cpu", min_reserve_sms=bad)
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            arena.require_reserve_sms(bad)
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            arena.resolve_reserve_sms(bad)
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            arena.register_cooperative_plan(SimpleNamespace(), reserve_sms=bad)
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            arena.register_parallel(SimpleNamespace(), SimpleNamespace(), reserve_sms=bad)

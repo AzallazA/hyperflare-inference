@@ -19,6 +19,7 @@ mod engram;
 #[cfg(test)]
 mod event_tests;
 mod format;
+pub use format::{CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, kernel_cluster_size_from_bytes};
 #[cfg(any(windows, test))]
 mod host;
 mod limits;
@@ -612,6 +613,14 @@ impl NativeResources {
     }
 
     unsafe fn initialize(core: &Core, ordinal: i32) -> Result<Self> {
+        unsafe { Self::initialize_with_options(core, ordinal, false) }
+    }
+
+    unsafe fn initialize_with_options(
+        core: &Core,
+        ordinal: i32,
+        reserve_codec_partition: bool,
+    ) -> Result<Self> {
         let driver = Arc::new(Driver::load()?);
         // SAFETY: Driver signatures are checked against cuda.h; output storage is
         // valid, and CUDA initialization precedes all context/resource operations.
@@ -645,12 +654,22 @@ impl NativeResources {
                 .execution
                 .as_ref()
                 .and_then(|execution| execution.persistent_workers.first());
+            let partition_request = persistent_worker::PartitionRequest::from_options(
+                wants_worker.map(|w| w.worker_sm_count),
+                reserve_codec_partition,
+            )?;
             let mut context = null_mut();
-            let primary_context = if wants_worker.is_some() {
+            let primary_context = if let Some(request) = partition_request {
                 if driver.green_ctx.is_none() {
-                    return Err(invalid(
-                        "persistent worker requires CUDA driver Green Context APIs",
-                    ));
+                    if request.worker_sms().is_some() {
+                        return Err(invalid(
+                            "persistent worker requires CUDA driver Green Context APIs",
+                        ));
+                    }
+                    return Err(invalid(format!(
+                        "GPU prefix-cache compression requires CUDA driver Green Context APIs{}",
+                        persistent_worker::CPU_CODEC_HINT
+                    )));
                 }
                 // PyTorch records deprecated CU_CTX_MAP_HOST (0x08) from cuCtxGetFlags();
                 // CUDA 11+ contexts always map host memory and cuDevicePrimaryCtxSetFlags_v2
@@ -1070,18 +1089,39 @@ impl NativeResources {
         unsafe {
             // Configure recorded limits and Green Context partitions after VA
             // reservations and mappings so cuCtxSetLimit cannot claim core VA.
+            let worker = core
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.persistent_workers.first());
+            let partition_request = persistent_worker::PartitionRequest::from_options(
+                worker.map(|w| w.worker_sm_count),
+                reserve_codec_partition,
+            )?;
+            if partition_request.is_some() && !self.primary_context {
+                return Err(invalid(
+                    "green context partitioning requires primary-context initialization",
+                ));
+            }
             if self.primary_context {
                 apply_context_settings(&driver, self.device, self.context, &core.context)?;
-                if let Some(worker) = core
-                    .execution
-                    .as_ref()
-                    .and_then(|execution| execution.persistent_workers.first())
-                {
+                if let Some(request) = partition_request {
+                    let worker_graph = worker.map(|w| w.graph.as_str());
+                    let (min_compute_sms, max_cluster_size) = core
+                        .graphs
+                        .iter()
+                        .filter(|g| Some(g.name.as_str()) != worker_graph)
+                        .fold((0u32, 0u32), |(min_sms, max_cluster), g| {
+                            (
+                                min_sms.max(g.min_compute_sms),
+                                max_cluster.max(g.max_cluster_size),
+                            )
+                        });
                     let partition = persistent_worker::GreenContextPartition::create(
                         &driver,
                         self.device,
-                        worker.worker_sm_count,
-                        reserve_codec_partition,
+                        request,
+                        min_compute_sms,
+                        max_cluster_size,
                     )?;
                     let (worker_context, compute_context, codec_context) = (
                         partition.worker_context,
@@ -1089,7 +1129,9 @@ impl NativeResources {
                         partition.codec_context,
                     );
                     self.green_partition = Some(partition);
-                    apply_context_settings(&driver, self.device, worker_context, &core.context)?;
+                    if !worker_context.is_null() {
+                        apply_context_settings(&driver, self.device, worker_context, &core.context)?;
+                    }
                     apply_context_settings(&driver, self.device, compute_context, &core.context)?;
                     if !codec_context.is_null() {
                         apply_context_settings(&driver, self.device, codec_context, &core.context)?;
@@ -1306,24 +1348,57 @@ impl NativeResources {
                     Some((r.allocation.clone(), offset, nbytes))
                 });
             for graph in &core.graphs {
-                let (graph_context, upload_stream, partition_sms) =
+                let (graph_context, upload_stream, partition_sms, compute_coscheduled) =
                     if let Some(partition) = self.green_partition.as_ref() {
                         if worker_graph_name == Some(graph.name.as_str()) {
                             (
                                 partition.worker_context,
                                 partition.worker_stream,
                                 Some(partition.worker_sm_count),
+                                None,
                             )
                         } else {
                             (
                                 partition.compute_context,
                                 partition.compute_stream,
                                 Some(partition.compute_sm_count),
+                                Some(partition.compute_coscheduled_alignment),
                             )
                         }
                     } else {
-                        (self.context, null_mut(), None)
+                        (self.context, null_mut(), None, None)
                     };
+                let codec_hint = if self
+                    .green_partition
+                    .as_ref()
+                    .is_some_and(|p| !p.codec_context.is_null())
+                {
+                    persistent_worker::CPU_CODEC_HINT
+                } else {
+                    ""
+                };
+                if let Some(avail_sms) = partition_sms {
+                    if graph.min_compute_sms > avail_sms {
+                        return Err(invalid(format!(
+                            "graph {} requires at least {} compute SMs, but partition has {avail_sms} SMs{codec_hint}",
+                            graph.name, graph.min_compute_sms
+                        )));
+                    }
+                    if graph.max_cluster_size > avail_sms {
+                        return Err(invalid(format!(
+                            "graph {} declares cluster size {}, exceeding partition SM count {avail_sms}{codec_hint}",
+                            graph.name, graph.max_cluster_size
+                        )));
+                    }
+                }
+                if let Some(alignment) = compute_coscheduled
+                    && graph.max_cluster_size > alignment
+                {
+                    return Err(invalid(format!(
+                        "graph {} declares cluster size {}, exceeding compute partition co-scheduled alignment {alignment}{codec_hint}",
+                        graph.name, graph.max_cluster_size
+                    )));
+                }
                 driver.check("cuCtxSetCurrent", (driver.context_set)(graph_context))?;
                 let mut handle = null_mut();
                 driver.check("cuGraphCreate", (driver.graph_create)(&mut handle, 0))?;
@@ -1423,6 +1498,28 @@ impl NativeResources {
                                     value.as_mut_ptr().cast(),
                                     64,
                                 );
+                                if attribute.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
+                                    // Per-node check also covers legacy cores whose manifest leaves max_cluster_size at 0.
+                                    let cluster_size = kernel_cluster_size_from_bytes(&bytes)?;
+                                    if cluster_size > 0 {
+                                        if let Some(avail_sms) = partition_sms
+                                            && cluster_size > avail_sms
+                                        {
+                                            return Err(invalid(format!(
+                                                "graph {} kernel cluster size {cluster_size} exceeds partition SM count {avail_sms}{codec_hint}",
+                                                graph.name
+                                            )));
+                                        }
+                                        if let Some(alignment) = compute_coscheduled
+                                            && cluster_size > alignment
+                                        {
+                                            return Err(invalid(format!(
+                                                "graph {} kernel cluster size {cluster_size} exceeds compute partition co-scheduled alignment {alignment}{codec_hint}",
+                                                graph.name
+                                            )));
+                                        }
+                                    }
+                                }
                                 let mut status = (driver.graph_attribute)(
                                     result,
                                     attribute.id,
@@ -2226,7 +2323,7 @@ impl NativeResources {
             }
             let mut previous_destroyed = false;
             if let Some(mut partition) = self.green_partition.take() {
-                if previous == partition.worker_context
+                if (!partition.worker_context.is_null() && previous == partition.worker_context)
                     || previous == partition.compute_context
                     || (!partition.codec_context.is_null() && previous == partition.codec_context)
                 {

@@ -2111,6 +2111,8 @@ fn rank_plan(
             node_count: graph.node_count,
             edge_count: graph.edge_count,
             functions: graph.functions.clone(),
+            min_compute_sms: graph.min_compute_sms,
+            max_cluster_size: graph.max_cluster_size,
         });
     }
 

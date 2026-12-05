@@ -49,6 +49,11 @@ def scratch_views(backing, shapes):
     return tuple(views)
 
 
+def _validate_reserve_sms(value, name="reserve_sms"):
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+
+
 class ScratchArena:
     """Share tuning workspace and retire declaration storage before compilation.
 
@@ -56,9 +61,10 @@ class ScratchArena:
     no concurrent plans. Serving forwards allocate their own temporary tensors.
     """
 
-    def __init__(self, device, *, overlap=True, allocation_pool=None):
+    def __init__(self, device, *, overlap=True, allocation_pool=None, min_reserve_sms=0):
         if type(overlap) is not bool:
             raise TypeError("overlap must be a boolean")
+        _validate_reserve_sms(min_reserve_sms, "min_reserve_sms")
         self.tensor = torch.empty(0, dtype=torch.uint8, device=device)
         self.allocation_pool = allocation_pool
         self.overlap = overlap
@@ -67,6 +73,10 @@ class ScratchArena:
         self._finalizers = []
         self._preparation_releases = []
         self._parallel_plans = []
+        self._min_reserve_sms = min_reserve_sms
+        self._max_parallel_reserve_sms = 0
+        self._parallel_reserve_sms = {}
+        self._cooperative_plans = {}
         self._auxiliary_stream = None
         self._recorded_views = None
         self._binding_views = None
@@ -104,7 +114,55 @@ class ScratchArena:
             self._auxiliary_stream = stream
         return self._auxiliary_stream
 
-    def register_parallel(self, *plans):
+    @property
+    def reserve_sms_floor(self) -> int:
+        """Minimum SMs cooperative kernels on this arena must leave unscheduled."""
+        if not self.overlap:
+            return 0
+        return max(self._min_reserve_sms, self._max_parallel_reserve_sms)
+
+    def require_reserve_sms(self, count: int) -> None:
+        """Raise the arena-wide cooperative SM reservation floor."""
+        _validate_reserve_sms(count)
+        if count == 0:
+            return
+        if not self.overlap:
+            raise RuntimeError("stream overlap is disabled; cooperative SM reservation requires overlap")
+        if self.frozen:
+            raise RuntimeError("scratch declarations are frozen")
+        for declared in self._cooperative_plans.values():
+            if declared < count:
+                raise ValueError(
+                    f"cooperative plan registered with reserve_sms={declared}, below required floor {count}"
+                )
+        self._min_reserve_sms = max(self._min_reserve_sms, count)
+
+    def resolve_reserve_sms(self, requested: int = 0) -> int:
+        """Return at least ``requested`` and any active overlap SM floor."""
+        _validate_reserve_sms(requested)
+        if not self.overlap:
+            return requested
+        return max(requested, self.reserve_sms_floor)
+
+    def register_cooperative_plan(self, plan, *, reserve_sms: int) -> None:
+        """Record a cooperative plan's reserved SM count and verify overlap floors."""
+        _validate_reserve_sms(reserve_sms)
+        if plan is None:
+            return
+        if self.frozen:
+            raise RuntimeError("scratch declarations are frozen")
+        key = id(plan)
+        if self.overlap:
+            required = max(self._min_reserve_sms, self._parallel_reserve_sms.get(key, 0))
+            if reserve_sms < required:
+                raise ValueError(
+                    f"cooperative plan requires reserve_sms >= {required} for active overlap, got {reserve_sms}"
+                )
+        prev = self._cooperative_plans.get(key)
+        # Keep the weakest-link headroom guaranteed across all cooperative ops sharing `plan`.
+        self._cooperative_plans[key] = reserve_sms if prev is None else min(prev, reserve_sms)
+
+    def register_parallel(self, *plans, reserve_sms: int = 0):
         """Declare plans that need disjoint workspace during preparation."""
         if not self.overlap:
             raise RuntimeError("stream overlap is disabled; serial plans share scratch")
@@ -112,6 +170,19 @@ class ScratchArena:
             raise RuntimeError("scratch declarations are frozen")
         if len(plans) < 2:
             raise ValueError("parallel scratch requires at least two plans")
+        _validate_reserve_sms(reserve_sms)
+        if reserve_sms > 0:
+            for plan in plans:
+                declared = self._cooperative_plans.get(id(plan))
+                if declared is not None and declared < reserve_sms:
+                    raise ValueError(
+                        f"cooperative plan registered with reserve_sms={declared}, "
+                        f"but parallel overlap requires at least {reserve_sms} reserved SMs"
+                    )
+            for plan in plans:
+                key = id(plan)
+                self._parallel_reserve_sms[key] = max(self._parallel_reserve_sms.get(key, 0), reserve_sms)
+            self._max_parallel_reserve_sms = max(self._max_parallel_reserve_sms, reserve_sms)
         self._parallel_plans.append(plans)
 
     def parallel_nbytes(self, requirement):
@@ -157,6 +228,10 @@ class ScratchArena:
         self._preparation_releases.clear()
         self.tensor = torch.empty(0, dtype=torch.uint8, device=self.device)
         self._parallel_plans.clear()
+        self._parallel_reserve_sms.clear()
+        self._cooperative_plans.clear()
+        self._min_reserve_sms = 0
+        self._max_parallel_reserve_sms = 0
         self._released = True
 
     def register_preparation_release(self, callback):

@@ -125,6 +125,12 @@ def _seed_auxiliary_workspaces(session, device, *, warmup_storage, pool=None):
     aux.synchronize()
 
 
+def _track_capture_min_compute_sms():
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+
+    return track_capture_min_compute_sms()
+
+
 def _clear_warmup_cublas_workspaces_enabled():
     raw = os.environ.get("FLARE_CLEAR_WARMUP_CUBLAS_WORKSPACES", "1").strip().lower()
     return raw not in ("0", "false", "off", "no")
@@ -468,14 +474,18 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         with torch.cuda.stream(warm):
                             before_run(name)
                         stream.wait_stream(warm)
-                    with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
-                        function()
+                    with _track_capture_min_compute_sms() as sm_tracker:
+                        with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
+                            function()
+                    min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
                     if exporting:
                         graph = record_export_graph(graph, warmup_storage, owners=(function,))
                     elif retain_graphs:
                         if progress is not None:
                             progress(f"instantiating {name}: {memory_detail()}")
                         instantiate_graph(graph)
+                    if min_compute_sms > 0:
+                        graph._flare_min_compute_sms = min_compute_sms
                 except Exception as error:
                     error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
                     raise

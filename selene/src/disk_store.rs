@@ -392,6 +392,7 @@ fn build_packed_write(
         packed_unit::{Kind, Representation},
     };
     slots.sort_by_key(|s| (s.unit.kind, s.unit.logical_index, s.unit.stored_rank));
+    crate::codec_copy::dedup_capture_slots(&mut slots);
     let any_packet = slots
         .iter()
         .any(|s| s.unit.representation == Representation::Packet as i32);

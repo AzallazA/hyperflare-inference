@@ -883,6 +883,8 @@ impl NativeModel {
             } else {
                 None
             };
+            let reserve_codec_partition = options.prefix_cache.enabled()
+                && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;
             let phase = progress.phase(
                 if devices.len() == 1 {
                     "Initialize GPU"
@@ -892,9 +894,11 @@ impl NativeModel {
                 None,
             );
             for (core, device) in cores.iter().zip(devices) {
-                model
-                    .ranks
-                    .push(NativeResources::initialize(core, *device)?);
+                model.ranks.push(NativeResources::initialize_with_options(
+                    core,
+                    *device,
+                    reserve_codec_partition,
+                )?);
             }
             let rank_devices: Vec<_> = model.ranks.iter().map(|rank| rank.device).collect();
             for (owner, rank) in model.ranks.iter_mut().enumerate() {
@@ -1138,8 +1142,6 @@ impl NativeModel {
                 .sum::<u64>();
             let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
             let phase = progress.phase("Prepare kernels", Some(kernels + modules));
-            let reserve_codec_partition = options.prefix_cache.enabled()
-                && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;
             model.parallel(&cores, &files, |rank, core, path| {
                 rank.prepare_kernels(
                     path,

@@ -181,8 +181,24 @@ impl CaptureWindow {
         let mut row_dir = std::mem::take(&mut st.row_dir);
         page_dir.sort_by_key(|(u, _)| (u.kind, u.logical_index, u.stored_rank));
         row_dir.sort_by_key(|(u, _)| (u.kind, u.logical_index, u.stored_rank));
-        let page_keep = st.page_offset.div_ceil(target.slab_bytes);
-        let row_keep = st.row_offset.div_ceil(target.slab_bytes);
+        // SAFETY: `take_direct` runs only after all transfer threads drain and before the
+        // record is published, so this call holds exclusive access to `target` slabs.
+        let page_keep = unsafe {
+            dedup_and_compact_slabs(
+                &target.page_addrs,
+                target.slab_bytes,
+                &mut page_dir,
+                st.page_offset,
+            )
+        };
+        let row_keep = unsafe {
+            dedup_and_compact_slabs(
+                &target.row_addrs,
+                target.slab_bytes,
+                &mut row_dir,
+                st.row_offset,
+            )
+        };
         Some(Ok((page_dir, page_keep, row_dir, row_keep)))
     }
 
@@ -294,6 +310,170 @@ pub fn receive_profiles(_geometry: &[crate::CacheGeometry]) -> Vec<[u8; 32]> {
     Vec::new()
 }
 
+/// Return whether two packed units for the same logical item carry identical metadata and checksums.
+pub(crate) fn units_metadata_match(a: &PackedUnit, b: &PackedUnit) -> bool {
+    a.kind == b.kind
+        && a.logical_index == b.logical_index
+        && a.representation == b.representation
+        && a.profile == b.profile
+        && a.original_length == b.original_length
+        && a.stored_length == b.stored_length
+        && a.stored_crc == b.stored_crc
+        && a.original_crc == b.original_crc
+        && a.raw_xxh3 == b.raw_xxh3
+}
+
+/// Fold `duplicate`'s rank coverage into `target.replicas`, keeping ranks strictly ascending.
+pub(crate) fn merge_replicas(target: &mut PackedUnit, duplicate: &PackedUnit) {
+    target.replicas.push(duplicate.stored_rank);
+    target.replicas.extend_from_slice(&duplicate.replicas);
+    target.replicas.sort_unstable();
+    target.replicas.dedup();
+}
+
+/// Deduplicate byte-identical per-rank [`CaptureSlot`] entries sorted by
+/// `(kind, logical_index, stored_rank)`, recording dropped ranks in `PackedUnit.replicas`.
+pub(crate) fn dedup_capture_slots(slots: &mut Vec<CaptureSlot>) {
+    if slots.len() <= 1 {
+        return;
+    }
+    let mut kept: Vec<CaptureSlot> = Vec::with_capacity(slots.len());
+    let mut group_start = 0usize;
+    for slot in std::mem::take(slots) {
+        if kept
+            .get(group_start)
+            .is_some_and(|first| {
+                first.unit.kind != slot.unit.kind
+                    || first.unit.logical_index != slot.unit.logical_index
+            })
+        {
+            group_start = kept.len();
+        }
+        if let Some(existing) = kept[group_start..]
+            .iter_mut()
+            .find(|k| units_metadata_match(&k.unit, &slot.unit) && k.bytes == slot.bytes)
+        {
+            merge_replicas(&mut existing.unit, &slot.unit);
+        } else {
+            kept.push(slot);
+        }
+    }
+    *slots = kept;
+}
+
+unsafe fn slabs_equal(
+    addrs: &[usize],
+    slab_bytes: usize,
+    mut off_a: usize,
+    mut off_b: usize,
+    mut len: usize,
+) -> bool {
+    while len > 0 {
+        let idx_a = off_a / slab_bytes;
+        let within_a = off_a % slab_bytes;
+        let idx_b = off_b / slab_bytes;
+        let within_b = off_b % slab_bytes;
+        let take = len
+            .min(slab_bytes - within_a)
+            .min(slab_bytes - within_b);
+        // SAFETY: caller owns immutable read access across both ranges inside `addrs`.
+        let a =
+            unsafe { std::slice::from_raw_parts((addrs[idx_a] + within_a) as *const u8, take) };
+        let b =
+            unsafe { std::slice::from_raw_parts((addrs[idx_b] + within_b) as *const u8, take) };
+        if a != b {
+            return false;
+        }
+        off_a += take;
+        off_b += take;
+        len -= take;
+    }
+    true
+}
+
+unsafe fn read_from_slabs(addrs: &[usize], slab_bytes: usize, mut src_off: usize, dst: &mut [u8]) {
+    let mut dst_pos = 0usize;
+    let mut remaining = dst.len();
+    while remaining > 0 {
+        let idx = src_off / slab_bytes;
+        let within = src_off % slab_bytes;
+        let take = remaining.min(slab_bytes - within);
+        // SAFETY: caller owns read access to `[src_off, src_off + dst.len())` inside `addrs`.
+        let src = unsafe { std::slice::from_raw_parts((addrs[idx] + within) as *const u8, take) };
+        dst[dst_pos..dst_pos + take].copy_from_slice(src);
+        src_off += take;
+        dst_pos += take;
+        remaining -= take;
+    }
+}
+
+/// Deduplicate byte-identical per-rank packed units inside `addrs` (with `dir` already sorted by
+/// `(kind, logical_index, stored_rank)`), compacting kept payloads tightly from offset 0 when any
+/// duplicate was eliminated, and returning the number of slabs required.
+///
+/// # Safety
+/// The caller must hold exclusive mutable ownership of `addrs` covering `[0, written_end)`.
+unsafe fn dedup_and_compact_slabs(
+    addrs: &[usize],
+    slab_bytes: usize,
+    dir: &mut Vec<(PackedUnit, usize)>,
+    written_end: usize,
+) -> usize {
+    if dir.len() <= 1 || slab_bytes == 0 {
+        return if slab_bytes == 0 {
+            0
+        } else {
+            written_end.div_ceil(slab_bytes)
+        };
+    }
+    let original_len = dir.len();
+    let mut kept: Vec<(PackedUnit, usize)> = Vec::with_capacity(original_len);
+    let mut group_start = 0usize;
+    for (unit, offset) in dir.drain(..) {
+        if kept
+            .get(group_start)
+            .is_some_and(|(first, _)| {
+                first.kind != unit.kind || first.logical_index != unit.logical_index
+            })
+        {
+            group_start = kept.len();
+        }
+        let duplicate = kept[group_start..].iter_mut().find(|(k, k_off)| {
+            units_metadata_match(k, &unit)
+                && unsafe {
+                    slabs_equal(addrs, slab_bytes, *k_off, offset, unit.stored_length as usize)
+                }
+        });
+        if let Some((existing, _)) = duplicate {
+            merge_replicas(existing, &unit);
+        } else {
+            kept.push((unit, offset));
+        }
+    }
+    if kept.len() == original_len {
+        *dir = kept;
+        return written_end.div_ceil(slab_bytes);
+    }
+    let total_bytes: usize = kept.iter().map(|(u, _)| u.stored_length as usize).sum();
+    let mut compact = vec![0u8; total_bytes];
+    let mut cursor = 0usize;
+    for (unit, offset) in &mut kept {
+        let len = unit.stored_length as usize;
+        // SAFETY: all original offsets remain untouched until every kept unit is copied out.
+        unsafe {
+            read_from_slabs(addrs, slab_bytes, *offset, &mut compact[cursor..cursor + len]);
+        }
+        *offset = cursor;
+        cursor += len;
+    }
+    // SAFETY: reads from `addrs` have finished and `total_bytes <= written_end <= capacity`.
+    unsafe {
+        write_to_slabs(addrs, slab_bytes, 0, &compact);
+    }
+    *dir = kept;
+    total_bytes.div_ceil(slab_bytes)
+}
+
 /// Copy `bytes` into `addrs` starting at byte offset `dst_off` across fixed-size slabs.
 ///
 /// # Safety
@@ -339,4 +519,138 @@ pub fn reader_caps_many(profiles: &[[u8; 32]]) -> crate::shared::wire::CodecCaps
         }
     }
     caps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::{
+        packed::Layout as PackedLayout,
+        record::RankSizes,
+        wire::{
+            PackedOffer,
+            packed_unit::{Kind, Representation},
+        },
+    };
+
+    fn packet_unit(kind: Kind, index: u64, rank: u32, payload: &[u8], orig_len: u64) -> PackedUnit {
+        PackedUnit {
+            kind: kind as i32,
+            logical_index: index,
+            stored_rank: rank,
+            representation: Representation::Packet as i32,
+            profile: vec![0x77; 32],
+            original_length: orig_len,
+            stored_length: payload.len() as u64,
+            replicas: Vec::new(),
+            stored_crc: packed::crc32(payload),
+            original_crc: 0x1234_5678,
+            raw_xxh3: 0,
+        }
+    }
+
+    #[test]
+    fn direct_slab_capture_deduplicates_identical_and_pairwise_rank_packets() {
+        const SLAB_BYTES: usize = 64;
+        const ORIG: u64 = 4096;
+        let mut page_slabs: Vec<Vec<u8>> = (0..16).map(|_| vec![0u8; SLAB_BYTES]).collect();
+        let mut row_slabs: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; SLAB_BYTES]).collect();
+        let page_addrs: Vec<usize> = page_slabs.iter_mut().map(|s| s.as_mut_ptr() as usize).collect();
+        let row_addrs: Vec<usize> = row_slabs.iter_mut().map(|s| s.as_mut_ptr() as usize).collect();
+
+        let win = CaptureWindow::with_slabs(page_addrs.clone(), row_addrs.clone(), SLAB_BYTES);
+        let mla_pkt = vec![0xAAu8; 40];
+        let gqa_a = vec![0xB1u8; 36];
+        let gqa_b = vec![0xB2u8; 36];
+        let row_pkt = vec![0xCCu8; 30];
+
+        // Push out of rank order (3, 1, 0, 2) just like concurrent per-rank transfer threads.
+        for &rank in &[3u32, 1, 0, 2] {
+            // Page 0: all 4 ranks identical (4:1 MLA dedup).
+            win.push_slice(packet_unit(Kind::Page, 0, rank, &mla_pkt, ORIG), &mla_pkt);
+            // Page 1: ranks {0, 1} identical and {2, 3} identical (2:1 GQA dedup).
+            let p1 = if rank < 2 { &gqa_a } else { &gqa_b };
+            win.push_slice(packet_unit(Kind::Page, 1, rank, p1, ORIG), p1);
+            // Page 2: all 4 ranks distinct.
+            let p2 = vec![0xD0u8 + rank as u8; 24];
+            win.push_slice(packet_unit(Kind::Page, 2, rank, &p2, ORIG), &p2);
+            // Row: all 4 ranks identical.
+            win.push_slice(packet_unit(Kind::Row, 0, rank, &row_pkt, ORIG), &row_pkt);
+        }
+
+        let (page_dir, page_keep, row_dir, row_keep) = win.take_direct().unwrap().unwrap();
+        // Kept page bytes: 40 (p0) + 36*2 (p1) + 24*4 (p2) = 208 bytes -> 4 slabs (vs 400 -> 7 slabs).
+        assert_eq!(page_dir.len(), 1 + 2 + 4);
+        assert_eq!(page_keep, 208usize.div_ceil(SLAB_BYTES));
+        assert_eq!(page_dir[0].0.stored_rank, 0);
+        assert_eq!(page_dir[0].0.replicas, vec![1, 2, 3]);
+        assert_eq!(page_dir[1].0.stored_rank, 0);
+        assert_eq!(page_dir[1].0.replicas, vec![1]);
+        assert_eq!(page_dir[2].0.stored_rank, 2);
+        assert_eq!(page_dir[2].0.replicas, vec![3]);
+        for (i, (u, _)) in page_dir[3..].iter().enumerate() {
+            assert_eq!(u.stored_rank, i as u32);
+            assert!(u.replicas.is_empty());
+        }
+        // Kept row bytes: 30 bytes -> 1 slab (vs 120 -> 2 slabs).
+        assert_eq!(row_dir.len(), 1);
+        assert_eq!(row_keep, 1);
+        assert_eq!(row_dir[0].0.stored_rank, 0);
+        assert_eq!(row_dir[0].0.replicas, vec![1, 2, 3]);
+
+        // Verify compacted bytes and v4 PackedLayout validity across all 4 ranks.
+        let mut buf = vec![0u8; 40];
+        unsafe { read_from_slabs(&page_addrs, SLAB_BYTES, page_dir[0].1, &mut buf) };
+        assert_eq!(buf, mla_pkt);
+        let mut buf2 = vec![0u8; 36];
+        unsafe { read_from_slabs(&page_addrs, SLAB_BYTES, page_dir[2].1, &mut buf2) };
+        assert_eq!(buf2, gqa_b);
+        let mut rbuf = vec![0u8; 30];
+        unsafe { read_from_slabs(&row_addrs, SLAB_BYTES, row_dir[0].1, &mut rbuf) };
+        assert_eq!(rbuf, row_pkt);
+
+        let mut units: Vec<PackedUnit> = page_dir.into_iter().map(|(u, _)| u).collect();
+        units.extend(row_dir.into_iter().map(|(u, _)| u));
+        let rank_sizes = vec![
+            RankSizes {
+                planes: vec![ORIG],
+                row_bytes: ORIG,
+            };
+            4
+        ];
+        PackedLayout::new(PackedOffer { first_page: 0, units }, &rank_sizes, 0, 3).unwrap();
+    }
+
+    #[test]
+    fn dedup_capture_slots_merges_identical_ranks_and_validates_layout() {
+        const ORIG: u64 = 4096;
+        let payload = vec![0x55u8; 48];
+        let mut slots: Vec<CaptureSlot> = (0..4u32)
+            .map(|r| CaptureSlot {
+                unit: packet_unit(Kind::Page, 0, r, &payload, ORIG),
+                bytes: payload.clone(),
+            })
+            .collect();
+        dedup_capture_slots(&mut slots);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].unit.stored_rank, 0);
+        assert_eq!(slots[0].unit.replicas, vec![1, 2, 3]);
+        let rank_sizes = vec![
+            RankSizes {
+                planes: vec![ORIG],
+                row_bytes: ORIG,
+            };
+            4
+        ];
+        PackedLayout::new(
+            PackedOffer {
+                first_page: 0,
+                units: vec![slots[0].unit.clone()],
+            },
+            &rank_sizes,
+            0,
+            1,
+        )
+        .unwrap();
+    }
 }

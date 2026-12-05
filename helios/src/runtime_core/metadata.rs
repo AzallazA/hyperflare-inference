@@ -378,6 +378,8 @@ fn unverified_payload(
                     .map(|graph| json!({
                         "name": graph.name, "node_count": graph.node_count,
                         "edge_count": graph.edge_count, "resource": graph.resource,
+                        "min_compute_sms": graph.min_compute_sms,
+                        "max_cluster_size": graph.max_cluster_size,
                     }))
                     .collect::<Vec<_>>()
             );

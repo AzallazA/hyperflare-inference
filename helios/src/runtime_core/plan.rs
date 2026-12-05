@@ -472,6 +472,8 @@ mod tests {
                     node_count,
                     edge_count: node_count.saturating_sub(1),
                     functions: vec![],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
                 })
                 .collect(),
             reservations: vec![],
