@@ -2046,7 +2046,22 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
     }
     match (&a.host_embed, &b.host_embed) {
         (Some(a), Some(b))
-            if a.world != b.world || a.rank == b.rank || a.layouts != b.layouts =>
+            if a.world != b.world
+                || a.rank == b.rank
+                || a.layouts.len() != b.layouts.len()
+                || !a.layouts.iter().zip(&b.layouts).all(|(x, y)| match (x, y) {
+                    (
+                        crate::host_embed::GraphLayout::AsymShardedHalfPair {
+                            token_capacity: ca,
+                            ..
+                        },
+                        crate::host_embed::GraphLayout::AsymShardedHalfPair {
+                            token_capacity: cb,
+                            ..
+                        },
+                    ) => ca == cb,
+                    _ => x == y,
+                }) =>
         {
             return false;
         }
