@@ -219,11 +219,20 @@ impl NativeResources {
     /// Resolve per-rank CPU-staged host embedding delivery when the loaded core declares
     /// `host_embed_table` + `host_embed_stage` + `host_embed_ready`. Returns `Ok(None)` for
     /// cores without host-embedding staging (preserving Wave 23 compatibility unchanged).
+    pub fn host_embed_copy_bytes_for(&self, graph_name: &str) -> usize {
+        self.names
+            .iter()
+            .position(|name| name == graph_name)
+            .and_then(|index| self.host_embed_copy_bytes.get(index).copied())
+            .unwrap_or(0)
+    }
+
     pub fn host_embed_binding(
         &self,
         rank: usize,
         world: usize,
         manifest: &ExecutionManifest,
+        peer_ranks: Option<&[Self]>,
     ) -> Result<Option<crate::host_embed::Binding>> {
         let has_stage = manifest
             .buffers
@@ -259,6 +268,7 @@ impl NativeResources {
             .ok_or_else(|| invalid("host_embed row byte width overflow"))?;
         let max_stage_rows = stage.shape[0];
         let mut layouts = Vec::with_capacity(manifest.graphs.len());
+        let mut peer_buf = Vec::new();
         for graph in &manifest.graphs {
             let index = self
                 .names
@@ -270,12 +280,23 @@ impl NativeResources {
                 .get(index)
                 .copied()
                 .unwrap_or(0);
-            layouts.push(crate::host_embed::resolve_graph_layout(
+            let peer_slice = peer_ranks.map(|peers| {
+                peer_buf.clear();
+                peer_buf.extend(
+                    peers
+                        .iter()
+                        .map(|p| p.host_embed_copy_bytes_for(&graph.name)),
+                );
+                peer_buf.as_slice()
+            });
+            layouts.push(crate::host_embed::resolve_graph_layout_with_peers(
                 copy_bytes,
                 row_bytes,
                 max_stage_rows,
                 graph.token_capacity,
+                rank,
                 world,
+                peer_slice,
             )?);
         }
         let binding = crate::host_embed::Binding {

@@ -1808,8 +1808,10 @@ impl NativeModel {
                     .cluster
                     .as_ref()
                     .map_or((index, self.ranks.len()), |c| (c.rank, c.world));
+                let peer_ranks = (self.cluster.is_none() && self.ranks.len() == world)
+                    .then_some(self.ranks.as_slice());
                 manifest.host_embed =
-                    rank.host_embed_binding(logical_rank, world, &manifest)?;
+                    rank.host_embed_binding(logical_rank, world, &manifest, peer_ranks)?;
                 Ok(manifest)
             })
             .collect()

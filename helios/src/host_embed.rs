@@ -76,6 +76,16 @@ pub enum GraphLayout {
         token_capacity: usize,
         shard_rows: usize,
     },
+    /// Asymmetric TP row-sharded (Half A, Half B) gather (Wave 30 PF30-1, e.g. 13,12,11):
+    /// - rows `0..shard_rows`: global rows `[shard_offset .. shard_offset + shard_rows)`
+    /// - rows `shard_rows..2 * shard_rows`:
+    ///   global rows `[half_tokens + shard_offset .. half_tokens + shard_offset + shard_rows)`
+    /// where `half_tokens = token_capacity / 2` and `sum_r shard_rows[r] == half_tokens`.
+    AsymShardedHalfPair {
+        token_capacity: usize,
+        shard_rows: usize,
+        shard_offset: usize,
+    },
 }
 
 impl GraphLayout {
@@ -87,7 +97,8 @@ impl GraphLayout {
         match self {
             Self::None => 0,
             Self::Full { rows } => rows,
-            Self::ShardedHalfPair { shard_rows, .. } => shard_rows * 2,
+            Self::ShardedHalfPair { shard_rows, .. }
+            | Self::AsymShardedHalfPair { shard_rows, .. } => shard_rows * 2,
         }
     }
 }
@@ -173,6 +184,30 @@ pub(crate) fn resolve_graph_layout(
     token_capacity: usize,
     world: usize,
 ) -> Result<GraphLayout> {
+    resolve_graph_layout_with_peers(
+        copy_bytes,
+        row_bytes,
+        max_stage_rows,
+        token_capacity,
+        0,
+        world,
+        None,
+    )
+}
+
+/// Resolve one graph's [`GraphLayout`] from its validated `host_embed_stage` H2D copy byte count,
+/// optionally inspecting peer ranks' copy byte counts to deduce asymmetric TP row-sharding
+/// (`AsymShardedHalfPair`, e.g. Wave 30 PF30-1 `13,12,11`).
+#[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+pub(crate) fn resolve_graph_layout_with_peers(
+    copy_bytes: usize,
+    row_bytes: usize,
+    max_stage_rows: usize,
+    token_capacity: usize,
+    rank: usize,
+    world: usize,
+    peer_copy_bytes: Option<&[usize]>,
+) -> Result<GraphLayout> {
     if copy_bytes == 0 {
         return Ok(GraphLayout::None);
     }
@@ -187,7 +222,16 @@ pub(crate) fn resolve_graph_layout(
             "host_embed_stage copy rows ({copy_rows}) exceed stage capacity ({max_stage_rows})"
         )));
     }
+    if copy_rows == token_capacity {
+        return Ok(GraphLayout::Full {
+            rows: token_capacity,
+        });
+    }
+    let all_peers_equal = peer_copy_bytes.is_none_or(|peers| {
+        peers.len() == world && peers.iter().all(|&b| b == copy_bytes)
+    });
     if world > 1
+        && all_peers_equal
         && token_capacity.is_multiple_of(2 * world)
         && copy_rows == token_capacity / world
     {
@@ -196,10 +240,35 @@ pub(crate) fn resolve_graph_layout(
             shard_rows: token_capacity / (2 * world),
         });
     }
-    if copy_rows == token_capacity {
-        return Ok(GraphLayout::Full {
-            rows: token_capacity,
-        });
+    if world > 1
+        && token_capacity.is_multiple_of(2)
+        && copy_rows.is_multiple_of(2)
+        && copy_rows > 0
+        && let Some(peers) = peer_copy_bytes
+        && peers.len() == world
+        && rank < world
+        && peers[rank] == copy_bytes
+    {
+        let mut peer_shards = Vec::with_capacity(world);
+        let mut total_half = 0usize;
+        let mut valid = true;
+        for &pb in peers {
+            if pb == 0 || !pb.is_multiple_of(2 * row_bytes) {
+                valid = false;
+                break;
+            }
+            let sh = pb / (2 * row_bytes);
+            peer_shards.push(sh);
+            total_half = total_half.saturating_add(sh);
+        }
+        if valid && total_half == token_capacity / 2 {
+            let shard_offset: usize = peer_shards[..rank].iter().sum();
+            return Ok(GraphLayout::AsymShardedHalfPair {
+                token_capacity,
+                shard_rows: peer_shards[rank],
+                shard_offset,
+            });
+        }
     }
     Err(manifest_err(format!(
         "host_embed_stage copy rows ({copy_rows}) match neither full token_capacity ({token_capacity}) nor TP{world} sharded rows"
@@ -310,6 +379,24 @@ pub fn validate_manifest_binding(
                 {
                     return Err(manifest_err(format!(
                         "graph {} ShardedHalfPair host_embed geometry ({token_capacity}, {shard_rows}) does not match token_capacity={} world={}",
+                        graph.name, graph.token_capacity, binding.world
+                    )));
+                }
+            }
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity,
+                shard_rows,
+                shard_offset,
+            } => {
+                let half_tokens = token_capacity / 2;
+                if token_capacity != graph.token_capacity
+                    || !token_capacity.is_multiple_of(2)
+                    || binding.world <= 1
+                    || shard_rows == 0
+                    || shard_offset.checked_add(shard_rows).is_none_or(|end| end > half_tokens)
+                {
+                    return Err(manifest_err(format!(
+                        "graph {} AsymShardedHalfPair host_embed geometry ({token_capacity}, rows={shard_rows}, off={shard_offset}) does not match token_capacity={} world={}",
                         graph.name, graph.token_capacity, binding.world
                     )));
                 }
@@ -525,6 +612,23 @@ pub fn plan_gather_ids(
             let live_clamped = live.min(token_capacity);
             let half_tokens = token_capacity / 2;
             let off_a = rank * shard_rows;
+            let off_b = half_tokens + off_a;
+            out_ids.reserve(2 * shard_rows);
+            for local in 0..shard_rows {
+                out_ids.push(map_row(off_a + local, live_clamped));
+            }
+            for local in 0..shard_rows {
+                out_ids.push(map_row(off_b + local, live_clamped));
+            }
+        }
+        GraphLayout::AsymShardedHalfPair {
+            token_capacity,
+            shard_rows,
+            shard_offset,
+        } => {
+            let live_clamped = live.min(token_capacity);
+            let half_tokens = token_capacity / 2;
+            let off_a = shard_offset;
             let off_b = half_tokens + off_a;
             out_ids.reserve(2 * shard_rows);
             for local in 0..shard_rows {
