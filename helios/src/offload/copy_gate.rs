@@ -27,11 +27,45 @@ use crate::{Error, ExecutionError, Result, cache::Fence};
 /// Aligned with `ThreadedExecutor`'s 120 s stall deadline.
 pub const PEER_GRAPH_GATE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Maximum consecutive peer-copy graph admissions while at least one offload
-/// batch is waiting before the gate yields one concurrent wave to waiting
-/// offload workers. Bounds starvation under 2-frame pipelined decode while
-/// keeping prefill bursts prioritized.
+/// Maximum consecutive peer-copy graph admissions while at least one urgent offload
+/// batch (e.g. inbound H2D prefix restore) is waiting before the gate yields one
+/// concurrent wave to waiting offload workers. Bounds starvation under 2-frame
+/// pipelined decode while keeping prefill bursts prioritized.
 const MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING: usize = 4;
+
+/// Wave 30 FC30-2: Maximum consecutive peer-copy graph admissions while ONLY
+/// background outbound KV writebacks (`Direction::Out`) are waiting (`24` default,
+/// tunable via `FLARE_OFFLOAD_BG_PEER_STREAK` in `1..=256`).
+///
+/// Letting pipelined decode run longer between non-urgent writeback waves lets
+/// small 7 MiB writebacks accumulate and coalesce under one gate turn (or drain
+/// with zero delay at the first idle gap when `peer_graphs_active == 0`) instead
+/// of draining the 2-frame decode pipeline every 4 steps. Urgent inbound restores
+/// (`Direction::In`) always retain `MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING = 4`.
+pub const OFFLOAD_BG_PEER_STREAK_ENV: &str = "FLARE_OFFLOAD_BG_PEER_STREAK";
+pub const DEFAULT_OFFLOAD_BG_PEER_STREAK: usize = 24;
+const MAX_OFFLOAD_BG_PEER_STREAK: usize = 256;
+
+fn parse_bg_peer_streak(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        None | Some("") => DEFAULT_OFFLOAD_BG_PEER_STREAK,
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|&v| v > 0)
+            .map_or(DEFAULT_OFFLOAD_BG_PEER_STREAK, |v| {
+                v.min(MAX_OFFLOAD_BG_PEER_STREAK)
+            }),
+    }
+}
+
+fn configured_bg_peer_streak() -> usize {
+    static STREAK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STREAK.get_or_init(|| {
+        let value = std::env::var(OFFLOAD_BG_PEER_STREAK_ENV).ok();
+        parse_bg_peer_streak(value.as_deref())
+    })
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Turn {
@@ -40,23 +74,49 @@ enum Turn {
     Offload,
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 struct State {
     peer_graphs_active: usize,
     peer_graphs_waiting: usize,
     offload_batches_active: usize,
     offload_batches_waiting: usize,
+    urgent_offload_waiting: usize,
     peer_entries_while_offload_waiting: usize,
+    bg_peer_streak: usize,
     turn: Turn,
     offload_wave_remaining: usize,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            peer_graphs_active: 0,
+            peer_graphs_waiting: 0,
+            offload_batches_active: 0,
+            offload_batches_waiting: 0,
+            urgent_offload_waiting: 0,
+            peer_entries_while_offload_waiting: 0,
+            bg_peer_streak: configured_bg_peer_streak(),
+            turn: Turn::Peer,
+            offload_wave_remaining: 0,
+        }
+    }
+}
+
 impl State {
+    fn streak_limit(&self) -> usize {
+        if self.urgent_offload_waiting > 0 {
+            MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING
+        } else {
+            self.bg_peer_streak
+        }
+    }
+
     fn maybe_arm_offload_wave(&mut self) -> bool {
         if self.peer_graphs_active == 0
             && self.turn == Turn::Peer
             && self.offload_batches_waiting > 0
-            && self.peer_entries_while_offload_waiting >= MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING
+            && self.peer_entries_while_offload_waiting >= self.streak_limit()
         {
             self.turn = Turn::Offload;
             self.offload_wave_remaining = self.offload_batches_waiting;
@@ -88,6 +148,17 @@ impl CopyEngineGate {
         Self::default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_bg_peer_streak(bg_peer_streak: usize) -> Self {
+        Self {
+            state: Mutex::new(State {
+                bg_peer_streak: bg_peer_streak.clamp(1, MAX_OFFLOAD_BG_PEER_STREAK),
+                ..State::default()
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
     /// True when waiting offload batches have earned the next Copy Engine turn so
     /// a pipelined executor should pause submitting additional frames until active
     /// peer-copy frames drain to zero.
@@ -95,8 +166,7 @@ impl CopyEngineGate {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.turn == Turn::Offload
             || (state.offload_batches_waiting > 0
-                && state.peer_entries_while_offload_waiting
-                    >= MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING)
+                && state.peer_entries_while_offload_waiting >= state.streak_limit())
     }
 
     /// Wait up to [`PEER_GRAPH_GATE_TIMEOUT`] for any in-flight offload Copy Engine
@@ -168,9 +238,22 @@ impl CopyEngineGate {
         })
     }
 
-    /// Wait until no peer-copy graph is active and this batch is permitted to run,
-    /// returning the active offload batch lease.
+    /// Wait until no peer-copy graph is active and this urgent offload batch is
+    /// permitted to run, returning the active offload batch lease.
     pub fn enter_offload_batch(&self) -> OffloadBatchGuard<'_> {
+        self.enter_offload_batch_with_priority(true)
+    }
+
+    /// Wait until no peer-copy graph is active and this non-urgent background
+    /// writeback batch (`Direction::Out`) is permitted to run. Enters immediately
+    /// when the GPU is idle (`peer_graphs_active == 0`), and under continuous
+    /// pipelined peer-copy graphs yields after `bg_peer_streak` steps rather than
+    /// breaking 2-frame decode pipelining every 4 steps.
+    pub fn enter_offload_batch_background(&self) -> OffloadBatchGuard<'_> {
+        self.enter_offload_batch_with_priority(false)
+    }
+
+    fn enter_offload_batch_with_priority(&self, urgent: bool) -> OffloadBatchGuard<'_> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let must_wait = |s: &State| {
             s.peer_graphs_active > 0
@@ -179,10 +262,16 @@ impl CopyEngineGate {
         };
         if must_wait(&state) {
             state.offload_batches_waiting += 1;
+            if urgent {
+                state.urgent_offload_waiting += 1;
+            }
             while must_wait(&state) {
                 state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             state.offload_batches_waiting = state.offload_batches_waiting.saturating_sub(1);
+            if urgent {
+                state.urgent_offload_waiting = state.urgent_offload_waiting.saturating_sub(1);
+            }
         }
         self.take_offload_lease(&mut state)
     }
@@ -667,5 +756,72 @@ mod tests {
         );
         stop.store(true, Ordering::Release);
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn fc30_background_offload_defers_for_longer_peer_streak_while_urgent_yields_at_four() {
+        assert_eq!(parse_bg_peer_streak(None), DEFAULT_OFFLOAD_BG_PEER_STREAK);
+        assert_eq!(parse_bg_peer_streak(Some("")), DEFAULT_OFFLOAD_BG_PEER_STREAK);
+        assert_eq!(parse_bg_peer_streak(Some("0")), DEFAULT_OFFLOAD_BG_PEER_STREAK);
+        assert_eq!(parse_bg_peer_streak(Some("16")), 16);
+        assert_eq!(parse_bg_peer_streak(Some("999")), MAX_OFFLOAD_BG_PEER_STREAK);
+
+        let gate = Arc::new(CopyEngineGate::with_bg_peer_streak(10));
+        let peer1 = gate.enter_peer_graph().unwrap();
+
+        // Spawn a background writeback waiter while peer1 holds the gate.
+        let g_bg = Arc::clone(&gate);
+        let bg_entered = Arc::new(AtomicBool::new(false));
+        let bg_flag = Arc::clone(&bg_entered);
+        let bg = thread::spawn(move || {
+            let _guard = g_bg.enter_offload_batch_background();
+            bg_flag.store(true, Ordering::Release);
+        });
+        while gate.offload_waiting() < 1 {
+            thread::yield_now();
+        }
+
+        // 4 pipelined peer graphs must NOT yield yet for background writeback (streak limit is 10).
+        for _ in 0..4 {
+            let g = gate.enter_peer_graph().unwrap();
+            drop(g);
+        }
+        assert!(
+            !gate.should_yield_to_offload(),
+            "background writeback must not interrupt decode at streak 4"
+        );
+
+        // Once 10 peer entries have passed, the gate yields for bounded background fairness.
+        for _ in 0..6 {
+            let g = gate.enter_peer_graph().unwrap();
+            drop(g);
+        }
+        assert!(
+            gate.should_yield_to_offload(),
+            "background writeback must earn fairness turn at bg_peer_streak"
+        );
+        drop(peer1);
+        bg.join().unwrap();
+        assert!(bg_entered.load(Ordering::Acquire));
+
+        // Urgent inbound restore still yields promptly at 4 peer entries.
+        let peer2 = gate.enter_peer_graph().unwrap();
+        let g_urg = Arc::clone(&gate);
+        let urg = thread::spawn(move || {
+            let _guard = g_urg.enter_offload_batch();
+        });
+        while gate.offload_waiting() < 1 {
+            thread::yield_now();
+        }
+        for _ in 0..4 {
+            let g = gate.enter_peer_graph().unwrap();
+            drop(g);
+        }
+        assert!(
+            gate.should_yield_to_offload(),
+            "urgent inbound restore must yield at streak 4"
+        );
+        drop(peer2);
+        urg.join().unwrap();
     }
 }

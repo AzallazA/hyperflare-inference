@@ -1063,50 +1063,48 @@ fn copy_spans_batch(
     batch: &[(usize, Vec<DeviceSpan>)],
     host: u64,
 ) -> Result<()> {
-    let mut copies = GatedCopies::new(stream, event, copy_gate);
-    let mut dsts = Vec::new();
-    let mut srcs = Vec::new();
-    let mut lens = Vec::new();
-    let mut queued = 0usize;
-    let mut flush = |dsts: &mut Vec<u64>,
-                     srcs: &mut Vec<u64>,
-                     lens: &mut Vec<usize>,
-                     queued: &mut usize|
-     -> Result<()> {
-        if !lens.is_empty() {
-            // SAFETY: Each span is inside this rank's cache and the pinned staging buffer stays mapped.
-            unsafe {
-                copies.batch(dsts, srcs, lens)?;
-            }
-            dsts.clear();
-            srcs.clear();
-            lens.clear();
-            *queued = 0;
-        }
-        Ok(())
-    };
+    let mut descriptors = Vec::new();
     for (slot_start, spans) in batch {
         let base = host + *slot_start as u64;
         for p in spans {
             for start in (0..p.length).step_by(BATCH_BYTES) {
                 let n = (p.length - start).min(BATCH_BYTES);
-                if !lens.is_empty() && (lens.len() >= BATCH_ENTRIES || queued + n > BATCH_BYTES) {
-                    flush(&mut dsts, &mut srcs, &mut lens, &mut queued)?;
-                }
                 let dev = p.device + start as u64;
                 let hst = base + p.offset as u64 + start as u64;
-                let (dst, src) = match direction {
+                let (destination, source) = match direction {
                     Direction::In => (dev, hst),
                     Direction::Out => (hst, dev),
                 };
-                dsts.push(dst);
-                srcs.push(src);
-                lens.push(n);
-                queued += n;
+                descriptors.push(super::Descriptor {
+                    destination,
+                    source,
+                    bytes: n,
+                });
             }
         }
     }
-    flush(&mut dsts, &mut srcs, &mut lens, &mut queued)?;
+    super::coalesce_descriptors(&mut descriptors);
+    let mut copies = GatedCopies::new_with_direction(stream, event, copy_gate, direction);
+    let mut dsts = Vec::new();
+    let mut srcs = Vec::new();
+    let mut lens = Vec::new();
+    let mut start = 0;
+    while start < descriptors.len() {
+        let end = super::batch_end(&descriptors, start);
+        dsts.clear();
+        srcs.clear();
+        lens.clear();
+        for d in &descriptors[start..end] {
+            dsts.push(d.destination);
+            srcs.push(d.source);
+            lens.push(d.bytes);
+        }
+        // SAFETY: Each span is inside this rank's cache and the pinned staging buffer stays mapped.
+        unsafe {
+            copies.batch(&dsts, &srcs, &lens)?;
+        }
+        start = end;
+    }
     copies.finish()
 }
 

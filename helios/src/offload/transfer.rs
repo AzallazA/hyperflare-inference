@@ -274,6 +274,61 @@ fn push_unit(
     }
 }
 
+/// Maximum combined bytes of queued `Direction::Out` writeback jobs that one
+/// gated offload worker turn may coalesce into a single `CopyEngineGate` batch
+/// (`FLARE_OFFLOAD_COALESCE_MAX_MIB`, default `16` MiB = `BATCH_BYTES`; `0` disables).
+pub const OFFLOAD_COALESCE_MAX_MIB_ENV: &str = "FLARE_OFFLOAD_COALESCE_MAX_MIB";
+pub const DEFAULT_OFFLOAD_COALESCE_MAX_MIB: usize = BATCH_BYTES >> 20;
+const MAX_OFFLOAD_COALESCE_MIB: usize = 64;
+
+fn parse_offload_coalesce_max_bytes(value: Option<&str>) -> usize {
+    let mib = match value.map(str::trim) {
+        None | Some("") => DEFAULT_OFFLOAD_COALESCE_MAX_MIB,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_or(DEFAULT_OFFLOAD_COALESCE_MAX_MIB, |v| {
+                v.min(MAX_OFFLOAD_COALESCE_MIB)
+            }),
+    };
+    mib << 20
+}
+
+fn offload_coalesce_max_bytes() -> usize {
+    static MAX_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_BYTES.get_or_init(|| {
+        let value = std::env::var(OFFLOAD_COALESCE_MAX_MIB_ENV).ok();
+        parse_offload_coalesce_max_bytes(value.as_deref())
+    })
+}
+
+/// Merge adjacent contiguous copy descriptors (matching both `source + bytes` and
+/// `destination + bytes`, capped at [`BATCH_BYTES`]) to slash `cuMemcpyBatchAsync_v2`
+/// descriptor counts and CPU driver submission overhead.
+///
+/// Safe for every valid transfer job (and coalesced `Direction::Out` jobs) because
+/// destinations are pairwise disjoint and copies within a batch are unordered.
+pub(crate) fn coalesce_descriptors(descriptors: &mut Vec<Descriptor>) {
+    if descriptors.len() <= 1 {
+        return;
+    }
+    descriptors.sort_unstable_by_key(|d| (d.source, d.destination));
+    let mut write = 0usize;
+    for read in 1..descriptors.len() {
+        let next = descriptors[read];
+        let prev = &mut descriptors[write];
+        if prev.source.checked_add(prev.bytes as u64) == Some(next.source)
+            && prev.destination.checked_add(prev.bytes as u64) == Some(next.destination)
+            && prev.bytes.saturating_add(next.bytes) <= BATCH_BYTES
+        {
+            prev.bytes += next.bytes;
+        } else {
+            write += 1;
+            descriptors[write] = next;
+        }
+    }
+    descriptors.truncate(write + 1);
+}
+
 /// End of the longest run of descriptors from `start` that one batched copy may carry.
 pub(crate) fn batch_end(descriptors: &[Descriptor], start: usize) -> usize {
     let mut end = start;
@@ -318,8 +373,18 @@ impl<'a> TimedGate<'a> {
     }
 
     pub(super) fn enter_offload_batch(&self) -> super::copy_gate::OffloadBatchGuard<'a> {
+        self.enter_offload_batch_for(Direction::In)
+    }
+
+    pub(super) fn enter_offload_batch_for(
+        &self,
+        direction: Direction,
+    ) -> super::copy_gate::OffloadBatchGuard<'a> {
         let wait_started = Instant::now();
-        let guard = self.gate.enter_offload_batch();
+        let guard = match direction {
+            Direction::In => self.gate.enter_offload_batch(),
+            Direction::Out => self.gate.enter_offload_batch_background(),
+        };
         self.wait
             .set(self.wait.get().saturating_add(wait_started.elapsed()));
         guard
@@ -347,19 +412,22 @@ pub(super) struct GatedCopies<'a> {
     stream: &'a Stream,
     event: &'a Event,
     copy_gate: Option<&'a TimedGate<'a>>,
+    direction: Direction,
     needs_drain: bool,
 }
 
 impl<'a> GatedCopies<'a> {
-    pub(super) fn new(
+    pub(super) fn new_with_direction(
         stream: &'a Stream,
         event: &'a Event,
         copy_gate: Option<&'a TimedGate<'a>>,
+        direction: Direction,
     ) -> Self {
         Self {
             stream,
             event,
             copy_gate,
+            direction,
             needs_drain: false,
         }
     }
@@ -374,7 +442,7 @@ impl<'a> GatedCopies<'a> {
         sizes: &[usize],
     ) -> Result<()> {
         if let Some(gate) = self.copy_gate {
-            let _ce = gate.enter_offload_batch();
+            let _ce = gate.enter_offload_batch_for(self.direction);
             let result = (|| -> Result<()> {
                 unsafe {
                     self.stream.copy_batch(destinations, sources, sizes)?;
@@ -511,7 +579,19 @@ impl RankWorker {
             job,
             &mut self.descriptors,
         )?;
-        let mut copies = GatedCopies::new(&self.stream, &self.event, copy_gate);
+        self.run_descriptors(job.direction, copy_gate)
+    }
+
+    /// Coalesce contiguous descriptors in `self.descriptors` and issue them in
+    /// bounded `BATCH_BYTES` / `BATCH_ENTRIES` batches under `copy_gate`.
+    fn run_descriptors(
+        &mut self,
+        direction: Direction,
+        copy_gate: Option<&TimedGate<'_>>,
+    ) -> Result<u64> {
+        coalesce_descriptors(&mut self.descriptors);
+        let mut copies =
+            GatedCopies::new_with_direction(&self.stream, &self.event, copy_gate, direction);
         let mut start = 0;
         let mut bytes = 0u64;
         while start < self.descriptors.len() {
@@ -549,17 +629,190 @@ impl RankWorker {
     fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
         let rank = self.rank;
         let copy_gate = self.copy_gate.take();
-        serve_jobs(rank, copy_gate, jobs, replies, |job, gate| {
-            match self.run(job, gate) {
-                Ok(bytes) => (Ok(()), bytes),
-                Err(error) => {
-                    // Drain the stream before reporting, so destination ids
-                    // are quiescent when the caller frees them.
-                    self.drain();
-                    (Err(error), 0)
+        let coalesce_limit = offload_coalesce_max_bytes();
+        if copy_gate.is_none() || coalesce_limit == 0 {
+            serve_jobs(rank, copy_gate, jobs, replies, |job, gate| {
+                match self.run(job, gate) {
+                    Ok(bytes) => (Ok(()), bytes),
+                    Err(error) => {
+                        // Drain the stream before reporting, so destination ids
+                        // are quiescent when the caller frees them.
+                        self.drain();
+                        (Err(error), 0)
+                    }
+                }
+            });
+            self.drain();
+            return;
+        }
+        // Wave 30 FC30-2: Under CopyEngineGate, coalesce immediately-queued
+        // non-codec `Direction::Out` writeback jobs up to `coalesce_limit` into
+        // one gate acquisition + coalesced `cuMemcpyBatchAsync_v2` + sync so
+        // small ~7 MiB checkpoint bursts stop interrupting decode individually.
+        let mut peeked: Option<Job> = None;
+        let mut extra_descriptors = Vec::new();
+        let mut batch_jobs: Vec<(JobId, u32, u64)> = Vec::new();
+        loop {
+            let job = match peeked.take() {
+                Some(job) => job,
+                None => match jobs.recv() {
+                    Ok(job) => job,
+                    Err(_) => break,
+                },
+            };
+            if job.direction != Direction::Out || job.codec.is_some() {
+                let timed_gate = copy_gate.as_deref().map(TimedGate::new);
+                let started = Instant::now();
+                let (result, bytes) = match self.run(&job, timed_gate.as_ref()) {
+                    Ok(bytes) => (Ok(()), bytes),
+                    Err(error) => {
+                        self.drain();
+                        (Err(error), 0)
+                    }
+                };
+                let gate_wait = timed_gate.as_ref().map_or(Duration::ZERO, TimedGate::wait);
+                let active_elapsed = started.elapsed().saturating_sub(gate_wait);
+                if replies
+                    .send(RankReply {
+                        id: job.id,
+                        window: job.window,
+                        rank,
+                        result,
+                        bytes,
+                        active_elapsed,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            let started = Instant::now();
+            if let Err(error) = expand(
+                &self.geometry,
+                &self.layout,
+                self.part.as_ref(),
+                &job,
+                &mut self.descriptors,
+            ) {
+                if replies
+                    .send(RankReply {
+                        id: job.id,
+                        window: job.window,
+                        rank,
+                        result: Err(error),
+                        bytes: 0,
+                        active_elapsed: started.elapsed(),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            let first_bytes: u64 = self.descriptors.iter().map(|d| d.bytes as u64).sum();
+            batch_jobs.clear();
+            batch_jobs.push((job.id, job.window, first_bytes));
+            let mut total_bytes = first_bytes as usize;
+            let mut disconnected = false;
+            while total_bytes < coalesce_limit {
+                match jobs.try_recv() {
+                    Ok(next) => {
+                        if next.direction != Direction::Out || next.codec.is_some() {
+                            peeked = Some(next);
+                            break;
+                        }
+                        if let Err(error) = expand(
+                            &self.geometry,
+                            &self.layout,
+                            self.part.as_ref(),
+                            &next,
+                            &mut extra_descriptors,
+                        ) {
+                            if replies
+                                .send(RankReply {
+                                    id: next.id,
+                                    window: next.window,
+                                    rank,
+                                    result: Err(error),
+                                    bytes: 0,
+                                    active_elapsed: Duration::ZERO,
+                                })
+                                .is_err()
+                            {
+                                disconnected = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        let next_bytes: u64 =
+                            extra_descriptors.iter().map(|d| d.bytes as u64).sum();
+                        if total_bytes.saturating_add(next_bytes as usize) > coalesce_limit {
+                            peeked = Some(next);
+                            break;
+                        }
+                        self.descriptors.extend_from_slice(&extra_descriptors);
+                        batch_jobs.push((next.id, next.window, next_bytes));
+                        total_bytes += next_bytes as usize;
+                    }
+                    Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => {
+                        break;
+                    }
                 }
             }
-        });
+            if disconnected {
+                break;
+            }
+            let timed_gate = copy_gate.as_deref().map(TimedGate::new);
+            let run_started = Instant::now();
+            let run_res = self.run_descriptors(Direction::Out, timed_gate.as_ref());
+            let gate_wait = timed_gate.as_ref().map_or(Duration::ZERO, TimedGate::wait);
+            let active_elapsed = run_started.elapsed().saturating_sub(gate_wait);
+            let count = batch_jobs.len().max(1) as u32;
+            let per_job_elapsed = active_elapsed / count;
+            match run_res {
+                Ok(_) => {
+                    for &(id, window, job_bytes) in &batch_jobs {
+                        if replies
+                            .send(RankReply {
+                                id,
+                                window,
+                                rank,
+                                result: Ok(()),
+                                bytes: job_bytes,
+                                active_elapsed: per_job_elapsed,
+                            })
+                            .is_err()
+                        {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.drain();
+                    for &(id, window, _) in &batch_jobs {
+                        if replies
+                            .send(RankReply {
+                                id,
+                                window,
+                                rank,
+                                result: Err(error.clone()),
+                                bytes: 0,
+                                active_elapsed: per_job_elapsed,
+                            })
+                            .is_err()
+                        {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if disconnected {
+                break;
+            }
+        }
         self.drain();
     }
 }
@@ -1347,6 +1600,43 @@ mod tests {
         let many = vec![unit(1); BATCH_ENTRIES + 5];
         assert_eq!(batch_end(&many, 0), BATCH_ENTRIES);
         assert_eq!(batch_end(&many, BATCH_ENTRIES), BATCH_ENTRIES + 5);
+    }
+
+    #[test]
+    fn fc30_coalesce_descriptors_merges_contiguous_runs_within_batch_bytes() {
+        assert_eq!(parse_offload_coalesce_max_bytes(None), BATCH_BYTES);
+        assert_eq!(parse_offload_coalesce_max_bytes(Some("0")), 0);
+        assert_eq!(parse_offload_coalesce_max_bytes(Some("32")), 32 << 20);
+        assert_eq!(parse_offload_coalesce_max_bytes(Some("999")), 64 << 20);
+
+        // Unordered contiguous descriptors (e.g. interleaved pages/planes) merge into 1 entry;
+        // non-contiguous destination breaks the run; runs never exceed BATCH_BYTES.
+        let mut descs = vec![
+            Descriptor { source: 0x2000, destination: 0x12000, bytes: 0x1000 },
+            Descriptor { source: 0x1000, destination: 0x11000, bytes: 0x1000 },
+            // Same source continuation, but destination jumps -> must NOT merge!
+            Descriptor { source: 0x3000, destination: 0x20000, bytes: 0x1000 },
+            // Continuation of second run
+            Descriptor { source: 0x4000, destination: 0x21000, bytes: 0x2000 },
+            // Large run that hits BATCH_BYTES cap
+            Descriptor { source: 0x100_0000, destination: 0x200_0000, bytes: BATCH_BYTES - 4096 },
+            Descriptor { source: 0x100_0000 + (BATCH_BYTES - 4096) as u64, destination: 0x200_0000 + (BATCH_BYTES - 4096) as u64, bytes: 4096 },
+            Descriptor { source: 0x100_0000 + BATCH_BYTES as u64, destination: 0x200_0000 + BATCH_BYTES as u64, bytes: 4096 },
+        ];
+        coalesce_descriptors(&mut descs);
+        assert_eq!(
+            descs,
+            vec![
+                Descriptor { source: 0x1000, destination: 0x11000, bytes: 0x2000 },
+                Descriptor { source: 0x3000, destination: 0x20000, bytes: 0x3000 },
+                Descriptor { source: 0x100_0000, destination: 0x200_0000, bytes: BATCH_BYTES },
+                Descriptor {
+                    source: 0x100_0000 + BATCH_BYTES as u64,
+                    destination: 0x200_0000 + BATCH_BYTES as u64,
+                    bytes: 4096,
+                },
+            ]
+        );
     }
 
     fn detached(ranks: usize) -> (Transfers, Sender<RankReply>) {
