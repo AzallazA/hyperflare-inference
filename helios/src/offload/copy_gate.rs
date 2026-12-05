@@ -184,6 +184,10 @@ impl CopyEngineGate {
             }
             state.offload_batches_waiting = state.offload_batches_waiting.saturating_sub(1);
         }
+        self.take_offload_lease(&mut state)
+    }
+
+    fn take_offload_lease(&self, state: &mut State) -> OffloadBatchGuard<'_> {
         if state.turn == Turn::Offload && state.offload_wave_remaining > 0 {
             state.offload_wave_remaining -= 1;
             if state.offload_wave_remaining == 0 {
@@ -192,6 +196,28 @@ impl CopyEngineGate {
         }
         state.offload_batches_active += 1;
         OffloadBatchGuard { gate: self }
+    }
+
+    /// Non-blocking variant of [`Self::enter_offload_batch`] for foreground callers
+    /// that can fall back to CPU decoding when a peer-copy graph holds the gate.
+    pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let must_wait = state.peer_graphs_active > 0
+            || (state.peer_graphs_waiting > 0
+                && !(state.turn == Turn::Offload && state.offload_wave_remaining > 0));
+        if must_wait {
+            return None;
+        }
+        Some(self.take_offload_lease(&mut state))
+    }
+
+    /// Number of offload batches currently blocked inside [`Self::enter_offload_batch`].
+    #[cfg(test)]
+    pub(crate) fn offload_waiting(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .offload_batches_waiting
     }
 }
 

@@ -716,6 +716,10 @@ pub struct RequestScheduler {
     track_evictions: bool,
     evictions: Vec<EvictedCheckpoint>,
     evictions_lost: bool,
+    /// Offered ancestors compacted into each surviving live checkpoint, kept
+    /// until the checkpoint leaves the cache so unready or deferred heirs carry
+    /// compaction lineage to host stores on later publication.
+    compacted_ancestors: HashMap<CheckpointId, Vec<PrefixKey>>,
     admissions: u64,
     /// Rounds left before the TTFT guard forces the overdue request again.
     ttft_interleave: u32,
@@ -818,6 +822,7 @@ impl RequestScheduler {
             track_evictions: false,
             evictions: Vec::new(),
             evictions_lost: false,
+            compacted_ancestors: HashMap::new(),
             admissions: 0,
             ttft_interleave: 0,
             ttft_owe_oldest: false,
@@ -2337,6 +2342,7 @@ impl RequestScheduler {
                 - parent.map_or(0, |key| key.consumed_tokens / page_tokens))
                 as usize,
             slot: self.snapshot_slot(checkpoint.snapshot()),
+            prefill_saved_ns: 0,
         })
     }
 

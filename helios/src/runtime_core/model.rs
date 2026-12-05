@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{Result, execution::ExecutionManifest, startup::StartupProgress};
 use blake2::{Blake2b, Digest, digest::consts::U32};
-use std::{collections::HashSet, thread};
+use std::{collections::HashSet, num::NonZeroU64, thread};
 
 pub struct NativeModel {
     core_envelope_digest: [u8; 32],
@@ -1370,7 +1370,7 @@ impl NativeModel {
                     });
                 }
                 Files::release_page_cache(&files);
-                let planned_offload_host = model.allocate_caches(
+                let (planned_offload_host, max_sequence_pages) = model.allocate_caches(
                     cores,
                     stage_progress,
                     active,
@@ -1379,7 +1379,13 @@ impl NativeModel {
                     &initial,
                     embedding_host_bytes,
                 )?;
-                model.prepare_offload(options, stage_progress, active, planned_offload_host)?;
+                model.prepare_offload(
+                    options,
+                    stage_progress,
+                    active,
+                    planned_offload_host,
+                    max_sequence_pages,
+                )?;
                 Ok(())
             };
             if host_payload_bytes > 0 && !has_peer_memory {
@@ -1524,6 +1530,7 @@ impl NativeModel {
         progress: &StartupProgress,
         max_active: usize,
         planned_host_budget: Option<u64>,
+        max_sequence_pages: NonZeroU64,
     ) -> Result<()> {
         if !options.prefix_cache.enabled() {
             return Ok(());
@@ -1570,6 +1577,7 @@ impl NativeModel {
                 input_staging: staging,
                 shard,
                 integrated,
+                max_sequence_pages: Some(max_sequence_pages),
             },
             planned_host_budget,
             |step| phase.detail(step),
@@ -2000,7 +2008,7 @@ mod tests {
                 ..Default::default()
             };
             unsafe {
-                model.prepare_offload(&options, &progress, 1, None).unwrap();
+                model.prepare_offload(&options, &progress, 1, None, NonZeroU64::MIN).unwrap();
             }
             assert!(model.offload.shared().is_none());
         }
@@ -2011,7 +2019,8 @@ mod tests {
             },
             ..Default::default()
         };
-        let error = unsafe { model.prepare_offload(&options, &progress, 1, None) }.unwrap_err();
+        let error =
+            unsafe { model.prepare_offload(&options, &progress, 1, None, NonZeroU64::MIN) }.unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }
 

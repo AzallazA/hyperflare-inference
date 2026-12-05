@@ -719,6 +719,7 @@ fn flare_restores_mixed_manager_records_through_shm_and_tcp() {
                 result: Ok(()),
                 bytes: packets.iter().map(|p| p.unit.stored_length).sum(),
                 elapsed: Duration::from_millis(1),
+                active_elapsed: None,
             });
             Ok(())
         }
@@ -1472,6 +1473,7 @@ fn publication(gpu: &GpuMemory, salt: u32, pages: usize) -> (PublishedCheckpoint
         chain_pages: (base..base + pages as u32).map(PageId).collect(),
         tail_pages: pages,
         slot: StateSlotId(salt),
+        prefill_saved_ns: 0,
     };
     (checkpoint, history)
 }
@@ -1733,6 +1735,7 @@ fn a_retired_same_page_tip_restores_from_its_endpoint_parent() {
                 chain_pages: (0..(tokens / PT) as u32).map(PageId).collect(),
                 tail_pages: tail,
                 slot: StateSlotId(tokens as u32),
+                prefill_saved_ns: 0,
             },
         );
         ancestors.insert(0, key);
@@ -1827,6 +1830,7 @@ fn retire_leaf_over_root_hint(evict_hint: bool, list: bool) {
             chain_pages: (0..pages as u32).map(PageId).collect(),
             tail_pages: 1,
             slot: StateSlotId(pages as u32),
+            prefill_saved_ns: 0,
         };
         store_and_wait(&mut memory, &checkpoint);
         ancestors.insert(0, checkpoint.key);
@@ -2016,6 +2020,7 @@ fn retire_anchor_and_terminal(
             chain_pages: (0..pages as u32).map(PageId).collect(),
             tail_pages: pages - parent.map_or(0, |p| (p.consumed_tokens / PT) as usize),
             slot: StateSlotId(id as u32),
+            prefill_saved_ns: 0,
         }
     };
     publish(store.as_mut(), &publication(1, anchor, Vec::new()));
@@ -2211,6 +2216,7 @@ fn successive_retired_conversation_turns_store_only_tails_and_restore_every_rank
             chain_pages: (0..pages as u32).map(PageId).collect(),
             tail_pages: pages - previous_pages,
             slot: StateSlotId(turn as u32),
+            prefill_saved_ns: 0,
         };
         publish(store.as_mut(), &checkpoint);
         drive(store.as_mut(), "the turn to leave local memory", |store| {
@@ -2602,6 +2608,7 @@ fn large_recovered_nvme_records_restore_consecutively() {
             chain_pages: (0..pages as u32).map(PageId).collect(),
             tail_pages: pages,
             slot: StateSlotId(salt),
+            prefill_saved_ns: 0,
         };
         store_and_wait(&mut disk, &checkpoint);
         histories.push(history);
@@ -3246,6 +3253,7 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                         input_staging: 0,
                         shard: None,
                         integrated: false,
+                        max_sequence_pages: None,
                     },
                     registrar.as_ref(),
                 )
@@ -3499,6 +3507,7 @@ fn prepared_pool_store_with_geometry(
             input_staging: 0,
             shard: None,
             integrated: false,
+            max_sequence_pages: None,
         },
         &OkRegistrar,
     )

@@ -7,6 +7,7 @@
 //! Choose physical cache capacities within reserved virtual address ranges.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 
 use crate::model::contract::CodecLayout;
 use flare_selene::{CacheGeometry, Plane, geometry::CodecField};
@@ -332,6 +333,13 @@ pub(super) struct PageLimit {
     pub maximum: u64,
 }
 
+pub(super) fn max_sequence_pages(context: NonZeroU64, page_tokens: usize) -> Result<NonZeroU64> {
+    let page_tokens = NonZeroU64::new(page_tokens as u64)
+        .ok_or_else(|| invalid("model requires a positive cache page size"))?;
+    Ok(NonZeroU64::new(context.get().div_ceil(page_tokens.get()))
+        .expect("positive context divided by positive page size is non-zero"))
+}
+
 pub(super) fn page_ceiling(
     mode: KvCacheLimit,
     context: u64,
@@ -414,6 +422,11 @@ fn planned_host_future(offload_host: u64, input_window: u64, source_window: u64)
         .checked_add(input_window)
         .and_then(|bytes| bytes.checked_add(source_window))
         .ok_or_else(|| invalid("CPU image input windows overflow host memory"))
+}
+
+/// Effective chain page count for pool-only host capture sizing.
+fn capture_chain_pages(pages: u64, max_sequence_pages: NonZeroU64) -> u64 {
+    pages.min(max_sequence_pages.get())
 }
 
 /// Additional per-GPU cost above the capture buffer reserved before pool registration.
@@ -684,6 +697,9 @@ pub(super) fn cache_sizing(
             })
             .collect::<Result<Vec<_>>>()?;
         let staging = input_window;
+        let max_seq_pages = NonZeroU64::new(context)
+            .map(|c| max_sequence_pages(c, contract.cache.page_tokens))
+            .transpose()?;
         let (device, tier_host) = options.prefix_cache.headroom_with_inputs(
             cores.len(),
             &flare_selene::Layout::new(&geometry)?,
@@ -692,6 +708,7 @@ pub(super) fn cache_sizing(
                 input_staging: staging,
                 shard: None,
                 integrated: false,
+                max_sequence_pages: max_seq_pages,
             },
             capture.then_some(minimum_pages),
         )?;
@@ -827,7 +844,7 @@ impl NativeModel {
         options: &LoadOptions,
         initial: &[MemorySnapshot],
         embedding_host_bytes: u64,
-    ) -> Result<Option<u64>> {
+    ) -> Result<(Option<u64>, NonZeroU64)> {
         // Local host tiers register after cache backing; pool regions register before sizing.
         let reserve = headroom(&self.server_config)?;
         let page_tokens = self.server_config["page_tokens"]
@@ -927,10 +944,13 @@ impl NativeModel {
                 .find(|buffer| buffer.name == name)
                 .map(|buffer| buffer.nbytes)
         })?;
-        let context = self.server_config["max_sequence_tokens"]
+        let context_limit = self.server_config["max_sequence_tokens"]
             .as_u64()
+            .and_then(NonZeroU64::new)
             .ok_or_else(|| invalid("model requires a prepared context ceiling"))?;
+        let context = context_limit.get();
         let ceiling = page_ceiling(options.kv_cache_limit, context, active as u64, &contract)?;
+        let max_sequence_pages = max_sequence_pages(context_limit, contract.cache.page_tokens)?;
         let minimum_pages = ceiling.map_or(active as u64 * 8192u64.div_ceil(page_tokens), |limit| limit.minimum);
         let capture = options.prefix_cache.pool_only() && self.cluster().is_none();
         let cfg = &options.prefix_cache;
@@ -1064,6 +1084,7 @@ impl NativeModel {
                     input_staging: staging,
                     shard: self.cluster().map(|cluster| (cluster.rank, cluster.world)),
                     integrated: integrated > 0,
+                    max_sequence_pages: Some(max_sequence_pages),
                 },
                 capture.then_some(minimum_pages),
                 initial_budget,
@@ -1268,7 +1289,7 @@ impl NativeModel {
                     return Some(0);
                 };
                 let shared = if self.ranks[rank].integrated { integrated } else { 0 };
-                capture_growth(layout, pages, tier_host, host_growth, shared)
+                capture_growth(layout, capture_chain_pages(pages, max_sequence_pages), tier_host, host_growth, shared)
             },
         )?;
         // Fewer pages only shrink KV, and fewer rows only the snapshot slots aliased into it, so
@@ -1321,7 +1342,7 @@ impl NativeModel {
         }
         let planned_offload_host = if capture {
             let layout = capture_layout.as_ref().unwrap();
-            let chain_bytes = pages
+            let chain_bytes = capture_chain_pages(pages, max_sequence_pages)
                 .saturating_add(layout.row_slots() as u64)
                 .saturating_mul(layout.page_record_bytes);
             Some(tier_host.max(chain_bytes))
@@ -1345,7 +1366,7 @@ impl NativeModel {
                 &limiting,
             )?;
         }
-        Ok(planned_offload_host)
+        Ok((planned_offload_host, max_sequence_pages))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1770,6 +1791,7 @@ mod tests {
             input_staging: 0,
             shard: None,
             integrated: true,
+            max_sequence_pages: None,
         };
         let disk_only = crate::offload::PrefixCacheOffload {
             memory_bytes: Some(0),
@@ -2175,6 +2197,42 @@ mod tests {
         let (_, pages, _) = capacities(&cores, &[1 << 30], 1, 1, 64, None,
             |_, pages| capture_growth(&layout, pages, reserved, 4096, 1)).unwrap();
         assert_eq!(pages, 131);
+    }
+
+    #[test]
+    fn pool_capture_growth_caps_at_max_sequence_pages_without_throttling_gpu_pages() {
+        assert!(max_sequence_pages(NonZeroU64::new(1024).unwrap(), 0).is_err());
+        assert_eq!(
+            max_sequence_pages(NonZeroU64::new(1025).unwrap(), 64)
+                .unwrap()
+                .get(),
+            17
+        );
+        assert_eq!(
+            max_sequence_pages(NonZeroU64::new(1_048_576).unwrap(), 64)
+                .unwrap()
+                .get(),
+            16_384
+        );
+        let layout =
+            flare_selene::Layout::new(&[flare_selene::testing::geometry(64, &[("kv", 4096)], 4096)])
+                .unwrap();
+        let max_pages = NonZeroU64::new(128).unwrap();
+        let reserved = (max_pages.get() + layout.row_slots() as u64) * layout.page_record_bytes;
+        assert_eq!(capture_growth(&layout, 512, reserved, 0, 1), None);
+        assert_eq!(
+            capture_growth(&layout, capture_chain_pages(512, max_pages), reserved, 0, 1),
+            Some(0)
+        );
+        let cores = [core(4096, 4096, 1024)];
+        let (_, uncapped_pages, _) =
+            capacities(&cores, &[1 << 30], 1, 1, 64, None, |_, _| Some(0)).unwrap();
+        let (_, pages, _) = capacities(&cores, &[1 << 30], 1, 1, 64, None, |_, pages| {
+            capture_growth(&layout, capture_chain_pages(pages, max_pages), reserved, 0, 1)
+        })
+        .unwrap();
+        assert_eq!(pages, uncapped_pages);
+        assert!(pages > max_pages.get());
     }
 
     #[test]

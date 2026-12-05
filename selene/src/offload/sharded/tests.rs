@@ -115,6 +115,7 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
                 input_staging: 0,
                 shard: Some((rank, 2)),
                 integrated: false,
+                max_sequence_pages: None,
             },
             &IdentityRegistrar,
         )
@@ -169,6 +170,7 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
         chain_pages: vec![PageId(1), PageId(2)],
         tail_pages: 2,
         slot: StateSlotId(1),
+        prefill_saved_ns: 0,
     };
     assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
     assert!(matches!(
@@ -256,6 +258,7 @@ fn sharded_join_rejects_mismatched_compression_modes() {
                 input_staging: 0,
                 shard: Some((rank, 2)),
                 integrated: false,
+                max_sequence_pages: None,
             },
             &IdentityRegistrar,
         )
@@ -386,6 +389,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
                 input_staging: 0,
                 shard: Some((rank, 2)),
                 integrated: false,
+                max_sequence_pages: None,
             },
             &IdentityRegistrar,
         )
@@ -437,6 +441,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
         chain_pages: vec![PageId(1), PageId(2)],
         tail_pages: 2,
         slot: StateSlotId(1),
+        prefill_saved_ns: 0,
     };
     assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
     assert!(matches!(
@@ -550,6 +555,7 @@ fn sharded_pool_with_compression_rejected_at_startup() {
                 input_staging: 0,
                 shard: Some((0, 2)),
                 integrated: false,
+                max_sequence_pages: None,
             },
             &IdentityRegistrar,
         )
