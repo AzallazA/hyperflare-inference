@@ -632,7 +632,7 @@ def _execute(forward):
 def aot_forward(forward, *, options=None):
     runtime_patches.apply()
     options = _compile_options(options)
-    sources = r'.*\.(?:_?handle|stream_handle|launch_order|plans\[\d+\])$'
+    sources = r'.*\.(?:_?handle|stream_handle|q_handle|iq_handle|plan_handle|launch_order|plans\[\d+\])$'
     with _guard_serialization(), torch.compiler.config.patch(unbacked_sources=sources):
         return torch.compile(_execute, backend=partial(StorageBackend, options=options), fullgraph=True,
                              dynamic=False).aot_compile(((forward,), {}))
