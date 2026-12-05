@@ -118,12 +118,27 @@ fn load_with(
         fingerprint: disclosure.fingerprint.clone(),
         namespace: accepted,
     };
-    let result = review.accept(
-        &acceptance,
-        args.verify_weights,
-        verify_payloads,
-        Some(progress),
-    )?;
+    let defer_verify = verify_payloads
+        && !args.verify_weights
+        && !args.dry_run
+        && !args.stage_only
+        && args.hosts.is_empty()
+        && args.rendezvous.is_none();
+    let result = if defer_verify {
+        review.accept_deferred(
+            &acceptance,
+            args.verify_weights,
+            verify_payloads,
+            Some(progress),
+        )?
+    } else {
+        review.accept(
+            &acceptance,
+            args.verify_weights,
+            verify_payloads,
+            Some(progress),
+        )?
+    };
     if first_use {
         eprintln!("Signing key accepted for {}.\n", acceptance.namespace);
     }

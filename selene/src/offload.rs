@@ -726,78 +726,95 @@ pub fn prepare_with_inputs_budget_with_progress(
     let local_pages = geometry.iter().map(|rank| rank.page_capacity).max().filter(|_| shard.is_none());
     let capture = local_pages.is_some() && options.pool_only();
     let mut timings = PrepareTimings::default();
-    let memory_pool = if capture || checkpoint_memory != 0 || directory.is_some() {
-        let (_, host) = effective.headroom_inner(
-            contexts.len(),
-            &layout,
-            inputs,
-            local_pages,
-            host_budget,
-        )?;
-        let transfer_slots = (host - memory_bytes) / layout.page_record_bytes;
-        let intake = if capture { 0 } else { transfer_slots as usize };
-        let bytes = (checkpoint_memory / layout.page_record_bytes + transfer_slots)
-            * layout.page_record_bytes;
-        if bytes == 0 {
-            return Err(format!(
-                "prefix cache memory of {checkpoint_memory} bytes is smaller than one {}-byte page record",
-                layout.page_record_bytes
-            )
-            .into());
-        }
-        let size_label = gibibytes(bytes);
-        // Shared and compressed records must be readable by the CPU.
-        // Memory-only pools split by rank through HOST_NUMA VMM where the driver
-        // supports it, and fall back to a registered anonymous mapping on hosts
-        // without HOST_NUMA VMM (such as GA10B or Windows).
-        let split = if directory.is_none()
-            && effective.pool.is_none()
-            && effective.compression == KvCompression::Off
-        {
-            on_step(&format!("allocating {size_label} split host slab"));
-            let started = Instant::now();
-            slab::SlabPool::try_sized_by_rank(&layout, bytes, intake, &contexts, registrar)?
-                .map(|pool| {
-                    timings.slab_populate = Some(started.elapsed());
-                    pool
-                })
-        } else {
-            None
-        };
-        let pool = match split {
-            Some(pool) => pool,
-            None => {
-                on_step(&format!("populating {size_label} host slab"));
-                let started = Instant::now();
-                let mut pool = slab::SlabPool::sized(&layout, bytes, intake)?;
-                timings.slab_populate = Some(started.elapsed());
-                on_step(&format!("registering {size_label} host slab with CUDA"));
-                let started = Instant::now();
-                pool.register(registrar, context)?;
-                timings.cuda_register = Some(started.elapsed());
-                pool
-            }
-        };
-        Some(pool)
-    } else {
-        None
-    };
-    let scanned = match &directory_lock {
-        Some(directory) => {
-            on_step("scanning disk records");
-            let started = Instant::now();
-            let records = record::scan(
-                directory,
-                &identity,
-                &fingerprint,
-                geometry[0].page_tokens,
-                &record::rank_sizes(&geometry),
-            )?;
-            timings.disk_scan = Some(started.elapsed());
-            records
-        }
-        None => Vec::new(),
-    };
+    let rank_sizes = record::rank_sizes(&geometry);
+    let page_tokens = geometry[0].page_tokens;
+    // Wave 30 FC30-3: Overlap pure-disk prefix-cache directory scanning concurrently
+    // with host slab population and CUDA host registration when both are active.
+    let (memory_pool, scanned, disk_scan_elapsed) = std::thread::scope(
+        |scope| -> Result<(Option<slab::SlabPool>, Vec<record::Scanned>, Option<Duration>)> {
+            let scan_handle = directory_lock.as_ref().map(|directory| {
+                let rank_sizes = &rank_sizes;
+                std::thread::Builder::new()
+                    .name("flare-selene-scan".into())
+                    .spawn_scoped(scope, move || -> Result<(Vec<record::Scanned>, Duration)> {
+                        let started = Instant::now();
+                        let records = record::scan(
+                            directory,
+                            &identity,
+                            &fingerprint,
+                            page_tokens,
+                            rank_sizes,
+                        )?;
+                        Ok((records, started.elapsed()))
+                    })
+                    .map_err(|e| format!("start prefix cache disk scanner: {e}"))
+            });
+            let memory_pool = if capture || checkpoint_memory != 0 || directory.is_some() {
+                let (_, host) = effective.headroom_inner(
+                    contexts.len(),
+                    &layout,
+                    inputs,
+                    local_pages,
+                    host_budget,
+                )?;
+                let transfer_slots = (host - memory_bytes) / layout.page_record_bytes;
+                let intake = if capture { 0 } else { transfer_slots as usize };
+                let bytes = (checkpoint_memory / layout.page_record_bytes + transfer_slots)
+                    * layout.page_record_bytes;
+                if bytes == 0 {
+                    return Err(format!(
+                        "prefix cache memory of {checkpoint_memory} bytes is smaller than one {}-byte page record",
+                        layout.page_record_bytes
+                    )
+                    .into());
+                }
+                let size_label = gibibytes(bytes);
+                let split = if directory.is_none()
+                    && effective.pool.is_none()
+                    && effective.compression == KvCompression::Off
+                {
+                    on_step(&format!("allocating {size_label} split host slab"));
+                    let started = Instant::now();
+                    slab::SlabPool::try_sized_by_rank(&layout, bytes, intake, &contexts, registrar)?
+                        .map(|pool| {
+                            timings.slab_populate = Some(started.elapsed());
+                            pool
+                        })
+                } else {
+                    None
+                };
+                let pool = match split {
+                    Some(pool) => pool,
+                    None => {
+                        on_step(&format!("populating {size_label} host slab"));
+                        let started = Instant::now();
+                        let mut pool = slab::SlabPool::sized(&layout, bytes, intake)?;
+                        timings.slab_populate = Some(started.elapsed());
+                        on_step(&format!("registering {size_label} host slab with CUDA"));
+                        let started = Instant::now();
+                        pool.register(registrar, context)?;
+                        timings.cuda_register = Some(started.elapsed());
+                        pool
+                    }
+                };
+                Some(pool)
+            } else {
+                None
+            };
+            let (scanned, scan_elapsed) = match scan_handle {
+                Some(handle) => {
+                    on_step("scanning disk records");
+                    let (records, elapsed) = handle?
+                        .join()
+                        .map_err(|_| "prefix cache disk scanner panicked")??;
+                    (records, Some(elapsed))
+                }
+                None => (Vec::new(), None),
+            };
+            Ok((memory_pool, scanned, scan_elapsed))
+        },
+    )?;
+    timings.disk_scan = disk_scan_elapsed;
     let disk_budget = input::DiskBudget::new(disk_limit, scanned.iter().map(|r| r.bytes).sum());
     let inputs = (input_staging != 0)
         .then(|| {

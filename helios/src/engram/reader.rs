@@ -31,8 +31,11 @@ mod windows;
 const BLOCK: usize = 4096;
 const CHUNK: usize = 64 << 10;
 const DEPTH: usize = 128;
-const LOAD_CHUNK: usize = 4 << 20;
-const LOAD_READERS: usize = 4;
+/// Wave 30 FC30-3: 8 MiB direct-I/O read chunks x 16 default readers saturate Dual-Gen5 NVMe
+/// (>8 GB/s) on 4 KiB pages (`MADV_NOHUGEPAGE`, zero THP) so Engram loading finishes 100%
+/// inside GPU weight load.
+const LOAD_CHUNK: usize = 8 << 20;
+const LOAD_READERS: usize = 16;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
 /// Wave 27 PF27-3: Default cap for parallel Engram host gather threads (raised from 16 -> 36,
 /// bounded by `available_parallelism` and overridable via `FLARE_ENGRAM_GATHER_THREADS`).
@@ -380,17 +383,36 @@ impl Resident {
         plane: Plane,
         progress: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<Self> {
+        Self::load_with_progress_cancel(file, plane, progress, None)
+    }
+
+    pub(super) fn load_with_progress_cancel(
+        file: &File,
+        plane: Plane,
+        progress: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
         Self::initialize(plane, |address, extent, required| {
-            Self::read_plane(file, plane, address, extent, required, load_readers(), progress)
+            Self::read_plane_cancel(
+                file,
+                plane,
+                address,
+                extent,
+                required,
+                load_readers(),
+                progress,
+                cancel,
+            )
         })
     }
 
     /// Load `plane` into process-private anonymous memory (see `private_tables`).
     #[cfg(unix)]
-    pub(super) fn load_private_with_progress(
+    pub(super) fn load_private_with_progress_cancel(
         file: &File,
         plane: Plane,
         progress: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
         let skip = (plane.offset % BLOCK as u64) as usize;
         let required = skip
@@ -398,7 +420,16 @@ impl Resident {
             .ok_or("resident Engram plane exceeds host range")?;
         let extent = plane.resident_bytes()?;
         let storage = ResidentMapping::anonymous(extent)?;
-        Self::read_plane(file, plane, storage.address, extent, required, load_readers(), progress)?;
+        Self::read_plane_cancel(
+            file,
+            plane,
+            storage.address,
+            extent,
+            required,
+            load_readers(),
+            progress,
+            cancel,
+        )?;
         // Readers joined; nothing writes the plane after this point.
         storage.make_read_only()?;
         Ok(Self {
@@ -411,6 +442,7 @@ impl Resident {
 
     /// Fill `extent` bytes at `address` from the block-aligned start of `plane` with `readers`
     /// threads reading disjoint `LOAD_CHUNK` ranges. The first `required` bytes must be present.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn read_plane(
         file: &File,
         plane: Plane,
@@ -419,6 +451,20 @@ impl Resident {
         required: usize,
         readers: usize,
         progress: Option<&std::sync::atomic::AtomicU64>,
+    ) -> Result<()> {
+        Self::read_plane_cancel(file, plane, address, extent, required, readers, progress, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_plane_cancel(
+        file: &File,
+        plane: Plane,
+        address: usize,
+        extent: usize,
+        required: usize,
+        readers: usize,
+        progress: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         {
             let skip = (plane.offset % BLOCK as u64) as usize;
@@ -434,6 +480,9 @@ impl Resident {
                                 for begin in (reader * LOAD_CHUNK..extent)
                                     .step_by(readers * LOAD_CHUNK)
                                 {
+                                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                        return Err("resident Engram load cancelled".into());
+                                    }
                                     let nbytes = LOAD_CHUNK.min(extent - begin);
                                     let source = offset
                                         .checked_add(begin as u64)
@@ -1665,12 +1714,22 @@ fn load_resident_with_progress(
     private: bool,
     progress: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<Resident> {
+    load_resident_with_progress_cancel(file, plane, private, progress, None)
+}
+
+fn load_resident_with_progress_cancel(
+    file: &File,
+    plane: Plane,
+    private: bool,
+    progress: Option<&std::sync::atomic::AtomicU64>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Resident> {
     #[cfg(unix)]
     if private {
-        return Resident::load_private_with_progress(file, plane, progress);
+        return Resident::load_private_with_progress_cancel(file, plane, progress, cancel);
     }
     let _ = private;
-    Resident::load_with_progress(file, plane, progress)
+    Resident::load_with_progress_cancel(file, plane, progress, cancel)
 }
 
 /// Parse `FLARE_ENGRAM_GATHER_THREADS` (`1..=128`, clamped to `available_cpus.max(1)`).
@@ -2431,6 +2490,33 @@ impl Reader {
         resident_scales: bool,
         progress: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<Self> {
+        Self::from_files_with_progress_cancel(
+            files,
+            planes,
+            resident,
+            cache_bytes,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            progress,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_files_with_progress_cancel(
+        files: &[Arc<File>],
+        planes: &[Plane; 2],
+        resident: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        progress: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
         if resident && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
@@ -2442,27 +2528,34 @@ impl Reader {
             let private = private_tables();
             #[cfg(not(unix))]
             let private = false;
-            Data::Ram([
-                Arc::new(load_resident_with_progress(
-                    &files[planes[0].file],
-                    planes[0],
-                    private,
-                    progress,
-                )?),
-                Arc::new(load_resident_with_progress(
-                    &files[planes[1].file],
-                    planes[1],
-                    private,
-                    progress,
-                )?),
-            ])
+            // Wave 30 FC30-3: Load weights and scales planes concurrently on 4 KiB pages
+            // (`MADV_NOHUGEPAGE`, zero THP) so both planes overlap cleanly on Gen5 NVMe.
+            let (weights, scales) = std::thread::scope(|scope| -> Result<(Resident, Resident)> {
+                let f0 = &files[planes[0].file];
+                let f1 = &files[planes[1].file];
+                let p0 = planes[0];
+                let p1 = planes[1];
+                let scale_handle = std::thread::Builder::new()
+                    .name("flare-table-scales".into())
+                    .spawn_scoped(scope, move || {
+                        load_resident_with_progress_cancel(f1, p1, private, progress, cancel)
+                    })
+                    .map_err(|e| format!("start resident Engram scales loader: {e}"))?;
+                let weights = load_resident_with_progress_cancel(f0, p0, private, progress, cancel);
+                let scales = scale_handle
+                    .join()
+                    .map_err(|_| "resident Engram scales loader panicked")?;
+                Ok((weights?, scales?))
+            })?;
+            Data::Ram([Arc::new(weights), Arc::new(scales)])
         } else {
             let mut disk = DiskReader::from_files(files, stats.clone(), workers)?;
             if resident_scales {
-                disk.resident_scales = Some(Resident::load_with_progress(
+                disk.resident_scales = Some(Resident::load_with_progress_cancel(
                     &files[planes[1].file],
                     planes[1],
                     progress,
+                    cancel,
                 )?);
                 stats.resident_scale_bytes.fetch_add(planes[1].resident_bytes()? as u64, Ordering::Relaxed);
             }

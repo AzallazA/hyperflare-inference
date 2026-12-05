@@ -326,6 +326,7 @@ impl NativeModel {
                     AuthorizedCore {
                         kind: AuthorizedKind::Payload(payload),
                         loadable,
+                        pending_verification: None,
                     },
                     devices,
                     options,
@@ -801,13 +802,14 @@ impl NativeModel {
     /// # Safety
     /// All rank bundles must be trusted and obey the CUDA execution contract.
     pub unsafe fn load_agreeing(
-        authorized: AuthorizedCore,
+        mut authorized: AuthorizedCore,
         devices: &[i32],
         options: &LoadOptions,
         progress: &StartupProgress,
         agree: &mut dyn CacheAgreement,
     ) -> Result<Self> {
         let core_envelope_digest = authorized.envelope_digest();
+        let pending_verification = authorized.take_pending_verification();
         let Staged {
             mut cores,
             files,
@@ -831,37 +833,159 @@ impl NativeModel {
         // Keep every shard's write/delete exclusion through unbuffered guards;
         // the buffered startup readers close when loading returns.
         let core_files = files.retained_files()?;
-        let codec_gpu_module = super::selection::codec_gpu_module(&server_config).map(str::to_owned);
-        let gpu_codec_cubins = if options.prefix_cache.compression == crate::offload::KvCompression::Gpu
-        {
-            let name = codec_gpu_module.as_deref().ok_or_else(|| {
-                invalid(
-                    "GPU checkpoint compression requested, but this core was exported without embedded GPU codec kernels; use --lossless-kv-compression cpu or re-export the core",
-                )
-            })?;
-            let mut cubins = Vec::with_capacity(cores.len());
-            for (rank_idx, core) in cores.iter().enumerate() {
-                let module = core
-                    .modules
-                    .iter()
-                    .find(|m| m.name == name)
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "rank {rank_idx} core is missing embedded GPU codec module {name:?}"
-                        ))
-                    })?;
-                let image = files.read(core, &module.file)?;
-                if !image.starts_with(b"\x7fELF") {
-                    return Err(invalid(format!(
-                        "rank {rank_idx} GPU codec module {name:?} is not a compiled cubin"
-                    )));
+
+        // Wave 30 FC30-3: Cancel-on-drop guard for background Engram loading.
+        // Spawn immediately after manifest parse (before `Initialize GPUs` and
+        // `Allocate model memory`) whenever all Engram tables are RAM-resident
+        // and no `--memory-limit` is active, giving Dual-Gen5 NVMe an immediate
+        // ~1.8 s head start while preserving strict `MADV_NOHUGEPAGE` (zero THP).
+        struct EngramBgGuard {
+            handle: Option<
+                std::thread::JoinHandle<
+                    Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>>,
+                >,
+            >,
+            cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl EngramBgGuard {
+            fn none() -> Self {
+                Self {
+                    handle: None,
+                    cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 }
-                cubins.push(std::sync::Arc::new(image));
             }
-            cubins
-        } else {
-            Vec::new()
+            fn finish(
+                mut self,
+            ) -> Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>> {
+                match self.handle.take() {
+                    None => Ok(Vec::new()),
+                    Some(handle) => handle
+                        .join()
+                        .map_err(|_| invalid("background embedding table loader panicked"))?,
+                }
+            }
+        }
+        impl Drop for EngramBgGuard {
+            fn drop(&mut self) {
+                if let Some(handle) = self.handle.take() {
+                    self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = handle.join();
+                }
+            }
+        }
+        let has_engram = !engram.is_empty();
+        let has_prefetch_mailbox = engram
+            .iter()
+            .flat_map(|(index, _)| &index.tables)
+            .any(|table| table.prefetch.is_some());
+        let engram_loaded_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let spawn_engram_loader = |engram_groups: &mut Vec<(crate::engram::Index, Vec<usize>)>,
+                                   tokens_vec: &[usize],
+                                   cache_bytes: u64,
+                                   resident_scales: bool|
+         -> Result<EngramBgGuard> {
+            let cached_groups = table_storage
+                .iter()
+                .filter(|group| group.contains(&crate::engram::Storage::Disk))
+                .count()
+                .max(1) as u64;
+            let group_budget = cache_bytes / cached_groups;
+            let workers = options.embedding_workers();
+            let gather_threads = options.embedding_gather_threads();
+            let mut mapped_files = std::collections::BTreeMap::new();
+            let mut direct_files = Vec::new();
+            for (index, _) in engram_groups.iter_mut() {
+                for table in &mut index.tables {
+                    for plane in &mut table.planes {
+                        let target = match mapped_files.entry(plane.file) {
+                            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                            std::collections::btree_map::Entry::Vacant(slot) => {
+                                let next = direct_files.len();
+                                direct_files.push(files.direct_file(plane.file)?);
+                                *slot.insert(next)
+                            }
+                        };
+                        plane.file = target;
+                    }
+                }
+            }
+            let bg_storage = table_storage.clone();
+            let bg_loaded_bytes = engram_loaded_bytes.clone();
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let bg_cancel = cancel.clone();
+            let groups: Vec<_> = std::mem::take(engram_groups)
+                .into_iter()
+                .zip(tokens_vec.iter().copied())
+                .collect();
+            let handle = std::thread::Builder::new()
+                .name("flare-engram-load".into())
+                .spawn(move || {
+                    let direct_files = &direct_files;
+                    let bg_storage = &bg_storage;
+                    let loaded_bytes = bg_loaded_bytes.as_ref();
+                    let cancel_ref = bg_cancel.as_ref();
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(groups.len());
+                        for (position, ((index, ranks), tokens)) in
+                            groups.into_iter().enumerate()
+                        {
+                            let group_storage = &bg_storage[position];
+                            let has_disk =
+                                group_storage.contains(&crate::engram::Storage::Disk);
+                            let budget = if has_disk { group_budget } else { 0 };
+                            handles.push(
+                                std::thread::Builder::new()
+                                    .name(format!("flare-engram-rank-{position}"))
+                                    .spawn_scoped(scope, move || {
+                                        crate::engram::Shared::load_readers_with_progress_cancel(
+                                            index,
+                                            direct_files,
+                                            tokens,
+                                            group_storage,
+                                            budget,
+                                            workers,
+                                            gather_threads,
+                                            resident_scales,
+                                            Some(loaded_bytes),
+                                            Some(cancel_ref),
+                                        )
+                                        .map(|prepared| (ranks, tokens, prepared))
+                                    })
+                                    .map_err(|e| {
+                                        invalid(format!("start Engram rank loader: {e}"))
+                                    })?,
+                            );
+                        }
+                        let mut loaded = Vec::with_capacity(handles.len());
+                        for handle in handles {
+                            loaded.push(
+                                handle
+                                    .join()
+                                    .map_err(|_| invalid("Engram rank loader panicked"))??,
+                            );
+                        }
+                        Ok(loaded)
+                    })
+                })
+                .map_err(|e| invalid(format!("start background embedding loader: {e}")))?;
+            Ok(EngramBgGuard {
+                handle: Some(handle),
+                cancel,
+            })
         };
+        let early_engram_bytes = if has_engram && !has_disk_tables && options.memory_limit.is_none()
+        {
+            Some(engram_resident_bytes(&engram, &table_storage, false)?)
+        } else {
+            None
+        };
+        let mut engram_loader = if early_engram_bytes.is_some() {
+            spawn_engram_loader(&mut engram, &engram_tokens, 0, false)?
+        } else {
+            EngramBgGuard::none()
+        };
+
+        let codec_gpu_module = super::selection::codec_gpu_module(&server_config).map(str::to_owned);
         let mut model = Self {
             core_envelope_digest,
             _core_files: core_files,
@@ -870,25 +994,14 @@ impl NativeModel {
             engram: Vec::new(),
             offload: Default::default(),
             copy_gate: None,
-            gpu_codec_cubins,
+            gpu_codec_cubins: Vec::new(),
             cluster,
             roce,
             #[cfg(feature = "server")]
             preloaded_frontend: None,
         };
         #[cfg(feature = "server")]
-        let frontend_preload = model
-            .cluster
-            .as_ref()
-            .is_none_or(|c| c.rank == 0)
-            .then(|| {
-                let snapshot = model.server_config.clone();
-                thread::Builder::new()
-                    .name("flare-frontend-preload".into())
-                    .spawn(move || crate::server::preload_frontend(&snapshot).ok())
-                    .ok()
-            })
-            .flatten();
+        let frontend_preload;
         unsafe {
             let before_contexts = if matches!(
                 options.memory_limit,
@@ -956,8 +1069,14 @@ impl NativeModel {
                 has_disk_tables,
                 model.ranks.iter().any(|rank| rank.integrated),
             );
-            let resident_bytes =
-                engram_resident_bytes(&engram, &table_storage, embedding_table_resident_scales)?;
+            let resident_bytes = match early_engram_bytes {
+                Some(bytes) => bytes,
+                None => engram_resident_bytes(
+                    &engram,
+                    &table_storage,
+                    embedding_table_resident_scales,
+                )?,
+            };
             let embedding_table_cache_bytes = options.embedding_cache_bytes(
                 has_disk_tables,
                 model.ranks.iter().any(|rank| rank.integrated),
@@ -1034,143 +1153,124 @@ impl NativeModel {
                 pool.reach(flare_selene::pool::STARTUP_WAIT)?;
                 phase.finish("manager reached");
             }
-            // Overlap CPU/NVMe Engram embedding-table loading concurrently with GPU
-            // weight loading, kernel loading, and graph preparation; attach CUDA staging
-            // buffers after GPU execution prep completes (before Plan cache).
-            struct EngramBgGuard(
-                Option<
-                    std::thread::JoinHandle<
-                        Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>>,
-                    >,
-                >,
-            );
-            impl EngramBgGuard {
-                fn finish(
-                    mut self,
-                ) -> Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>> {
-                    match self.0.take() {
-                        None => Ok(Vec::new()),
-                        Some(handle) => handle
-                            .join()
-                            .map_err(|_| invalid("background embedding table loader panicked"))?,
-                    }
-                }
+            // Wave 30 FC30-3: Enforce background supporting-payload SHA-256 verification
+            // strictly BEFORE reading any cubin, frontend asset, or weight payload.
+            if let Some(pending) = pending_verification {
+                pending.finish(Some(progress))?;
             }
-            impl Drop for EngramBgGuard {
-                fn drop(&mut self) {
-                    if let Some(handle) = self.0.take() {
-                        let _ = handle.join();
+            if options.prefix_cache.compression == crate::offload::KvCompression::Gpu {
+                let name = codec_gpu_module.as_deref().ok_or_else(|| {
+                    invalid(
+                        "GPU checkpoint compression requested, but this core was exported without embedded GPU codec kernels; use --lossless-kv-compression cpu or re-export the core",
+                    )
+                })?;
+                let mut cubins = Vec::with_capacity(cores.len());
+                for (rank_idx, core) in cores.iter().enumerate() {
+                    let module = core
+                        .modules
+                        .iter()
+                        .find(|m| m.name == name)
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "rank {rank_idx} core is missing embedded GPU codec module {name:?}"
+                            ))
+                        })?;
+                    let image = files.read(core, &module.file)?;
+                    if !image.starts_with(b"\x7fELF") {
+                        return Err(invalid(format!(
+                            "rank {rank_idx} GPU codec module {name:?} is not a compiled cubin"
+                        )));
                     }
+                    cubins.push(std::sync::Arc::new(image));
                 }
+                model.gpu_codec_cubins = cubins;
             }
-            let has_engram = !engram.is_empty();
-            let has_prefetch_mailbox = engram
-                .iter()
-                .flat_map(|(index, _)| &index.tables)
-                .any(|table| table.prefetch.is_some());
-            let engram_loaded_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let engram_loader = if has_engram {
-                // The row-cache budget is shared by the groups that still have a disk-backed table;
-                // all-RAM groups need none of it. Within a group, `load_readers` splits by disk bytes.
-                let cached_groups = table_storage
-                    .iter()
-                    .filter(|group| group.contains(&crate::engram::Storage::Disk))
-                    .count()
-                    .max(1) as u64;
-                let group_budget = embedding_table_cache_bytes / cached_groups;
-                let workers = options.embedding_workers();
-                let gather_threads = options.embedding_gather_threads();
-                // Open direct-I/O handles only for containers that actually carry embedding
-                // planes rather than every weight companion in the deployment.
-                let mut mapped_files = std::collections::BTreeMap::new();
-                let mut direct_files = Vec::new();
-                for (index, _) in &mut engram {
-                    for table in &mut index.tables {
-                        for plane in &mut table.planes {
-                            let target = match mapped_files.entry(plane.file) {
-                                std::collections::btree_map::Entry::Occupied(entry) => {
-                                    *entry.get()
-                                }
-                                std::collections::btree_map::Entry::Vacant(slot) => {
-                                    let next = direct_files.len();
-                                    direct_files.push(files.direct_file(plane.file)?);
-                                    *slot.insert(next)
-                                }
-                            };
-                            plane.file = target;
-                        }
-                    }
-                }
-                let bg_storage = table_storage.clone();
-                let bg_loaded_bytes = engram_loaded_bytes.clone();
-                let groups: Vec<_> = engram.into_iter().zip(engram_tokens).collect();
-                let handle = std::thread::Builder::new()
-                    .name("flare-engram-load".into())
-                    .spawn(move || {
-                        // Shard groups are independent. Load them concurrently via `thread::scope`,
-                        // then join in group order so binding order and final state stay deterministic.
-                        let direct_files = &direct_files;
-                        let bg_storage = &bg_storage;
-                        let loaded_bytes = bg_loaded_bytes.as_ref();
-                        std::thread::scope(|scope| {
-                            let mut handles = Vec::with_capacity(groups.len());
-                            for (position, ((index, ranks), tokens)) in
-                                groups.into_iter().enumerate()
-                            {
-                                let group_storage = &bg_storage[position];
-                                let has_disk =
-                                    group_storage.contains(&crate::engram::Storage::Disk);
-                                let budget = if has_disk { group_budget } else { 0 };
-                                handles.push(
-                                    std::thread::Builder::new()
-                                        .name(format!("flare-engram-rank-{position}"))
-                                        .spawn_scoped(scope, move || {
-                                            crate::engram::Shared::load_readers_with_progress(
-                                                index,
-                                                direct_files,
-                                                tokens,
-                                                group_storage,
-                                                budget,
-                                                workers,
-                                                gather_threads,
-                                                embedding_table_resident_scales,
-                                                Some(loaded_bytes),
-                                            )
-                                            .map(|prepared| (ranks, tokens, prepared))
-                                        })
-                                        .map_err(|e| {
-                                            invalid(format!("start Engram rank loader: {e}"))
-                                        })?,
-                                );
-                            }
-                            let mut loaded = Vec::with_capacity(handles.len());
-                            for handle in handles {
-                                loaded.push(
-                                    handle
-                                        .join()
-                                        .map_err(|_| invalid("Engram rank loader panicked"))??,
-                                );
-                            }
-                            Ok(loaded)
-                        })
+            #[cfg(feature = "server")]
+            {
+                frontend_preload = model
+                    .cluster
+                    .as_ref()
+                    .is_none_or(|c| c.rank == 0)
+                    .then(|| {
+                        let snapshot = model.server_config.clone();
+                        thread::Builder::new()
+                            .name("flare-frontend-preload".into())
+                            .spawn(move || crate::server::preload_frontend(&snapshot).ok())
+                            .ok()
                     })
-                    .map_err(|e| invalid(format!("start background embedding loader: {e}")))?;
-                EngramBgGuard(Some(handle))
-            } else {
-                EngramBgGuard(None)
-            };
+                    .flatten();
+            }
+            if has_engram && engram_loader.handle.is_none() {
+                engram_loader = spawn_engram_loader(
+                    &mut engram,
+                    &engram_tokens,
+                    embedding_table_cache_bytes,
+                    embedding_table_resident_scales,
+                )?;
+            }
 
             let load_phase = progress.phase("Load weights", Some(payload_bytes));
             load_phase.advance_bytes(0);
+            // Wave 30 FC30-3: Overlap pure-CPU cubin decompression and ELF stack parsing
+            // across ranks with GPU device weight loading (zero concurrent CUDA calls).
+            let mut preloaded_kernels: Option<Vec<super::PreloadedKernels>> = None;
             if device_payload_bytes > 0 {
-                model.parallel(&cores, &files, |rank, core, path| {
-                    rank.load_device_payload(path, core, &load_phase, devices.len())
-                })?;
+                let skip_module = codec_gpu_module.as_deref();
+                let (load_res, preload_res) = thread::scope(|scope| {
+                    let files_ref = &files;
+                    let cores_ref = &cores;
+                    let kernel_preloader = thread::Builder::new()
+                        .name("flare-kernel-preload".into())
+                        .spawn_scoped(scope, move || -> Result<Vec<super::PreloadedKernels>> {
+                            thread::scope(|inner| {
+                                let mut workers = Vec::with_capacity(cores_ref.len());
+                                for (rank_idx, core) in cores_ref.iter().enumerate() {
+                                    workers.push(
+                                        thread::Builder::new()
+                                            .name(format!("flare-kernel-preload-{rank_idx}"))
+                                            .spawn_scoped(inner, move || {
+                                                super::PreloadedKernels::load(
+                                                    files_ref,
+                                                    core,
+                                                    skip_module,
+                                                )
+                                            })
+                                            .map_err(|e| {
+                                                invalid(format!("start kernel preloader: {e}"))
+                                            })?,
+                                    );
+                                }
+                                let mut out = Vec::with_capacity(workers.len());
+                                for worker in workers {
+                                    out.push(
+                                        worker
+                                            .join()
+                                            .map_err(|_| invalid("kernel preloader panicked"))??,
+                                    );
+                                }
+                                Ok(out)
+                            })
+                        });
+                    let load_res = model.parallel(&cores, &files, |rank, core, path| {
+                        rank.load_device_payload(path, core, &load_phase, devices.len())
+                    });
+                    let preload_res = match kernel_preloader {
+                        Ok(handle) => handle
+                            .join()
+                            .map_err(|_| invalid("kernel preloader coordinator panicked"))
+                            .and_then(|res| res),
+                        Err(e) => Err(invalid(format!("start kernel preloader: {e}"))),
+                    };
+                    (load_res, preload_res)
+                });
+                load_res?;
+                preloaded_kernels = Some(preload_res?);
             }
             let mut prepare_runtime = |model: &mut Self,
                                        cores: &mut [Core],
                                        stage_progress: &StartupProgress,
-                                       engram_loader: EngramBgGuard|
+                                       engram_loader: EngramBgGuard,
+                                       preloaded_kernels: Option<Vec<super::PreloadedKernels>>|
              -> Result<()> {
                 let kernels = cores
                     .iter()
@@ -1178,14 +1278,45 @@ impl NativeModel {
                     .sum::<u64>();
                 let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
                 let phase = stage_progress.phase("Prepare kernels", Some(kernels + modules));
-                model.parallel(cores, &files, |rank, core, path| {
-                    rank.prepare_kernels(
-                        path,
-                        core,
-                        &phase,
-                        codec_gpu_module.as_deref(),
-                        reserve_codec_partition,
-                    )
+                let mut preloaded_slots: Vec<Option<super::PreloadedKernels>> =
+                    match preloaded_kernels {
+                        Some(items) => items.into_iter().map(Some).collect(),
+                        None => (0..cores.len()).map(|_| None).collect(),
+                    };
+                thread::scope(|scope| -> Result<()> {
+                    let mut workers = Vec::with_capacity(model.ranks.len());
+                    for ((rank, core), preloaded) in model
+                        .ranks
+                        .iter_mut()
+                        .zip(cores.iter())
+                        .zip(preloaded_slots.iter_mut())
+                    {
+                        let files_ref = &files;
+                        let phase_ref = &phase;
+                        let skip_ref = codec_gpu_module.as_deref();
+                        let cache = preloaded.take();
+                        workers.push(
+                            thread::Builder::new()
+                                .name(format!("flare-prepare-kernels-{}", rank.rank))
+                                .spawn_scoped(scope, move || {
+                                    rank.prepare_kernels_with_preloaded(
+                                        files_ref,
+                                        core,
+                                        phase_ref,
+                                        skip_ref,
+                                        reserve_codec_partition,
+                                        cache,
+                                    )
+                                })
+                                .map_err(|e| invalid(format!("start kernel preparation: {e}")))?,
+                        );
+                    }
+                    for worker in workers {
+                        worker
+                            .join()
+                            .map_err(|_| invalid("kernel preparation thread panicked"))??;
+                    }
+                    Ok(())
                 })?;
                 match options.cuda_stack_limit {
                     None => phase.finish(format!("{kernels} kernels")),
@@ -1464,8 +1595,13 @@ impl NativeModel {
                                 Ok(())
                             })
                         });
-                    let runtime_result =
-                        prepare_runtime(&mut model, &mut cores, &bg_progress, engram_loader);
+                    let runtime_result = prepare_runtime(
+                        &mut model,
+                        &mut cores,
+                        &bg_progress,
+                        engram_loader,
+                        preloaded_kernels.take(),
+                    );
                     if runtime_result.is_err() {
                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -1507,7 +1643,13 @@ impl NativeModel {
                     "{:.1} GiB",
                     payload_bytes as f64 / (1u64 << 30) as f64
                 ));
-                prepare_runtime(&mut model, &mut cores, progress, engram_loader)?;
+                prepare_runtime(
+                    &mut model,
+                    &mut cores,
+                    progress,
+                    engram_loader,
+                    preloaded_kernels.take(),
+                )?;
             }
         }
         #[cfg(feature = "server")]

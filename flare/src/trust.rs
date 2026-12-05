@@ -551,18 +551,50 @@ impl Review {
         verify_payloads: bool,
         progress: Option<&flare_helios::startup::StartupProgress>,
     ) -> Result<(AuthorizedCore, Publisher)> {
+        self.accept_inner(acceptance, verify_weights, verify_payloads, progress, false)
+    }
+
+    /// Wave 30 FC30-3: Same as [`Self::accept`], overlapping supporting-payload SHA-256
+    /// verification on a background thread with GPU init and memory allocation for local serving.
+    pub fn accept_deferred(
+        self,
+        acceptance: &Acceptance,
+        verify_weights: bool,
+        verify_payloads: bool,
+        progress: Option<&flare_helios::startup::StartupProgress>,
+    ) -> Result<(AuthorizedCore, Publisher)> {
+        self.accept_inner(acceptance, verify_weights, verify_payloads, progress, true)
+    }
+
+    fn accept_inner(
+        self,
+        acceptance: &Acceptance,
+        verify_weights: bool,
+        verify_payloads: bool,
+        progress: Option<&flare_helios::startup::StartupProgress>,
+        defer_supporting_verification: bool,
+    ) -> Result<(AuthorizedCore, Publisher)> {
         if acceptance.fingerprint != self.resolved.claim.signer
             || acceptance.namespace != self.resolved.claim.namespace
         {
             return Err("publisher acceptance must exactly match the authenticated fingerprint and namespace".into());
         }
         let publisher = self.core.publisher().clone();
-        let authorized = self.core.authorize_with_progress(
-            &acceptance.namespace,
-            verify_weights,
-            verify_payloads,
-            progress,
-        )?;
+        let authorized = if defer_supporting_verification {
+            self.core.authorize_deferred_verification(
+                &acceptance.namespace,
+                verify_weights,
+                verify_payloads,
+                progress,
+            )?
+        } else {
+            self.core.authorize_with_progress(
+                &acceptance.namespace,
+                verify_weights,
+                verify_payloads,
+                progress,
+            )?
+        };
         let entry = Entry {
             fingerprint: acceptance.fingerprint.clone(),
             namespace: acceptance.namespace.clone(),

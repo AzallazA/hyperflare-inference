@@ -1231,6 +1231,33 @@ impl Shared {
         resident_scales: bool,
         progress: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<PreparedReaders> {
+        Self::load_readers_with_progress_cancel(
+            index,
+            files,
+            max_tokens,
+            storage,
+            cache_bytes,
+            workers,
+            gather_threads,
+            resident_scales,
+            progress,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_readers_with_progress_cancel(
+        index: Index,
+        files: &[Arc<std::fs::File>],
+        max_tokens: usize,
+        storage: &[Storage],
+        cache_bytes: u64,
+        workers: usize,
+        gather_threads: usize,
+        resident_scales: bool,
+        progress: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<PreparedReaders> {
         if storage.len() != index.tables.len() {
             return Err("embedding table storage list does not match the table count".into());
         }
@@ -1250,36 +1277,88 @@ impl Shared {
             .map(|plane| plane.nbytes as u128)
             .sum::<u128>()
             .max(1);
-        let readers = index
-            .tables
-            .iter()
-            .zip(storage)
-            .map(|(table, storage)| {
-                let ram = *storage == Storage::Ram;
-                let bytes: u128 = table.planes.iter().map(|plane| plane.nbytes as u128).sum();
-                let budget = if ram {
-                    0
-                } else {
-                    usize::try_from(cache_bytes as u128 * bytes / disk_bytes)
-                        .map_err(|_| "embedding row cache exceeds host address range")?
-                };
-                let rows = max_tokens
-                    .checked_mul(table.heads)
-                    .ok_or("embedding row capacity exceeds host range")?;
-                reader::Reader::from_files_with_progress(
-                    files,
-                    &table.planes,
-                    ram,
-                    budget,
-                    rows,
-                    stats.clone(),
-                    workers,
-                    resident_scales && !ram,
-                    progress,
-                )
-                .map(|reader| reader.with_gather_threads(gather_threads))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // Wave 30 FC30-3: Load multiple embedding tables (e.g. DS4.1 L1 + L14) concurrently
+        // while preserving deterministic table ordering in `readers`.
+        let readers = if index.tables.len() > 1 {
+            std::thread::scope(|scope| -> Result<Vec<_>> {
+                let mut handles = Vec::with_capacity(index.tables.len());
+                for (table_idx, (table, storage)) in index.tables.iter().zip(storage).enumerate() {
+                    let ram = *storage == Storage::Ram;
+                    let bytes: u128 = table.planes.iter().map(|plane| plane.nbytes as u128).sum();
+                    let budget = if ram {
+                        0
+                    } else {
+                        usize::try_from(cache_bytes as u128 * bytes / disk_bytes)
+                            .map_err(|_| "embedding row cache exceeds host address range")?
+                    };
+                    let rows = max_tokens
+                        .checked_mul(table.heads)
+                        .ok_or("embedding row capacity exceeds host range")?;
+                    let stats = stats.clone();
+                    handles.push(
+                        std::thread::Builder::new()
+                            .name(format!("flare-engram-table-{table_idx}"))
+                            .spawn_scoped(scope, move || {
+                                reader::Reader::from_files_with_progress_cancel(
+                                    files,
+                                    &table.planes,
+                                    ram,
+                                    budget,
+                                    rows,
+                                    stats,
+                                    workers,
+                                    resident_scales && !ram,
+                                    progress,
+                                    cancel,
+                                )
+                                .map(|reader| reader.with_gather_threads(gather_threads))
+                            })
+                            .map_err(|e| format!("start Engram table loader: {e}"))?,
+                    );
+                }
+                let mut readers = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    readers.push(
+                        handle
+                            .join()
+                            .map_err(|_| "Engram table loader panicked")??,
+                    );
+                }
+                Ok(readers)
+            })?
+        } else {
+            index
+                .tables
+                .iter()
+                .zip(storage)
+                .map(|(table, storage)| {
+                    let ram = *storage == Storage::Ram;
+                    let bytes: u128 = table.planes.iter().map(|plane| plane.nbytes as u128).sum();
+                    let budget = if ram {
+                        0
+                    } else {
+                        usize::try_from(cache_bytes as u128 * bytes / disk_bytes)
+                            .map_err(|_| "embedding row cache exceeds host address range")?
+                    };
+                    let rows = max_tokens
+                        .checked_mul(table.heads)
+                        .ok_or("embedding row capacity exceeds host range")?;
+                    reader::Reader::from_files_with_progress_cancel(
+                        files,
+                        &table.planes,
+                        ram,
+                        budget,
+                        rows,
+                        stats.clone(),
+                        workers,
+                        resident_scales && !ram,
+                        progress,
+                        cancel,
+                    )
+                    .map(|reader| reader.with_gather_threads(gather_threads))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         Ok(PreparedReaders {
             index,
             readers,

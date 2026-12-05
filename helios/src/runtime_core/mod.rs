@@ -470,6 +470,46 @@ fn payload_selection(deployment: usize, rank: u32) -> crate::core::protection::S
     }
 }
 
+/// Pure-CPU pre-decoded module cubins, globals, and ELF stack requirements for one rank,
+/// allowing cubin decompression and ELF parsing to overlap with GPU weight loading without
+/// touching any CUDA context concurrently.
+pub(in crate::runtime_core) struct PreloadedKernels {
+    modules: HashMap<
+        String,
+        (
+            Vec<u8>,
+            std::result::Result<HashMap<String, Option<u64>>, String>,
+            Vec<Vec<u8>>,
+        ),
+    >,
+}
+
+impl PreloadedKernels {
+    pub(in crate::runtime_core) fn load<F: payload::Files>(
+        files: &F,
+        core: &Core,
+        skip_module: Option<&str>,
+    ) -> Result<Self> {
+        let mut modules = HashMap::with_capacity(core.modules.len());
+        for module in &core.modules {
+            if skip_module == Some(module.name.as_str()) {
+                continue;
+            }
+            let image = files.read(core, &module.file)?;
+            if !image.starts_with(b"\x7fELF") {
+                return Err(invalid("module image is not a compiled cubin"));
+            }
+            let stack_need = stack_limit::kernel_stack_needs(&image);
+            let mut globals = Vec::with_capacity(module.globals.len());
+            for global in &module.globals {
+                globals.push(files.read(core, &global.file)?);
+            }
+            modules.insert(module.name.clone(), (image, stack_need, globals));
+        }
+        Ok(Self { modules })
+    }
+}
+
 impl NativeResources {
     /// Load compiled code and persistent storage, then bind and instantiate graphs.
     ///
@@ -1136,6 +1176,27 @@ impl NativeResources {
         skip_module: Option<&str>,
         reserve_codec_partition: bool,
     ) -> Result<()> {
+        unsafe {
+            self.prepare_kernels_with_preloaded(
+                files,
+                core,
+                phase,
+                skip_module,
+                reserve_codec_partition,
+                None,
+            )
+        }
+    }
+
+    unsafe fn prepare_kernels_with_preloaded<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+        phase: &Phase,
+        skip_module: Option<&str>,
+        reserve_codec_partition: bool,
+        mut preloaded: Option<PreloadedKernels>,
+    ) -> Result<()> {
         let driver = self.driver.clone();
         let mut stack_needs = HashMap::new();
         unsafe {
@@ -1202,11 +1263,23 @@ impl NativeResources {
                     phase.advance(1);
                     continue;
                 }
-                let image = files.read(core, &module.file)?;
-                if !image.starts_with(b"\x7fELF") {
-                    return Err(invalid("module image is not a compiled cubin"));
-                }
-                stack_needs.insert(&module.name, stack_limit::kernel_stack_needs(&image));
+                let (image, stack_need, mut preloaded_globals) = match preloaded
+                    .as_mut()
+                    .and_then(|cache| cache.modules.remove(&module.name))
+                {
+                    Some((image, stack_need, globals)) => {
+                        (image, stack_need, Some(globals.into_iter()))
+                    }
+                    None => {
+                        let image = files.read(core, &module.file)?;
+                        if !image.starts_with(b"\x7fELF") {
+                            return Err(invalid("module image is not a compiled cubin"));
+                        }
+                        let stack_need = stack_limit::kernel_stack_needs(&image);
+                        (image, stack_need, None)
+                    }
+                };
+                stack_needs.insert(&module.name, stack_need);
                 let mut handle = null_mut();
                 driver.check(
                     "cuModuleLoadData",
@@ -1222,7 +1295,13 @@ impl NativeResources {
                         "cuModuleGetGlobal_v2",
                         (driver.module_global)(&mut address, &mut size, handle, symbol.as_ptr()),
                     )?;
-                    let mut contents = files.read(core, &global.file)?;
+                    let mut contents = match preloaded_globals
+                        .as_mut()
+                        .and_then(Iterator::next)
+                    {
+                        Some(bytes) => bytes,
+                        None => files.read(core, &global.file)?,
+                    };
                     if size != global.nbytes || contents.len() != size {
                         return Err(invalid(format!(
                             "module global size mismatch for {}",

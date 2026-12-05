@@ -220,15 +220,53 @@ pub struct LegacyVerified {
     publisher: Publisher,
     official_source: String,
 }
+/// Wave 30 FC30-3: Background supporting-payload SHA-256 verification overlapped
+/// with manifest preparation, GPU context initialization, and empty VRAM reservation.
+/// Must complete with `Ok(())` before any payload, cubin, frontend asset, or weight
+/// file is read or executed; joins cleanly on drop if startup aborts early.
+pub(super) struct PendingVerification {
+    handle: Option<std::thread::JoinHandle<Result<()>>>,
+    total_bytes: u64,
+}
+
+impl PendingVerification {
+    pub(super) fn finish(mut self, progress: Option<&crate::startup::StartupProgress>) -> Result<()> {
+        let phase = progress.map(|p| p.phase("Verify stored data", Some(self.total_bytes)));
+        if let Some(handle) = self.handle.take() {
+            handle
+                .join()
+                .map_err(|_| invalid("background stored-data verification thread panicked"))??;
+        }
+        if let Some(phase) = phase {
+            phase.advance_bytes(self.total_bytes);
+            phase.finish(crate::core::progress::format_bytes(self.total_bytes));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingVerification {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct AuthorizedCore {
     pub(super) kind: AuthorizedKind,
     pub(super) loadable: bool,
+    pub(super) pending_verification: Option<PendingVerification>,
 }
 
 impl AuthorizedCore {
     /// Whether this authorization verified supporting payloads and may enter a GPU loader.
     pub fn is_loadable(&self) -> bool {
         self.loadable
+    }
+
+    pub(super) fn take_pending_verification(&mut self) -> Option<PendingVerification> {
+        self.pending_verification.take()
     }
 
     pub(super) fn require_loadable(&self) -> Result<()> {
@@ -691,6 +729,7 @@ impl LegacyVerified {
                 index: self.index,
             },
             loadable,
+            pending_verification: None,
         })
     }
 }
@@ -886,7 +925,35 @@ impl VerifiedCore {
                     progress,
                 )?),
                 loadable: verify_payloads,
+                pending_verification: None,
             }),
+        }
+    }
+
+    /// Wave 30 FC30-3: Authorize a local serving core while overlapping supporting-payload
+    /// SHA-256 verification on a background thread with `Staged::prepare`, `Initialize GPUs`,
+    /// and `Allocate model memory`. `NativeModel::load_agreeing` joins and enforces the
+    /// verification result strictly before reading any payload, cubin, frontend asset, or weight.
+    ///
+    /// Falls back to synchronous [`Self::authorize_with_progress`] for legacy cores, full
+    /// weight verification (`verify_weights == true`), or metadata-only authorization.
+    pub fn authorize_deferred_verification(
+        self,
+        accepted: &str,
+        verify_weights: bool,
+        verify_payloads: bool,
+        progress: Option<&crate::startup::StartupProgress>,
+    ) -> Result<AuthorizedCore> {
+        match self {
+            Self::Payload(core) if verify_payloads && !verify_weights => {
+                let (authorized, pending) = core.authorize_deferred_supporting(accepted)?;
+                Ok(AuthorizedCore {
+                    kind: AuthorizedKind::Payload(authorized),
+                    loadable: true,
+                    pending_verification: Some(pending),
+                })
+            }
+            other => other.authorize_with_progress(accepted, verify_weights, verify_payloads, progress),
         }
     }
     pub fn describe(
@@ -2599,6 +2666,65 @@ impl PayloadVerifiedCore {
             }
         }
         Ok(PayloadAuthorizedCore { source, cores })
+    }
+
+    /// Spawn supporting-payload SHA-256 verification on a background thread so local GPU
+    /// initialization and empty memory reservation can overlap with verification.
+    fn authorize_deferred_supporting(
+        self,
+        accepted: &str,
+    ) -> Result<(PayloadAuthorizedCore, PendingVerification)> {
+        let Self {
+            metadata,
+            verified,
+            cores,
+            placements,
+            files,
+            relative,
+            license: _,
+        } = self;
+        let mut executables = BTreeMap::new();
+        for rank in verified.ranks() {
+            for resource in &rank.resources {
+                executables.insert(
+                    format!("executable/{}", resource.resource_id),
+                    resource.clone(),
+                );
+            }
+        }
+        let authorized = Arc::new(verified.authorize(accepted)?);
+        let tokens = placements
+            .iter()
+            .map(|(id, placement)| (placement.token.clone(), id.clone()))
+            .collect();
+        let source = PayloadSource {
+            path: metadata.path.clone(),
+            primary: metadata.primary().file().clone(),
+            relative,
+            placements,
+            tokens,
+            files,
+            executables,
+            authorized,
+            supporting_verified: true,
+        };
+        let payloads = source.verification_payloads(false)?;
+        let total_bytes = payloads.iter().try_fold(0u64, |total, (_, slice)| {
+            total
+                .checked_add(slice.len())
+                .ok_or_else(|| invalid("verification byte count overflow"))
+        })?;
+        let handle = std::thread::Builder::new()
+            .name("flare-verify-data".into())
+            .spawn(move || payloads.verify_with_progress(&|_| {}))
+            .map_err(|e| invalid(format!("start background stored-data verification: {e}")))?;
+        Ok((
+            PayloadAuthorizedCore { source, cores },
+            PendingVerification {
+                handle: Some(handle),
+                total_bytes,
+            },
+        ))
     }
 }
 
