@@ -752,6 +752,21 @@ fn serve_local(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let phase = progress.phase("Load tokenizer", None);
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
+    #[cfg(target_os = "linux")]
+    {
+        let override_dir = std::env::var("FLARE_GRAPH_COST_CACHE_DIR").ok();
+        match override_dir.as_deref().map(str::trim) {
+            Some("0" | "false" | "off" | "none" | "no") => {}
+            Some(custom) if !custom.is_empty() => {
+                loaded.set_graph_cost_cache_root(std::path::PathBuf::from(custom));
+            }
+            _ => {
+                if let Ok(home) = environment::home_directory() {
+                    loaded.set_graph_cost_cache_root(home.join(".cache/flare/scheduler-costs"));
+                }
+            }
+        }
+    }
     loaded.server_config_mut().log_to_stderr = true;
     phase.finish("tokenizer ready");
     let phase = progress.phase("Start server", None);

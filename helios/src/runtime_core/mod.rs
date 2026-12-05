@@ -2055,7 +2055,7 @@ impl NativeResources {
         );
         let spec_reserve = crate::execution::lazy_spec_reserve_bytes_with_cap(
             &spec_nodes,
-            crate::execution::lazy_spec_cache_slots(),
+            crate::execution::lazy_spec_cache_slots_for(spec_nodes.len()),
             crate::execution::lazy_spec_slot_cap_mib(),
         );
         prefill_reserve.saturating_add(spec_reserve)

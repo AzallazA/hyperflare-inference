@@ -19,6 +19,7 @@ use blake2::{Blake2b, Digest, digest::consts::U32};
 use std::{collections::HashSet, thread};
 
 pub struct NativeModel {
+    core_envelope_digest: [u8; 32],
     pub(super) ranks: Vec<NativeResources>,
     _core_files: Vec<std::sync::Arc<std::fs::File>>,
     pub(super) server_config: serde_json::Value,
@@ -806,6 +807,7 @@ impl NativeModel {
         progress: &StartupProgress,
         agree: &mut dyn CacheAgreement,
     ) -> Result<Self> {
+        let core_envelope_digest = authorized.envelope_digest();
         let Staged {
             mut cores,
             files,
@@ -861,6 +863,7 @@ impl NativeModel {
             Vec::new()
         };
         let mut model = Self {
+            core_envelope_digest,
             _core_files: core_files,
             ranks: Vec::new(),
             server_config,
@@ -1238,7 +1241,7 @@ impl NativeModel {
                     .map_or(0, NativeResources::lazy_spec_count);
                 if lazy_prefill > 0 || lazy_spec > 0 {
                     let prefill_slots = crate::execution::lazy_prefill_cache_slots();
-                    let spec_slots = crate::execution::lazy_spec_cache_slots();
+                    let spec_slots = crate::execution::lazy_spec_cache_slots_for(lazy_spec);
                     let reserve_mib = model
                         .ranks
                         .iter()
@@ -1662,6 +1665,11 @@ impl NativeModel {
             .collect()
     }
 
+    /// Digest of the authenticated core envelope used to load this model.
+    pub fn core_envelope_digest(&self) -> [u8; 32] {
+        self.core_envelope_digest
+    }
+
     pub fn server_config(&self) -> &serde_json::Value {
         &self.server_config
     }
@@ -1962,6 +1970,7 @@ mod tests {
     fn disabled_offload_needs_no_model_metadata_or_cuda_resources() {
         let progress = StartupProgress::silent();
         let mut model = NativeModel {
+            core_envelope_digest: [0; 32],
             _core_files: Vec::new(),
             ranks: Vec::new(),
             server_config: serde_json::Value::Null,

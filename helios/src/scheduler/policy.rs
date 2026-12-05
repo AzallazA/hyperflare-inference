@@ -2474,9 +2474,9 @@ impl RequestScheduler {
         let ordinary_unmeasured = ordinary.rate.duration_ns == 0
             || self
                 .costs
-                .observation(ordinary.cost_key())
-                .and_then(|(_, observed, _)| observed)
-                .is_none();
+                .duration_key(ordinary.cost_key())
+                .unwrap_or(0)
+                == 0;
         if ordinary_unmeasured {
             return self.available_plan(ordinary, &values, age_price, log_scale, PlanOrigin::Discovery);
         }
@@ -2919,9 +2919,9 @@ impl RequestScheduler {
         let origin = if candidate.rate.duration_ns == 0
             || self
                 .costs
-                .observation(candidate.cost_key())
-                .and_then(|(_, observed, _)| observed)
-                .is_none()
+                .duration_key(candidate.cost_key())
+                .unwrap_or(0)
+                == 0
         {
             PlanOrigin::Discovery
         } else {

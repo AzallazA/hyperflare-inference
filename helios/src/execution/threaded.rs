@@ -152,6 +152,7 @@ impl StepSlot {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DispatchEvent {
     Step,

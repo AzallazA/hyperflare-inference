@@ -1295,13 +1295,14 @@ impl GraphExecutor {
         } else {
             0
         };
-        let lazy_spec_slots = if manifest
+        let deferred_spec_count = manifest
             .graphs
             .iter()
             .zip(&manifest.lazy_graphs)
-            .any(|(g, lazy)| lazy.is_some() && g.kind == GraphKind::Speculative)
-        {
-            super::lazy_spec_cache_slots()
+            .filter(|(g, lazy)| lazy.is_some() && g.kind == GraphKind::Speculative)
+            .count();
+        let lazy_spec_slots = if deferred_spec_count > 0 {
+            super::lazy_spec_cache_slots_for(deferred_spec_count)
         } else {
             0
         };
