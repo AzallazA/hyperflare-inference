@@ -54,7 +54,7 @@ impl Drop for DiskExtent {
 pub use flare_selene::shared::disk::{Faults, IoGate};
 pub struct Recovered {
     pub descriptor: Descriptor,
-    pub records: Vec<(Header, bool, Arc<DiskExtent>)>,
+    pub records: Vec<(Header, bool, std::time::SystemTime, Arc<DiskExtent>)>,
 }
 
 pub fn recover(root: &Path, pool_name: &str) -> Result<Vec<Recovered>> {
@@ -70,11 +70,39 @@ pub fn recover(root: &Path, pool_name: &str) -> Result<Vec<Recovered>> {
         let mut header = None;
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            if !entry.file_type()?.is_file() || entry.path().extension().is_none_or(|e| e != "ckpt")
+            if !entry.file_type()?.is_file()
+                || entry.path().extension().is_none_or(|e| e != "ckpt")
             {
                 continue;
             }
-            let block = match Header::read_metadata(File::open(entry.path())?) {
+            let file = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    match fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                        .open(entry.path())
+                    {
+                        Ok(f) => f,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::NotFound
+                                || e.raw_os_error() == Some(libc::ELOOP) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    File::open(entry.path())?
+                }
+            };
+            if !file.metadata()?.is_file() {
+                continue;
+            }
+            let block = match Header::read_metadata(file) {
                 Ok(block) => block,
                 Err(e)
                     if matches!(
@@ -117,7 +145,14 @@ pub fn recover(root: &Path, pool_name: &str) -> Result<Vec<Recovered>> {
                 },
                 records: records
                     .into_iter()
-                    .map(|r| (r.header, r.row, Arc::new(DiskExtent::new(r.path))))
+                    .map(|r| {
+                        (
+                            r.header,
+                            r.row,
+                            r.modified,
+                            Arc::new(DiskExtent::new(r.path)),
+                        )
+                    })
                     .collect(),
             });
         }

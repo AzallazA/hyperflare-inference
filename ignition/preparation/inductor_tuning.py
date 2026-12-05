@@ -15,7 +15,8 @@ from pathlib import Path
 
 import torch
 
-from .device_binding import _device_source, _filter_static_autotuners, _freeze_tuning_winners
+from .device_binding import (_device_source, _filter_static_autotuners, _freeze_tuning_winners,
+                             _triton_call_args, _validate_async_compile_ast)
 
 
 def _prune_static_compile_results(tuner, *, require_single=True):
@@ -187,13 +188,16 @@ class InductorSelections:
         module = _kernel_globals(graph) if entries else {}
         bindings = {}
         discovered = []
-        for node in ast.walk(ast.parse(graph.source_code)):
+        tree = ast.parse(graph.source_code)
+        _validate_async_compile_ast(tree, graph.source_code)
+        for node in ast.walk(tree):
             if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
                     and ast.unparse(node.value.func) == 'async_compile.triton'):
                 continue
             if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
                 raise ValueError("unsupported generated Inductor kernel assignment")
-            source = ast.literal_eval(node.value.args[1])
+            _, source_arg = _triton_call_args(node.value)
+            source = source_arg.value
             cache_key = CompiledTritonKernels.key(source)
             name = node.targets[0].id
             tuner = module.get(name)
@@ -208,12 +212,28 @@ class InductorSelections:
             discovered.append((identity, tuner))
         if graph._triton_bundle is not None:
             _filter_static_autotuners(graph._triton_bundle, graph.source_code, bindings)
-        for identity, tuner in discovered:
-            instances = self.instances.setdefault(identity, {})
-            if id(tuner) not in instances:
-                instances[id(tuner)] = tuner
-                if identity in self.winners:
-                    _install(tuner, self.winners[identity])
+        installed = []
+        saved_tuners = []
+        try:
+            for identity, tuner in discovered:
+                instances = self.instances.get(identity)
+                if instances is None or id(tuner) not in instances:
+                    if identity in self.winners:
+                        saved_tuners.append((tuner, dict(tuner.__dict__)))
+                        _install(tuner, self.winners[identity])
+                    self.instances.setdefault(identity, {})[id(tuner)] = tuner
+                    installed.append((identity, id(tuner)))
+        except BaseException:
+            for tuner, state in reversed(saved_tuners):
+                tuner.__dict__.clear()
+                tuner.__dict__.update(state)
+            for identity, tuner_id in installed:
+                bucket = self.instances.get(identity)
+                if bucket is not None:
+                    bucket.pop(tuner_id, None)
+                    if not bucket:
+                        self.instances.pop(identity, None)
+            raise
         self.forwards[id(bound)] = backend, graph, bindings
 
     @contextmanager
