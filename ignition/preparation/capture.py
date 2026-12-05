@@ -346,22 +346,15 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
         # Keep the 2-argument call for non-export callers and existing test stubs.
         _seed_warmup_workspaces(warm, device)
     trim_cublas = _should_trim_cublas_workspaces(warmup_storage, pool)
-    # Defer eager aux-stream cuBLAS seeding when trimming on an empty graph pool so an
-    # auxiliary overlap stream that runs zero cuBLAS ops does not allocate a wasted 8 MiB
-    # cuBLAS workspace in cublas_workspace_pool(). Any side stream that genuinely runs cuBLAS
-    # during compile or warmup stays backed inside retain_transient_backing(), is detected by
-    # _active_cublas_workspace_streams(), and is cleared before transient backing unmaps.
-    defer_aux_seed = (
-        trim_cublas
-        and warmup_pool is not None
-        and _clear_warmup_cublas_workspaces_enabled()
-        and _pool_has_active_blocks(pool) is False
-    )
-    if not defer_aux_seed:
-        if trim_cublas and warmup_pool is not None:
-            _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage, pool=warmup_pool)
-        else:
-            _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
+    # Wave 29 FC29-3a (restoring Wave 27 v2 177a114a): eagerly seed the auxiliary stream's
+    # cuBLAS workspace in `warmup_pool` when trimming so `_active_cublas_workspace_streams()`
+    # always discovers `aux` and pre-seeds its trimmed 8 MiB workspace in `cublas_workspace_pool()`
+    # (preventing cached forwards like `packed-speculative12x6-drafts5-tokens62` from lazily
+    # allocating an extra 20 MiB large-pool segment inside the retained `Graph capture pool`).
+    if trim_cublas and warmup_pool is not None:
+        _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage, pool=warmup_pool)
+    else:
+        _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
     side_streams = set()
     with ExitStack() as capture_scope:
         if compile_decoder:
@@ -395,7 +388,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 warm.synchronize()
                 if trim_cublas:
                     side_streams.update(_active_cublas_workspace_streams(device, (warm, stream)))
-                if _clear_warmup_cublas_workspaces(warm, device, pool, warmup_pool) and not defer_aux_seed:
+                if _clear_warmup_cublas_workspaces(warm, device, pool, warmup_pool):
                     if trim_cublas and warmup_pool is not None:
                         _seed_auxiliary_workspaces(
                             session, device, warmup_storage=warmup_storage, pool=warmup_pool,
@@ -415,32 +408,25 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             release_unused()
         elif materialize is not None:
             materialize()
-        needs_warm_retention = (
-            defer_aux_seed
-            and any(name not in compiled for name in names)
-            and hasattr(warmup_storage, "retain_transient_backing")
-        )
-        warm_retention = warmup_storage.retain_transient_backing() if needs_warm_retention else nullcontext()
-        with warm_retention:
-            with phase(progress, "Warm serving graphs", total=len(names)) as stage:
-                for name in names:
-                    function = functions[name]
-                    if coordinator is not None:
-                        coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
-                    warm.wait_stream(torch.cuda.current_stream(device))
-                    warm.wait_stream(stream)
-                    with warmup(), torch.cuda.stream(warm):
-                        if before_run is not None:
-                            before_run(name)
-                        if name not in compiled:
-                            function()
-                    warm.synchronize()
-                    stage.update(advance=1)
-            stream.wait_stream(warm)
-            if trim_cublas:
-                side_streams.update(_active_cublas_workspace_streams(device, (warm, stream)))
-            cleared = _clear_warmup_cublas_workspaces(warm, device, pool, warmup_pool)
-            torch.cuda.empty_cache()
+        with phase(progress, "Warm serving graphs", total=len(names)) as stage:
+            for name in names:
+                function = functions[name]
+                if coordinator is not None:
+                    coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
+                warm.wait_stream(torch.cuda.current_stream(device))
+                warm.wait_stream(stream)
+                with warmup(), torch.cuda.stream(warm):
+                    if before_run is not None:
+                        before_run(name)
+                    if name not in compiled:
+                        function()
+                warm.synchronize()
+                stage.update(advance=1)
+        stream.wait_stream(warm)
+        if trim_cublas:
+            side_streams.update(_active_cublas_workspace_streams(device, (warm, stream)))
+        cleared = _clear_warmup_cublas_workspaces(warm, device, pool, warmup_pool)
+        torch.cuda.empty_cache()
         if cleared and trim_cublas:
             if warmup_pool is not None:
                 _seed_capture_cublas_workspaces(
