@@ -341,9 +341,11 @@ def _prepare(args):
     signals = flare_heliopause.CliSignals()
     signals.__enter__()
     try:
+        from ignition.preparation.export_speed import tune_only
+        from ignition.preparation.tuning_replicas import TuningComplete, prepare_recipe
+
         try:
             from ignition.preparation.module_images import ModuleImages
-            from ignition.preparation.tuning_replicas import prepare_recipe
 
             recorder = ModuleImages()
             preparation_options = {"retain_graphs": True}
@@ -360,6 +362,10 @@ def _prepare(args):
                         model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
                         kernel_cache=configuration.directory("kernel_cache"), progress=progress,
                         **preparation_options)
+        except TuningComplete:
+            if tune_only():
+                return 0, None
+            raise
         except FlareError:
             raise
         except MemoryError as error:

@@ -102,6 +102,54 @@ def _fake_all_reduce_addend_dep(source, addend, output, dependencies, handle):
     pass
 
 
+@torch.library.custom_op("flare::pcie_all_reduce_live_rows", mutates_args=("output",))
+def _all_reduce_live_rows(source: torch.Tensor, output: torch.Tensor,
+                          live_rows: torch.Tensor, handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.all_reduce(source, out=output, live_rows=live_rows, plan=owner.plan)
+
+
+@_all_reduce_live_rows.register_fake
+def _fake_all_reduce_live_rows(source, output, live_rows, handle):
+    pass
+
+
+@torch.library.custom_op("flare::pcie_all_reduce_live_rows_dep", mutates_args=("output",))
+def _all_reduce_live_rows_dep(source: torch.Tensor, output: torch.Tensor,
+                              live_rows: torch.Tensor, dependencies: list[torch.Tensor], handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.all_reduce(source, out=output, live_rows=live_rows, plan=owner.plan)
+
+
+@_all_reduce_live_rows_dep.register_fake
+def _fake_all_reduce_live_rows_dep(source, output, live_rows, dependencies, handle):
+    pass
+
+
+@torch.library.custom_op("flare::pcie_all_reduce_addend_live_rows", mutates_args=("output",))
+def _all_reduce_addend_live_rows(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor,
+                                 live_rows: torch.Tensor, handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.all_reduce(source, out=output, addend=addend, live_rows=live_rows, plan=owner.plan)
+
+
+@_all_reduce_addend_live_rows.register_fake
+def _fake_all_reduce_addend_live_rows(source, addend, output, live_rows, handle):
+    pass
+
+
+@torch.library.custom_op("flare::pcie_all_reduce_addend_live_rows_dep", mutates_args=("output",))
+def _all_reduce_addend_live_rows_dep(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor,
+                                     live_rows: torch.Tensor, dependencies: list[torch.Tensor], handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.all_reduce(source, out=output, addend=addend, live_rows=live_rows, plan=owner.plan)
+
+
+@_all_reduce_addend_live_rows_dep.register_fake
+def _fake_all_reduce_addend_live_rows_dep(source, addend, output, live_rows, dependencies, handle):
+    pass
+
+
 @torch.library.custom_op("flare::start_all_reduce", mutates_args=("output",))
 def _start_all_reduce(source: torch.Tensor, output: torch.Tensor, dependencies: list[torch.Tensor],
                       handle: int, stream: int) -> None:
@@ -196,12 +244,14 @@ class PreparedAllReduce:
     runtime until every rank has drained native replay.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, has_addend=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name,
+                 has_addend=False, has_live_rows=False):
         import torch.distributed as dist
         from b12x.comm import pcie
 
         self.runtime, self.output = runtime, output
         self.fused_addend = False
+        self.dynamic_live_rows = False
         self.concurrent_input = None
         # Traced forwards test this flag, never the runtime: compile workers see a runtime that
         # owns RDMA or IPC resources only as a placeholder.
@@ -251,9 +301,16 @@ class PreparedAllReduce:
                     and getattr(channel, "_eager_ptrs", None) is not None):
                 plan_options["has_addend"] = True
                 self.fused_addend = True
+            eager_bytes = getattr(channel, "eager_buffer_bytes", None)
+            if (has_live_rows and source.ndim >= 2
+                    and getattr(channel, "_eager_ptrs", None) is not None
+                    and (eager_bytes is None or source.numel() * source.element_size() <= eager_bytes)):
+                plan_options["has_live_rows"] = True
+                self.dynamic_live_rows = True
             self.plan = runtime.plan(source, out=output, **plan_options)
             group = runtime.exchange_group
             fused_addend = self.fused_addend
+            dynamic_live_rows = self.dynamic_live_rows
 
             def prepare(state):
                 if state.query.surface == "PCIeTwoShotBF16.all_reduce":
@@ -269,6 +326,14 @@ class PreparedAllReduce:
                         )
                     return prepared_call(state, payload=source, out=output)
                 state.bind_input(source)
+                if dynamic_live_rows:
+                    prime_live = torch.tensor([source.shape[0]], dtype=torch.int32, device=source.device)
+                    return PreparedCall(
+                        run=((lambda: state.run_plain(source, output, addend=source, live_rows=prime_live))
+                             if fused_addend else (lambda: state.run_plain(source, output, live_rows=prime_live))),
+                        output=output,
+                        owners=(runtime, prime_live),
+                    )
                 return PreparedCall(
                     run=((lambda: state.run_plain(source, output, addend=source))
                          if fused_addend else (lambda: state.run_plain(source, output))),
@@ -290,7 +355,7 @@ class PreparedAllReduce:
             self.output = None
         return self
 
-    def __call__(self, source, output=None, *, dependencies=(), addend=None):
+    def __call__(self, source, output=None, *, dependencies=(), addend=None, live_rows=None):
         if output is None:
             output = self.output
         if output is None:
@@ -301,6 +366,20 @@ class PreparedAllReduce:
                 torch.add(source, addend, out=output)
             else:
                 output.copy_(source)
+        elif live_rows is not None and self.dynamic_live_rows:
+            if addend is not None and self.fused_addend:
+                if dependencies:
+                    _all_reduce_addend_live_rows_dep(
+                        source, addend, output, live_rows, list(dependencies), self.handle)
+                else:
+                    _all_reduce_addend_live_rows(source, addend, output, live_rows, self.handle)
+            else:
+                if addend is not None:
+                    source = source + addend
+                if dependencies:
+                    _all_reduce_live_rows_dep(source, output, live_rows, list(dependencies), self.handle)
+                else:
+                    _all_reduce_live_rows(source, output, live_rows, self.handle)
         elif addend is not None and self.fused_addend:
             if dependencies:
                 _all_reduce_addend_dep(source, addend, output, list(dependencies), self.handle)
