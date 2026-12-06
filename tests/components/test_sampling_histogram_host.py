@@ -53,15 +53,20 @@ def test_device_request_state_histogram_host_allocator_keeps_int32_lossless(monk
     state.histogram[0, 42] = 65_537
     assert int(state.histogram[0, 42]) == 65_537
 
-    # Verify persistent_copy retains MappedHost tensors in place rather than copying back to VRAM.
+    # Verify persistent_copy retains MappedHost tensors ONLY when preserve_host=True,
+    # and otherwise materializes a fresh copy (preventing MappedHost table slices like
+    # device_noise_row from accidentally staying in host memory).
     fake_storage = SimpleNamespace(host_regions=allocated, device=0, _persistent_arena=None)
     token = persistent._ACTIVE_STORAGE.set(fake_storage)
     try:
-        copied = persistent.persistent_copy(state.histogram)
+        copied = persistent.persistent_copy(state.histogram, preserve_host=True)
+        copied_dev = persistent.persistent_copy(state.histogram)
     finally:
         persistent._ACTIVE_STORAGE.reset(token)
     assert copied is state.histogram
     assert copied.data_ptr() == state.histogram.data_ptr()
+    assert copied_dev is not state.histogram
+    assert torch.equal(copied_dev, state.histogram)
 
 
 def test_device_request_state_default_does_not_use_host_allocator(monkeypatch):

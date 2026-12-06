@@ -97,16 +97,18 @@ def _in_active_host_region(tensor, storage):
     )
 
 
-def persistent_copy(tensor, *, alignment=256):
-    """Copy a final tensor into packed storage while preserving its shape and strides.
+def persistent_copy(tensor, *, alignment=256, preserve_host: bool = False):
+    """Copy a final tensor into packed device storage while preserving its shape and strides.
 
-    Tensors already backed by an active ``CoreStorage`` ``MappedHost`` region
-    (e.g. ``FLARE_DS41_HISTOGRAM_HOST=1``) are retained in place rather than
-    copied back into device VRAM.
+    When ``preserve_host=True`` and ``tensor`` is already backed by an active ``CoreStorage``
+    ``MappedHost`` region (e.g. opt-in ``FLARE_DS41_HISTOGRAM_HOST=1``), it is retained in
+    place rather than copied back into device VRAM. Default ``preserve_host=False`` guarantees
+    callers such as ``device_noise_row(table, noise_token)`` always materialize a true VRAM copy.
     """
-    storage = active_core_storage()
-    if _in_active_host_region(tensor, storage):
-        return tensor
+    if preserve_host:
+        storage = active_core_storage()
+        if _in_active_host_region(tensor, storage):
+            return tensor
     return persistent_empty(tensor.shape, tensor.dtype, tensor.device,
                             stride=tensor.stride(), alignment=alignment).copy_(tensor)
 
