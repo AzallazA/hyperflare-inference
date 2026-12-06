@@ -95,10 +95,11 @@ pub const DEFAULT_LAZY_SPEC_CACHE_SLOTS: usize = 24;
 pub const COMPACT_LAZY_SPEC_CACHE_SLOTS: usize = 10;
 pub const COMPACT_LAZY_SPEC_GRAPH_THRESHOLD: usize = 30;
 /// Cold instantiation penalty (microseconds) applied by the scheduler when comparing a
-/// non-resident lazy speculative graph against already-resident speculative shapes (`6000` us
-/// default; `0` disables). Tunable via `FLARE_LAZY_SPEC_COLD_PENALTY_US`.
+/// non-resident lazy speculative graph against already-resident speculative shapes (`0`
+/// default — opt-in via `FLARE_LAZY_SPEC_COLD_PENALTY_US`; non-zero penalties caused `C=16`
+/// to downgrade into partial `B=12` rounds on DS41).
 pub const LAZY_SPEC_COLD_PENALTY_US_ENV: &str = "FLARE_LAZY_SPEC_COLD_PENALTY_US";
-pub const DEFAULT_LAZY_SPEC_COLD_PENALTY_US: u64 = 6_000;
+pub const DEFAULT_LAZY_SPEC_COLD_PENALTY_US: u64 = 0;
 pub const MAX_LAZY_SPEC_COLD_PENALTY_US: u64 = 100_000;
 /// Per-slot VRAM safety cap (MiB) for lazy speculative graphs (`4` default, `2..=32`).
 /// Measured 3.10 MiB/graph across DS41's 71 speculative graphs (220 MiB total); 24x4=96 MiB ceiling
@@ -517,75 +518,13 @@ pub(crate) fn select_deferred_graphs<'a>(
             for g in &spec_graphs {
                 by_batch.entry(g.batch_capacity).or_default().push(*g);
             }
-            let max_batch = by_batch.keys().copied().max().unwrap_or(1);
-            // Wave 30 FC30-1: Anchor only B=1 (non-spec fallback + top-2 draft widths) and
-            // steady-state serving tiers (`batch * 2 >= max_batch`, e.g. B=8,12,16 for max=16)
-            // at realistic steady-state acceptance packed-token targets, deferring ramp/drain
-            // batches (B=2,4,6) and rarely-hit max-P shapes (B=16 P=96/78/64, B=12 P=72/62)
-            // into the 24-slot speculative LRU cache.
-            let steady_batches: Vec<usize> = by_batch
-                .keys()
-                .copied()
-                .filter(|&b| b > 1 && b.saturating_mul(2) >= max_batch)
-                .collect();
-            let min_steady_batch = steady_batches.first().copied();
-            let nearest_bucket = |sorted: &[LazyGraphSpec<'a>], target: usize| -> Option<&'a str> {
-                sorted
-                    .iter()
-                    .min_by(|a, b| {
-                        a.packed_token_capacity
-                            .abs_diff(target)
-                            .cmp(&b.packed_token_capacity.abs_diff(target))
-                            .then_with(|| b.packed_token_capacity.cmp(&a.packed_token_capacity))
-                            .then_with(|| a.name.cmp(b.name))
-                    })
-                    .map(|g| g.name)
-            };
             let mut hot: HashSet<&'a str> = HashSet::new();
             for (batch, group) in by_batch {
-                // Keep B=1 W=1 eager for zero-cold-upload non-speculative/grammar C=1 fallback,
-                // plus B=1's top-2 draft depths (e.g. P=5, P=6 on DS41).
+                // Keep B=1 W=1 eager for zero-cold-upload non-speculative/grammar C=1 fallback.
                 if batch == 1 {
                     for g in group.iter().filter(|g| g.token_capacity <= 1) {
                         hot.insert(g.name);
                     }
-                    let packed: Vec<LazyGraphSpec<'a>> = group
-                        .iter()
-                        .copied()
-                        .filter(|g| g.token_capacity > 1)
-                        .collect();
-                    if packed.is_empty() {
-                        for g in &group {
-                            hot.insert(g.name);
-                        }
-                        continue;
-                    }
-                    let max_drafts = packed.iter().map(|g| g.draft_tokens).max().unwrap_or(0);
-                    let pick_max_for_draft = |drafts: usize| {
-                        packed
-                            .iter()
-                            .filter(|g| g.draft_tokens == drafts)
-                            .max_by(|a, b| {
-                                a.packed_token_capacity
-                                    .cmp(&b.packed_token_capacity)
-                                    .then_with(|| a.token_capacity.cmp(&b.token_capacity))
-                                    .then_with(|| a.name.cmp(b.name))
-                            })
-                            .map(|g| g.name)
-                    };
-                    if let Some(name) = pick_max_for_draft(max_drafts) {
-                        hot.insert(name);
-                    }
-                    if max_drafts > 1
-                        && let Some(name) = pick_max_for_draft(max_drafts - 1)
-                    {
-                        hot.insert(name);
-                    }
-                    continue;
-                }
-                // Transient ramp/drain batches (< max_batch / 2) stay in the lazy spec cache.
-                if batch.saturating_mul(2) < max_batch {
-                    continue;
                 }
                 let packed: Vec<LazyGraphSpec<'a>> = group
                     .iter()
@@ -609,32 +548,15 @@ pub(crate) fn select_deferred_graphs<'a>(
                         .then_with(|| a.token_capacity.cmp(&b.token_capacity))
                         .then_with(|| a.name.cmp(b.name))
                 });
-                let Some(full) = top_draft.last() else {
-                    continue;
-                };
-                let max_p = full.packed_token_capacity;
-                let span = max_p.saturating_sub(batch);
-                if batch == max_batch {
-                    // Full-concurrency steady-state anchors (~7.5% and ~25% of draft span:
-                    // e.g. B=16 P=22, P=36 on DS41).
-                    if let Some(name) = nearest_bucket(&top_draft, batch + (span * 3) / 40) {
-                        hot.insert(name);
-                    }
-                    if let Some(name) = nearest_bucket(&top_draft, batch + span / 4) {
-                        hot.insert(name);
-                    }
-                } else if steady_batches.len() >= 2 && Some(batch) == min_steady_batch {
-                    // Half-concurrency tier has ample bandwidth for full draft depth (e.g. B=8 P=47).
+                let len = top_draft.len();
+                if let Some(full) = top_draft.last() {
                     hot.insert(full.name);
-                } else {
-                    // Mid-high concurrency tier anchors (~20% and ~60% of draft span:
-                    // e.g. B=12 P=25, P=47 on DS41).
-                    if let Some(name) = nearest_bucket(&top_draft, batch + span / 5) {
-                        hot.insert(name);
-                    }
-                    if let Some(name) = nearest_bucket(&top_draft, batch + (span * 3) / 5) {
-                        hot.insert(name);
-                    }
+                }
+                if len >= 5 {
+                    hot.insert(top_draft[(len * 5) / 8].name);
+                }
+                if len >= 11 {
+                    hot.insert(top_draft[(len * 3) / 4].name);
                 }
             }
             for g in spec_graphs {
@@ -1295,9 +1217,9 @@ mod tests {
         assert_eq!(parse_lazy_spec_cache_slots(Some("24")), 24);
         assert_eq!(parse_lazy_spec_cache_slots(Some("999")), 64);
 
-        assert_eq!(parse_lazy_spec_cold_penalty_ns(None), 6_000_000);
-        assert_eq!(parse_lazy_spec_cold_penalty_ns(Some("")), 6_000_000);
-        assert_eq!(parse_lazy_spec_cold_penalty_ns(Some("bad")), 6_000_000);
+        assert_eq!(parse_lazy_spec_cold_penalty_ns(None), 0);
+        assert_eq!(parse_lazy_spec_cold_penalty_ns(Some("")), 0);
+        assert_eq!(parse_lazy_spec_cold_penalty_ns(Some("bad")), 0);
         assert_eq!(parse_lazy_spec_cold_penalty_ns(Some("0")), 0);
         assert_eq!(parse_lazy_spec_cold_penalty_ns(Some("7500")), 7_500_000);
         assert_eq!(parse_lazy_spec_cold_penalty_ns(Some("9999999")), 100_000_000);
@@ -1381,36 +1303,35 @@ mod tests {
         assert!(sel.prefill.contains("terminal_prefill18432"));
         assert!(sel.prefill.contains("vision9216"));
 
-        // Wave 30 FC30-1: 63 of 71 speculative graphs deferred, 8 truly hot steady-state anchors
-        // stay eager (B=1 W=1/P=5/P=6, B=8 P=47, B=12 P=25/47, B=16 P=22/36).
-        assert_eq!(sel.speculative.len(), 63);
+        // Wave 29/30.1 HotOnly: 56 of 71 speculative graphs deferred, 15 hot anchors across
+        // all batch tiers (B=1,2,4,6,8,12,16) stay eager so C=4/8/16 never suffer cold misses.
+        assert_eq!(sel.speculative.len(), 56);
         for must_be_eager in [
             "speculative1x1",
-            "packed-speculative1x6-drafts4-tokens5",
             "packed-speculative1x6-drafts5-tokens6",
+            "packed-speculative2x6-drafts5-tokens12",
+            "packed-speculative4x6-drafts5-tokens24",
+            "packed-speculative6x6-drafts5-tokens22",
+            "packed-speculative6x6-drafts5-tokens36",
+            "packed-speculative8x6-drafts5-tokens26",
             "packed-speculative8x6-drafts5-tokens47",
-            "packed-speculative12x6-drafts5-tokens25",
-            "packed-speculative12x6-drafts5-tokens47",
-            "packed-speculative16x6-drafts5-tokens22",
-            "packed-speculative16x6-drafts5-tokens36",
+            "packed-speculative12x6-drafts5-tokens38",
+            "packed-speculative12x6-drafts5-tokens72",
+            "packed-speculative16x6-drafts5-tokens47",
+            "packed-speculative16x6-drafts5-tokens64",
+            "packed-speculative16x6-drafts5-tokens96",
         ] {
             assert!(
                 !sel.speculative.contains(must_be_eager),
                 "{must_be_eager} must remain eager in HotOnly"
             );
         }
-        // Cold/intermediate and misplaced high-P/ramp speculative buckets are deferred.
+        // Cold/intermediate speculative buckets are deferred.
         for must_be_lazy in [
-            "packed-speculative2x6-drafts5-tokens12",
-            "packed-speculative4x6-drafts5-tokens24",
-            "packed-speculative6x6-drafts5-tokens36",
-            "packed-speculative12x6-drafts5-tokens62",
-            "packed-speculative12x6-drafts5-tokens72",
             "packed-speculative16x6-drafts5-tokens17",
             "packed-speculative16x6-drafts5-tokens55",
-            "packed-speculative16x6-drafts5-tokens64",
             "packed-speculative16x6-drafts5-tokens78",
-            "packed-speculative16x6-drafts5-tokens96",
+            "packed-speculative12x6-drafts5-tokens62",
             "packed-speculative1x6-drafts1-tokens2",
             "speculative16x1",
         ] {
