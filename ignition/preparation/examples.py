@@ -11,13 +11,32 @@ import torch
 
 _POOL = ("declaration_tensor.pool",)
 _POOL_EXCLUDE = ("declaration_tensor.pool_exclude",)
+_POOL_FACTORY = ("declaration_tensor.pool_factory",)
+_POOL_BYTES = ("declaration_tensor.pool_bytes",)
+_POOL_FLUSH_BYTES = ("declaration_tensor.pool_flush_bytes",)
 
 
-def set_declaration_pool(examples, pool, *, exclude_prefixes=()):
-    """Route subsequent declaration_tensor allocations into a ScratchPool (except excluded prefixes)."""
+def set_declaration_pool(
+    examples,
+    pool,
+    *,
+    exclude_prefixes=(),
+    pool_factory=None,
+    flush_bytes: int = 64 << 20,
+):
+    """Route subsequent declaration_tensor allocations into a ScratchPool (except excluded prefixes).
+
+    When ``pool_factory`` is provided, once a pool accumulates ``>= flush_bytes`` of non-excluded
+    declaration tensors its physical backing is released immediately via ``pool.release_backing()``
+    and a fresh pool is created for subsequent roles, capping peak catalog VRAM at ~flush_bytes.
+    """
     if examples is not None and pool is not None:
         examples[_POOL] = pool
         examples[_POOL_EXCLUDE] = tuple(exclude_prefixes)
+        if pool_factory is not None:
+            examples[_POOL_FACTORY] = pool_factory
+            examples[_POOL_BYTES] = 0
+            examples[_POOL_FLUSH_BYTES] = int(flush_bytes)
 
 
 def declaration_tensor(examples, role, shape, dtype, device):
@@ -39,6 +58,14 @@ def declaration_tensor(examples, role, shape, dtype, device):
             ctx = pool if use_pool else nullcontext()
             with ctx:
                 storage = examples[storage_key] = torch.zeros(shape, dtype=dtype, device=device)
+            if use_pool and _POOL_FACTORY in examples:
+                acc = examples.get(_POOL_BYTES, 0) + storage.nbytes
+                if acc >= examples.get(_POOL_FLUSH_BYTES, 64 << 20):
+                    pool.release_backing()
+                    examples[_POOL] = examples[_POOL_FACTORY]()
+                    examples[_POOL_BYTES] = 0
+                else:
+                    examples[_POOL_BYTES] = acc
             # A superseded storage stays alive through the views earlier declarations hold (until the examples are
             # released), so callers build the largest shape of a role first; declaration_summary reports misses.
             stats = examples.setdefault(_ALLOCATIONS, {})
