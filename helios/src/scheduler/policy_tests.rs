@@ -8393,6 +8393,41 @@ fn terminal_prefill_pipelines_behind_nonfeedback_prefill_and_blocks_following() 
     assert_eq!(hints_c2.len(), 1);
     assert_eq!(hints_c2[0].kind, GraphKind::TerminalPrefill);
     assert_eq!(hints_c2[0].start_position, 8192);
+
+    // 6) Wave 30.6 PF30.6-3: When 2+ pipeline frames are full on a 4-chunk+ prompt, emit
+    //    `lookahead=0` first AND the final remainder tail bucket second so a cold tail graph
+    //    prewarms behind two full chunks (~580 ms runway) instead of overrunning the penultimate
+    //    chunk. While only 1 frame is filled, still emit ONLY `lookahead=0` (FC29-2 invariant).
+    let mut s = make_scheduler();
+    // 14336 prompt -> 4096 + 4096 + 4096 + 2048 (TerminalPrefill).
+    let h_long = add(&mut s, 6, 14336, 16);
+    initialize(&mut s, h_long);
+    let l1 = s.phase_plan(GraphKind::Prefill, Some(h_long));
+    let fl1 = Fence(s.submitted.0 + 1);
+    s.commit(&l1, fl1).unwrap();
+    let hints_l1 = s.prefill_prewarm_hints();
+    assert_eq!(
+        hints_l1.len(),
+        1,
+        "1 in-flight frame must still emit only lookahead=0: {hints_l1:?}"
+    );
+    assert_eq!(hints_l1[0].kind, GraphKind::Prefill);
+    assert_eq!(hints_l1[0].token_capacity, 4096);
+    let l2 = s.phase_plan(GraphKind::Prefill, Some(h_long));
+    let fl2 = Fence(fl1.0 + 1);
+    s.commit(&l2, fl2).unwrap();
+    let hints_l2 = s.prefill_prewarm_hints();
+    assert_eq!(
+        hints_l2.len(),
+        2,
+        "2 in-flight frames on 4-chunk prompt must emit lookahead=0 + final tail: {hints_l2:?}"
+    );
+    assert_eq!(hints_l2[0].kind, GraphKind::Prefill);
+    assert_eq!(hints_l2[0].token_capacity, 4096);
+    assert_eq!(hints_l2[0].start_position, 8192);
+    assert_eq!(hints_l2[1].kind, GraphKind::TerminalPrefill);
+    assert_eq!(hints_l2[1].token_capacity, 2048);
+    assert_eq!(hints_l2[1].start_position, 12288);
 }
 
 #[test]

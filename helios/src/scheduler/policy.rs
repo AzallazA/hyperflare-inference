@@ -716,29 +716,37 @@ impl RequestScheduler {
                 let cursor = Self::prefill_cursor(request);
                 let limit = request.prefill_limit().min(request.prompt_tokens);
                 let catalog = self.prefill_catalog_for_terminal(request.prefill_kind(), false);
-                // Wave 29 FC29-2: Only emit the immediate next unsubmitted chunk (`lookahead=0`)
-                // after all in-flight chunks. Never trigger `lookahead=1` prewarm while
-                // `lookahead=0` is already eager/cached and awaiting launch (preventing Chunk 7
-                // starvation by Chunk 8 tail prewarm; Chunk 8 becomes `lookahead=0` as soon as
-                // Chunk 7 is submitted).
+                // Wave 29 FC29-2: Always emit the immediate next unsubmitted chunk (`lookahead=0`)
+                // first, and never jump ahead while only 1 pipeline frame is filled (preventing
+                // Chunk N+1 starvation).
+                // Wave 30.6 PF30.6-3: Once 2+ pipeline frames are full (`submissions.len() >= 2`,
+                // ~580 ms of GPU work already queued), also emit the request's final remainder
+                // tail chunk as a secondary hint. When `lookahead=0` is already eager/cached
+                // (e.g. `prefill18432`), `prewarm_next_prefill_graph` skips it in nanoseconds and
+                // instantiates the cold tail bucket (~298 ms) cleanly behind two full chunks
+                // instead of overrunning the penultimate chunk by 11.6-15.1 ms.
                 if cursor < limit {
                     let cut = self.checkpoint_cut(request);
-                    let mut best: Option<(GraphKind, usize, usize)> = None;
-                    for &capacity in catalog {
-                        let work = self.prefill_work_from(request, cursor, capacity, cut);
-                        if work == 0 {
-                            continue;
+                    let best_at = |start: usize| -> Option<(GraphKind, usize, usize)> {
+                        let mut best: Option<(GraphKind, usize, usize)> = None;
+                        for &capacity in catalog {
+                            let work = self.prefill_work_from(request, start, capacity, cut);
+                            if work == 0 {
+                                continue;
+                            }
+                            let kind = self.resolve_prefill_kind_from(
+                                request, start, capacity, work, cut,
+                            );
+                            if self.costs.duration(kind, 1, capacity).is_none() {
+                                continue;
+                            }
+                            if best.is_none_or(|(_, _, best_work)| work > best_work) {
+                                best = Some((kind, capacity, work));
+                            }
                         }
-                        let kind =
-                            self.resolve_prefill_kind_from(request, cursor, capacity, work, cut);
-                        if self.costs.duration(kind, 1, capacity).is_none() {
-                            continue;
-                        }
-                        if best.is_none_or(|(_, _, best_work)| work > best_work) {
-                            best = Some((kind, capacity, work));
-                        }
-                    }
-                    if let Some((kind, token_capacity, _work)) = best {
+                        best
+                    };
+                    if let Some((kind, token_capacity, first_work)) = best_at(cursor) {
                         let hint = super::PrefillPrewarmHint {
                             kind,
                             token_capacity,
@@ -749,6 +757,37 @@ impl RequestScheduler {
                         }
                         if hints.len() >= 4 {
                             return hints;
+                        }
+                        if self.submissions.len() >= 2 && cursor + first_work < limit {
+                            let mut pos = cursor + first_work;
+                            let mut final_step: Option<(GraphKind, usize, usize)> = None;
+                            let mut steps = 0usize;
+                            while pos < limit && steps < 64 {
+                                let Some((tkind, tcap, twork)) = best_at(pos) else {
+                                    break;
+                                };
+                                final_step = Some((tkind, tcap, pos));
+                                if twork == 0 || pos + twork >= limit {
+                                    break;
+                                }
+                                pos += twork;
+                                steps += 1;
+                            }
+                            if let Some((fkind, fcap, fpos)) = final_step
+                                && (fkind != kind || fcap != token_capacity)
+                            {
+                                let tail_hint = super::PrefillPrewarmHint {
+                                    kind: fkind,
+                                    token_capacity: fcap,
+                                    start_position: fpos as u64,
+                                };
+                                if !hints.contains(&tail_hint) {
+                                    hints.push(tail_hint);
+                                }
+                                if hints.len() >= 4 {
+                                    return hints;
+                                }
+                            }
                         }
                     }
                 }
