@@ -1125,16 +1125,23 @@ impl ModelRuntime {
                             executor.manifest(),
                         ) {
                             Ok(cache) => {
-                                match cache.load(&mut scheduler) {
-                                    Ok(n) if n > 0 && log_to_stderr => {
-                                        eprintln!("Scheduler graph costs restored: {n}")
+                                let restored = match cache.load(&mut scheduler) {
+                                    Ok(n) => {
+                                        if n > 0 && log_to_stderr {
+                                            eprintln!("Scheduler graph costs restored: {n}");
+                                        }
+                                        n
                                     }
-                                    Err(error) if log_to_stderr => {
-                                        eprintln!("warning: scheduler graph cost cache: {error}")
+                                    Err(error) => {
+                                        if log_to_stderr {
+                                            eprintln!(
+                                                "warning: scheduler graph cost cache: {error}"
+                                            );
+                                        }
+                                        0
                                     }
-                                    _ => {}
-                                }
-                                Some(cache)
+                                };
+                                Some((cache, restored))
                             }
                             Err(error) => {
                                 if log_to_stderr {
@@ -1156,6 +1163,10 @@ impl ModelRuntime {
                     receiver,
                     queue_capacity,
                 );
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                if let Some((cache, restored)) = graph_cost_cache {
+                    worker.attach_cost_cache(cache, restored);
+                }
                 worker.attach_store(store);
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
@@ -1184,7 +1195,7 @@ impl ModelRuntime {
                 if shutdown.drained {
                     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
                     if error.is_none() && shutdown.error.is_none() {
-                        if let Some(cache) = graph_cost_cache {
+                        if let Some(cache) = worker.take_cost_cache() {
                             if cost_cache::profiler_active() {
                                 if log_to_stderr {
                                     eprintln!(
@@ -1551,6 +1562,8 @@ struct Worker<'a> {
     inputs: Option<crate::model::Inputs>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
+    store_pooled: bool,
+    store_in_flight: bool,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     store_progress: u64,
     deferred_copyouts: Vec<crate::cache::CheckpointId>,
@@ -1569,6 +1582,12 @@ struct Worker<'a> {
     /// TP3 fork (perf/engram-readahead): Some only when a disk-backed Engram table reads ahead
     /// (FLARE_ENGRAM_READ_AHEAD=1); None with every table in RAM, so `submit` does nothing more.
     read_ahead: Option<ReadAhead>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    graph_cost_cache: Option<cost_cache::Cache>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    last_saved_cost_count: usize,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    idle_since: Option<std::time::Instant>,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1612,6 +1631,8 @@ impl<'a> Worker<'a> {
             receiver,
             queue_capacity,
             store: None,
+            store_pooled: false,
+            store_in_flight: false,
             deferred_stores: Vec::new(),
             store_progress: 0,
             deferred_copyouts: Vec::new(),
@@ -1628,6 +1649,12 @@ impl<'a> Worker<'a> {
             image_preparation: None,
             preparing_image: None,
             image_preparation_cursor: 0,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            graph_cost_cache: None,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            last_saved_cost_count: 0,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            idle_since: None,
         }
     }
 
@@ -1654,15 +1681,30 @@ impl<'a> Worker<'a> {
                 self.zero_reclaimed_kv_pages(executor)?;
                 progress = true;
             }
-            progress |= self.publish()?;
-            self.zero_reclaimed_kv_pages(executor)?;
-            progress |= self.service_store()?;
-            self.zero_reclaimed_kv_pages(executor)?;
+            // Wave 30.10 S6.2: `publish()` mutates scheduler state only when an active slot has a
+            // ready conditioned window or a drained Finishing request, and `service_store()` can
+            // affect `plan()`/`submit()` only when store transfers, publications, exports, pooling,
+            // or deferred retries are active. On steady-state decode steps, skip the no-op
+            // `publish()` scan and defer `service_store()` past `submit()` so the next GPU graph
+            // launches immediately while host-store polling overlaps behind GPU execution.
+            if self.has_publishable_work()? {
+                progress |= self.publish()?;
+                self.zero_reclaimed_kv_pages(executor)?;
+            }
+            let defer_store = self.store.is_some() && !self.store_needs_pre_plan();
+            if self.store.is_some() && !defer_store {
+                progress |= self.service_store()?;
+                self.zero_reclaimed_kv_pages(executor)?;
+            }
             let (step, planned) = self.plan()?;
             self.zero_reclaimed_kv_pages(executor)?;
             progress |= planned;
             if let Some(step) = step {
                 progress |= self.submit(executor, &step)?;
+            }
+            if defer_store {
+                progress |= self.service_store()?;
+                self.zero_reclaimed_kv_pages(executor)?;
             }
             if !progress && executor.outstanding() > 0 {
                 progress |= self.prewarm_next_prefill_graph(executor)?;
@@ -1697,8 +1739,16 @@ impl<'a> Worker<'a> {
             });
             if progress {
                 idle_polls = 0;
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                {
+                    self.idle_since = None;
+                }
             } else {
                 if executor.outstanding() > 0 {
+                    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                    {
+                        self.idle_since = None;
+                    }
                     // A park is bounded; spin briefly before cooperative yield to cut kernel sched_yield overhead.
                     if !executor.park() {
                         std::hint::spin_loop();
@@ -1719,8 +1769,17 @@ impl<'a> Worker<'a> {
                     }
                     let wait = self.idle_wait();
                     match self.receiver.recv_timeout(wait) {
-                        Ok(request) => self.enqueue(request),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Ok(request) => {
+                            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                            {
+                                self.idle_since = None;
+                            }
+                            self.enqueue(request);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                            self.maybe_flush_cost_cache_idle();
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                     }
                 }
@@ -1755,11 +1814,84 @@ impl<'a> Worker<'a> {
     }
 
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
+        self.store_pooled = store.as_ref().is_some_and(|store| store.pooled());
+        self.store_in_flight = false;
         if store.is_some() {
             self.scheduler.enable_publications();
             self.scheduler.enable_evictions();
         }
         self.store = store;
+    }
+
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    fn attach_cost_cache(&mut self, cache: cost_cache::Cache, restored_count: usize) {
+        self.graph_cost_cache = Some(cache);
+        self.last_saved_cost_count = restored_count;
+    }
+
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    fn take_cost_cache(&mut self) -> Option<cost_cache::Cache> {
+        self.graph_cost_cache.take()
+    }
+
+    /// Wave 30.10 S6.3: Atomically persist newly measured graph durations (including `B >= 2`
+    /// speculative shapes) once the server has been completely idle for 2 seconds, so live
+    /// servers or SIGKILL'd sessions do not lose newly measured multi-batch priors.
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    fn maybe_flush_cost_cache_idle(&mut self) {
+        const IDLE_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+        let Some(cache) = self.graph_cost_cache.as_ref() else {
+            return;
+        };
+        if !self.pending.is_empty()
+            || !self.parked.is_empty()
+            || self.active.iter().any(Option::is_some)
+        {
+            self.idle_since = None;
+            return;
+        }
+        let measured = self.scheduler.measured_graph_cost_count();
+        if measured <= self.last_saved_cost_count {
+            return;
+        }
+        let since = *self.idle_since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() < IDLE_FLUSH_GRACE {
+            return;
+        }
+        if !cost_cache::profiler_active() {
+            if let Ok(saved) = cache.save(&self.scheduler) {
+                self.last_saved_cost_count = saved.max(measured);
+            }
+        }
+    }
+
+    /// True iff `publish()` has any active slot with a ready conditioned window or a drained
+    /// `Finishing` request. When false, `publish()` is provably a no-op.
+    fn has_publishable_work(&self) -> Result<bool> {
+        let completed = self.scheduler.completed();
+        for active in self.active.iter().flatten() {
+            let live = self.scheduler.request(active.request)?;
+            if live.conditioned_window_ready()
+                || (live.phase == RequestPhase::Finishing && live.last_use() <= completed)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// True iff `service_store()` may pin/unpin checkpoints or wake an inbound request before
+    /// `plan()`/`submit()`. When false, `service_store()` can safely run immediately after
+    /// `submit()` overlapped behind GPU execution with identical scheduler semantics.
+    fn store_needs_pre_plan(&self) -> bool {
+        self.store.is_some()
+            && (self.store_pooled
+                || self.store_in_flight
+                || !self.exports.is_empty()
+                || !self.deferred_stores.is_empty()
+                || !self.deferred_copyouts.is_empty()
+                || self.scheduler.has_pending_publications()
+                || self.scheduler.has_inbound_waiting())
     }
 
     /// Queue arriving requests, starting each one's pool lookup so its answer is
@@ -2095,6 +2227,9 @@ impl<'a> Worker<'a> {
                 }
             };
             incoming.blocked = None;
+            if self.scheduler.request(handle)?.phase == RequestPhase::Inbound {
+                self.store_in_flight = true;
+            }
             self.scheduler.set_arrival(
                 handle,
                 incoming.arrival_ns,
@@ -3742,7 +3877,9 @@ impl<'a> Worker<'a> {
         }
         self.deferred_stores = waiting;
         // Store gauges change without events, so they are refreshed every pass.
-        self.metrics.store(store.stats());
+        let stats = store.stats();
+        self.store_in_flight = stats.inbound_in_flight > 0 || stats.outbound_in_flight > 0;
+        self.metrics.store(stats);
         for handle in requeued {
             self.requeue(handle, false);
         }

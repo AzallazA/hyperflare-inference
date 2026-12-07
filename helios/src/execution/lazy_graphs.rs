@@ -518,6 +518,7 @@ pub(crate) fn select_deferred_graphs<'a>(
             for g in &spec_graphs {
                 by_batch.entry(g.batch_capacity).or_default().push(*g);
             }
+            let max_batch = by_batch.keys().copied().max().unwrap_or(1);
             let mut hot: HashSet<&'a str> = HashSet::new();
             for (batch, group) in by_batch {
                 // Keep B=1 W=1 eager for zero-cold-upload non-speculative/grammar C=1 fallback.
@@ -552,11 +553,27 @@ pub(crate) fn select_deferred_graphs<'a>(
                 if let Some(full) = top_draft.last() {
                     hot.insert(full.name);
                 }
-                if len >= 5 {
+                // Wave 30.10 S6.3: Rebalance the eager HotOnly anchor set at net 0 B VRAM
+                // (14 eager on budget-64 DS41, 15 eager on budget-96 DS41): low-batch tiers
+                // (B=2,4) run cleanly at full draft width, freeing 2 anchor slots for the
+                // dominant production C=16 shapes (B=16 M=55 and B=12 M=25).
+                if batch > 1 && batch.saturating_mul(3) >= max_batch && len >= 5 {
                     hot.insert(top_draft[(len * 5) / 8].name);
                 }
-                if len >= 11 {
-                    hot.insert(top_draft[(len * 3) / 4].name);
+                if batch > 1
+                    && batch < max_batch
+                    && batch.saturating_mul(4) >= max_batch.saturating_mul(3)
+                    && len >= 8
+                {
+                    hot.insert(top_draft[(len * 3) / 8].name);
+                }
+                if batch > 1 && batch == max_batch {
+                    if len >= 11 {
+                        hot.insert(top_draft[(len * 2) / 3].name);
+                        hot.insert(top_draft[(len * 3) / 4].name);
+                    } else if len >= 9 {
+                        hot.insert(top_draft[len - 2].name);
+                    }
                 }
             }
             for g in spec_graphs {
@@ -1303,8 +1320,9 @@ mod tests {
         assert!(sel.prefill.contains("terminal_prefill18432"));
         assert!(sel.prefill.contains("vision9216"));
 
-        // Wave 29/30.1 HotOnly: 56 of 71 speculative graphs deferred, 15 hot anchors across
-        // all batch tiers (B=1,2,4,6,8,12,16) stay eager so C=4/8/16 never suffer cold misses.
+        // Wave 30.10 S6.3 HotOnly: 56 of 71 speculative graphs deferred, 15 hot anchors across
+        // all batch tiers (B=1,2,4,6,8,12,16) stay eager at 0 B extra VRAM, anchoring both
+        // dominant C=16 shapes (B=16 M=55 and B=12 M=25).
         assert_eq!(sel.speculative.len(), 56);
         for must_be_eager in [
             "speculative1x1",
@@ -1315,9 +1333,11 @@ mod tests {
             "packed-speculative6x6-drafts5-tokens36",
             "packed-speculative8x6-drafts5-tokens26",
             "packed-speculative8x6-drafts5-tokens47",
+            "packed-speculative12x6-drafts5-tokens25",
             "packed-speculative12x6-drafts5-tokens38",
             "packed-speculative12x6-drafts5-tokens72",
             "packed-speculative16x6-drafts5-tokens47",
+            "packed-speculative16x6-drafts5-tokens55",
             "packed-speculative16x6-drafts5-tokens64",
             "packed-speculative16x6-drafts5-tokens96",
         ] {
@@ -1328,8 +1348,9 @@ mod tests {
         }
         // Cold/intermediate speculative buckets are deferred.
         for must_be_lazy in [
+            "packed-speculative2x6-drafts5-tokens10",
+            "packed-speculative4x6-drafts5-tokens13",
             "packed-speculative16x6-drafts5-tokens17",
-            "packed-speculative16x6-drafts5-tokens55",
             "packed-speculative16x6-drafts5-tokens78",
             "packed-speculative12x6-drafts5-tokens62",
             "packed-speculative1x6-drafts1-tokens2",
@@ -1363,6 +1384,61 @@ mod tests {
         let disabled = select_deferred_graphs(&specs, &excluded, false, true, LazySpecPolicy::All);
         assert!(disabled.prefill.is_empty());
         assert!(disabled.speculative.is_empty());
+    }
+
+    #[test]
+    fn ds41_budget64_hot_only_anchors_b16_m55_and_b12_m25_with_zero_extra_vram() {
+        // Production DS41 budget-64 package (68 speculative graphs: drops B=12 P=72 and B=16 P=78/96).
+        let raw: Vec<_> = ds41_catalog_names_and_specs()
+            .into_iter()
+            .filter(|(name, _, _, _, _, _)| {
+                !matches!(
+                    name.as_str(),
+                    "packed-speculative12x6-drafts5-tokens72"
+                        | "packed-speculative16x6-drafts5-tokens78"
+                        | "packed-speculative16x6-drafts5-tokens96"
+                )
+            })
+            .collect();
+        let specs: Vec<LazyGraphSpec<'_>> = raw
+            .iter()
+            .map(|(name, kind, b, w, p, d)| LazyGraphSpec {
+                name: name.as_str(),
+                kind,
+                batch_capacity: *b,
+                token_capacity: *w,
+                packed_token_capacity: *p,
+                draft_tokens: *d,
+            })
+            .collect();
+        let sel = select_deferred_graphs(&specs, &HashSet::new(), true, true, LazySpecPolicy::HotOnly);
+        // Exact 54 deferred / 14 eager (0 B extra VRAM vs live ds41-wave30.6).
+        assert_eq!(sel.speculative.len(), 54);
+        for must_be_eager in [
+            "speculative1x1",
+            "packed-speculative1x6-drafts5-tokens6",
+            "packed-speculative2x6-drafts5-tokens12",
+            "packed-speculative4x6-drafts5-tokens24",
+            "packed-speculative6x6-drafts5-tokens22",
+            "packed-speculative6x6-drafts5-tokens36",
+            "packed-speculative8x6-drafts5-tokens26",
+            "packed-speculative8x6-drafts5-tokens47",
+            "packed-speculative12x6-drafts5-tokens25",
+            "packed-speculative12x6-drafts5-tokens38",
+            "packed-speculative12x6-drafts5-tokens62",
+            "packed-speculative16x6-drafts5-tokens41",
+            "packed-speculative16x6-drafts5-tokens55",
+            "packed-speculative16x6-drafts5-tokens64",
+        ] {
+            assert!(
+                !sel.speculative.contains(must_be_eager),
+                "{must_be_eager} must remain eager on budget-64 DS41"
+            );
+        }
+        // Reserve stays identical (24 slots capped at 4 MiB/slot) with 54 deferred spec graphs.
+        let reserve_before = lazy_spec_reserve_bytes_with_cap(&[650; 54], DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
+        let reserve_after = lazy_spec_reserve_bytes_with_cap(&vec![650; sel.speculative.len()], DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
+        assert_eq!(reserve_after, reserve_before);
     }
 
     #[test]

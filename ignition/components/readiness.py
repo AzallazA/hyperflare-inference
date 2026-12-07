@@ -5,6 +5,7 @@
 """Frame-owned GPU timestamps around captured external readiness waits."""
 
 import itertools
+import os
 import weakref
 
 import torch
@@ -29,6 +30,17 @@ def _timestamp(timestamps, frame, write_next, STRIDE: tl.constexpr, SLOT: tl.con
         tl.store(base + 1, now)
 
 
+def readiness_timestamps_enabled() -> bool:
+    """Whether captured readiness waits emit GPU ``_timestamp`` kernels and export ``readiness_timestamps``.
+
+    Defaults off (``FLARE_READINESS_TIMESTAMPS=0``) so production graphs avoid 2 ``_timestamp``
+    kernel launches + ``globaltimer()`` bubbles per Engram layer and per-step timestamp readbacks.
+    Set ``FLARE_READINESS_TIMESTAMPS=1`` to re-enable readiness timing diagnostics.
+    """
+    raw = os.environ.get("FLARE_READINESS_TIMESTAMPS", "0").strip().lower()
+    return raw in ("1", "true", "on", "yes")
+
+
 def record_timestamp(timestamps, frame, slot, *, write_next=0):
     _timestamp[(1,)](timestamps, frame, write_next, timestamps.shape[1], slot, num_warps=1)
 
@@ -36,17 +48,21 @@ def record_timestamp(timestamps, frame, slot, *, write_next=0):
 def wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier_handle):
     from cuda.bindings import driver
 
-    record_timestamp(timings, frame, 3 * interval)
+    emit_timestamps = readiness_timestamps_enabled()
+    if emit_timestamps:
+        record_timestamp(timings, frame, 3 * interval)
     stream = torch.cuda.current_stream(source.device)
     flags = int(torch.cuda.is_current_stream_capturing())
     status, = driver.cuStreamWaitEvent(driver.CUstream(stream.cuda_stream), driver.CUevent(event), flags)
     if int(status):
         raise RuntimeError(f"embedding readiness wait failed: {status}")
     if barrier_handle > 0:
-        record_timestamp(timings, frame, 3 * interval + 1)
+        if emit_timestamps:
+            record_timestamp(timings, frame, 3 * interval + 1)
         _BARRIERS[barrier_handle - 1](barrier_input, barrier_output)
-        record_timestamp(timings, frame, 3 * interval + 2)
-    else:
+        if emit_timestamps:
+            record_timestamp(timings, frame, 3 * interval + 2)
+    elif emit_timestamps:
         record_timestamp(timings, frame, 3 * interval + 1, write_next=1)
 
 
@@ -63,6 +79,8 @@ class ReadinessTimings:
         return cls(frame, intervals)
 
     def buffers(self):
+        if not readiness_timestamps_enabled():
+            return {}
         return {"readiness_timestamps": self.timestamps}
 
 

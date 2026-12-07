@@ -1047,21 +1047,167 @@ fn deliver_to_host_targets_ptrs(
     Ok(())
 }
 
-fn deliver_to_host_targets(
+fn direct_host_gather_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("FLARE_ENGRAM_DIRECT_HOST_GATHER")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let Some(a_end) = a_start.checked_add(a_len) else {
+        return true;
+    };
+    let Some(b_end) = b_start.checked_add(b_len) else {
+        return true;
+    };
+    a_start < b_end && b_start < a_end
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_and_deliver_ptrs(
+    reader: &mut reader::Reader,
+    planes: &[Plane; 2],
+    ids: &[i64],
+    staging_output: &mut [u8],
+    targets: &[HostTargetPtrs],
+    sequence: u64,
+    stop: &AtomicBool,
+    direct_host: bool,
+) -> Result<bool> {
+    let weights_bytes = ids
+        .len()
+        .checked_mul(planes[0].row_bytes)
+        .ok_or("Engram host delivery size overflow")?;
+    let scales_bytes = ids
+        .len()
+        .checked_mul(planes[1].row_bytes)
+        .ok_or("Engram host delivery size overflow")?;
+    // Wave 30.10 S6.1: When a single MAPPED_HOST target owns both planes on a RAM-resident
+    // table (our per-rank compact TP3 path), wait for GPU `free_word` and gather directly into
+    // `(target.weights, target.scales)` with zero intermediate copy into `staging_output`.
+    if direct_host
+        && reader.ram_planes().is_some()
+        && let [target] = targets
+        && let (Some((w_dst, w_cap)), Some((s_dst, s_cap))) = (target.weights, target.scales)
+    {
+        let required = weights_bytes
+            .checked_add(scales_bytes)
+            .ok_or("Engram host delivery size overflow")?;
+        if staging_output.len() != required {
+            return Err("Engram staging size differs from row count".into());
+        }
+        if weights_bytes > w_cap {
+            return Err("Engram mapped-host weights buffer smaller than staged rows".into());
+        }
+        if scales_bytes > s_cap {
+            return Err("Engram mapped-host scales buffer smaller than staged rows".into());
+        }
+        reader::validate_row_ids(planes, ids)?;
+        let ptrs_valid = (weights_bytes == 0 || w_dst != 0)
+            && (scales_bytes == 0 || s_dst != 0)
+            && !ranges_overlap(w_dst, weights_bytes, s_dst, scales_bytes);
+        if ptrs_valid {
+            if stop.load(Ordering::Acquire) {
+                return Err("n-gram request cancelled".into());
+            }
+            wait_host_target_free(target.free_word_ptr, sequence, stop)?;
+            let out_weights = if weights_bytes == 0 {
+                &mut [][..]
+            } else {
+                // SAFETY: `wait_host_target_free` observed the GPU release fence for `sequence`,
+                // capacities and non-overlap were validated above, and the target remains live
+                // until the reader signals `staging.ready`.
+                unsafe { std::slice::from_raw_parts_mut(w_dst as *mut u8, weights_bytes) }
+            };
+            let out_scales = if scales_bytes == 0 {
+                &mut [][..]
+            } else {
+                // SAFETY: Same lifetime, ownership, and non-overlap invariants as `out_weights`.
+                unsafe { std::slice::from_raw_parts_mut(s_dst as *mut u8, scales_bytes) }
+            };
+            let pending = reader.gather_resident_split_with_sequence(
+                planes,
+                ids,
+                out_weights,
+                out_scales,
+                sequence,
+            )?;
+            std::sync::atomic::fence(Ordering::Release);
+            return Ok(pending);
+        }
+    }
+    let pending = reader.gather_into_output_with_sequence(planes, ids, staging_output, sequence)?;
+    deliver_to_host_targets_ptrs(
+        targets,
+        sequence,
+        weights_bytes,
+        scales_bytes,
+        staging_output,
+        stop,
+    )?;
+    Ok(pending)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_and_deliver(
+    reader: &mut reader::Reader,
+    planes: &[Plane; 2],
+    ids: &[i64],
+    staging_output: &mut [u8],
     registry: &HostTargets,
     lane: usize,
     sequence: u64,
-    weights_bytes: usize,
-    scales_bytes: usize,
-    staging_output: &[u8],
     stop: &AtomicBool,
-) -> Result<()> {
+) -> Result<bool> {
     let targets = registry.snapshot(lane);
-    if targets.is_empty() {
-        return Ok(());
+    let direct_host = direct_host_gather_enabled();
+    match targets.as_slice() {
+        [] => gather_and_deliver_ptrs(
+            reader,
+            planes,
+            ids,
+            staging_output,
+            &[],
+            sequence,
+            stop,
+            direct_host,
+        ),
+        [single] => gather_and_deliver_ptrs(
+            reader,
+            planes,
+            ids,
+            staging_output,
+            &[single.ptrs()],
+            sequence,
+            stop,
+            direct_host,
+        ),
+        many => {
+            let ptrs: Vec<HostTargetPtrs> = many.iter().map(HostTarget::ptrs).collect();
+            gather_and_deliver_ptrs(
+                reader,
+                planes,
+                ids,
+                staging_output,
+                &ptrs,
+                sequence,
+                stop,
+                direct_host,
+            )
+        }
     }
-    let ptrs: Vec<HostTargetPtrs> = targets.iter().map(HostTarget::ptrs).collect();
-    deliver_to_host_targets_ptrs(&ptrs, sequence, weights_bytes, scales_bytes, staging_output, stop)
 }
 
 struct Layer {
@@ -1129,17 +1275,16 @@ fn serve(
             return Err("n-gram request cancelled".into());
         }
         job.requests.read_into(stop, ids_buf)?;
-        let pending = reader.gather_into_output_with_sequence(planes, ids_buf, output, job.sequence)?;
-        deliver_to_host_targets(
+        gather_and_deliver(
+            reader,
+            planes,
+            ids_buf,
+            output,
             host_targets,
             job.lane,
             job.sequence,
-            rows * planes[0].row_bytes,
-            rows * planes[1].row_bytes,
-            output,
             stop,
-        )?;
-        Ok(pending)
+        )
     }))
     .unwrap_or_else(|_| Err("Engram reader panicked".into()));
     let has_pending_misses = match result {
@@ -1644,22 +1789,16 @@ impl Shared {
                                                 return Err("n-gram request cancelled".into());
                                             }
                                             job.requests.read_into(&stop, &mut ids_buf)?;
-                                            let pending = reader.gather_into_output_with_sequence(
+                                            gather_and_deliver(
+                                                &mut reader,
                                                 &planes,
                                                 &ids_buf,
                                                 output,
-                                                job.sequence,
-                                            )?;
-                                            deliver_to_host_targets(
                                                 &targets,
                                                 job.lane,
                                                 job.sequence,
-                                                rows * planes[0].row_bytes,
-                                                rows * planes[1].row_bytes,
-                                                output,
                                                 &stop,
-                                            )?;
-                                            Ok(pending)
+                                            )
                                         }),
                                     )
                                     .unwrap_or_else(|_| Err("Engram reader panicked".into()));
@@ -3208,5 +3347,186 @@ mod tests {
             reader.join().unwrap()
         });
         assert!(res.unwrap_err().to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn direct_mapped_host_gather_bypasses_staging_for_single_ram_target_and_falls_back_cleanly() {
+        let rows = 32usize;
+        let w_row = 256usize;
+        let s_row = 8usize;
+        let w_plane_bytes = rows * w_row;
+        let s_plane_bytes = rows * s_row;
+        let mut table_bytes = vec![0u8; w_plane_bytes + s_plane_bytes];
+        for r in 0..rows {
+            for b in 0..w_row {
+                table_bytes[r * w_row + b] = ((r * 37 + b * 13 + 7) & 0xFF) as u8;
+            }
+            for b in 0..s_row {
+                table_bytes[w_plane_bytes + r * s_row + b] = ((r * 19 + b * 5 + 120) & 0xFF) as u8;
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "flare-engram-direct-host-test-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &table_bytes).unwrap();
+        let planes = [
+            Plane { file: 0, offset: 0, nbytes: w_plane_bytes, row_bytes: w_row },
+            Plane { file: 0, offset: w_plane_bytes as u64, nbytes: s_plane_bytes, row_bytes: s_row },
+        ];
+        let stats = Arc::new(Stats::default());
+        let mut reader = reader::Reader::open(&path, &planes, true, 0, rows, stats.clone()).unwrap();
+        assert!(reader.ram_planes().is_some());
+
+        let ids = [3i64, -1, 17, 0, 31, -1, 12, 5];
+        let w_bytes = ids.len() * w_row;
+        let s_bytes = ids.len() * s_row;
+        let mut expected_w = vec![0u8; w_bytes];
+        let mut expected_s = vec![0u8; s_bytes];
+        for (i, &id) in ids.iter().enumerate() {
+            if id >= 0 {
+                let r = id as usize;
+                expected_w[i * w_row..(i + 1) * w_row]
+                    .copy_from_slice(&table_bytes[r * w_row..(r + 1) * w_row]);
+                expected_s[i * s_row..(i + 1) * s_row]
+                    .copy_from_slice(&table_bytes[w_plane_bytes + r * s_row..w_plane_bytes + (r + 1) * s_row]);
+            }
+        }
+
+        // 1. Single MAPPED_HOST target on RAM reader gathers directly with ZERO copy into staging.
+        let mut dst_w = vec![0xAAu8; w_bytes];
+        let mut dst_s = vec![0xBBu8; s_bytes];
+        let mut staging = vec![0xDEu8; w_bytes + s_bytes];
+        let free_word = AtomicU32::new(0);
+        let stop = AtomicBool::new(false);
+        let single_target = [HostTargetPtrs {
+            weights: Some((dst_w.as_mut_ptr() as usize, w_bytes)),
+            scales: Some((dst_s.as_mut_ptr() as usize, s_bytes)),
+            free_word_ptr: &free_word as *const AtomicU32 as usize,
+        }];
+        let finished = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let reader_ref = &mut reader;
+            let staging_ref = &mut staging;
+            let free_ref = &free_word;
+            let stop_ref = &stop;
+            let finished_ref = &finished;
+            let h = scope.spawn(move || {
+                let pending = gather_and_deliver_ptrs(
+                    reader_ref,
+                    &planes,
+                    &ids,
+                    staging_ref,
+                    &single_target,
+                    7,
+                    stop_ref,
+                    true,
+                )
+                .unwrap();
+                assert!(!pending);
+                finished_ref.store(true, Ordering::Release);
+            });
+            thread::sleep(Duration::from_millis(5));
+            assert!(
+                !finished_ref.load(Ordering::Acquire),
+                "direct host gather must wait for GPU free_word before writing"
+            );
+            free_ref.store(7, Ordering::Release);
+            h.join().unwrap();
+        });
+        assert!(finished.load(Ordering::Acquire));
+        assert_eq!(dst_w, expected_w);
+        assert_eq!(dst_s, expected_s);
+        assert!(
+            staging.iter().all(|&b| b == 0xDE),
+            "single-target direct gather must not touch intermediate staging buffer"
+        );
+        assert_eq!(stats.gathers.load(Ordering::Relaxed), 1);
+
+        // 2. Multi-target (targets.len() == 2) falls back cleanly to staging + copy.
+        let mut r0_w = vec![0u8; w_bytes];
+        let mut r0_s = vec![0u8; s_bytes];
+        let mut r1_w = vec![0u8; w_bytes];
+        let mut r1_s = vec![0u8; s_bytes];
+        let f0 = AtomicU32::new(8);
+        let f1 = AtomicU32::new(8);
+        let multi = [
+            HostTargetPtrs {
+                weights: Some((r0_w.as_mut_ptr() as usize, w_bytes)),
+                scales: Some((r0_s.as_mut_ptr() as usize, s_bytes)),
+                free_word_ptr: &f0 as *const AtomicU32 as usize,
+            },
+            HostTargetPtrs {
+                weights: Some((r1_w.as_mut_ptr() as usize, w_bytes)),
+                scales: Some((r1_s.as_mut_ptr() as usize, s_bytes)),
+                free_word_ptr: &f1 as *const AtomicU32 as usize,
+            },
+        ];
+        gather_and_deliver_ptrs(&mut reader, &planes, &ids, &mut staging, &multi, 8, &stop, true)
+            .unwrap();
+        assert_eq!(r0_w, expected_w);
+        assert_eq!(r0_s, expected_s);
+        assert_eq!(r1_w, expected_w);
+        assert_eq!(r1_s, expected_s);
+        assert_eq!(&staging[..w_bytes], &expected_w[..]);
+        assert_eq!(&staging[w_bytes..], &expected_s[..]);
+
+        // 3. Mixed host/device (weights host, scales device) falls back so staging holds scales.
+        let mut mix_w = vec![0u8; w_bytes];
+        let mut mix_staging = vec![0xDEu8; w_bytes + s_bytes];
+        let mix_free = AtomicU32::new(9);
+        let mixed = [HostTargetPtrs {
+            weights: Some((mix_w.as_mut_ptr() as usize, w_bytes)),
+            scales: None,
+            free_word_ptr: &mix_free as *const AtomicU32 as usize,
+        }];
+        gather_and_deliver_ptrs(&mut reader, &planes, &ids, &mut mix_staging, &mixed, 9, &stop, true)
+            .unwrap();
+        assert_eq!(mix_w, expected_w);
+        assert_eq!(&mix_staging[w_bytes..], &expected_s[..]);
+
+        // 4. Invalid row ID and undersized target fail immediately BEFORE waiting on stuck free_word.
+        let stuck_free = AtomicU32::new(0);
+        let mut small_w = vec![0x55u8; w_bytes];
+        let mut small_s = vec![0x66u8; s_bytes];
+        let bad_ids = [3i64, rows as i64, 0, 0, 0, 0, 0, 0];
+        let stuck_target = [HostTargetPtrs {
+            weights: Some((small_w.as_mut_ptr() as usize, w_bytes)),
+            scales: Some((small_s.as_mut_ptr() as usize, s_bytes)),
+            free_word_ptr: &stuck_free as *const AtomicU32 as usize,
+        }];
+        let err = gather_and_deliver_ptrs(
+            &mut reader,
+            &planes,
+            &bad_ids,
+            &mut staging,
+            &stuck_target,
+            10,
+            &stop,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds its table"), "{err}");
+        assert!(small_w.iter().all(|&b| b == 0x55));
+
+        let undersized = [HostTargetPtrs {
+            weights: Some((small_w.as_mut_ptr() as usize, w_bytes - 1)),
+            scales: Some((small_s.as_mut_ptr() as usize, s_bytes)),
+            free_word_ptr: &stuck_free as *const AtomicU32 as usize,
+        }];
+        let err = gather_and_deliver_ptrs(
+            &mut reader,
+            &planes,
+            &ids,
+            &mut staging,
+            &undersized,
+            11,
+            &stop,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("smaller than staged rows"), "{err}");
+
+        std::fs::remove_file(path).unwrap();
     }
 }

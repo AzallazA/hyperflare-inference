@@ -1363,6 +1363,11 @@ impl RequestScheduler {
     }
 
     #[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
+    pub(crate) fn measured_graph_cost_count(&self) -> usize {
+        self.costs.measured_duration_count()
+    }
+
+    #[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
     pub(crate) fn retained_graph_costs(&self) -> Vec<(String, u64)> {
         self.costs.retained_durations()
     }
@@ -2382,6 +2387,18 @@ impl RequestScheduler {
     /// Queue GPU-ready checkpoint notifications for an attached host store.
     pub fn enable_publications(&mut self) {
         self.track_publications = true;
+    }
+
+    /// Whether any GPU-ready checkpoint publication is queued for the host store.
+    #[cfg(feature = "server")]
+    pub(crate) fn has_pending_publications(&self) -> bool {
+        !self.publications.is_empty()
+    }
+
+    /// Whether any inbound host-store fetch ticket is currently active.
+    #[cfg(feature = "server")]
+    pub(crate) fn has_inbound_waiting(&self) -> bool {
+        !self.tickets.is_empty()
     }
 
     /// GPU-ready checkpoints offered since the previous call, each once and

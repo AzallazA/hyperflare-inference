@@ -854,6 +854,14 @@ impl ActionCosts {
     }
 
     #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+    pub(super) fn measured_duration_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|(_, estimate)| estimate.nanos != 0)
+            .count()
+    }
+
+    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
     pub(super) fn retained_durations(&self) -> Vec<(String, u64)> {
         let mut smoothed: Vec<(Key, u64)> = self
             .entries

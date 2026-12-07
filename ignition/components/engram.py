@@ -4,6 +4,7 @@
 
 """Compact b12x Engram lookup behind a captured external readiness event."""
 
+import os
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -120,6 +121,92 @@ def _compact_lookup(
     tl.store(out + local_row * 256 + col.to(tl.int64), tl.where(local, result, 0))
 
 
+def _engram_compact_vec_enabled() -> bool:
+    raw = os.environ.get("FLARE_ENGRAM_COMPACT_VEC", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _compact_lookup_vec_cfg(heads: int) -> tuple[int, int]:
+    """Return ``(heads_per_cta, num_warps)`` for coalesced vectorized compact lookup."""
+    if heads % 2 == 0:
+        return 2, 1
+    return 1, 1
+
+
+@triton.jit(do_not_specialize=["prepared_tokens"])
+def _compact_lookup_vec(
+    weight,
+    scales,
+    hashes,
+    num_tokens,
+    out,
+    prepared_tokens,
+    T: tl.constexpr,
+    HEADS: tl.constexpr,
+    ROWS: tl.constexpr,
+    HEADS_PER_CTA: tl.constexpr,
+):
+    """Coalesced 16B-vectorized compact Engram lookup (Wave 30.10 S5.2a).
+
+    With ``HEADS_PER_CTA=2, num_warps=1``, each warp loads 512 contiguous FP8 bytes
+    (16B/thread ``ld.global.v4.b32``), 16 contiguous E8M0 scale bytes (1 coalesced load),
+    and stores 1024 contiguous BF16 bytes (2x 16B/thread ``st.global.v4.b32``) with 0 B
+    local stack. Dead tail tokens and all-invalid head groups skip PCIe loads entirely.
+    """
+    t = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1).to(tl.int64)
+    nt = tl.load(num_tokens).to(tl.int64)
+    live = (t < nt) & (t < prepared_tokens) & (nt >= 0) & (nt <= T)
+    base_row = t * HEADS + group * HEADS_PER_CTA
+    col = tl.max_contiguous(
+        tl.multiple_of(tl.arange(0, HEADS_PER_CTA * 256), 16),
+        HEADS_PER_CTA * 256,
+    )
+    out_ptr = out + base_row * 256 + col
+    if live:
+        if HEADS_PER_CTA == 1:
+            row = tl.load(hashes + base_row).to(tl.int64)
+            local = (row >= 0) & (row < ROWS)
+            if local:
+                sidx = tl.arange(0, 8)
+                exp = tl.load(scales + base_row * 8 + sidx).to(tl.uint32)
+                # E8M0 byte zero is 2^-127, not floating point zero; 255 is NaN.
+                scale_s = (exp << 23).to(tl.float32, bitcast=True)
+                scale_s = tl.where(exp == 0, 2.0**-127, scale_s)
+                scale_s = tl.where(exp == 255, float("nan"), scale_s)
+                scale_w = tl.reshape(tl.broadcast_to(scale_s[:, None], (8, 32)), (256,))
+                quant = tl.load(weight + base_row * 256 + col).to(tl.float32)
+                tl.store(out_ptr, (quant * scale_w).to(tl.bfloat16))
+            else:
+                tl.store(out_ptr, tl.zeros((256,), dtype=tl.bfloat16))
+        else:
+            hidx = tl.arange(0, HEADS_PER_CTA)
+            row = tl.load(hashes + base_row + hidx).to(tl.int64)
+            local_h = (row >= 0) & (row < ROWS)
+            if tl.sum(local_h.to(tl.int32), axis=0) > 0:
+                sidx = tl.arange(0, HEADS_PER_CTA * 8)
+                exp = tl.load(scales + base_row * 8 + sidx).to(tl.uint32)
+                # E8M0 byte zero is 2^-127, not floating point zero; 255 is NaN.
+                scale_s = (exp << 23).to(tl.float32, bitcast=True)
+                scale_s = tl.where(exp == 0, 2.0**-127, scale_s)
+                scale_s = tl.where(exp == 255, float("nan"), scale_s)
+                scale_w = tl.reshape(
+                    tl.broadcast_to(scale_s[:, None], (HEADS_PER_CTA * 8, 32)),
+                    (HEADS_PER_CTA * 256,),
+                )
+                quant = tl.load(weight + base_row * 256 + col).to(tl.float32)
+                local_w = tl.reshape(
+                    tl.broadcast_to(local_h[:, None], (HEADS_PER_CTA, 256)),
+                    (HEADS_PER_CTA * 256,),
+                )
+                result = tl.where(local_w, (quant * scale_w).to(tl.bfloat16), 0)
+                tl.store(out_ptr, result)
+            else:
+                tl.store(out_ptr, tl.zeros((HEADS_PER_CTA * 256,), dtype=tl.bfloat16))
+    else:
+        tl.store(out_ptr, tl.zeros((HEADS_PER_CTA * 256,), dtype=tl.bfloat16))
+
+
 @torch.library.custom_op("flare::staged_engram", mutates_args=("out", "timings", "barrier_output"))
 def _lookup(source: torch.Tensor, weight: torch.Tensor, scales: torch.Tensor,
             hashes: torch.Tensor, count: torch.Tensor, out: torch.Tensor,
@@ -145,9 +232,29 @@ def _lookup_compact(source: torch.Tensor, weight: torch.Tensor, scales: torch.Te
     wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
     tokens, heads = hashes.shape
     if tokens:
-        _compact_lookup[(tokens, heads, 1)](
-            weight.view(torch.float8_e4m3fn), scales, hashes, count, out, tokens,
-            T=tokens, HEADS=heads, ROWS=rows, num_warps=4)
+        weight_fp8 = weight.view(torch.float8_e4m3fn)
+        if (
+            _engram_compact_vec_enabled()
+            and weight.is_contiguous()
+            and scales.is_contiguous()
+            and hashes.is_contiguous()
+            and out.is_contiguous()
+            and weight.shape[-1] == 256
+            and scales.shape[-1] == 8
+            and (weight.data_ptr() & 15) == 0
+            and (out.data_ptr() & 15) == 0
+        ):
+            heads_per_cta, num_warps = _compact_lookup_vec_cfg(heads)
+            _compact_lookup_vec[(tokens, heads // heads_per_cta, 1)](
+                weight_fp8, scales, hashes, count, out, tokens,
+                T=tokens, HEADS=heads, ROWS=rows, HEADS_PER_CTA=heads_per_cta,
+                num_warps=num_warps,
+            )
+        else:
+            _compact_lookup[(tokens, heads, 1)](
+                weight_fp8, scales, hashes, count, out, tokens,
+                T=tokens, HEADS=heads, ROWS=rows, num_warps=4,
+            )
 
 
 @_lookup_compact.register_fake

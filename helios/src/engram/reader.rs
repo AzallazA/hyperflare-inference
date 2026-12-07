@@ -2308,22 +2308,19 @@ fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gather_resident_pair(
+fn gather_resident_pair_slices(
     weights: &Resident,
     weight_row_bytes: usize,
     scales: &Resident,
     scale_row_bytes: usize,
     ids: &[i64],
-    output: &mut [u8],
+    out_weights: &mut [u8],
+    out_scales: &mut [u8],
     max_threads: usize,
     priority: GatherPriority,
     preemptible: bool,
 ) {
-    let weight_bytes = ids.len() * weight_row_bytes;
-    let scale_bytes = ids.len() * scale_row_bytes;
-    let (out_weights, rest) = output.split_at_mut(weight_bytes);
-    let out_scales = &mut rest[..scale_bytes];
-    let threads = gather_threads(weight_bytes + scale_bytes, max_threads);
+    let threads = gather_threads(out_weights.len() + out_scales.len(), max_threads);
     if threads > 1 {
         GatherPool::global().run_fused(
             weights.bytes(),
@@ -2348,6 +2345,48 @@ fn gather_resident_pair(
         out_weights,
         out_scales,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_resident_pair(
+    weights: &Resident,
+    weight_row_bytes: usize,
+    scales: &Resident,
+    scale_row_bytes: usize,
+    ids: &[i64],
+    output: &mut [u8],
+    max_threads: usize,
+    priority: GatherPriority,
+    preemptible: bool,
+) {
+    let weight_bytes = ids.len() * weight_row_bytes;
+    let scale_bytes = ids.len() * scale_row_bytes;
+    let (out_weights, rest) = output.split_at_mut(weight_bytes);
+    let out_scales = &mut rest[..scale_bytes];
+    gather_resident_pair_slices(
+        weights,
+        weight_row_bytes,
+        scales,
+        scale_row_bytes,
+        ids,
+        out_weights,
+        out_scales,
+        max_threads,
+        priority,
+        preemptible,
+    );
+}
+
+pub(super) fn validate_row_ids(planes: &[Plane; 2], ids: &[i64]) -> Result<()> {
+    for plane in planes {
+        if ids
+            .iter()
+            .any(|id| *id < -1 || (*id >= 0 && *id as usize >= plane.nbytes / plane.row_bytes))
+        {
+            return Err("Engram row exceeds its table".into());
+        }
+    }
+    Ok(())
 }
 
 fn copy_rows(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
@@ -2712,6 +2751,57 @@ impl Reader {
             Ordering::Relaxed,
         );
         result
+    }
+
+    /// Gather RAM-resident rows directly into separate `(out_weights, out_scales)` destinations
+    /// (Wave 30.10 S6.1 zero-double-copy `MAPPED_HOST` fast path).
+    pub(super) fn gather_resident_split_with_sequence(
+        &mut self,
+        planes: &[Plane; 2],
+        ids: &[i64],
+        out_weights: &mut [u8],
+        out_scales: &mut [u8],
+        sequence: u64,
+    ) -> Result<bool> {
+        self.clear_pending_commit();
+        let Data::Ram(data) = &self.data else {
+            return Err("direct split Engram gather requires RAM-resident tables".into());
+        };
+        let expected_w = ids
+            .len()
+            .checked_mul(planes[0].row_bytes)
+            .ok_or("Engram host delivery size overflow")?;
+        let expected_s = ids
+            .len()
+            .checked_mul(planes[1].row_bytes)
+            .ok_or("Engram host delivery size overflow")?;
+        if out_weights.len() != expected_w || out_scales.len() != expected_s {
+            return Err("Engram staging size differs from row count".into());
+        }
+        validate_row_ids(planes, ids)?;
+        let begin = Instant::now();
+        let priority = GatherPriority {
+            sequence,
+            layer: self.priority_layer,
+        };
+        gather_resident_pair_slices(
+            &data[0],
+            planes[0].row_bytes,
+            &data[1],
+            planes[1].row_bytes,
+            ids,
+            out_weights,
+            out_scales,
+            self.gather_threads,
+            priority,
+            self.preemptible,
+        );
+        self.stats.gathers.fetch_add(1, Ordering::Relaxed);
+        self.stats.gather_ns.fetch_add(
+            begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        Ok(false)
     }
 
     /// Fetch missing advisory row IDs into the host row cache without staging GPU output.
