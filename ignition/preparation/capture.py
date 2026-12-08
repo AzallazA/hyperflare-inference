@@ -494,17 +494,33 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
         elif cleared:
             _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
         ordered_names = _capture_order(names, compiled, coordinator)
-        has_staged = any(getattr(fwd, "carry_allocation_bytes", 0) > 0 for fwd in compiled.values())
-        prime_work = (
-            max((max(getattr(fwd, "capture_allocation_sizes", ()), default=0) for fwd in compiled.values()), default=0)
-            if has_staged
-            else 0
+        staged_peaks = [
+            (
+                max(getattr(fwd, "capture_allocation_sizes", ()), default=0),
+                int(getattr(fwd, "carry_allocation_bytes", 0)),
+            )
+            for fwd in compiled.values()
+            if getattr(fwd, "carry_allocation_bytes", 0) > 0
+        ]
+        largest_overall = max(
+            (max(getattr(fwd, "capture_allocation_sizes", ()), default=0) for fwd in compiled.values()),
+            default=0,
         )
-        prime_carry = (
-            max((getattr(fwd, "carry_allocation_bytes", 0) for fwd in compiled.values()), default=0)
-            if has_staged
-            else 0
-        )
+        if staged_peaks:
+            # Pair work + carry per forward rather than summing independent max(work_i) +
+            # max(carry_j) across different graphs, and skip extra carry priming when a larger
+            # forward already primes a single contiguous segment covering the worst staged peak.
+            peak_work, peak_carry = max(staged_peaks, key=lambda pair: pair[0] + pair[1])
+            needs_prime = (
+                peak_work >= (32 << 20)
+                and peak_carry > 0
+                and (peak_work + peak_carry + (32 << 20)) > largest_overall
+            )
+            prime_work = peak_work if needs_prime else 0
+            prime_carry = peak_carry if needs_prime else 0
+        else:
+            prime_work = 0
+            prime_carry = 0
         pool_primed = not (prime_work >= (32 << 20) and prime_carry > 0)
         retired = False
         with phase(progress, label, total=len(names)) as stage:
