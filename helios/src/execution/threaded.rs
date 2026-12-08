@@ -1125,6 +1125,9 @@ impl ThreadedExecutor {
                 return Err(invalid("rank graph I/O schemas differ"));
             }
         }
+        if !valid_host_embed_partitions(&manifest, &ranks) {
+            return Err(invalid("rank host_embed asymmetric shard partition is incomplete or overlapping"));
+        }
         let max_uploads = manifest
             .graphs
             .iter()
@@ -2035,6 +2038,78 @@ fn rank_loop(
     }
 }
 
+fn valid_host_embed_partitions(root: &ExecutionManifest, peers: &[ExecutionManifest]) -> bool {
+    let Some(root_he) = root.host_embed.as_ref() else {
+        return peers.iter().all(|p| p.host_embed.is_none());
+    };
+    let world = root_he.world;
+    if world != 1 + peers.len() {
+        return false;
+    }
+    let mut seen_ranks = vec![false; world];
+    if root_he.rank >= world {
+        return false;
+    }
+    seen_ranks[root_he.rank] = true;
+    for peer in peers {
+        let Some(he) = peer.host_embed.as_ref() else {
+            return false;
+        };
+        if he.world != world
+            || he.rank >= world
+            || seen_ranks[he.rank]
+            || he.layouts.len() != root_he.layouts.len()
+        {
+            return false;
+        }
+        seen_ranks[he.rank] = true;
+    }
+    for graph_idx in 0..root_he.layouts.len() {
+        let crate::host_embed::GraphLayout::AsymShardedHalfPair {
+            token_capacity, ..
+        } = root_he.layouts[graph_idx]
+        else {
+            continue;
+        };
+        if !token_capacity.is_multiple_of(2) || token_capacity == 0 {
+            return false;
+        }
+        let half = token_capacity / 2;
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(world);
+        for he in std::iter::once(root_he)
+            .chain(peers.iter().filter_map(|p| p.host_embed.as_ref()))
+        {
+            let crate::host_embed::GraphLayout::AsymShardedHalfPair {
+                token_capacity: tc,
+                shard_rows,
+                shard_offset,
+            } = he.layouts[graph_idx]
+            else {
+                return false;
+            };
+            let Some(end) = shard_offset.checked_add(shard_rows) else {
+                return false;
+            };
+            if tc != token_capacity || shard_rows == 0 || end > half {
+                return false;
+            }
+            ranges.push((shard_offset, end));
+        }
+        ranges.sort_unstable();
+        let mut cursor = 0usize;
+        for (start, end) in ranges {
+            if start != cursor {
+                return false;
+            }
+            cursor = end;
+        }
+        if cursor != half {
+            return false;
+        }
+    }
+    true
+}
+
 fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
     match (&a.engram, &b.engram) {
         // Partitioned tables have independent delivery groups, each numbered from zero.
@@ -2048,18 +2123,30 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
         (Some(a), Some(b))
             if a.world != b.world
                 || a.rank == b.rank
+                || a.rank >= a.world
+                || b.rank >= b.world
                 || a.layouts.len() != b.layouts.len()
                 || !a.layouts.iter().zip(&b.layouts).all(|(x, y)| match (x, y) {
                     (
                         crate::host_embed::GraphLayout::AsymShardedHalfPair {
                             token_capacity: ca,
-                            ..
+                            shard_rows: ra,
+                            shard_offset: oa,
                         },
                         crate::host_embed::GraphLayout::AsymShardedHalfPair {
                             token_capacity: cb,
-                            ..
+                            shard_rows: rb,
+                            shard_offset: ob,
                         },
-                    ) => ca == cb,
+                    ) => {
+                        ca == cb
+                            && ca.is_multiple_of(2)
+                            && *ra > 0
+                            && *rb > 0
+                            && oa.checked_add(*ra).is_some_and(|ea| ea <= ca / 2)
+                            && ob.checked_add(*rb).is_some_and(|eb| eb <= cb / 2)
+                            && (oa + ra <= *ob || ob + rb <= *oa)
+                    }
                     _ => x == y,
                 }) =>
         {

@@ -19,7 +19,7 @@
 //! (`lazy_graphs` and `lazy_spec_graphs`) so:
 //! 1. Heavy prefill graphs (~8.0 MiB measured on SM120 DS41) and compact speculative graphs
 //!    (~3.10 MiB measured across 71 DS41 spec graphs) each reserve VRAM proportional to their
-//!    own size (`9 MiB/slot` vs `3 MiB/slot`).
+//!    own size (`9 MiB/slot` cap vs `4 MiB/slot` cap).
 //! 2. Prefill/vision launches never evict active speculative decode shapes, and speculative
 //!    acceptance fluctuations never evict hot prefill graphs.
 //! 3. Both caches enforce `max_slots >= 3` while `GraphExecutor` allows at most two frames
@@ -51,8 +51,9 @@ pub const MIN_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
 pub const MAX_LAZY_PREFILL_CACHE_SLOTS: usize = 64;
 
 /// Per-slot VRAM safety cap (MiB) for lazy prefill/vision graphs (`9` default, `4..=64`).
-/// Wave 26 FC26-1: SM120 DS41 prefill graphs measure 7.38 MiB avg / 8.0 MiB max terminal prefill;
-/// 9 MiB/slot gives 27 MiB for 3 slots with synchronous destroy keeping peak live <= max_slots.
+/// Wave 26 FC26-1 / Wave 30.6 PF30.6-3: SM120 DS41 prefill graphs measure 7.38 MiB avg / 8.0 MiB
+/// max terminal prefill; 9 MiB/slot caps the default 16-slot reserve at 144 MiB (bounded by actual
+/// deferred graph count), with synchronous destroy keeping peak live <= max_slots.
 pub const LAZY_PREFILL_SLOT_CAP_MIB_ENV: &str = "FLARE_LAZY_PREFILL_SLOT_CAP_MIB";
 pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 9;
 pub const MIN_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 4;
@@ -87,8 +88,8 @@ pub const LAZY_SPEC_MAX_EAGER_BATCH_ENV: &str = "FLARE_LAZY_SPEC_MAX_EAGER_BATCH
 /// Maximum concurrently uploaded lazy speculative `CUgraphExec`s per rank (`24` default, `10`
 /// compact default when `<= 30` deferred speculative graphs; `3..=64` via
 /// `FLARE_LAZY_SPEC_CACHE_SLOTS`).
-/// Wave 30 FC30-1: Raise default to 24 slots for full catalogs (`> 30` deferred spec graphs)
-/// alongside re-anchored 8-graph `HotOnly` eager set to eliminate `C=16` lazy spec eviction
+/// Wave 30 FC30-1 / Wave 30.1: Default 24 slots for full catalogs (`> 30` deferred spec graphs)
+/// alongside the restored 15-anchor `HotOnly` eager set to eliminate `C=16` lazy spec eviction
 /// thrash while keeping `COMPACT_LAZY_SPEC_CACHE_SLOTS = 10` for compact `<= 30` catalogs.
 pub const LAZY_SPEC_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_SPEC_CACHE_SLOTS";
 pub const DEFAULT_LAZY_SPEC_CACHE_SLOTS: usize = 24;
@@ -710,7 +711,7 @@ impl<H: Copy> LazyGraphCache<H> {
 
     /// True if `graph_index` is uncached and a free slot exists so prewarming will NEVER call
     /// synchronous `cuGraphExecDestroy` while a GPU graph is running (Wave 29 FC29-2).
-    pub(crate) fn can_prewarm(&self, graph_index: usize, _safe_completed: Fence) -> bool {
+    pub(crate) fn can_prewarm(&self, graph_index: usize) -> bool {
         self.max_slots > 0 && self.entries.len() < self.max_slots && !self.contains(graph_index)
     }
 
@@ -748,18 +749,15 @@ impl<H: Copy> LazyGraphCache<H> {
     /// Inserts the prewarmed entry at `last_fence = Fence(0)` so it never displaces the 2
     /// in-flight frames from `PIPELINE_PROTECTED_RECENT`. Returns `Ok(true)` if instantiated,
     /// `Ok(false)` if already cached or skipped because no free slot exists.
-    pub(crate) fn prewarm<E, Inst, Destroy>(
+    pub(crate) fn prewarm<E, Inst>(
         &mut self,
         graph_index: usize,
-        safe_completed: Fence,
         instantiate: Inst,
-        _destroy: Destroy,
     ) -> std::result::Result<bool, E>
     where
         Inst: FnOnce() -> std::result::Result<H, E>,
-        Destroy: FnOnce(H) -> std::result::Result<(), E>,
     {
-        if !self.can_prewarm(graph_index, safe_completed) {
+        if !self.can_prewarm(graph_index) {
             return Ok(false);
         }
         debug_assert!(self.entries.len() < self.max_slots);
@@ -775,21 +773,18 @@ impl<H: Copy> LazyGraphCache<H> {
 
     /// Deferred-destroy variant of [`Self::prewarm`] for explicit `FLARE_LAZY_ASYNC_DESTROY=1`.
     /// Also gated on a free slot (`entries.len() < max_slots`) so no victim is evicted in flight.
-    pub(crate) fn prewarm_deferred<E, Inst, FlushFn, Destroy>(
+    pub(crate) fn prewarm_deferred<E, Inst, FlushFn>(
         &mut self,
         graph_index: usize,
-        safe_completed: Fence,
         mut instantiate: Inst,
         mut flush_deferred: FlushFn,
-        _destroy_sync: Destroy,
-    ) -> std::result::Result<(bool, Option<H>), E>
+    ) -> std::result::Result<bool, E>
     where
         Inst: FnMut() -> std::result::Result<H, E>,
         FlushFn: FnMut(),
-        Destroy: FnOnce(H) -> std::result::Result<(), E>,
     {
-        if !self.can_prewarm(graph_index, safe_completed) {
-            return Ok((false, None));
+        if !self.can_prewarm(graph_index) {
+            return Ok(false);
         }
         debug_assert!(self.entries.len() < self.max_slots);
         match instantiate() {
@@ -800,7 +795,7 @@ impl<H: Copy> LazyGraphCache<H> {
                     last_fence: Fence(0),
                     hits: 1,
                 });
-                Ok((true, None))
+                Ok(true)
             }
             Err(_) => {
                 flush_deferred();
@@ -811,7 +806,7 @@ impl<H: Copy> LazyGraphCache<H> {
                     last_fence: Fence(0),
                     hits: 1,
                 });
-                Ok((true, None))
+                Ok(true)
             }
         }
     }
@@ -861,7 +856,7 @@ impl<H: Copy> LazyGraphCache<H> {
         SyncFn: FnOnce() -> std::result::Result<(), E>,
         Destroy: FnOnce(H) -> std::result::Result<(), E>,
     {
-        debug_assert!(
+        assert!(
             self.max_slots >= MIN_LAZY_PREFILL_CACHE_SLOTS,
             "lazy graph resolve called on inactive cache"
         );
@@ -916,7 +911,7 @@ impl<H: Copy> LazyGraphCache<H> {
         FlushFn: FnMut(),
         Destroy: FnOnce(H) -> std::result::Result<(), E>,
     {
-        debug_assert!(
+        assert!(
             self.max_slots >= MIN_LAZY_PREFILL_CACHE_SLOTS,
             "lazy graph resolve_deferred called on inactive cache"
         );
@@ -984,8 +979,11 @@ struct DeferredDestroyState<H, E> {
     pending: Option<H>,
     in_flight: bool,
     shutdown: bool,
+    panicked: bool,
     last_error: Option<E>,
 }
+
+type DestroyFn<H, E> = Arc<Mutex<Box<dyn FnMut(H) -> std::result::Result<(), E> + Send>>>;
 
 /// Rank-local background reaper for evicted lazy `CUgraphExec` handles.
 ///
@@ -993,11 +991,12 @@ struct DeferredDestroyState<H, E> {
 /// cores, captures any CUDA destroy error, and joins cleanly on [`Self::shutdown`] / [`Drop`].
 pub(crate) struct DeferredDestroyer<H: Copy + Send + 'static = usize, E: Send + 'static = crate::Error> {
     shared: Arc<(Mutex<DeferredDestroyState<H, E>>, Condvar)>,
+    destroy: DestroyFn<H, E>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl<H: Copy + Send + 'static, E: Send + 'static> DeferredDestroyer<H, E> {
-    pub(crate) fn spawn<F>(name: String, mut destroy: F) -> std::io::Result<Self>
+    pub(crate) fn spawn<F>(name: String, destroy: F) -> std::io::Result<Self>
     where
         F: FnMut(H) -> std::result::Result<(), E> + Send + 'static,
     {
@@ -1006,11 +1005,14 @@ impl<H: Copy + Send + 'static, E: Send + 'static> DeferredDestroyer<H, E> {
                 pending: None,
                 in_flight: false,
                 shutdown: false,
+                panicked: false,
                 last_error: None,
             }),
             Condvar::new(),
         ));
+        let destroy: DestroyFn<H, E> = Arc::new(Mutex::new(Box::new(destroy)));
         let worker_shared = shared.clone();
+        let worker_destroy = destroy.clone();
         let worker = thread::Builder::new().name(name).spawn(move || {
             crate::os::unpin_current_thread();
             let (lock, cv) = &*worker_shared;
@@ -1026,19 +1028,37 @@ impl<H: Copy + Send + 'static, E: Send + 'static> DeferredDestroyer<H, E> {
                     state.in_flight = true;
                     handle
                 };
-                let result = destroy(handle);
+                // Wave 31 FC-M3: Catch panics inside `destroy` so `in_flight` always clears
+                // and waiters (`flush`/`retire`/`shutdown`) never deadlock.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut func = worker_destroy.lock().unwrap_or_else(|e| e.into_inner());
+                    (func)(handle)
+                }));
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(err) = result
-                    && state.last_error.is_none()
-                {
-                    state.last_error = Some(err);
-                }
+                let panicked = match result {
+                    Ok(Ok(())) => false,
+                    Ok(Err(err)) => {
+                        if state.last_error.is_none() {
+                            state.last_error = Some(err);
+                        }
+                        false
+                    }
+                    Err(_) => {
+                        state.panicked = true;
+                        state.shutdown = true;
+                        true
+                    }
+                };
                 state.in_flight = false;
                 cv.notify_all();
+                if panicked {
+                    break;
+                }
             }
         })?;
         Ok(Self {
             shared,
+            destroy,
             worker: Some(worker),
         })
     }
@@ -1046,8 +1066,9 @@ impl<H: Copy + Send + 'static, E: Send + 'static> DeferredDestroyer<H, E> {
     /// Hand an already-completed victim handle to the background reaper thread.
     ///
     /// Bounds concurrent un-reclaimed victims to at most 1: if a prior background destroy is
-    /// still executing, waits for it to finish before queuing `handle`. Returns any error
-    /// recorded by an earlier asynchronous destruction.
+    /// still executing, waits for it to finish before queuing `handle`. If the reaper has already
+    /// shut down (or exited after a panic), destroys `handle` synchronously so it never leaks.
+    /// Returns any error recorded by an earlier asynchronous destruction (or synchronous fallback).
     pub(crate) fn retire(&self, handle: H) -> std::result::Result<(), E> {
         let (lock, cv) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1058,10 +1079,20 @@ impl<H: Copy + Send + 'static, E: Send + 'static> DeferredDestroyer<H, E> {
         if !state.shutdown {
             state.pending = Some(handle);
             cv.notify_one();
+            return match prior_error {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
         }
+        drop(state);
+        let sync_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut func = self.destroy.lock().unwrap_or_else(|e| e.into_inner());
+            (func)(handle)
+        }))
+        .unwrap_or(Ok(()));
         match prior_error {
             Some(err) => Err(err),
-            None => Ok(()),
+            None => sync_result,
         }
     }
 
@@ -2025,19 +2056,14 @@ mod tests {
         assert_eq!(cache.len(), 4);
         assert!(cache.needs_idle_evict());
 
-        // Even when safe_completed == Fence(4) (all frames completed), a FULL cache must NOT
-        // prewarm in-flight so `cuGraphExecDestroy` is never called while a GPU graph is running!
-        assert!(!cache.can_prewarm(14, Fence(4)));
+        // A FULL cache must NOT prewarm in-flight so `cuGraphExecDestroy` is never called
+        // while a GPU graph is running!
+        assert!(!cache.can_prewarm(14));
         let skipped = cache
-            .prewarm::<&str, _, _>(
-                14,
-                Fence(4),
-                || {
-                    created.push(14);
-                    Ok(140)
-                },
-                |_| panic!("prewarm must NEVER invoke synchronous destroy"),
-            )
+            .prewarm::<&str, _>(14, || {
+                created.push(14);
+                Ok(140)
+            })
             .unwrap();
         assert!(!skipped);
         assert!(destroyed.is_empty());
@@ -2055,17 +2081,12 @@ mod tests {
         assert!(!cache.evict_one_idle::<&str, _>(|_| panic!("must not evict below max_slots - 1")).unwrap());
 
         // Now a free slot exists -> in-flight prewarm instantiates idx 14 with ZERO destroy calls!
-        assert!(cache.can_prewarm(14, Fence(2)));
+        assert!(cache.can_prewarm(14));
         let warmed = cache
-            .prewarm::<&str, _, _>(
-                14,
-                Fence(2),
-                || {
-                    created.push(14);
-                    Ok(140)
-                },
-                |_| panic!("prewarm must NEVER invoke synchronous destroy"),
-            )
+            .prewarm::<&str, _>(14, || {
+                created.push(14);
+                Ok(140)
+            })
             .unwrap();
         assert!(warmed);
         assert_eq!(cache.len(), 4);
@@ -2075,7 +2096,7 @@ mod tests {
         assert!(cache.needs_idle_evict());
 
         // Re-prewarming an already-warm graph is a no-op.
-        assert!(!cache.can_prewarm(14, Fence(2)));
+        assert!(!cache.can_prewarm(14));
 
         // Subsequent resolve at Fence(5) is a warm hit (zero extra instantiate calls!).
         let before = created.len();

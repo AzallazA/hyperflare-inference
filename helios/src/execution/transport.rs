@@ -2209,8 +2209,8 @@ impl GraphExecutor {
     }
 
     /// True when `graph_index` is a deferred lazy graph whose executable is not yet cached and
-    /// can be pre-instantiated without blocking on any in-flight frame (`victim.last_fence <= safe_completed`).
-    pub(crate) fn can_prewarm_lazy_graph(&self, graph_index: usize, safe_completed: Fence) -> bool {
+    /// a free cache slot exists so prewarming never destroys a live graph in flight.
+    pub(crate) fn can_prewarm_lazy_graph(&self, graph_index: usize, _safe_completed: Fence) -> bool {
         if self.poison.is_some() || self.shutdown.is_some() {
             return false;
         }
@@ -2228,7 +2228,7 @@ impl GraphExecutor {
         } else {
             &resources.lazy_graphs
         };
-        cache.can_prewarm(graph_index, safe_completed)
+        cache.can_prewarm(graph_index)
     }
 
     /// Pre-instantiate and upload a deferred lazy graph on this rank's execution thread while
@@ -2239,7 +2239,7 @@ impl GraphExecutor {
     pub(crate) fn prewarm_lazy_graph(
         &mut self,
         graph_index: usize,
-        safe_completed: Fence,
+        _safe_completed: Fence,
     ) -> Result<bool> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
@@ -2261,33 +2261,19 @@ impl GraphExecutor {
             &mut resources.lazy_graphs
         };
         let result = if let Some(destroyer) = destroyer {
-            match cache.prewarm_deferred(
+            cache.prewarm_deferred(
                 graph_index,
-                safe_completed,
                 // SAFETY: The template handle is validated by the manifest and owned by
                 // `NativeResources` for the entire lifetime of `GraphExecutor`.
                 || unsafe { model.instantiate_and_upload_graph(template.template, template.flags) },
                 || destroyer.flush(),
-                // SAFETY: `prewarm_deferred` only evicts victims with `last_fence <= safe_completed`.
-                |exec| unsafe { model.destroy_graph_exec(exec) },
-            ) {
-                Ok((warmed, evicted)) => {
-                    if let Some(victim) = evicted {
-                        destroyer.retire(victim)?;
-                    }
-                    Ok(warmed)
-                }
-                Err(err) => Err(err),
-            }
+            )
         } else {
             cache.prewarm(
                 graph_index,
-                safe_completed,
                 // SAFETY: The template handle is validated by the manifest and owned by
                 // `NativeResources` for the entire lifetime of `GraphExecutor`.
                 || unsafe { model.instantiate_and_upload_graph(template.template, template.flags) },
-                // SAFETY: `prewarm` only evicts victims with `last_fence <= safe_completed`.
-                |exec| unsafe { model.destroy_graph_exec(exec) },
             )
         };
         if let Err(error) = &result {

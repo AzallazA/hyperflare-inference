@@ -55,17 +55,24 @@ def declaration_tensor(examples, role, shape, dtype, device):
             pool = examples.get(_POOL)
             excluded = examples.get(_POOL_EXCLUDE, ())
             use_pool = pool is not None and not any(role.startswith(p) for p in excluded)
+            nbytes = elements * dtype.itemsize
+            if use_pool and _POOL_FACTORY in examples:
+                acc = examples.get(_POOL_BYTES, 0)
+                flush_bytes = examples.get(_POOL_FLUSH_BYTES, 64 << 20)
+                if acc > 0 and acc + nbytes >= flush_bytes:
+                    # Wave 31 FC-H2: Clear `_POOL` before releasing backing / calling the
+                    # factory, and rotate BEFORE allocating `storage` so the returned tensor
+                    # always resides in an actively backed pool.
+                    examples.pop(_POOL, None)
+                    examples[_POOL_BYTES] = 0
+                    pool.release_backing()
+                    pool = examples[_POOL_FACTORY]()
+                    examples[_POOL] = pool
             ctx = pool if use_pool else nullcontext()
             with ctx:
                 storage = examples[storage_key] = torch.zeros(shape, dtype=dtype, device=device)
             if use_pool and _POOL_FACTORY in examples:
-                acc = examples.get(_POOL_BYTES, 0) + storage.nbytes
-                if acc >= examples.get(_POOL_FLUSH_BYTES, 64 << 20):
-                    pool.release_backing()
-                    examples[_POOL] = examples[_POOL_FACTORY]()
-                    examples[_POOL_BYTES] = 0
-                else:
-                    examples[_POOL_BYTES] = acc
+                examples[_POOL_BYTES] = examples.get(_POOL_BYTES, 0) + storage.nbytes
             # A superseded storage stays alive through the views earlier declarations hold (until the examples are
             # released), so callers build the largest shape of a role first; declaration_summary reports misses.
             stats = examples.setdefault(_ALLOCATIONS, {})

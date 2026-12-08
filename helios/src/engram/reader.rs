@@ -44,8 +44,9 @@ const MAX_CONFIGURED_GATHER_THREADS: usize = 128;
 const PREFETCH_DISTANCE: usize = 8;
 const MAX_LOAD_READERS: usize = 64;
 
-/// Threads that read one RAM-resident plane at startup: `FLARE_ENGRAM_LOAD_READERS` (1..=64), default 4.
-/// The reads are disjoint 4 MiB ranges, so the count only changes startup speed.
+/// Threads that read one RAM-resident plane at startup: `FLARE_ENGRAM_LOAD_READERS` (1..=64),
+/// default 16 (`LOAD_READERS`). The reads are disjoint 8 MiB (`LOAD_CHUNK`) ranges, so the count
+/// only changes startup speed.
 fn load_readers() -> usize {
     static READERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *READERS.get_or_init(|| parse_load_readers(std::env::var("FLARE_ENGRAM_LOAD_READERS").ok().as_deref()))
@@ -480,7 +481,7 @@ impl Resident {
                                 for begin in (reader * LOAD_CHUNK..extent)
                                     .step_by(readers * LOAD_CHUNK)
                                 {
-                                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                                         return Err("resident Engram load cancelled".into());
                                     }
                                     let nbytes = LOAD_CHUNK.min(extent - begin);
@@ -505,10 +506,30 @@ impl Resident {
                             .map_err(|e| format!("start resident Engram loader: {e}"))?,
                     );
                 }
+                let mut first_err: Option<crate::Error> = None;
                 for worker in workers {
-                    worker
-                        .join()
-                        .map_err(|_| "resident Engram loader panicked")??;
+                    match worker.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            if let Some(c) = cancel {
+                                c.store(true, Ordering::Release);
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(c) = cancel {
+                                c.store(true, Ordering::Release);
+                            }
+                            if first_err.is_none() {
+                                first_err = Some("resident Engram loader panicked".into());
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
                 }
                 Ok(())
             })

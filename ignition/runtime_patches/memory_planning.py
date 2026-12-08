@@ -66,6 +66,8 @@ def _build_conflict_graph(beg: list[int], end: list[int]) -> list[list[int]]:
     n = len(beg)
     events = []
     for i in range(n):
+        if beg[i] >= end[i]:
+            continue
         events.append((beg[i], 1, i))
         events.append((end[i], 0, i))
     events.sort()
@@ -88,6 +90,8 @@ def _live_peak_aligned(indices, nb: list[int], beg: list[int], end: list[int], a
     """Exact maximum simultaneous live byte footprint across ``indices`` (aligned up)."""
     events = []
     for i in indices:
+        if beg[i] >= end[i]:
+            continue
         events.append((beg[i], nb[i]))
         events.append((end[i], -nb[i]))
     events.sort()
@@ -97,30 +101,6 @@ def _live_peak_aligned(indices, nb: list[int], beg: list[int], end: list[int], a
         if cur > peak:
             peak = cur
     return _align_up(peak, align_bytes)
-
-
-def _greedy_place_above(
-    nodes: list[int],
-    nb: list[int],
-    span: list[int],
-    beg: list[int],
-    adj: list[list[int]],
-    fixed_offs: dict[int, int],
-    floor_of: list[int],
-    align_bytes: int,
-) -> dict[int, int]:
-    offs = dict(fixed_offs)
-    for i in sorted(nodes, key=lambda idx: (-nb[idx], -span[idx], beg[idx], idx)):
-        occ = sorted((offs[j], offs[j] + nb[j]) for j in adj[i] if j in offs)
-        cand = floor_of[i]
-        nbytes = nb[i]
-        for start, stop in occ:
-            if cand + nbytes <= start:
-                break
-            if stop > cand:
-                cand = _align_up(stop, align_bytes)
-        offs[i] = cand
-    return offs
 
 
 def _balas_taillard_subdag(
@@ -370,6 +350,8 @@ def _compute_local_live_peaks(nb: list[int], beg: list[int], end: list[int]) -> 
     n = len(nb)
     events = []
     for i in range(n):
+        if beg[i] >= end[i]:
+            continue
         events.append((beg[i], 1, i))
         events.append((end[i], 0, i))
     events.sort()
@@ -419,7 +401,7 @@ def _compact_flat_pool_offsets(
     compaction can never regress pool size on any input.
     """
     n = len(nb)
-    span = [end[i] - beg[i] for i in range(n)]
+    span = [max(0, end[i] - beg[i]) for i in range(n)]
     nb_al = [_align_up(x, align_bytes) for x in nb]
     peak_al = _live_peak_aligned(range(n), nb, beg, end, align_bytes)
     gap_margin = max(align_bytes, min(256 << 10, peak_al // 256))
@@ -479,7 +461,9 @@ def _compact_flat_pool_offsets(
             if cand[0] != starts[0][0] or cand[2][:16] != starts[0][2][:16]:
                 starts.append(cand)
                 break
-        promo_budget = min(1.2, budget_s * 0.35)
+        promo_start = time.perf_counter()
+        remaining_budget = max(0.0, t_start + budget_s - promo_start)
+        promo_budget = min(1.2, budget_s * 0.35, remaining_budget)
         promo_configs = [(starts[0], False), (starts[0], True)]
         if len(starts) > 1:
             promo_configs.append((starts[1], False))
@@ -487,7 +471,7 @@ def _compact_flat_pool_offsets(
         for ci, ((init_tot, init_frac, init_order, init_offs), boost_large) in enumerate(promo_configs):
             if best_tot <= peak_al + gap_margin:
                 break
-            cfg_deadline = t_start + per_cfg * (ci + 1)
+            cfg_deadline = min(t_start + budget_s, promo_start + per_cfg * (ci + 1))
             pin_thr = total_span * init_frac
             prio = [0.0] * n
             base_rank = {idx: r for r, idx in enumerate(init_order)}
@@ -617,8 +601,9 @@ def _verify_flat_pool_layout(
     for idx, (b, e, o, oe) in enumerate(placed):
         if o < 0 or o % align_bytes != 0 or oe > total:
             raise AssertionError(f"flat pool alignment/bounds violated: [{o}, {oe}) vs {total}")
-        events.append((b, 1, idx))
-        events.append((e, 0, idx))
+        if b < e:
+            events.append((b, 1, idx))
+            events.append((e, 0, idx))
     events.sort()
     active: set[int] = set()
     for _, kind, idx in events:

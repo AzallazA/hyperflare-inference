@@ -580,21 +580,6 @@ impl Review {
             return Err("publisher acceptance must exactly match the authenticated fingerprint and namespace".into());
         }
         let publisher = self.core.publisher().clone();
-        let authorized = if defer_supporting_verification {
-            self.core.authorize_deferred_verification(
-                &acceptance.namespace,
-                verify_weights,
-                verify_payloads,
-                progress,
-            )?
-        } else {
-            self.core.authorize_with_progress(
-                &acceptance.namespace,
-                verify_weights,
-                verify_payloads,
-                progress,
-            )?
-        };
         let entry = Entry {
             fingerprint: acceptance.fingerprint.clone(),
             namespace: acceptance.namespace.clone(),
@@ -613,6 +598,24 @@ impl Review {
                 && previous.name == entry.name
                 && previous.identity == entry.identity
         });
+        // Wave 31 FC-C4: Never persist a new or updated publisher key to `trusted.json` before
+        // full supporting-payload verification succeeds. Only defer verification when the exact
+        // publisher entry is already remembered.
+        let authorized = if defer_supporting_verification && current {
+            self.core.authorize_deferred_verification(
+                &acceptance.namespace,
+                verify_weights,
+                verify_payloads,
+                progress,
+            )?
+        } else {
+            self.core.authorize_with_progress(
+                &acceptance.namespace,
+                verify_weights,
+                verify_payloads,
+                progress,
+            )?
+        };
         if !current {
             modify(&self.resolved.store_path, |store| {
                 store.trusted.retain(|previous| {

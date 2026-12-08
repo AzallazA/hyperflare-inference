@@ -1363,8 +1363,8 @@ impl RequestScheduler {
     }
 
     #[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
-    pub(crate) fn measured_graph_cost_count(&self) -> usize {
-        self.costs.measured_duration_count()
+    pub(crate) fn graph_cost_revision(&self) -> u64 {
+        self.costs.cost_revision()
     }
 
     #[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]

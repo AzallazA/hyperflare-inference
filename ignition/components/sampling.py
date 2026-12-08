@@ -125,10 +125,11 @@ class DeviceRequestState:
         ``token % 32`` of word ``token // 32`` permits that token. Seeds and
         counters are uint64. Other field dtypes are explicit in this allocator.
 
-        When ``FLARE_DS41_HISTOGRAM_HOST=1`` and either ``host_allocator`` or an
-        active ``CoreStorage`` with ``host_allocate`` is available on CUDA,
-        ``histogram`` is placed in zero-copy ``MappedHost`` memory as ``int32``
-        (100% lossless >32K counts, reclaiming VRAM).
+        When ``FLARE_DS41_HISTOGRAM_HOST=1`` and ``host_allocator`` is explicitly
+        provided, ``histogram`` is placed in zero-copy ``MappedHost`` memory as
+        ``int32`` (100% lossless >32K counts, reclaiming VRAM). Callers that pack
+        ``DeviceRequestState`` afterwards via ``_pack_dataclass_persistent`` leave
+        ``host_allocator=None`` so no discarded host region is allocated.
         """
         if type(vocab_size) is not int or not 1 <= vocab_size <= 2**31 - 1:
             raise ValueError("vocab_size must be a positive int32 value")
@@ -145,16 +146,10 @@ class DeviceRequestState:
             raise ValueError("consumed_tokens requires positive row stride")
         parameter_count = 7 if steering else 6
         histogram = None
-        if histogram_host_enabled():
-            alloc = host_allocator
-            if alloc is None and actual_device.type == "cuda":
-                storage = active_core_storage()
-                if storage is not None and hasattr(storage, "host_allocate"):
-                    alloc = storage.host_allocate
-            if alloc is not None:
-                region = alloc("request_histogram", (capacity, vocab_size), torch.int32)
-                region.host_view.zero_()
-                histogram = region.device_view
+        if host_allocator is not None and histogram_host_enabled():
+            region = host_allocator("request_histogram", (capacity, vocab_size), torch.int32)
+            region.host_view.zero_()
+            histogram = region.device_view
         if histogram is None:
             histogram = zeros((capacity, vocab_size), torch.int32)
         return cls(zeros(capacity), consumed, zeros(capacity),

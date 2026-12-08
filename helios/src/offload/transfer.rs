@@ -769,7 +769,21 @@ impl RankWorker {
             let gate_wait = timed_gate.as_ref().map_or(Duration::ZERO, TimedGate::wait);
             let active_elapsed = run_started.elapsed().saturating_sub(gate_wait);
             let count = batch_jobs.len().max(1) as u32;
-            let per_job_elapsed = active_elapsed / count;
+            let total_batch_bytes: u128 = batch_jobs
+                .iter()
+                .map(|&(_, _, job_bytes)| u128::from(job_bytes))
+                .sum();
+            let total_nanos = active_elapsed.as_nanos();
+            let prorate_elapsed = |job_bytes: u64| -> Duration {
+                if total_batch_bytes > 0 {
+                    let nanos = (total_nanos.saturating_mul(u128::from(job_bytes))
+                        / total_batch_bytes)
+                        .min(u128::from(u64::MAX)) as u64;
+                    Duration::from_nanos(nanos)
+                } else {
+                    active_elapsed / count
+                }
+            };
             match run_res {
                 Ok(_) => {
                     for &(id, window, job_bytes) in &batch_jobs {
@@ -780,7 +794,7 @@ impl RankWorker {
                                 rank,
                                 result: Ok(()),
                                 bytes: job_bytes,
-                                active_elapsed: per_job_elapsed,
+                                active_elapsed: prorate_elapsed(job_bytes),
                             })
                             .is_err()
                         {
@@ -791,7 +805,7 @@ impl RankWorker {
                 }
                 Err(error) => {
                     self.drain();
-                    for &(id, window, _) in &batch_jobs {
+                    for &(id, window, job_bytes) in &batch_jobs {
                         if replies
                             .send(RankReply {
                                 id,
@@ -799,7 +813,7 @@ impl RankWorker {
                                 rank,
                                 result: Err(error.clone()),
                                 bytes: 0,
-                                active_elapsed: per_job_elapsed,
+                                active_elapsed: prorate_elapsed(job_bytes),
                             })
                             .is_err()
                         {

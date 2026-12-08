@@ -48,7 +48,7 @@ def record_timestamp(timestamps, frame, slot, *, write_next=0):
 def wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier_handle):
     from cuda.bindings import driver
 
-    emit_timestamps = readiness_timestamps_enabled()
+    emit_timestamps = readiness_timestamps_enabled() and timings.numel() > 0
     if emit_timestamps:
         record_timestamp(timings, frame, 3 * interval)
     stream = torch.cuda.current_stream(source.device)
@@ -72,14 +72,19 @@ class ReadinessTimings:
                 or type(intervals) is not int or not 0 < intervals <= 64):
             raise ValueError("readiness timings require a CUDA int32 frame index and 1 to 64 intervals")
         self.frame = frame
-        self.timestamps = torch.zeros((2, 3 * intervals), dtype=torch.int64, device=frame.device)
+        self.intervals = intervals
+        if readiness_timestamps_enabled():
+            self.timestamps = torch.zeros((2, 3 * intervals), dtype=torch.int64, device=frame.device)
+        else:
+            # Zero-element tensor allocates no VRAM while remaining a valid custom_op Tensor arg.
+            self.timestamps = torch.empty((0, 0), dtype=torch.int64, device=frame.device)
 
     @classmethod
     def allocate(cls, frame, intervals):
         return cls(frame, intervals)
 
     def buffers(self):
-        if not readiness_timestamps_enabled():
+        if not readiness_timestamps_enabled() or self.timestamps.numel() == 0:
             return {}
         return {"readiness_timestamps": self.timestamps}
 
@@ -94,7 +99,8 @@ class PreparedReadinessWait:
 
     def __init__(self, timings, interval, *, barrier=None, runtime=None, session=None,
                  coordinator=None, name="readiness.barrier"):
-        if type(interval) is not int or not 0 <= interval < timings.timestamps.shape[1] // 3:
+        max_intervals = getattr(timings, "intervals", timings.timestamps.shape[1] // 3)
+        if type(interval) is not int or not 0 <= interval < max_intervals:
             raise ValueError("readiness interval is outside its timestamp buffer")
         self.timings, self.interval = timings, interval
         self.input, self.output = self.barrier_operands(timings.frame.device)

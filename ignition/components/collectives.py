@@ -366,7 +366,9 @@ class PreparedAllReduce:
                 torch.add(source, addend, out=output)
             else:
                 output.copy_(source)
-        elif live_rows is not None and self.dynamic_live_rows:
+        elif self.dynamic_live_rows:
+            if live_rows is None:
+                raise ValueError("PreparedAllReduce prepared with dynamic live_rows requires live_rows")
             if addend is not None and self.fused_addend:
                 if dependencies:
                     _all_reduce_addend_live_rows_dep(

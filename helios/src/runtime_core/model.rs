@@ -770,8 +770,6 @@ impl Staged {
         cores[0].reservations = merged;
         validate_peer_memory(&cores, &descriptor.peer_memory)?;
         let peer_readers = actual_peer_readers(&cores, &descriptor.peer_memory);
-        // Distribution and verification can fill shared DRAM before CUDA creates its context.
-        Files::release_page_cache(&files);
         phase.finish(format!(
             "{} rank{}",
             devices.len(),
@@ -868,7 +866,7 @@ impl NativeModel {
         impl Drop for EngramBgGuard {
             fn drop(&mut self) {
                 if let Some(handle) = self.handle.take() {
-                    self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.cancel.store(true, std::sync::atomic::Ordering::Release);
                     let _ = handle.join();
                 }
             }
@@ -957,12 +955,26 @@ impl NativeModel {
                             );
                         }
                         let mut loaded = Vec::with_capacity(handles.len());
+                        let mut first_err = None;
                         for handle in handles {
-                            loaded.push(
-                                handle
-                                    .join()
-                                    .map_err(|_| invalid("Engram rank loader panicked"))??,
-                            );
+                            match handle.join() {
+                                Ok(Ok(item)) => loaded.push(item),
+                                Ok(Err(err)) => {
+                                    cancel_ref.store(true, std::sync::atomic::Ordering::Release);
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                }
+                                Err(_) => {
+                                    cancel_ref.store(true, std::sync::atomic::Ordering::Release);
+                                    if first_err.is_none() {
+                                        first_err = Some(invalid("Engram rank loader panicked"));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err) = first_err {
+                            return Err(err);
                         }
                         Ok(loaded)
                     })
@@ -979,11 +991,7 @@ impl NativeModel {
         } else {
             None
         };
-        let mut engram_loader = if early_engram_bytes.is_some() {
-            spawn_engram_loader(&mut engram, &engram_tokens, 0, false)?
-        } else {
-            EngramBgGuard::none()
-        };
+        let mut engram_loader = EngramBgGuard::none();
 
         let codec_gpu_module = super::selection::codec_gpu_module(&server_config).map(str::to_owned);
         let mut model = Self {
@@ -1139,7 +1147,18 @@ impl NativeModel {
             let payload_bytes = device_payload_bytes + host_payload_bytes;
             let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
             // Reservations cover all ranks and must exist before parallel mapping.
+            // Wave 31 FC-C1: Reserve CUDA VMM VA ranges and Unix MAP_FIXED_NOREPLACE MappedHost
+            // VA ranges (after capturing `initial` memory snapshots) strictly BEFORE spawning
+            // `spawn_engram_loader`, so 189 GiB anonymous `mmap(NULL)` never collides with fixed
+            // addresses or skews `initial` host memory accounting.
             model.ranks[0].reserve(&cores[0])?;
+            #[cfg(unix)]
+            for (rank, core) in model.ranks.iter_mut().zip(&cores) {
+                rank.reserve_mapped_host(core)?;
+            }
+            if early_engram_bytes.is_some() && engram_loader.handle.is_none() {
+                engram_loader = spawn_engram_loader(&mut engram, &engram_tokens, 0, false)?;
+            }
             model.parallel(&cores, &files, |rank, core, _| {
                 rank.allocate(core, &phase)
             })?;
@@ -1153,11 +1172,13 @@ impl NativeModel {
                 pool.reach(flare_selene::pool::STARTUP_WAIT)?;
                 phase.finish("manager reached");
             }
-            // Wave 30 FC30-3: Enforce background supporting-payload SHA-256 verification
-            // strictly BEFORE reading any cubin, frontend asset, or weight payload.
+            // Wave 30 FC30-3 / Wave 31 FC-C4: Enforce background supporting-payload SHA-256
+            // verification strictly BEFORE reading any cubin, frontend asset, or weight payload,
+            // and release page cache only AFTER verification completes.
             if let Some(pending) = pending_verification {
                 pending.finish(Some(progress))?;
             }
+            Files::release_page_cache(&files);
             if options.prefix_cache.compression == crate::offload::KvCompression::Gpu {
                 let name = codec_gpu_module.as_deref().ok_or_else(|| {
                     invalid(
@@ -1500,7 +1521,6 @@ impl NativeModel {
                         )
                     });
                 }
-                Files::release_page_cache(&files);
                 let (planned_offload_host, max_sequence_pages) = model.allocate_caches(
                     cores,
                     stage_progress,
@@ -1619,9 +1639,9 @@ impl NativeModel {
                 model.parallel(&cores, &files, |rank, core, _| {
                     rank.apply_payload_relocations(core)
                 })?;
-                if model.ranks.iter().any(|rank| rank.integrated) {
-                    Files::release_page_cache(&files);
-                }
+                // Wave 31 FC-C4: Release page cache strictly after both verification and
+                // `flare-host-payload` have joined.
+                Files::release_page_cache(&files);
                 load_phase.finish(format!(
                     "{:.1} GiB",
                     payload_bytes as f64 / (1u64 << 30) as f64
@@ -1636,9 +1656,6 @@ impl NativeModel {
                 model.parallel(&cores, &files, |rank, core, _| {
                     rank.apply_payload_relocations(core)
                 })?;
-                if model.ranks.iter().any(|rank| rank.integrated) {
-                    Files::release_page_cache(&files);
-                }
                 load_phase.finish(format!(
                     "{:.1} GiB",
                     payload_bytes as f64 / (1u64 << 30) as f64
@@ -1650,6 +1667,7 @@ impl NativeModel {
                     engram_loader,
                     preloaded_kernels.take(),
                 )?;
+                Files::release_page_cache(&files);
             }
         }
         #[cfg(feature = "server")]

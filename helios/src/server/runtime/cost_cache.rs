@@ -57,7 +57,8 @@ where
 }
 
 pub(super) fn profiler_active() -> bool {
-    profiler_active_in_env(|name| std::env::var(name).ok())
+    static PROFILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROFILED.get_or_init(|| profiler_active_in_env(|name| std::env::var(name).ok()))
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

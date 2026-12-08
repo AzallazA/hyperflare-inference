@@ -1164,8 +1164,8 @@ impl ModelRuntime {
                     queue_capacity,
                 );
                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
-                if let Some((cache, restored)) = graph_cost_cache {
-                    worker.attach_cost_cache(cache, restored);
+                if let Some((cache, _restored)) = graph_cost_cache {
+                    worker.attach_cost_cache(cache);
                 }
                 worker.attach_store(store);
                 if worker.config.contract.vision.enabled() {
@@ -1585,9 +1585,13 @@ struct Worker<'a> {
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     graph_cost_cache: Option<cost_cache::Cache>,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
-    last_saved_cost_count: usize,
+    last_saved_cost_revision: u64,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     idle_since: Option<std::time::Instant>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    cost_cache_retry_after: Option<std::time::Instant>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    cost_cache_backoff: std::time::Duration,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1652,9 +1656,13 @@ impl<'a> Worker<'a> {
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
             graph_cost_cache: None,
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
-            last_saved_cost_count: 0,
+            last_saved_cost_revision: 0,
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
             idle_since: None,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            cost_cache_retry_after: None,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            cost_cache_backoff: std::time::Duration::from_secs(10),
         }
     }
 
@@ -1824,9 +1832,11 @@ impl<'a> Worker<'a> {
     }
 
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
-    fn attach_cost_cache(&mut self, cache: cost_cache::Cache, restored_count: usize) {
+    fn attach_cost_cache(&mut self, cache: cost_cache::Cache) {
         self.graph_cost_cache = Some(cache);
-        self.last_saved_cost_count = restored_count;
+        self.last_saved_cost_revision = self.scheduler.graph_cost_revision();
+        self.cost_cache_retry_after = None;
+        self.cost_cache_backoff = std::time::Duration::from_secs(10);
     }
 
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -1834,12 +1844,18 @@ impl<'a> Worker<'a> {
         self.graph_cost_cache.take()
     }
 
-    /// Wave 30.10 S6.3: Atomically persist newly measured graph durations (including `B >= 2`
-    /// speculative shapes) once the server has been completely idle for 2 seconds, so live
-    /// servers or SIGKILL'd sessions do not lose newly measured multi-batch priors.
+    /// Wave 30.10 S6.3 / Wave 31 FC-M1: Atomically persist newly measured graph durations
+    /// (including EMA & bin-1 updates via `graph_cost_revision`) once the server has been
+    /// completely idle for 2 seconds, with exponential backoff on `save()` errors and cached
+    /// `profiler_active()` check so idle polling never busy-loops at 500 Hz.
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     fn maybe_flush_cost_cache_idle(&mut self) {
         const IDLE_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(10);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(300);
+        if cost_cache::profiler_active() {
+            return;
+        }
         let Some(cache) = self.graph_cost_cache.as_ref() else {
             return;
         };
@@ -1850,17 +1866,30 @@ impl<'a> Worker<'a> {
             self.idle_since = None;
             return;
         }
-        let measured = self.scheduler.measured_graph_cost_count();
-        if measured <= self.last_saved_cost_count {
+        let revision = self.scheduler.graph_cost_revision();
+        if revision == self.last_saved_cost_revision {
             return;
         }
-        let since = *self.idle_since.get_or_insert_with(std::time::Instant::now);
-        if since.elapsed() < IDLE_FLUSH_GRACE {
+        let now = std::time::Instant::now();
+        if self.cost_cache_retry_after.is_some_and(|retry| now < retry) {
             return;
         }
-        if !cost_cache::profiler_active() {
-            if let Ok(saved) = cache.save(&self.scheduler) {
-                self.last_saved_cost_count = saved.max(measured);
+        let since = *self.idle_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < IDLE_FLUSH_GRACE {
+            return;
+        }
+        match cache.save(&self.scheduler) {
+            Ok(_) => {
+                self.last_saved_cost_revision = revision;
+                self.idle_since = None;
+                self.cost_cache_retry_after = None;
+                self.cost_cache_backoff = INITIAL_BACKOFF;
+            }
+            Err(_) => {
+                let backoff = self.cost_cache_backoff.max(INITIAL_BACKOFF);
+                self.cost_cache_retry_after = Some(now + backoff);
+                self.cost_cache_backoff = (backoff * 2).min(MAX_BACKOFF);
+                self.idle_since = None;
             }
         }
     }

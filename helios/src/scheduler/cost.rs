@@ -711,11 +711,18 @@ pub(super) struct ActionCosts {
     mixed_context_slopes: Vec<(usize, usize, usize, f64, u64)>,
     now_ns: u64,
     ttl_ns: u64,
+    /// Monotonic counter incremented on every measured observation update (EMA, prefill, bin-0/1)
+    /// so idle cost-cache flushes persist refinements even when measured entry count is unchanged.
+    revision: u64,
 }
 
 impl ActionCosts {
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn cost_revision(&self) -> u64 {
+        self.revision
     }
 
     #[cfg(test)]
@@ -853,7 +860,7 @@ impl ActionCosts {
         estimate.nanos
     }
 
-    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+    #[cfg(test)]
     pub(super) fn measured_duration_count(&self) -> usize {
         self.entries
             .iter()
@@ -1426,26 +1433,34 @@ impl ActionCosts {
         }
         if let Some(&index) = self.index.get(&key) {
             let estimate = &mut self.entries[index].1;
-            let fresh = estimate.fresh(self.now_ns, self.ttl_ns);
+            let (fresh, already_measured) = if key.kind == GraphKind::Speculative {
+                let bin = spec_bin.min(1);
+                (
+                    estimate.spec_bin_fresh(bin, self.now_ns, self.ttl_ns),
+                    estimate.spec_bin_nanos[bin] > 0,
+                )
+            } else {
+                (estimate.fresh(self.now_ns, self.ttl_ns), estimate.nanos > 0)
+            };
             // Never let a cold lazy-graph rebuild perturb an already-measured fresh steady-state
             // cost model; still allow cold discovery (`nanos == 0`) or stale refresh (`!fresh`)
-            // using the skew-free `gpu_ns.min()` above.
-            if timing.cold_graph_build && estimate.nanos > 0 && fresh {
+            // using the skew-free `gpu_ns.min()` above (per context bin for Speculative graphs).
+            if timing.cold_graph_build && already_measured && fresh {
                 return;
             }
+            let mut spec_confirmed: Option<(usize, u64)> = None;
             if let Some(model) = estimate.prefill.as_mut() {
                 let (work, start_position) = prefill.unwrap_or((key.tokens, 0));
                 estimate.nanos = model.observe(sample, work, start_position, fresh);
                 estimate.state = ObservationState::Confirmed;
+                estimate.observed_at_ns = self.now_ns;
             } else if key.kind == GraphKind::Speculative {
                 let bin = spec_bin.min(1);
-                let bin_fresh = estimate.spec_bin_fresh(bin, self.now_ns, self.ttl_ns);
+                let bin_fresh = fresh;
                 let bin_state = estimate.spec_bin_state[bin];
                 let bin_prev = estimate.spec_bin_nanos[bin];
                 let (keep_window, next_state) =
-                    if bin_state == ObservationState::StaleSingleSample
-                        || estimate.state == ObservationState::StaleSingleSample
-                    {
+                    if bin_state == ObservationState::StaleSingleSample {
                         (false, ObservationState::Confirmed)
                     } else if !bin_fresh {
                         (false, ObservationState::SingleSample)
@@ -1463,17 +1478,26 @@ impl ActionCosts {
                 estimate.spec_bin_observed_at_ns[bin] = self.now_ns;
                 estimate.spec_bin_state[bin] = next_state;
                 estimate.last_spec_bin = bin;
-                estimate.nanos = median;
-                estimate.state = next_state;
+                // Wave 31 FC-M2: Keep `estimate.nanos` anchored to shallow context bin 0 once
+                // bin 0 has been observed so deep (>=64K) bin-1 samples never leak into
+                // `packed_round_durations` / `packed_round_shapes` / `duration_key`.
+                if bin == 0 || estimate.spec_bin_nanos[0] == 0 {
+                    estimate.nanos = median;
+                    estimate.state = next_state;
+                    estimate.observed_at_ns = self.now_ns;
+                }
+                if next_state == ObservationState::Confirmed {
+                    spec_confirmed = Some((bin, median));
+                }
             } else {
                 estimate.nanos = estimate.replays.observe(sample, fresh);
                 estimate.state = ObservationState::Confirmed;
+                estimate.observed_at_ns = self.now_ns;
             }
-            estimate.observed_at_ns = self.now_ns;
             estimate.seeded = false;
-            let warm_nanos = estimate.nanos;
-            if estimate.state == ObservationState::Confirmed && key.kind == GraphKind::Speculative {
-                self.mark_cold_siblings_stale(key, warm_nanos, spec_bin.min(1));
+            self.revision = self.revision.wrapping_add(1);
+            if let Some((bin, warm_nanos)) = spec_confirmed {
+                self.mark_cold_siblings_stale(key, warm_nanos, bin);
             }
             self.refresh_packed_durations();
             if key.kind.is_prefill() || key.kind == GraphKind::Mixed {
@@ -1500,47 +1524,36 @@ impl ActionCosts {
                 && other_key.packed <= warm_key.packed
                 && (other_key.tokens < warm_key.tokens || other_key.packed < warm_key.packed);
             if other.seeded {
-                if strictly_narrower && other.nanos > warm_nanos {
+                if bin == 0 && strictly_narrower && other.nanos > warm_nanos {
                     other.nanos = warm_nanos;
                 }
                 continue;
             }
-            // If the sibling's active estimate came from the other context bin, do not let
-            // deep (>=64K) samples invalidate shallow (<64K) baselines; when shifting back to
-            // a bin where the sibling already has a baseline, restore it clamped to `warm_nanos`.
-            if other.last_spec_bin != bin {
-                if strictly_narrower && other.nanos > warm_nanos {
-                    if other.spec_bin_nanos[bin] > 0 {
-                        other.nanos = other.spec_bin_nanos[bin].min(warm_nanos);
-                        other.last_spec_bin = bin;
-                    } else if bin == 0 {
-                        other.nanos = warm_nanos;
-                    }
-                }
+            if !other.spec_bin_fresh(bin, now_ns, ttl_ns) {
                 continue;
             }
-            if !other.fresh(now_ns, ttl_ns) {
-                continue;
-            }
-            let anomalous = match other.state {
+            let other_nanos = other.spec_bin_nanos[bin];
+            let anomalous = match other.spec_bin_state[bin] {
                 ObservationState::SingleSample => {
                     if other_key.tokens <= warm_key.tokens && other_key.packed <= warm_key.packed {
-                        other.nanos > warm_nanos
+                        other_nanos > warm_nanos
                     } else {
-                        u128::from(other.nanos) * 4 > u128::from(warm_nanos) * 5
+                        u128::from(other_nanos) * 4 > u128::from(warm_nanos) * 5
                     }
                 }
                 ObservationState::Confirmed if strictly_narrower => {
-                    u128::from(other.nanos) * 50 > u128::from(warm_nanos) * 51
+                    u128::from(other_nanos) * 50 > u128::from(warm_nanos) * 51
                 }
                 _ => false,
             };
             if anomalous {
-                other.state = ObservationState::StaleSingleSample;
                 other.spec_bin_state[bin] = ObservationState::StaleSingleSample;
-                if strictly_narrower && other.nanos > warm_nanos {
-                    other.nanos = warm_nanos;
+                if strictly_narrower && other_nanos > warm_nanos {
                     other.spec_bin_nanos[bin] = warm_nanos;
+                }
+                if bin == 0 || other.spec_bin_nanos[0] == 0 {
+                    other.state = other.spec_bin_state[bin];
+                    other.nanos = other.spec_bin_nanos[bin];
                 }
             }
         }

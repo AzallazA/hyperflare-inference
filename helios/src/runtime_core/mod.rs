@@ -210,6 +210,8 @@ pub struct NativeResources {
     kernel_stack: std::result::Result<(u64, String), String>,
     #[cfg(windows)]
     host_mappings: Vec<(u64, usize)>,
+    #[cfg(unix)]
+    pre_mapped_host: HashMap<String, (u64, usize)>,
     green_partition: Option<persistent_worker::GreenContextPartition>,
     persistent_worker: Option<Arc<persistent_worker::PersistentWorkerRuntime>>,
 }
@@ -518,8 +520,11 @@ impl NativeResources {
     /// CUDA's memory and execution contracts, including any mapped host access.
     /// Cooperative kernels must tolerate fewer worker CTAs in the largest grid dimension.
     /// This method makes the owner's context current on the calling thread.
-    pub unsafe fn load(authorized: AuthorizedCore, ordinal: i32) -> Result<Self> {
+    pub unsafe fn load(mut authorized: AuthorizedCore, ordinal: i32) -> Result<Self> {
         authorized.require_loadable()?;
+        if let Some(pending) = authorized.take_pending_verification() {
+            pending.finish(None)?;
+        }
         let (archive, mut index) = match authorized.kind {
             protection::AuthorizedKind::Legacy { archive, index } => (archive, index),
             protection::AuthorizedKind::Payload(payload) => {
@@ -763,6 +768,8 @@ impl NativeResources {
                 kernel_stack: Err("kernels are not prepared".into()),
                 #[cfg(windows)]
                 host_mappings: Vec::new(),
+                #[cfg(unix)]
+                pre_mapped_host: HashMap::new(),
                 green_partition: None,
                 persistent_worker: None,
             };
@@ -872,6 +879,49 @@ impl NativeResources {
         Ok(())
     }
 
+    #[cfg(unix)]
+    unsafe fn reserve_mapped_host(&mut self, core: &Core) -> Result<()> {
+        for allocation in &core.allocations {
+            if allocation.sizing.is_some()
+                || !matches!(allocation.memory, Memory::MappedHost)
+                || self.pre_mapped_host.contains_key(&allocation.name)
+                || self
+                    .allocations
+                    .get(&allocation.name)
+                    .is_some_and(|a| a.nbytes > 0)
+            {
+                continue;
+            }
+            let Some(address) = allocation.address else {
+                continue;
+            };
+            let mapped = unsafe {
+                libc::mmap(
+                    address as Handle,
+                    allocation.nbytes,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if mapped != address as Handle {
+                if mapped != libc::MAP_FAILED {
+                    unsafe {
+                        libc::munmap(mapped, allocation.nbytes);
+                    }
+                }
+                return Err(invalid(format!(
+                    "host address collision at {address:#x}: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            self.pre_mapped_host
+                .insert(allocation.name.clone(), (address, allocation.nbytes));
+        }
+        Ok(())
+    }
+
     unsafe fn allocate(&mut self, core: &Core, phase: &Phase) -> Result<()> {
         #[cfg(windows)]
         if self.host_mappings.is_empty() {
@@ -972,22 +1022,38 @@ impl NativeResources {
                         Memory::MappedHost => {
                             #[cfg(unix)]
                             {
-                                let mapped = libc::mmap(
-                                    address as Handle,
-                                    allocation.nbytes,
-                                    libc::PROT_READ | libc::PROT_WRITE,
-                                    libc::MAP_PRIVATE
-                                        | libc::MAP_ANONYMOUS
-                                        | libc::MAP_FIXED_NOREPLACE,
-                                    -1,
-                                    0,
-                                );
-                                if mapped != address as Handle {
-                                    return Err(invalid(format!(
-                                        "host address collision at {address:#x}: {}",
-                                        std::io::Error::last_os_error()
-                                    )));
-                                }
+                                let mapped = if let Some((pre_addr, pre_bytes)) =
+                                    self.pre_mapped_host.remove(&allocation.name)
+                                {
+                                    if pre_addr != address || pre_bytes != allocation.nbytes {
+                                        libc::munmap(pre_addr as Handle, pre_bytes);
+                                        return Err(invalid(format!(
+                                            "pre-mapped host range mismatch at {address:#x}"
+                                        )));
+                                    }
+                                    pre_addr as Handle
+                                } else {
+                                    let mapped = libc::mmap(
+                                        address as Handle,
+                                        allocation.nbytes,
+                                        libc::PROT_READ | libc::PROT_WRITE,
+                                        libc::MAP_PRIVATE
+                                            | libc::MAP_ANONYMOUS
+                                            | libc::MAP_FIXED_NOREPLACE,
+                                        -1,
+                                        0,
+                                    );
+                                    if mapped != address as Handle {
+                                        if mapped != libc::MAP_FAILED {
+                                            libc::munmap(mapped, allocation.nbytes);
+                                        }
+                                        return Err(invalid(format!(
+                                            "host address collision at {address:#x}: {}",
+                                            std::io::Error::last_os_error()
+                                        )));
+                                    }
+                                    mapped
+                                };
                                 // Registration does not pin host memory for an integrated GPU, and a
                                 // swapped-out page turns each GPU access during replay into a fault.
                                 if self.integrated && libc::mlock(mapped, allocation.nbytes) != 0 {
@@ -2429,6 +2495,10 @@ impl NativeResources {
             #[cfg(windows)]
             for (address, bytes) in self.host_mappings.drain(..).rev() {
                 (self.driver.unmap)(address, bytes);
+            }
+            #[cfg(unix)]
+            for (_, (address, bytes)) in self.pre_mapped_host.drain() {
+                libc::munmap(address as Handle, bytes);
             }
             self.persistent_worker = None;
             if had_previous && previous != self.context {

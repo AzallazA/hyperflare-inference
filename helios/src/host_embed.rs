@@ -208,7 +208,22 @@ pub(crate) fn resolve_graph_layout_with_peers(
     world: usize,
     peer_copy_bytes: Option<&[usize]>,
 ) -> Result<GraphLayout> {
+    if let Some(peers) = peer_copy_bytes
+        && (peers.len() != world || rank >= world || peers[rank] != copy_bytes)
+    {
+        return Err(manifest_err(format!(
+            "host_embed_stage peer copy table mismatch for rank {rank}/{world}"
+        )));
+    }
+    let all_peers_equal = peer_copy_bytes.is_none_or(|peers| {
+        peers.len() == world && peers.iter().all(|&b| b == copy_bytes)
+    });
     if copy_bytes == 0 {
+        if !all_peers_equal {
+            return Err(manifest_err(
+                "host_embed_stage copy size is zero on one rank but nonzero on a peer rank",
+            ));
+        }
         return Ok(GraphLayout::None);
     }
     if row_bytes == 0 || !copy_bytes.is_multiple_of(row_bytes) {
@@ -222,14 +237,11 @@ pub(crate) fn resolve_graph_layout_with_peers(
             "host_embed_stage copy rows ({copy_rows}) exceed stage capacity ({max_stage_rows})"
         )));
     }
-    if copy_rows == token_capacity {
+    if all_peers_equal && copy_rows == token_capacity {
         return Ok(GraphLayout::Full {
             rows: token_capacity,
         });
     }
-    let all_peers_equal = peer_copy_bytes.is_none_or(|peers| {
-        peers.len() == world && peers.iter().all(|&b| b == copy_bytes)
-    });
     if world > 1
         && all_peers_equal
         && token_capacity.is_multiple_of(2 * world)
@@ -495,9 +507,18 @@ impl InputMirror {
         if let Some(dtype) = self.token_dtype {
             let elem = dtype.size();
             for upload in uploads.iter().filter(|u| u.buffer == "token_ids") {
+                if elem == 0 || !upload.offset.is_multiple_of(elem) {
+                    continue;
+                }
                 let base = upload.offset / elem;
+                if base >= self.token_ids.len() {
+                    continue;
+                }
                 let count = upload.bytes.len() / elem;
-                let end = (base + count).min(self.token_ids.len());
+                let end = base
+                    .checked_add(count)
+                    .unwrap_or(self.token_ids.len())
+                    .min(self.token_ids.len());
                 for (i, dst) in self.token_ids[base..end].iter_mut().enumerate() {
                     if let Some(v) = read_int_le(upload.bytes, dtype, i) {
                         *dst = v;
@@ -511,10 +532,19 @@ impl InputMirror {
         if let Some(dtype) = self.query_lengths_dtype {
             let elem = dtype.size();
             for upload in uploads.iter().filter(|u| u.buffer == "query_lengths") {
-                saw_query_lengths = true;
+                if elem == 0 || !upload.offset.is_multiple_of(elem) {
+                    continue;
+                }
                 let base = upload.offset / elem;
+                if base >= self.query_lengths.len() {
+                    continue;
+                }
+                saw_query_lengths = true;
                 let count = upload.bytes.len() / elem;
-                let end = (base + count).min(self.query_lengths.len());
+                let end = base
+                    .checked_add(count)
+                    .unwrap_or(self.query_lengths.len())
+                    .min(self.query_lengths.len());
                 for (i, dst) in self.query_lengths[base..end].iter_mut().enumerate() {
                     if let Some(v) = read_int_le(upload.bytes, dtype, i) {
                         *dst = v;
@@ -868,9 +898,9 @@ impl WideGatherPool {
             panicked: AtomicBool::new(false),
         });
         let mut workers = Vec::with_capacity(helper_count);
-        for helper_idx in 0..helper_count {
+        for _ in 0..helper_count {
             let s = shared.clone();
-            let chunk_idx = helper_idx + 1;
+            let chunk_idx = workers.len() + 1;
             if let Ok(handle) = thread::Builder::new()
                 .name(format!("flare-hembed-r{rank}-w{chunk_idx}"))
                 .spawn(move || {
@@ -1141,6 +1171,7 @@ fn run_worker_loop(
     let table = unsafe { std::slice::from_raw_parts(table_ptr as *const u8, table_nbytes) };
     while let Ok(job) = receiver.recv() {
         let out_bytes = job.ids.len().saturating_mul(row_bytes);
+        let mut stage_free = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             if cancelled.load(Ordering::Acquire) {
                 return Err("host embedding gather cancelled".into());
@@ -1159,6 +1190,10 @@ fn run_worker_loop(
             if wake_delay_us > 0 && job.prev_sequence > 0 {
                 sleep_cancellable(Duration::from_micros(wake_delay_us), &cancelled)?;
             }
+            if cancelled.load(Ordering::Acquire) {
+                return Err("host embedding gather cancelled".into());
+            }
+            stage_free = true;
             if out_bytes > 0 {
                 let output =
                     unsafe { std::slice::from_raw_parts_mut(stage_ptr as *mut u8, out_bytes) };
@@ -1169,7 +1204,13 @@ fn run_worker_loop(
         .unwrap_or_else(|_| Err("host embedding gather worker panicked".into()));
 
         if let Err(error) = result {
-            if out_bytes > 0 && out_bytes <= stage_nbytes {
+            // Wave 31 FC-C2: Never zero `stage_ptr` unless the GPU release wait succeeded
+            // without cancellation; otherwise the GPU may still be reading `stage_ptr`.
+            if stage_free
+                && !cancelled.load(Ordering::Acquire)
+                && out_bytes > 0
+                && out_bytes <= stage_nbytes
+            {
                 let output =
                     unsafe { std::slice::from_raw_parts_mut(stage_ptr as *mut u8, out_bytes) };
                 output.fill(0);
@@ -1185,8 +1226,14 @@ fn run_worker_loop(
 }
 
 struct ReadyFrame {
-    _word: PinnedHost,
+    word: PinnedHost,
     gpu_addr: usize,
+}
+
+impl ReadyFrame {
+    fn signal(&self, generation: u32) {
+        unsafe { &*(self.word.address() as *const AtomicU32) }.store(generation, Ordering::Release);
+    }
 }
 
 /// Per-rank host-embedding CPU gather worker and CUDA transfer stream.
@@ -1248,7 +1295,7 @@ impl Transfers {
             let gpu_addr = stream.mapped_address(&word)?;
             slot.ready_ptr = word.address();
             ready_frames_vec.push(ReadyFrame {
-                _word: word,
+                word,
                 gpu_addr,
             });
         }
@@ -1351,10 +1398,13 @@ impl Transfers {
             return Ok(());
         }
         self.check_errors()?;
+        if self.sender.is_none() {
+            return Err("host embedding gather worker is closed".into());
+        }
         let frame = sequence as usize % STAGING_FRAMES;
+        let saved_state = self.states[frame];
         let generation = self.states[frame].prepare(sequence)?;
         let prev_sequence = self.last_embed_sequence;
-        self.last_embed_sequence = sequence;
 
         let mut ids = Vec::with_capacity(layout.staged_rows());
         plan_gather_ids(
@@ -1365,7 +1415,42 @@ impl Transfers {
             live,
             &mut ids,
         );
-        self.sender
+
+        // Wave 31 FC-H3: Enqueue CUDA stream waits/writes before mutating `last_embed_sequence`
+        // or sending `GatherJob`, rolling back cleanly on any CUDA or channel error so the worker
+        // never blocks on an un-enqueued `stream_free_word` and the GPU stream never deadlocks.
+        // SAFETY: `stream_free_word` (when present), `ready_frames[frame]`, and `ready_event`
+        // remain owned until `drain()` / `Drop` synchronizes `self.stream`.
+        let wait_result = if let Some((free_gpu, _)) = &self.stream_free_word {
+            self.stream.wait(inputs_ready).and_then(|()| unsafe {
+                self.stream.write_then_wait_value(
+                    *free_gpu,
+                    sequence as u32,
+                    self.ready_frames[frame].gpu_addr,
+                    generation,
+                )
+            })
+        } else {
+            unsafe {
+                self.stream
+                    .wait_value(self.ready_frames[frame].gpu_addr, generation)
+            }
+        };
+        if let Err(err) = wait_result {
+            self.states[frame] = saved_state;
+            return Err(err);
+        }
+        // SAFETY: `ready_event` remains owned until drain completes.
+        if let Err(err) = unsafe { self.stream.record_borrowed(self.ready_event) } {
+            // A `wait_value` on `ready_frames[frame]` is already enqueued on `self.stream`:
+            // release it and cancel so teardown `stream.synchronize()` cannot hang.
+            self.ready_frames[frame].signal(generation);
+            self.states[frame] = saved_state;
+            self.cancelled.store(true, Ordering::Release);
+            return Err(err);
+        }
+        if let Err(_) = self
+            .sender
             .as_ref()
             .ok_or("host embedding gather worker is closed")?
             .send(GatherJob {
@@ -1375,32 +1460,13 @@ impl Transfers {
                 prev_sequence,
                 ids,
             })
-            .map_err(|_| "host embedding gather worker disconnected")?;
-
-        // SAFETY: `stream_free_word` (when present), `ready_frames[frame]`, and `ready_event`
-        // remain owned until `drain()` synchronizes `self.stream`.
-        if let Some((free_gpu, _)) = &self.stream_free_word {
-            self.stream.wait(inputs_ready)?;
-            unsafe {
-                self.stream.write_then_wait_value(
-                    *free_gpu,
-                    sequence as u32,
-                    self.ready_frames[frame].gpu_addr,
-                    generation,
-                )?;
-            }
-        } else {
-            unsafe {
-                self.stream
-                    .wait_value(self.ready_frames[frame].gpu_addr, generation)?;
-            }
+        {
+            self.ready_frames[frame].signal(generation);
+            self.states[frame] = saved_state;
+            self.cancelled.store(true, Ordering::Release);
+            return Err("host embedding gather worker disconnected".into());
         }
-        // SAFETY: `ready_event` remains owned until drain completes.
-        unsafe {
-            // The consuming graph is launched on `model` immediately after this call, before
-            // any subsequent submission can re-record `ready_event`.
-            self.stream.record_borrowed(self.ready_event)?;
-        }
+        self.last_embed_sequence = sequence;
         Ok(())
     }
 
@@ -1439,6 +1505,9 @@ impl Drop for Transfers {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        // Wave 31 FC-C2: Ensure the CUDA transfer stream has completed all memory ops
+        // referencing `ready_frames` and `stream_free_word` before dropping their PinnedHost.
+        let _ = self.stream.synchronize();
     }
 }
 
@@ -1815,9 +1884,11 @@ mod tests {
         handle.join().unwrap();
 
         // Ready flag MUST still be signaled so CUDA stream drain never hangs!
+        // Wave 31 FC-C2: Because `wait_consumed_i64` exited early due to cancellation before
+        // the GPU released `stage`, the worker must NOT overwrite `stage` with zeros.
         assert_eq!(ready[1].load(Ordering::Acquire), 7);
         assert!(errors[1].lock().unwrap().is_some());
-        assert!(stage.iter().all(|&b| b == 0));
+        assert!(stage.iter().all(|&b| b == 0xFF));
     }
 
     #[test]

@@ -27,7 +27,7 @@ use read_ahead::Advisory;
 use std::fmt::Write;
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
@@ -895,6 +895,9 @@ struct HostTarget {
     /// strictly after `cuStreamWaitEvent(inputs_ready)` so the CPU reader never overwrites
     /// buffers still consumed by the previous GPU frame.
     free_word: Arc<PinnedHost>,
+    /// Set on `Transfers::drop` before draining in-flight deliveries so any reader spinning
+    /// on `free_word` exits immediately instead of blocking or touching unmapped memory.
+    retired: Arc<AtomicBool>,
 }
 
 /// CPU-visible pointers for one registered host target (decoupled from `PinnedHost` so
@@ -917,11 +920,31 @@ impl HostTarget {
     }
 }
 
+struct DeliveryGuard<'a> {
+    targets: &'a HostTargets,
+}
+
+impl Drop for DeliveryGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .targets
+            .active_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.targets.idle_cv.notify_all();
+        }
+    }
+}
+
 /// Shared registry of per-rank `MAPPED_HOST` destinations for one Engram layer.
 pub(super) struct HostTargets {
     per_rank: bool,
     any_registered: AtomicBool,
     ranks: Mutex<Vec<Option<HostTarget>>>,
+    active_deliveries: Mutex<usize>,
+    idle_cv: Condvar,
 }
 
 impl HostTargets {
@@ -930,6 +953,8 @@ impl HostTargets {
             per_rank,
             any_registered: AtomicBool::new(false),
             ranks: Mutex::new(vec![None; ranks]),
+            active_deliveries: Mutex::new(0),
+            idle_cv: Condvar::new(),
         }
     }
 
@@ -939,40 +964,81 @@ impl HostTargets {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if rank < slots.len() {
+            if let Some(prev) = slots[rank].take() {
+                prev.retired.store(true, Ordering::Release);
+            }
             slots[rank] = Some(target);
             self.any_registered.store(true, Ordering::Release);
         }
     }
 
-    fn unregister(&self, rank: usize) {
-        let mut slots = self
-            .ranks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if rank < slots.len() {
-            slots[rank] = None;
+    fn unregister_and_drain(&self, rank: usize) {
+        let removed = {
+            let mut slots = self
+                .ranks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = if rank < slots.len() {
+                slots[rank].take()
+            } else {
+                None
+            };
             let any = slots.iter().any(Option::is_some);
             self.any_registered.store(any, Ordering::Release);
+            prev
+        };
+        if let Some(target) = removed {
+            target.retired.store(true, Ordering::Release);
+        }
+        let mut active = self
+            .active_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active > 0 {
+            active = self
+                .idle_cv
+                .wait(active)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 
-    fn snapshot(&self, lane: usize) -> Vec<HostTarget> {
+    fn begin_delivery(&self, lane: usize) -> Option<(Vec<HostTarget>, DeliveryGuard<'_>)> {
         if !self.any_registered.load(Ordering::Acquire) {
-            return Vec::new();
+            return None;
         }
-        let slots = self
-            .ranks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.per_rank {
-            slots.get(lane).and_then(Clone::clone).into_iter().collect()
-        } else {
-            slots.iter().filter_map(Clone::clone).collect()
+        {
+            let mut active = self
+                .active_deliveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *active += 1;
         }
+        let guard = DeliveryGuard { targets: self };
+        let targets: Vec<HostTarget> = {
+            let slots = self
+                .ranks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.per_rank {
+                slots.get(lane).and_then(Clone::clone).into_iter().collect()
+            } else {
+                slots.iter().filter_map(Clone::clone).collect()
+            }
+        };
+        if targets.is_empty() {
+            drop(guard);
+            return None;
+        }
+        Some((targets, guard))
     }
 }
 
-fn wait_host_target_free(free_word_ptr: usize, sequence: u64, stop: &AtomicBool) -> Result<()> {
+fn wait_host_target_free(
+    free_word_ptr: usize,
+    sequence: u64,
+    stop: &AtomicBool,
+    retired: Option<&AtomicBool>,
+) -> Result<()> {
     let expected = sequence as u32;
     let flag = unsafe { &*(free_word_ptr as *const AtomicU32) };
     let mut spins = 0u32;
@@ -982,7 +1048,7 @@ fn wait_host_target_free(free_word_ptr: usize, sequence: u64, stop: &AtomicBool)
         if seen != 0 && (seen.wrapping_sub(expected) as i32) >= 0 {
             return Ok(());
         }
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || retired.is_some_and(|r| r.load(Ordering::Acquire)) {
             return Err("n-gram request cancelled".into());
         }
         if spins < SPIN_ROUNDS {
@@ -994,8 +1060,29 @@ fn wait_host_target_free(free_word_ptr: usize, sequence: u64, stop: &AtomicBool)
     }
 }
 
+#[cfg(test)]
 fn deliver_to_host_targets_ptrs(
     targets: &[HostTargetPtrs],
+    sequence: u64,
+    weights_bytes: usize,
+    scales_bytes: usize,
+    staging_output: &[u8],
+    stop: &AtomicBool,
+) -> Result<()> {
+    deliver_to_host_targets_ptrs_checked(
+        targets,
+        &[],
+        sequence,
+        weights_bytes,
+        scales_bytes,
+        staging_output,
+        stop,
+    )
+}
+
+fn deliver_to_host_targets_ptrs_checked(
+    targets: &[HostTargetPtrs],
+    retired: &[&AtomicBool],
     sequence: u64,
     weights_bytes: usize,
     scales_bytes: usize,
@@ -1011,7 +1098,7 @@ fn deliver_to_host_targets_ptrs(
     if staging_output.len() < required {
         return Err("Engram staging output smaller than plane delivery extents".into());
     }
-    for target in targets {
+    for (idx, target) in targets.iter().enumerate() {
         if let Some((_, cap)) = target.weights {
             if weights_bytes > cap {
                 return Err("Engram mapped-host weights buffer smaller than staged rows".into());
@@ -1022,7 +1109,7 @@ fn deliver_to_host_targets_ptrs(
                 return Err("Engram mapped-host scales buffer smaller than staged rows".into());
             }
         }
-        wait_host_target_free(target.free_word_ptr, sequence, stop)?;
+        wait_host_target_free(target.free_word_ptr, sequence, stop, retired.get(idx).copied())?;
         unsafe {
             if let Some((dst, _)) = target.weights {
                 if weights_bytes > 0 {
@@ -1075,6 +1162,7 @@ fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) ->
     a_start < b_end && b_start < a_end
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn gather_and_deliver_ptrs(
     reader: &mut reader::Reader,
@@ -1085,6 +1173,34 @@ fn gather_and_deliver_ptrs(
     sequence: u64,
     stop: &AtomicBool,
     direct_host: bool,
+) -> Result<bool> {
+    let mut direct_host_used = false;
+    gather_and_deliver_ptrs_checked(
+        reader,
+        planes,
+        ids,
+        staging_output,
+        targets,
+        &[],
+        sequence,
+        stop,
+        direct_host,
+        &mut direct_host_used,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_and_deliver_ptrs_checked(
+    reader: &mut reader::Reader,
+    planes: &[Plane; 2],
+    ids: &[i64],
+    staging_output: &mut [u8],
+    targets: &[HostTargetPtrs],
+    retired: &[&AtomicBool],
+    sequence: u64,
+    stop: &AtomicBool,
+    direct_host: bool,
+    direct_host_used: &mut bool,
 ) -> Result<bool> {
     let weights_bytes = ids
         .len()
@@ -1102,6 +1218,7 @@ fn gather_and_deliver_ptrs(
         && let [target] = targets
         && let (Some((w_dst, w_cap)), Some((s_dst, s_cap))) = (target.weights, target.scales)
     {
+        *direct_host_used = true;
         let required = weights_bytes
             .checked_add(scales_bytes)
             .ok_or("Engram host delivery size overflow")?;
@@ -1119,16 +1236,23 @@ fn gather_and_deliver_ptrs(
             && (scales_bytes == 0 || s_dst != 0)
             && !ranges_overlap(w_dst, weights_bytes, s_dst, scales_bytes);
         if ptrs_valid {
-            if stop.load(Ordering::Acquire) {
+            if stop.load(Ordering::Acquire)
+                || retired.first().is_some_and(|r| r.load(Ordering::Acquire))
+            {
                 return Err("n-gram request cancelled".into());
             }
-            wait_host_target_free(target.free_word_ptr, sequence, stop)?;
+            wait_host_target_free(
+                target.free_word_ptr,
+                sequence,
+                stop,
+                retired.first().copied(),
+            )?;
             let out_weights = if weights_bytes == 0 {
                 &mut [][..]
             } else {
                 // SAFETY: `wait_host_target_free` observed the GPU release fence for `sequence`,
                 // capacities and non-overlap were validated above, and the target remains live
-                // until the reader signals `staging.ready`.
+                // until the reader signals `staging.ready` and drops its `DeliveryGuard`.
                 unsafe { std::slice::from_raw_parts_mut(w_dst as *mut u8, weights_bytes) }
             };
             let out_scales = if scales_bytes == 0 {
@@ -1137,20 +1261,38 @@ fn gather_and_deliver_ptrs(
                 // SAFETY: Same lifetime, ownership, and non-overlap invariants as `out_weights`.
                 unsafe { std::slice::from_raw_parts_mut(s_dst as *mut u8, scales_bytes) }
             };
-            let pending = reader.gather_resident_split_with_sequence(
-                planes,
-                ids,
-                out_weights,
-                out_scales,
-                sequence,
-            )?;
-            std::sync::atomic::fence(Ordering::Release);
-            return Ok(pending);
+            // Wave 31 FC-H5: Zero `out_weights`/`out_scales` on gather failure/panic ONLY
+            // after `wait_host_target_free` succeeded (never touching unused `staging_output`
+            // and never racing with GPU reads if the wait failed/cancelled).
+            let gather_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                reader.gather_resident_split_with_sequence(
+                    planes,
+                    ids,
+                    out_weights,
+                    out_scales,
+                    sequence,
+                )
+            }))
+            .unwrap_or_else(|_| Err("Engram reader panicked".into()));
+            return match gather_result {
+                Ok(pending) => {
+                    std::sync::atomic::fence(Ordering::Release);
+                    Ok(pending)
+                }
+                Err(error) => {
+                    out_weights.fill(0);
+                    out_scales.fill(0);
+                    std::sync::atomic::fence(Ordering::Release);
+                    Err(error)
+                }
+            };
         }
+        *direct_host_used = false;
     }
     let pending = reader.gather_into_output_with_sequence(planes, ids, staging_output, sequence)?;
-    deliver_to_host_targets_ptrs(
+    deliver_to_host_targets_ptrs_checked(
         targets,
+        retired,
         sequence,
         weights_bytes,
         scales_bytes,
@@ -1170,41 +1312,50 @@ fn gather_and_deliver(
     lane: usize,
     sequence: u64,
     stop: &AtomicBool,
+    direct_host_used: &mut bool,
 ) -> Result<bool> {
-    let targets = registry.snapshot(lane);
     let direct_host = direct_host_gather_enabled();
-    match targets.as_slice() {
-        [] => gather_and_deliver_ptrs(
+    let Some((targets, _guard)) = registry.begin_delivery(lane) else {
+        return gather_and_deliver_ptrs_checked(
             reader,
             planes,
             ids,
             staging_output,
             &[],
+            &[],
             sequence,
             stop,
             direct_host,
-        ),
-        [single] => gather_and_deliver_ptrs(
+            direct_host_used,
+        );
+    };
+    match targets.as_slice() {
+        [single] => gather_and_deliver_ptrs_checked(
             reader,
             planes,
             ids,
             staging_output,
             &[single.ptrs()],
+            &[single.retired.as_ref()],
             sequence,
             stop,
             direct_host,
+            direct_host_used,
         ),
         many => {
             let ptrs: Vec<HostTargetPtrs> = many.iter().map(HostTarget::ptrs).collect();
-            gather_and_deliver_ptrs(
+            let retired: Vec<&AtomicBool> = many.iter().map(|t| t.retired.as_ref()).collect();
+            gather_and_deliver_ptrs_checked(
                 reader,
                 planes,
                 ids,
                 staging_output,
                 &ptrs,
+                &retired,
                 sequence,
                 stop,
                 direct_host,
+                direct_host_used,
             )
         }
     }
@@ -1270,6 +1421,7 @@ fn serve(
     let output = unsafe {
         std::slice::from_raw_parts_mut(buffers.data.address() as *mut u8, rows * row_bytes)
     };
+    let mut direct_host_used = false;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if stop.load(Ordering::Acquire) {
             return Err("n-gram request cancelled".into());
@@ -1284,13 +1436,19 @@ fn serve(
             job.lane,
             job.sequence,
             stop,
+            &mut direct_host_used,
         )
     }))
     .unwrap_or_else(|_| Err("Engram reader panicked".into()));
     let has_pending_misses = match result {
         Ok(pending) => pending,
         Err(error) => {
-            output.fill(0);
+            // In `direct_host` mode, `gather_and_deliver_ptrs_checked` already zeroed
+            // `out_weights`/`out_scales` if and only if `wait_host_target_free` succeeded;
+            // do not touch unused `staging_output`.
+            if !direct_host_used {
+                output.fill(0);
+            }
             *buffers
                 .error
                 .lock()
@@ -1462,12 +1620,30 @@ impl Shared {
                     );
                 }
                 let mut readers = Vec::with_capacity(handles.len());
+                let mut first_err: Option<Error> = None;
                 for handle in handles {
-                    readers.push(
-                        handle
-                            .join()
-                            .map_err(|_| "Engram table loader panicked")??,
-                    );
+                    match handle.join() {
+                        Ok(Ok(reader)) => readers.push(reader),
+                        Ok(Err(err)) => {
+                            if let Some(c) = cancel {
+                                c.store(true, Ordering::Release);
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(c) = cancel {
+                                c.store(true, Ordering::Release);
+                            }
+                            if first_err.is_none() {
+                                first_err = Some("Engram table loader panicked".into());
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
                 }
                 Ok(readers)
             })?
@@ -1783,6 +1959,7 @@ impl Shared {
                                             rows * row_bytes,
                                         )
                                     };
+                                    let mut direct_host_used = false;
                                     let result = std::panic::catch_unwind(
                                         std::panic::AssertUnwindSafe(|| {
                                             if stop.load(Ordering::Acquire) {
@@ -1798,6 +1975,7 @@ impl Shared {
                                                 job.lane,
                                                 job.sequence,
                                                 &stop,
+                                                &mut direct_host_used,
                                             )
                                         }),
                                     )
@@ -1810,7 +1988,9 @@ impl Shared {
                                             pending
                                         }
                                         Err(error) => {
-                                            output.fill(0);
+                                            if !direct_host_used {
+                                                output.fill(0);
+                                            }
                                             *buffers
                                                 .error
                                                 .lock()
@@ -2033,9 +2213,15 @@ impl Drop for Transfers {
     fn drop(&mut self) {
         for (i, transfer) in self.layers.iter().enumerate() {
             if transfer.host_free.is_some() {
-                let _ = transfer.stream.synchronize();
+                let sync_ok = transfer.stream.synchronize().is_ok();
                 if let Some(layer) = self.binding.shared.layers.get(i) {
-                    layer.host_targets.unregister(self.binding.rank);
+                    if !sync_ok {
+                        // Wave 31 FC-H5: On synchronize error, cancel the layer reader
+                        // so any in-flight wait exits promptly before draining deliveries.
+                        layer.cancelled.store(true, Ordering::Release);
+                        layer.wake();
+                    }
+                    layer.host_targets.unregister_and_drain(self.binding.rank);
                 }
             }
         }
@@ -2132,6 +2318,7 @@ impl Transfers {
                         weights: weights_host_addr.map(|addr| (addr, weights_buf.nbytes)),
                         scales: scales_host_addr.map(|addr| (addr, scales_buf.nbytes)),
                         free_word: Arc::clone(&free_word),
+                        retired: Arc::new(AtomicBool::new(false)),
                     },
                 );
                 Some((free_gpu, free_word))
