@@ -276,6 +276,7 @@ impl RankCodec {
                             page_offset += chunk.len();
                             let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
                                 copy_gate,
+                                Direction::Out,
                                 &gpu.codec,
                                 |guard, ce| {
                                     let start = Instant::now();
@@ -366,6 +367,7 @@ impl RankCodec {
                         };
                         let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
                             copy_gate,
+                            Direction::Out,
                             &gpu.codec,
                             |guard, ce| {
                                 let start = Instant::now();
@@ -405,8 +407,11 @@ impl RankCodec {
                         stored_rank: rank as u32,
                         ..Default::default()
                     };
-                    let (stored_len, elapsed) =
-                        with_gpu_codec_releasing_gate(copy_gate, &gpu.codec, |guard, ce| {
+                    let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
+                        copy_gate,
+                        Direction::Out,
+                        &gpu.codec,
+                        |guard, ce| {
                             let start = Instant::now();
                             let res = guard.encode_from_device_with_release(
                                 &self.cpu.gpu_row,
@@ -932,17 +937,18 @@ fn partition_restore_pages(
     runs
 }
 
-/// Acquires `CopyEngineGate::enter_offload_batch` before locking the GPU codec mutex so
-/// background capture threads waiting on active peer-copy graphs never hold the codec mutex
-/// and all GPU codec callers share one lock order. Passes the gate lease to `f` so capture
-/// paths can release `CopyEngineGate` immediately after D2H sync while still holding the
-/// codec mutex for CPU slab emission out of pinned staging memory.
+/// Acquires `CopyEngineGate` with the caller's transfer `direction` (`Direction::In` urgent,
+/// `Direction::Out` background) before locking the GPU codec mutex so background capture threads
+/// waiting on active peer-copy graphs never hold the codec mutex and never preempt urgent restores.
+/// Passes the gate lease to `f` so capture paths can release `CopyEngineGate` immediately after
+/// D2H sync while still holding the codec mutex for CPU slab emission out of pinned staging memory.
 fn with_gpu_codec_releasing_gate<T, R>(
     copy_gate: Option<&TimedGate<'_>>,
+    direction: Direction,
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T, &mut Option<crate::offload::copy_gate::OffloadBatchGuard<'_>>) -> Result<R>,
 ) -> Result<R> {
-    let mut ce = copy_gate.map(TimedGate::enter_offload_batch);
+    let mut ce = copy_gate.map(|gate| gate.enter_offload_batch_for(direction));
     let mut guard = codec.lock().unwrap();
     f(&mut guard, &mut ce)
 }
@@ -955,7 +961,7 @@ fn with_gpu_codec_locked<T, R>(
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Result<R> {
-    with_gpu_codec_releasing_gate(copy_gate, codec, |guard, _ce| f(guard))
+    with_gpu_codec_releasing_gate(copy_gate, Direction::In, codec, |guard, _ce| f(guard))
 }
 
 /// Non-blocking lock helper for foreground restores: returns `None` immediately when another
@@ -1836,7 +1842,7 @@ mod tests {
         let capture = std::thread::spawn(move || {
             let timed_gate = TimedGate::new(&g);
             for batch in 0..2 {
-                with_gpu_codec_releasing_gate(Some(&timed_gate), &m, |count, ce| {
+                with_gpu_codec_releasing_gate(Some(&timed_gate), Direction::Out, &m, |count, ce| {
                     bs.fetch_add(1, Ordering::Release);
                     *count += 1;
                     // Simulated D2H sync completed: release CopyEngineGate before CPU slab memcpy.
@@ -1882,11 +1888,47 @@ mod tests {
 
         // Error before ce.take() still releases CopyEngineGate cleanly on return.
         let timed_gate = TimedGate::new(&gate);
-        let err = with_gpu_codec_releasing_gate(Some(&timed_gate), &codec_mutex, |_count, ce| {
-            assert!(ce.is_some());
-            Err::<(), _>(invalid("simulated D2H failure"))
-        });
+        let err = with_gpu_codec_releasing_gate(
+            Some(&timed_gate),
+            Direction::Out,
+            &codec_mutex,
+            |_count, ce| {
+                assert!(ce.is_some());
+                Err::<(), _>(invalid("simulated D2H failure"))
+            },
+        );
         assert!(err.is_err());
         let _peer_after_err = gate.enter_peer_graph().unwrap();
+    }
+
+    #[test]
+    fn with_gpu_codec_releasing_gate_out_uses_background_priority() {
+        // bg_peer_streak=4: urgent Direction::In yields after 1 peer entry; background
+        // Direction::Out allows up to 4 peer entries before yielding.
+        let gate = Arc::new(crate::offload::CopyEngineGate::with_bg_peer_streak(4));
+        let codec_mutex = Arc::new(Mutex::new(()));
+        let peer_guard = gate.enter_peer_graph().unwrap();
+
+        let g = Arc::clone(&gate);
+        let m = Arc::clone(&codec_mutex);
+        let bg = std::thread::spawn(move || {
+            let timed_gate = TimedGate::new(&g);
+            with_gpu_codec_releasing_gate(Some(&timed_gate), Direction::Out, &m, |_guard, ce| {
+                ce.take();
+                Ok(())
+            })
+            .unwrap();
+        });
+
+        gate.wait_offload_waiting(1, Duration::from_secs(5));
+        // Entering one additional pipelined peer graph must NOT trigger yield under Direction::Out.
+        let peer_guard2 = gate.enter_peer_graph().unwrap();
+        assert!(
+            !gate.should_yield_to_offload(),
+            "Direction::Out GPU capture must acquire background priority, not urgent Direction::In"
+        );
+        drop(peer_guard2);
+        drop(peer_guard);
+        bg.join().unwrap();
     }
 }

@@ -176,7 +176,7 @@ pub(crate) fn validate_graph_copy_spans(
 }
 
 /// Resolve one graph's [`GraphLayout`] from its validated `host_embed_stage` H2D copy byte count.
-#[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn resolve_graph_layout(
     copy_bytes: usize,
     row_bytes: usize,

@@ -1676,7 +1676,30 @@ impl ActionCosts {
     }
 
     pub fn refresh_order(&self, key: Key) -> u64 {
-        self.entry(key).map_or(0, |estimate| estimate.observed_at_ns.max(estimate.last_attempt_ns))
+        self.entry(key).map_or(0, |estimate| {
+            let observed = if key.kind == GraphKind::Speculative {
+                (0..2)
+                    .filter_map(|bin| {
+                        let (fresh, ts) = if estimate.spec_bin_nanos[bin] != 0 {
+                            (
+                                estimate.spec_bin_fresh(bin, self.now_ns, self.ttl_ns),
+                                estimate.spec_bin_observed_at_ns[bin],
+                            )
+                        } else {
+                            (
+                                estimate.fresh(self.now_ns, self.ttl_ns),
+                                estimate.observed_at_ns,
+                            )
+                        };
+                        (!fresh).then_some(ts)
+                    })
+                    .min()
+                    .unwrap_or(estimate.observed_at_ns)
+            } else {
+                estimate.observed_at_ns
+            };
+            observed.max(estimate.last_attempt_ns)
+        })
     }
 
     pub fn record_attempt(&mut self, key: Key) {
@@ -1909,7 +1932,7 @@ impl ActionCosts {
             let strictly_narrower = other_key.tokens <= warm_key.tokens
                 && other_key.packed <= warm_key.packed
                 && (other_key.tokens < warm_key.tokens || other_key.packed < warm_key.packed);
-            if other.seeded {
+            if other.seeded && (bin == 0 || other.spec_bin_nanos[bin] == 0) {
                 if strictly_narrower {
                     if bin == 0 && other.nanos > warm_nanos {
                         other.nanos = warm_nanos;
@@ -3660,6 +3683,111 @@ mod tests {
         assert!(
             (est1024 as i64 - 68 * MS as i64).abs() <= MS as i64,
             "expected upward secant ~68ms for Prefill(1024), got {est1024}"
+        );
+    }
+
+    #[test]
+    fn wave31_3_seeded_bin1_confirmation_respects_hysteresis_and_bin_aware_refresh_order() {
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+        use super::{Key, ObservationState};
+        const MS: u64 = 1_000_000;
+        let make_spec_graph = |packed: usize| GraphDescriptor {
+            name: format!("spec4x6p{packed}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 5,
+            handle: packed,
+            batch_capacity: 4,
+            token_capacity: 6,
+            packed_token_capacity: packed,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let graphs = vec![make_spec_graph(10), make_spec_graph(16)];
+        let mut costs = ActionCosts::prepared(&graphs, 6).unwrap();
+        let k10 = Key {
+            kind: GraphKind::Speculative,
+            batch: 4,
+            tokens: 6,
+            packed: 10,
+            drafts: 5,
+            prefill: 0,
+        };
+        let k16 = Key {
+            kind: GraphKind::Speculative,
+            batch: 4,
+            tokens: 6,
+            packed: 16,
+            drafts: 5,
+            prefill: 0,
+        };
+        let ttl = 60 * 1_000_000_000u64;
+        costs.advance_to(10 * 1_000_000_000, ttl);
+        // Restore shallow-context priors (`seeded = true`).
+        costs
+            .restore_durations(&[
+                (ActionCosts::persistent_key(k10), 8 * MS),
+                (ActionCosts::persistent_key(k16), 9 * MS),
+            ])
+            .unwrap();
+
+        let make_spec_step = |packed: usize, start_pos: u64| ScheduledStep {
+            draft_tokens: 5,
+            kind: GraphKind::Speculative,
+            batch_capacity: 4,
+            token_capacity: 6,
+            packed_token_capacity: packed,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle {
+                    slot: 0,
+                    generation: 1,
+                },
+                start_position: start_pos,
+                tokens: 1,
+            }],
+            requires_feedback: true,
+        };
+
+        // Confirm narrow sibling k10 in deep bin 1 (>=64K) at 10.0ms (two samples -> Confirmed).
+        // `seeded` remains true for bin 0, but `spec_bin_nanos[1] == 10.0ms` is live-confirmed.
+        costs.observe(&make_spec_step(10, 80_000), gpu_timing(10 * MS));
+        costs.observe(&make_spec_step(10, 80_000), gpu_timing(10 * MS));
+        // Confirm wider sibling k16 in bin 1 at 9.9ms (1% faster — within the 2% hysteresis band!).
+        costs.observe(&make_spec_step(16, 80_000), gpu_timing(9_900_000));
+        costs.observe(&make_spec_step(16, 80_000), gpu_timing(9_900_000));
+        let est10 = costs.entry(k10).unwrap();
+        assert_eq!(
+            est10.spec_bin_nanos[1],
+            10 * MS,
+            "live bin-1 confirmed entry within 2% hysteresis must NOT be clamped by seeded branch"
+        );
+        assert_eq!(est10.spec_bin_state[1], ObservationState::Confirmed);
+
+        // Now confirm wider sibling k16 at 9.0ms (>2% faster, 3 samples so 5-sample median = 9.0ms)
+        // -> narrow sibling k10 MUST clamp to 9.0ms and go stale.
+        costs.observe(&make_spec_step(16, 80_000), gpu_timing(9 * MS));
+        costs.observe(&make_spec_step(16, 80_000), gpu_timing(9 * MS));
+        costs.observe(&make_spec_step(16, 80_000), gpu_timing(9 * MS));
+        let est10_after = costs.entry(k10).unwrap();
+        assert_eq!(est10_after.spec_bin_nanos[1], 9 * MS);
+        assert_eq!(
+            est10_after.spec_bin_state[1],
+            ObservationState::StaleSingleSample
+        );
+
+        // Advance time so bin 1 goes stale (`observed_at = 10s`, `now = 100s`, `ttl = 60s`),
+        // then observe bin 0 freshly at `now = 100s`. `refresh_order` must reflect stale bin 1 (10s),
+        // NOT fresh bin 0 (100s).
+        costs.advance_to(100 * 1_000_000_000, ttl);
+        costs.observe(&make_spec_step(16, 1_024), gpu_timing(8 * MS));
+        assert_eq!(
+            costs.refresh_order(k16),
+            10 * 1_000_000_000,
+            "refresh_order must return stale bin-1 timestamp rather than fresh bin-0 observed_at_ns"
         );
     }
 }

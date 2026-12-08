@@ -258,6 +258,7 @@ pub(crate) mod host_wait {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn mode_label() -> &'static str {
         match active_mode() {
             WaitMode::Waitpkg => "UMONITOR/UMWAIT",

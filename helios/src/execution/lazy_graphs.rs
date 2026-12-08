@@ -59,17 +59,19 @@ pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 9;
 pub const MIN_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 4;
 pub const MAX_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 64;
 
-/// Wave 31.2 (4B-1): Base non-terminal `prefill` graphs at or below this token capacity
-/// (e.g. `prefill16`, `prefill32`, `prefill64`, `prefill128`) are pinned eager alongside
-/// `pinned_prefill` when `eager_terminal_prefill` is enabled. Each tiny prefill graph uses
-/// minimal CUDA graph exec RAM (0 MiB pool0) and eliminates cold instantiation stalls on
-/// short prompts and post-anchor `<Assistant><think>` tails.
-pub const EAGER_TINY_PREFILL_MAX_TOKENS: usize = 128;
+/// Wave 31.2/31.3 (4B-1): Base non-terminal BRRR-sized `prefill` graphs at or below this token
+/// capacity (e.g. `prefill16`, `prefill32`, `prefill64`) are pinned eager alongside
+/// `pinned_prefill` when `eager_terminal_prefill` is enabled. Keeping the cap at `64` avoids
+/// eager-instantiating full 40-layer staged `prefill128` (~6-7 MiB / ~20 KV pages + ~1.2s boot)
+/// while still guaranteeing zero cold-instantiate stall on short prompts and `<Assistant><think>`
+/// post-anchor tails.
+pub const EAGER_TINY_PREFILL_MAX_TOKENS: usize = 64;
 
 /// Wave 27 PF27-1/PF27-7: Keep the largest base `prefill` graph (`prefill18432` on DS41; falling
-/// back to the largest `terminal_prefill` when no `prefill` graph exists) and tiny base `prefill`
-/// graphs (`token_capacity <= 128`) eagerly instantiated and uploaded at startup (`1` default,
-/// `0` defer) — eliminates cold upload stalls and cost poisoning on 18K chunks and tiny tails.
+/// back to the largest `terminal_prefill` when no `prefill` graph exists) and tiny BRRR base
+/// `prefill` graphs (`token_capacity <= 64`) eagerly instantiated and uploaded at startup
+/// (`1` default, `0` defer) — eliminates cold upload stalls and cost poisoning on 18K chunks and
+/// tiny tails with 0 MiB KV regression.
 pub const LAZY_EAGER_TERMINAL_PREFILL_ENV: &str = "FLARE_LAZY_EAGER_TERMINAL_PREFILL";
 
 /// Wave 28 PF28-2: Pre-instantiate and upload the next known lazy prefill/tail bucket across all
@@ -1362,14 +1364,14 @@ mod tests {
             .collect();
         let excluded = HashSet::new();
 
-        // Wave 27 PF27-1/PF27-7 + Wave 31.2 4B-1: Pin largest non-terminal `prefill`
-        // (`prefill18432`) and tiny base `prefill` (`token_capacity <= 128`, `prefill128`) eager
-        // + V1 HotOnly speculative.
+        // Wave 27 PF27-1/PF27-7 + Wave 31.3 4B-1: Pin largest non-terminal `prefill`
+        // (`prefill18432`) and tiny BRRR `prefill` (`token_capacity <= 64`) eager; full-staged
+        // `prefill128` stays deferred (+ ~6.7 MiB KV / faster boot).
         let sel = select_deferred_graphs(&specs, &excluded, true, true, LazySpecPolicy::HotOnly);
         assert!(!sel.prefill.contains("prefill18432"));
-        assert!(!sel.prefill.contains("prefill128"));
+        assert!(sel.prefill.contains("prefill128"));
         assert!(sel.prefill.contains("prefill256"));
-        assert_eq!(sel.prefill.len(), 18);
+        assert_eq!(sel.prefill.len(), 19);
         assert!(sel.prefill.contains("terminal_prefill18432"));
         assert!(sel.prefill.contains("vision9216"));
 
@@ -1656,10 +1658,11 @@ mod tests {
         ];
 
         let sel = select_deferred_graphs(&specs, &HashSet::new(), true, true, LazySpecPolicy::HotOnly);
-        for eager in ["prefill16", "prefill32", "prefill64", "prefill128", "prefill18432"] {
+        for eager in ["prefill16", "prefill32", "prefill64", "prefill18432"] {
             assert!(!sel.prefill.contains(eager), "{eager} must stay pinned eager");
         }
         for deferred in [
+            "prefill128",
             "prefill256",
             "prefill32-split-ctx32768",
             "prefill128-split-ctx32768",

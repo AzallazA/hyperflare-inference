@@ -1739,6 +1739,7 @@ fn load_resident(file: &File, plane: Plane, private: bool) -> Result<Resident> {
     load_resident_with_progress(file, plane, private, None)
 }
 
+#[cfg(test)]
 fn load_resident_with_progress(
     file: &File,
     plane: Plane,
