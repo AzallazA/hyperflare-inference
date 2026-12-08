@@ -5,7 +5,7 @@
 """Preparation storage whose virtual addresses can be reserved by native restore."""
 
 import ctypes as C
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import math
 import json
@@ -84,7 +84,8 @@ class CoreStorage:
         self._persistent_arena = None
         self._persistent_closed = False
         self._persistent_model_owned = False
-        self._context_tokens = []
+        self._enter_stacks = []
+        self._device_constant_scope = None
         from .tensor_metadata import NumericStorage
 
         self.numeric_storage = NumericStorage()
@@ -232,6 +233,7 @@ class CoreStorage:
                     import torch
 
                     torch.cuda.synchronize(self.device)
+                    self._assert_no_pinned_transient_allocations(self._retention_pool)
                     retired_pool = True
                 self._retire_retention_pool()
                 if self.error is not None:
@@ -268,17 +270,55 @@ class CoreStorage:
         del pool
         torch.cuda.empty_cache()
 
+    def _assert_no_pinned_transient_allocations(self, pool):
+        import gc
+        import torch
+
+        pool_id = getattr(pool, "id", None)
+        if pool_id is None:
+            return
+
+        def active_blocks():
+            return [
+                (block["address"], block["requested_size"], block["state"])
+                for segment in torch.cuda.memory_snapshot(pool_id, include_traces=False)
+                for block in segment["blocks"]
+                if block["state"] != "inactive"
+            ]
+
+        pinned = active_blocks()
+        if pinned:
+            gc.collect()
+            torch.cuda.synchronize(self.device)
+            pinned = active_blocks()
+        if pinned:
+            total = sum(size for _, size, _ in pinned)
+            sample = ", ".join(
+                f"{addr:#x} ({size} B, {state})" for addr, size, state in pinned[:4]
+            )
+            raise RuntimeError(
+                f"CoreStorage.transient() exited with {len(pinned)} pinned allocation(s) "
+                f"totalling {total} bytes ({sample}); persistent device constants must "
+                "allocate through CoreStorage persistent storage"
+            )
+
     @contextmanager
-    def transient(self):
+    def transient(self, *, allow_pinned: bool = False):
         """Route allocations through a core-backed transient pool.
 
         Outside physical retention, the pool is destroyed on exit so its cached
         segments return to the device. Inside physical retention, contexts share
         one pool that is retired before retained backing is released.
+
+        Normal exit asserts that no allocation remains pinned in the transient
+        pool unless ``allow_pinned=True`` is requested outside physical retention
+        (for retired-pool tuning fixtures whose owners release them explicitly).
         """
         import torch
 
         shared = self._retention_scope
+        if shared and allow_pinned:
+            raise ValueError("pinned transient allocations are forbidden inside retain_transient_backing()")
         if shared:
             pool = self._retention_pool
             if pool is None:
@@ -288,16 +328,24 @@ class CoreStorage:
         else:
             pool = torch.cuda.MemPool(self._allocator.allocator())
             self._preparation_pools.add(pool.id)
+        failed = False
         try:
             with torch.cuda.use_mem_pool(pool, device=self.device):
                 yield
+        except BaseException:
+            failed = True
+            raise
         finally:
-            torch.cuda.synchronize(self.device)
-            if not shared:
-                del pool
-                torch.cuda.empty_cache()
-                # Returned segments may reopen low addresses that later library allocations would take.
-                self.seal_low_window()
+            try:
+                torch.cuda.synchronize(self.device)
+                if not failed and not allow_pinned:
+                    self._assert_no_pinned_transient_allocations(pool)
+            finally:
+                if not shared:
+                    del pool
+                    torch.cuda.empty_cache()
+                    # Returned segments may reopen low addresses that later library allocations would take.
+                    self.seal_low_window()
 
     def trial_graph_pool(self):
         """A core-backed graph pool for trial captures that are never exported (GLM's "Measure graph memory").
@@ -388,10 +436,29 @@ class CoreStorage:
             self._device_cursor += capacity
         return self._persistent_arena.empty(shape, stride, dtype, nbytes, alignment)
 
+    def _device_constant_allocator_cm(self):
+        try:
+            from b12x._lib.device_constants import (
+                DeviceConstantScope,
+                persistent_constant_allocator,
+            )
+        except ImportError:
+            return None
+        from .persistent import persistent_empty
+
+        scope = getattr(self, "_device_constant_scope", None)
+        if scope is None:
+            scope = DeviceConstantScope(persistent_empty)
+            self._device_constant_scope = scope
+        return persistent_constant_allocator(None, scope=scope)
+
     def close(self):
         """Release persistent mappings after every referencing graph and tensor has drained."""
         if not self._persistent_closed:
             self.cuda.call("cuCtxSynchronize")
+            scope = getattr(self, "_device_constant_scope", None)
+            if scope is not None:
+                scope.clear()
             if self._persistent_arena is not None:
                 self._persistent_arena.close()
             self._persistent_closed = True
@@ -468,21 +535,30 @@ class CoreStorage:
     def __enter__(self):
         from .persistent import _ACTIVE_STORAGE
 
-        self._scope.__enter__()
-        self.numeric_storage.__enter__()
-        self._context_tokens.append(_ACTIVE_STORAGE.set(self))
+        stack = ExitStack()
+        try:
+            stack.enter_context(self._scope)
+            stack.enter_context(self.numeric_storage)
+            token = _ACTIVE_STORAGE.set(self)
+            stack.callback(_ACTIVE_STORAGE.reset, token)
+            constant_cm = self._device_constant_allocator_cm()
+            if constant_cm is not None:
+                stack.enter_context(constant_cm)
+        except BaseException:
+            stack.close()
+            raise
+        stacks = getattr(self, "_enter_stacks", None)
+        if stacks is None:
+            stacks = []
+            self._enter_stacks = stacks
+        stacks.append(stack)
         return self
 
     def __exit__(self, kind, value, traceback):
-        from .persistent import _ACTIVE_STORAGE
-
-        try:
-            self._scope.__exit__(kind, value, traceback)
-        finally:
-            try:
-                self.numeric_storage.__exit__(kind, value, traceback)
-            finally:
-                _ACTIVE_STORAGE.reset(self._context_tokens.pop())
+        stacks = getattr(self, "_enter_stacks", None)
+        stack = stacks.pop() if stacks else None
+        if stack is not None:
+            stack.__exit__(kind, value, traceback)
         native_error = self.error if kind is None else None
         if (self._persistent_arena is not None and not self._persistent_model_owned
                 and (kind is not None or native_error is not None)):

@@ -754,6 +754,16 @@ def _fake_join_gather_shards(source, output, dependencies, dependency, stream):
     pass
 
 
+@torch.library.custom_op("flare::order_barrier", mutates_args=("anchor",))
+def order_barrier(anchor: torch.Tensor, dependencies: list[torch.Tensor]) -> None:
+    pass
+
+
+@order_barrier.register_fake
+def _fake_order_barrier(anchor, dependencies):
+    pass
+
+
 @dataclass(frozen=True)
 class PendingGatherShards:
     source: torch.Tensor
@@ -788,7 +798,7 @@ class ConcurrentGatherShards:
         self.gather.functional(session=session)
         return self
 
-    def start(self, source, output=None, *, dependencies=(), clone=True):
+    def start(self, source, output=None, *, dependencies=(), clone=True, anchors=()):
         if output is None:
             output = self.gather.output
         if output is None:
@@ -797,10 +807,16 @@ class ConcurrentGatherShards:
         send = source.clone() if (clone and self.gather.concurrent_input is None) else source
         deps = list(dependencies)
         _start_gather_shards(send, output, deps, self.gather.handle, self.stream_handle)
+        # Do not barrier `source` directly: when `clone=True`, `source.clone()` is an ATen read
+        # preceding this op and mutating `source` would trigger a `flare::snapshot` copy in
+        # `_lower_storage`. Callers pass independent main-stream tensors via `anchors=()`.
+        for anchor in anchors:
+            order_barrier(anchor, [output])
         return PendingGatherShards(send, output, deps)
 
-    def finish(self, pending, dependency):
-        _join_gather_shards(pending.source, pending.output, pending.dependencies, dependency, self.stream_handle)
+    def finish(self, pending, dependency, *, dependencies=()):
+        deps = pending.dependencies if not dependencies else [*pending.dependencies, *dependencies]
+        _join_gather_shards(pending.source, pending.output, deps, dependency, self.stream_handle)
         return pending.output
 
 
