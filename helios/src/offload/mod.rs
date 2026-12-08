@@ -22,7 +22,7 @@ pub(crate) mod pool;
 mod registrar;
 pub mod shard;
 pub mod transfer;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-core"))]
 pub(crate) use transfer::GpuRankCodec;
 
 pub use copy_gate::{CopyEngineGate, PeerGraphGuard, PeerGraphLeases};

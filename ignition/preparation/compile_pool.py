@@ -239,5 +239,13 @@ class CompilePool:
         return self
 
     def __exit__(self, kind, value, traceback):
-        if self.pool is not None:
-            self.pool.shutdown()
+        pool = self.pool
+        if pool is not None:
+            self.pool = None
+            try:
+                pool.shutdown()
+            finally:
+                for attr in ("read_thread", "health_thread"):
+                    thread = getattr(pool, attr, None)
+                    if thread is not None and thread.is_alive():
+                        thread.join(timeout=5.0)

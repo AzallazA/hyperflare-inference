@@ -267,7 +267,6 @@ pub(super) fn plan_ranks(
         input_window,
         offload_bytes,
         offload_host,
-        ..
     } = memory::cache_sizing(cores, server_config, options, active, false)?;
     let headroom = match options.memory_limit {
         None => reserve,

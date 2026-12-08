@@ -953,9 +953,10 @@ fn with_gpu_codec_releasing_gate<T, R>(
     f(&mut guard, &mut ce)
 }
 
-/// Acquires `CopyEngineGate::enter_offload_batch` before locking the GPU codec mutex so
-/// background capture threads waiting on active peer-copy graphs never hold the codec mutex
-/// and all GPU codec callers share one lock order.
+/// Acquires `CopyEngineGate` in the urgent `Direction::In` direction before locking the GPU codec
+/// mutex so callers waiting on active peer-copy graphs never hold the codec mutex and all GPU
+/// codec callers share one lock order (background captures use [`with_gpu_codec_releasing_gate`]
+/// with `Direction::Out`).
 fn with_gpu_codec_locked<T, R>(
     copy_gate: Option<&TimedGate<'_>>,
     codec: &Mutex<T>,

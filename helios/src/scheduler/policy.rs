@@ -825,18 +825,21 @@ impl RequestScheduler {
                     let mut pos = cursor + first_work;
                     let mut deferred =
                         advance_deferred(deferred_at_cursor, kind, token_capacity, first_work);
-                    let mut pre_cut_final: Option<(GraphKind, usize, usize)> = None;
+                    let mut first_cut_final: Option<(GraphKind, usize, usize)> = None;
+                    let mut anchor_cut_final: Option<(GraphKind, usize, usize)> = None;
                     let mut post_cut_final: Option<(GraphKind, usize, usize)> = None;
                     let mut steps = 0usize;
                     while pos < limit && steps < 64 {
-                        let step_cut = first_cut
-                            .filter(|&c| pos < c)
-                            .or_else(|| anchor_cut.filter(|&a| pos < a));
+                        let first_step_cut = first_cut.filter(|&c| pos < c);
+                        let anchor_step_cut = anchor_cut.filter(|&a| pos < a);
+                        let step_cut = first_step_cut.or(anchor_step_cut);
                         let Some((tkind, tcap, twork)) = best_at(pos, step_cut, deferred) else {
                             break;
                         };
-                        if step_cut.is_some() {
-                            pre_cut_final = Some((tkind, tcap, pos));
+                        if first_step_cut.is_some() {
+                            first_cut_final = Some((tkind, tcap, pos));
+                        } else if anchor_step_cut.is_some() {
+                            anchor_cut_final = Some((tkind, tcap, pos));
                         } else {
                             post_cut_final = Some((tkind, tcap, pos));
                         }
@@ -847,18 +850,15 @@ impl RequestScheduler {
                         pos += twork;
                         steps += 1;
                     }
-                    if let Some((fkind, fcap, fpos)) = pre_cut_final
-                        && (fkind != kind || fcap != token_capacity)
-                        && push_hint(fkind, fcap, fpos)
-                    {
-                        return hints;
-                    }
-                    if let Some((tkind, tcap, tpos)) = post_cut_final
-                        && (tkind != kind || tcap != token_capacity)
-                        && pre_cut_final.is_none_or(|(fk, fc, _)| fk != tkind || fc != tcap)
-                        && push_hint(tkind, tcap, tpos)
-                    {
-                        return hints;
+                    // Deduplicate by `(kind, token_capacity, start_position)` via `push_hint`
+                    // so context-variant chunks (e.g. `-split-ctx32768`) at a later
+                    // `start_position` are not suppressed when `(kind, cap)` matches `lookahead=0`.
+                    for candidate in [first_cut_final, anchor_cut_final, post_cut_final] {
+                        if let Some((ckind, ccap, cpos)) = candidate
+                            && push_hint(ckind, ccap, cpos)
+                        {
+                            return hints;
+                        }
                     }
                 }
             }

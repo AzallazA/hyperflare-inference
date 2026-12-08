@@ -42,6 +42,11 @@ FLARE_EXPORT_MEMORY_INVENTORY=1|fast|0
     Controls post-capture GPU memory inventory collection. ``1`` (default) runs the full
     inventory; ``fast`` skips the Python object-graph ``owner_claims()`` BFS while keeping
     all physical/pool/category totals; ``0`` skips inventory collection entirely.
+FLARE_EXPORT_PREFETCH_FORWARDS=1|0
+    Whether to prefetch the next compiled forward archive's raw bytes from disk on a
+    background I/O thread while warming the current forward. ``1`` (default) enables
+    pure-I/O disk prefetching (all unpickling and Torch/Triton deserialization stay on
+    the main thread); ``0`` disables background prefetching entirely.
 
 None of these values reaches a cache key, a tuning namespace or the package: the compiled
 forward cache key is (namespace, Inductor options without compile_threads, torch, runtime
@@ -60,6 +65,7 @@ TUNING_MARGIN_MIB_ENV = "FLARE_EXPORT_TUNING_MARGIN_MIB"
 RETAIN_FORWARDS_ENV = "FLARE_EXPORT_RETAIN_FORWARDS"
 RETAIN_FORWARDS_MIN_HOST_BYTES = 32 << 30
 MEMORY_INVENTORY_ENV = "FLARE_EXPORT_MEMORY_INVENTORY"
+PREFETCH_FORWARDS_ENV = "FLARE_EXPORT_PREFETCH_FORWARDS"
 
 
 def _positive_int(name):
@@ -152,6 +158,17 @@ def memory_inventory_mode():
     if raw in ("0", "false", "off", "no"):
         return "off"
     raise ValueError(f"{MEMORY_INVENTORY_ENV} must be 1, fast, or 0, not {raw!r}")
+
+
+def prefetch_forwards_enabled(env=None) -> bool:
+    """Whether pure-I/O background prefetch of compiled forward archives is enabled."""
+    source = os.environ if env is None else env
+    raw = source.get(PREFETCH_FORWARDS_ENV, "").strip().lower()
+    if raw in ("", "1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"{PREFETCH_FORWARDS_ENV} must be 1 or 0, not {raw!r}")
 
 
 def forward_compile_settings(session):

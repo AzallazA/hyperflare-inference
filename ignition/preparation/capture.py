@@ -507,17 +507,18 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             default=0,
         )
         if staged_peaks:
-            # Pair work + carry per forward rather than summing independent max(work_i) +
-            # max(carry_j) across different graphs, and skip extra carry priming when a larger
-            # forward already primes a single contiguous segment covering the worst staged peak.
-            peak_work, peak_carry = max(staged_peaks, key=lambda pair: pair[0] + pair[1])
-            needs_prime = (
-                peak_work >= (32 << 20)
-                and peak_carry > 0
-                and (peak_work + peak_carry) > largest_overall
+            # Pair work + carry per forward when deciding whether priming is needed so we do not
+            # sum independent max(work_i) + max(carry_j) across different graphs, and skip extra
+            # carry priming when a larger forward already primes a single contiguous segment
+            # covering every staged peak. Once priming is needed, size _work for largest_overall
+            # (never smaller than the first captured graph) and _carry for the max carry across
+            # staged forwards so an asymmetric staged forward never misses the carry segment.
+            peak_work = max(work for work, _ in staged_peaks)
+            peak_carry = max(carry for _, carry in staged_peaks)
+            needs_prime = any(
+                work >= (32 << 20) and carry > 0 and (work + carry) > largest_overall
+                for work, carry in staged_peaks
             )
-            # Never prime _work smaller than largest_overall (the first captured graph), or the
-            # first graph misses the primed segment and cudaMallocs a second full-size segment.
             prime_work = max(peak_work, largest_overall) if needs_prime else 0
             prime_carry = peak_carry if needs_prime else 0
         else:

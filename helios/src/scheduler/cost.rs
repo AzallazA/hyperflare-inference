@@ -987,14 +987,6 @@ impl ActionCosts {
         estimate.nanos
     }
 
-    #[cfg(test)]
-    pub(super) fn measured_duration_count(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|(_, estimate)| estimate.nanos != 0)
-            .count()
-    }
-
     #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
     pub(super) fn retained_durations(&self) -> Vec<(String, u64)> {
         let mut smoothed: Vec<(Key, u64)> = self
@@ -1950,7 +1942,7 @@ impl ActionCosts {
                 if strictly_narrower && other.spec_nanos_for_bin(bin) > warm_nanos {
                     other.spec_bin_nanos[bin] = warm_nanos;
                     other.spec_bin_state[bin] = ObservationState::StaleSingleSample;
-                    if bin == 0 || other.spec_bin_nanos[0] == 0 {
+                    if bin == 0 || (other.spec_bin_nanos[0] == 0 && !other.seeded) {
                         other.nanos = warm_nanos;
                         other.state = ObservationState::StaleSingleSample;
                     }
@@ -3789,5 +3781,112 @@ mod tests {
             10 * 1_000_000_000,
             "refresh_order must return stale bin-1 timestamp rather than fresh bin-0 observed_at_ns"
         );
+    }
+
+    #[test]
+    fn wave31_4_expired_bin1_clamp_preserves_seeded_shallow_prior() {
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+        use super::{Key, ObservationState};
+        const MS: u64 = 1_000_000;
+        let make_spec_graph = |packed: usize| GraphDescriptor {
+            name: format!("spec4x6p{packed}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 5,
+            handle: packed,
+            batch_capacity: 4,
+            token_capacity: 6,
+            packed_token_capacity: packed,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let graphs = vec![make_spec_graph(10), make_spec_graph(16)];
+        let mut costs = ActionCosts::prepared(&graphs, 6).unwrap();
+        let k10 = Key {
+            kind: GraphKind::Speculative,
+            batch: 4,
+            tokens: 6,
+            packed: 10,
+            drafts: 5,
+            prefill: 0,
+        };
+        let k16 = Key {
+            kind: GraphKind::Speculative,
+            batch: 4,
+            tokens: 6,
+            packed: 16,
+            drafts: 5,
+            prefill: 0,
+        };
+        let ttl = 60 * 1_000_000_000u64;
+        costs.advance_to(10 * 1_000_000_000, ttl);
+        // Restore shallow-context priors (`seeded = true`, `spec_bin_nanos[0] == 0`).
+        costs
+            .restore_durations(&[
+                (ActionCosts::persistent_key(k10), 8 * MS),
+                (ActionCosts::persistent_key(k16), 9 * MS),
+            ])
+            .unwrap();
+
+        let make_spec_step = |packed: usize, start_pos: u64| ScheduledStep {
+            draft_tokens: 5,
+            kind: GraphKind::Speculative,
+            batch_capacity: 4,
+            token_capacity: 6,
+            packed_token_capacity: packed,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle {
+                    slot: 0,
+                    generation: 1,
+                },
+                start_position: start_pos,
+                tokens: 1,
+            }],
+            requires_feedback: true,
+        };
+
+        // Observe k10 in deep bin 1 (>=64K) at 12ms while bin 0 remains seeded at 8ms.
+        costs.observe(&make_spec_step(10, 80_000), gpu_timing(12 * MS));
+        costs.observe(&make_spec_step(10, 80_000), gpu_timing(12 * MS));
+        let est10_before = costs.entry(k10).unwrap();
+        assert!(est10_before.seeded);
+        assert_eq!(est10_before.nanos, 8 * MS);
+        assert_eq!(est10_before.spec_bin_nanos[0], 0);
+        assert_eq!(est10_before.spec_bin_nanos[1], 12 * MS);
+
+        // Expire k10's bin-1 observation past TTL, then confirm wider sibling k16 faster in bin 1 (10ms).
+        costs.advance_to(100 * 1_000_000_000, ttl);
+        costs.observe(&make_spec_step(16, 80_000), gpu_timing(10 * MS));
+        costs.observe(&make_spec_step(16, 80_000), gpu_timing(10 * MS));
+
+        let est10_after = costs.entry(k10).unwrap();
+        assert_eq!(
+            est10_after.spec_bin_nanos[1],
+            10 * MS,
+            "expired bin-1 sibling must clamp down to wider sibling's 10ms bin-1 timing"
+        );
+        assert_eq!(
+            est10_after.spec_bin_state[1],
+            ObservationState::StaleSingleSample
+        );
+        assert_eq!(
+            est10_after.nanos,
+            8 * MS,
+            "clamping expired bin-1 sibling must preserve restored shallow bin-0 prior (8ms), not overwrite upwards to 10ms"
+        );
+        assert!(est10_after.seeded);
+        let shape_ns = |bin: usize| {
+            costs
+                .packed_round_shapes_for_bin(bin)
+                .find(|s| s.batch == 4 && s.tokens == 10)
+                .unwrap()
+                .nanos
+        };
+        assert_eq!(shape_ns(0), 8 * MS);
+        assert_eq!(shape_ns(1), 10 * MS);
     }
 }

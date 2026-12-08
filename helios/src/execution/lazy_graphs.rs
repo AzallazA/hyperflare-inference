@@ -444,9 +444,9 @@ pub(crate) fn is_lazy_graph_kind(kind: &str) -> bool {
 
 /// Select which execution graphs to defer into the prefill/vision and speculative LRU caches.
 ///
-/// - **P3 (`eager_terminal_prefill`):** pins the largest-capacity `terminal_prefill` graph eager
-///   at startup (eliminating the ~53.5 ms Chunk 7→8 cold upload stall without pinning all
-///   smaller `terminal_prefill` buckets on catalogs that have many).
+/// - **P3 (`eager_terminal_prefill`):** pins the largest base non-terminal `prefill` graph eager
+///   at startup (falling back to the largest `terminal_prefill` when a catalog has no `prefill`
+///   graphs) together with tiny base `prefill` graphs up to `EAGER_TINY_PREFILL_MAX_TOKENS` (64).
 /// - **V1 (`spec_policy`):** under `HotOnly` (default), catalogs with `> 16` speculative graphs
 ///   keep a compact hot anchor set eager (`B=1 W=1`, the full-draft max-packed bucket for every
 ///   batch capacity `B`, a ~62.5% acceptance-regime bucket for batches with `>= 5` buckets, and a
@@ -490,9 +490,10 @@ pub(crate) fn select_deferred_graphs<'a>(
     } else {
         None
     };
-    // Wave 31.2 (4B-1): Also keep base non-terminal `prefill` graphs with `token_capacity <= 128`
-    // (e.g. `prefill16`, `prefill32`, `prefill128`, excluding `-split-ctx` variants and
-    // `scored_prefill`/`terminal_prefill`) pinned eager alongside `pinned_prefill`.
+    // Wave 31.2 (4B-1) / Wave 31.3: Also keep base non-terminal `prefill` graphs with
+    // `token_capacity <= EAGER_TINY_PREFILL_MAX_TOKENS` (64, e.g. `prefill16`, `prefill32`,
+    // `prefill64`, excluding `-split-ctx` variants and `scored_prefill`/`terminal_prefill`)
+    // pinned eager alongside `pinned_prefill`.
     let is_pinned_tiny_prefill = |g: &LazyGraphSpec<'a>| {
         eager_terminal_prefill
             && g.kind == "prefill"
@@ -1565,7 +1566,7 @@ mod tests {
     }
 
     #[test]
-    fn eager_pin_keeps_tiny_base_prefill_up_to_128_and_defers_variants_and_scored() {
+    fn eager_pin_keeps_tiny_base_prefill_up_to_64_and_defers_variants_and_scored() {
         let specs = [
             LazyGraphSpec {
                 name: "prefill16",

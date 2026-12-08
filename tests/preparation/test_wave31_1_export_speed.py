@@ -419,35 +419,51 @@ def test_c4c_freeze_persists_and_reuses_execution_identity_and_skips_when_not_re
     assert legacy_bound.execution_identity is None
 
 
-def test_c4d_forward_prefetcher_deserializes_in_background_and_propagates_errors(tmp_path):
-    inductor_bytes = pickle.dumps(("entry", [], []))
-    backend_parts_bytes = pickle.dumps((inductor_bytes, "extra"))
-    archive_state = {
-        "compiled_fn": (aot.StorageBackend.deserialize_compile_artifacts, backend_parts_bytes),
-    }
+def test_c4d_forward_prefetcher_pure_disk_io_and_main_thread_deserialize(tmp_path, monkeypatch):
+    import threading
+
+    main_tid = threading.get_ident()
+    payload_bytes = b"compiled-forward-archive-bytes"
     valid_path = tmp_path / "valid.bin"
-    valid_path.write_bytes(pickle.dumps(archive_state))
+    valid_path.write_bytes(payload_bytes)
+    missing_path = tmp_path / "missing.bin"
 
-    bad_path = tmp_path / "bad.bin"
-    bad_path.write_bytes(b"not-a-pickle")
+    # Background prefetch must NEVER call pickle.loads or AOTCompileUnpickler off the main thread.
+    def forbid_worker_unpickle(*args, **kwargs):
+        assert threading.get_ident() == main_tid, "unpickling must run strictly on the main thread"
+        raise AssertionError("background prefetch must not invoke pickle.loads")
 
-    with aot._ForwardPrefetcher() as prefetcher:
+    monkeypatch.setattr(aot.pickle, "loads", forbid_worker_unpickle)
+
+    with aot._ForwardPrefetcher(enabled=True) as prefetcher:
         prefetcher.prefetch(valid_path)
         prefetched = prefetcher.take(valid_path)
         assert isinstance(prefetched, aot._PrefetchedArtifact)
         assert prefetched.path == valid_path
         assert prefetched.error is None
-        assert prefetched.backend_parts == (inductor_bytes, "extra")
-        assert prefetched.inductor_entry == ("entry", [], [])
+        assert prefetched.raw_bytes == payload_bytes
+
+        # Deserialization runs strictly on the main thread via torch.compiler.load_compiled_function.
+        seen_loads = []
+
+        def fake_load(buf):
+            seen_loads.append((threading.get_ident(), buf.read()))
+            return "deserialized-artifact"
+
+        monkeypatch.setattr(aot.torch.compiler, "load_compiled_function", fake_load)
+        assert aot._deserialize_prefetched_compiled_function(prefetched) == "deserialized-artifact"
+        assert seen_loads == [(main_tid, payload_bytes)]
 
         # Taking an unsubmitted path returns None cleanly.
         assert prefetcher.take(tmp_path / "never.bin") is None
 
-        # Corrupt file captures error without crashing worker thread.
-        prefetcher.prefetch(bad_path)
-        bad_result = prefetcher.take(bad_path)
-        assert bad_result is not None
-        assert bad_result.error is not None
+        # Missing file captures OSError on worker thread and re-raises cleanly on main thread.
+        prefetcher.prefetch(missing_path)
+        missing_result = prefetcher.take(missing_path)
+        assert missing_result is not None
+        assert isinstance(missing_result.error, FileNotFoundError)
+        with pytest.raises(FileNotFoundError):
+            aot._deserialize_prefetched_compiled_function(missing_result)
 
 
 def test_c4e_warm_serving_graphs_skips_empty_barriers_when_all_compiled(monkeypatch):
@@ -823,3 +839,289 @@ def test_c3_memory_inventory_modes_and_none_print(monkeypatch):
     console = SimpleNamespace(print=lambda *a, **kw: printed.append(a))
     memory_inventory.print_inventory([None, None], console=console)
     assert printed == []
+
+
+# ---------------------------------------------------------------------------
+# Wave 31.4 Track B: Cold-export SIGSEGV hardening, CompilePool joins, tuning/capture
+# ---------------------------------------------------------------------------
+
+
+def test_w314_prefetch_forwards_env_and_disable(tmp_path, monkeypatch):
+    assert export_speed.prefetch_forwards_enabled({}) is True
+    assert export_speed.prefetch_forwards_enabled({export_speed.PREFETCH_FORWARDS_ENV: "1"}) is True
+    assert export_speed.prefetch_forwards_enabled({export_speed.PREFETCH_FORWARDS_ENV: "true"}) is True
+    assert export_speed.prefetch_forwards_enabled({export_speed.PREFETCH_FORWARDS_ENV: "0"}) is False
+    assert export_speed.prefetch_forwards_enabled({export_speed.PREFETCH_FORWARDS_ENV: "off"}) is False
+    with pytest.raises(ValueError, match=export_speed.PREFETCH_FORWARDS_ENV):
+        export_speed.prefetch_forwards_enabled({export_speed.PREFETCH_FORWARDS_ENV: "invalid"})
+
+    monkeypatch.setenv(export_speed.PREFETCH_FORWARDS_ENV, "0")
+    path = tmp_path / "a.bin"
+    path.write_bytes(b"abc")
+    with aot._ForwardPrefetcher() as prefetcher:
+        assert prefetcher._executor is None
+        prefetcher.prefetch(path)
+        assert prefetcher.take(path) is None
+
+
+def test_w314_forward_prefetcher_joins_prior_future_on_mismatch(tmp_path, monkeypatch):
+    import threading
+
+    first = tmp_path / "first.bin"
+    second = tmp_path / "second.bin"
+    third = tmp_path / "third.bin"
+    first.write_bytes(b"111")
+    second.write_bytes(b"222")
+    third.write_bytes(b"333")
+
+    started = threading.Event()
+    finished = threading.Event()
+    orig_prefetch = aot._prefetch_artifact_from_disk
+
+    def slow_first(path):
+        if Path(path) == first:
+            started.set()
+            # Brief sleep so the future is actively running when take(second) is called.
+            import time
+
+            time.sleep(0.05)
+            result = orig_prefetch(path)
+            finished.set()
+            return result
+        return orig_prefetch(path)
+
+    monkeypatch.setattr(aot, "_prefetch_artifact_from_disk", slow_first)
+
+    with aot._ForwardPrefetcher(enabled=True) as prefetcher:
+        prefetcher.prefetch(first)
+        assert started.wait(timeout=2.0)
+        # Mismatched take() must join the running prior future instead of abandoning it.
+        assert prefetcher.take(second) is None
+        assert finished.is_set()
+
+        # Mismatched prefetch() must also join the running prior future before submitting next.
+        started.clear()
+        finished.clear()
+        prefetcher.prefetch(first)
+        assert started.wait(timeout=2.0)
+        prefetcher.prefetch(third)
+        assert finished.is_set()
+        res = prefetcher.take(third)
+        assert res is not None and res.raw_bytes == b"333"
+
+
+def test_w314_compile_pool_exit_joins_threads_and_clears_pool():
+    from ignition.preparation import compile_pool
+
+    events = []
+
+    class FakeThread:
+        def __init__(self, name, *, alive=True):
+            self.name = name
+            self._alive = alive
+
+        def is_alive(self):
+            return self._alive
+
+        def join(self, timeout=None):
+            events.append(("join", self.name, timeout))
+            self._alive = False
+
+    class FakePool:
+        def __init__(self, *, fail_shutdown=False):
+            self.read_thread = FakeThread("read_thread", alive=True)
+            self.health_thread = FakeThread("health_thread", alive=True)
+            self._fail = fail_shutdown
+
+        def shutdown(self):
+            events.append(("shutdown",))
+            if self._fail:
+                raise RuntimeError("shutdown boom")
+
+    cp = object.__new__(compile_pool.CompilePool)
+    cp.pool = FakePool()
+    cp.__exit__(None, None, None)
+    assert cp.pool is None
+    assert events == [
+        ("shutdown",),
+        ("join", "read_thread", 5.0),
+        ("join", "health_thread", 5.0),
+    ]
+
+    # Even when shutdown raises, pool is cleared and threads are still joined.
+    events.clear()
+    cp.pool = FakePool(fail_shutdown=True)
+    with pytest.raises(RuntimeError, match="shutdown boom"):
+        cp.__exit__(None, None, None)
+    assert cp.pool is None
+    assert events == [
+        ("shutdown",),
+        ("join", "read_thread", 5.0),
+        ("join", "health_thread", 5.0),
+    ]
+
+
+def test_w314_rank_group_enable_faulthandler_handles_closed_and_redirected_streams(tmp_path):
+    import faulthandler
+    import io
+
+    # Redirected StringIO (no fileno) must return False safely without raising.
+    assert rank_group._enable_faulthandler(stream=io.StringIO()) is False
+
+    # Closed file must return False safely without raising.
+    log_path = tmp_path / "fault.log"
+    closed_file = log_path.open("w")
+    closed_file.close()
+    assert rank_group._enable_faulthandler(stream=closed_file) is False
+
+    # Valid open file re-enables faulthandler cleanly even when already enabled.
+    was_enabled = faulthandler.is_enabled()
+    try:
+        with log_path.open("w") as open_file:
+            assert rank_group._enable_faulthandler(stream=open_file) is True
+            assert faulthandler.is_enabled() is True
+            # Second call exercises disable()+enable() re-registration path cleanly.
+            assert rank_group._enable_faulthandler(stream=open_file) is True
+            assert faulthandler.is_enabled() is True
+    finally:
+        if was_enabled:
+            rank_group._enable_faulthandler()
+        else:
+            faulthandler.disable()
+
+
+def test_w314_agree_selections_hits_json_cache_when_configs_shared(monkeypatch):
+    import json as json_mod
+
+    shared_cfg = {"tile": 64, "stages": 3}
+    selections = [
+        {"name": f"layer{i}.attn", "component": "comp_a", "config": shared_cfg}
+        for i in range(50)
+    ]
+    dumps_calls = 0
+    real_dumps = json_mod.dumps
+
+    def counting_dumps(*args, **kwargs):
+        nonlocal dumps_calls
+        dumps_calls += 1
+        return real_dumps(*args, **kwargs)
+
+    monkeypatch.setattr(collectives.json, "dumps", counting_dumps)
+    monkeypatch.setattr(
+        collectives.dist,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj, obj]),
+    )
+    prep = object.__new__(collectives.CollectivePreparation)
+    prep.group = "g"
+    prep.rank = 0
+    prep.ranks = (0, 1)
+    prep.operation_ranks = {}
+    prep.agree_selections(selections)
+    assert dumps_calls == 1
+
+
+def test_w314_capture_priming_uses_max_carry_across_asymmetric_staged_forwards(monkeypatch):
+    stream = SimpleNamespace(wait_stream=lambda value: None, synchronize=lambda: None)
+    primed_shapes = []
+
+    def fake_empty(shape, *, dtype=None, device=None):
+        primed_shapes.append(tuple(shape))
+        return SimpleNamespace()
+
+    monkeypatch.setattr(capture, "_warmup_stream", lambda device: stream)
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda stream, device: None)
+    monkeypatch.setattr(capture.torch.cuda, "current_stream", lambda device: stream)
+    monkeypatch.setattr(capture.torch.cuda, "stream", lambda value: nullcontext())
+    monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(capture.torch.cuda, "memory_allocated", lambda device: 0)
+    monkeypatch.setattr(capture.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(capture.torch.cuda, "CUDAGraph", lambda: "graph")
+    monkeypatch.setattr(capture.torch.cuda, "graph", lambda graph, **kwargs: nullcontext())
+    monkeypatch.setattr(capture.torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(capture.torch, "empty", fake_empty)
+    monkeypatch.setenv(export_speed.RETAIN_FORWARDS_ENV, "1")
+
+    class StagedForward:
+        def __init__(self, work_bytes, carry_bytes):
+            self.cache_hit = True
+            self.capture_allocation_sizes = (work_bytes,)
+            self.carry_allocation_bytes = carry_bytes
+
+        def prepare_capture(self):
+            return 0
+
+        def __call__(self):
+            return None
+
+        def retire_after_capture(self):
+            pass
+
+    # Asymmetric staged forwards: fwd_a has larger work+carry (1000+10 = 1010 MiB),
+    # while fwd_b has larger carry (900+50 = 950 MiB, carry = 50 MiB).
+    class FakeCache:
+        def __init__(self, **kwargs):
+            pass
+
+        def prepare_many(self, funcs, sigs, **kwargs):
+            return {
+                "fwd_a": StagedForward(1000 << 20, 10 << 20),
+                "fwd_b": StagedForward(900 << 20, 50 << 20),
+            }
+
+    monkeypatch.setattr(capture, "ForwardCache", FakeCache)
+    session = SimpleNamespace(namespace=SimpleNamespace(to_dict=lambda: {}), capture=nullcontext, autotune=False)
+    sigs = {"fwd_a": SimpleNamespace(kind="prefill"), "fwd_b": SimpleNamespace(kind="prefill")}
+    capture.capture_forwards(
+        {"fwd_a": lambda: None, "fwd_b": lambda: None},
+        sigs,
+        session=session,
+        device="cuda:0",
+        stream=stream,
+        pool=None,
+    )
+    # _work = 1000 MiB, _carry = 50 MiB (max across staged forwards, NOT 10 MiB!), _aux = 32 MiB.
+    assert primed_shapes == [(1000 << 20,), (50 << 20,), (32 << 20,)]
+
+
+def test_w314_warmup_phase_caps_compile_threads(tmp_path, monkeypatch):
+    observed_warmup_threads = []
+
+    class FakeSelections:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def release(self, bound):
+            pass
+
+    class FakeBound:
+        def __init__(self):
+            self.cache_hit = True
+            self.capture_allocation_sizes = (16,)
+            self.execution_identity = None
+            self.backend = SimpleNamespace(_tuning_frozen=True, artifact=None)
+
+        def prepare_capture(self):
+            return 0
+
+    cache = object.__new__(aot.ForwardCache)
+    cache.device = torch.device("cpu")
+    cache.root = tmp_path
+    cache.options = {}
+    cache.headroom_bytes = 0
+    cache.compile_workers = 1
+    cache.lock_gpu_clocks = False
+
+    monkeypatch.setattr(aot.os, "cpu_count", lambda: 64)
+    monkeypatch.setattr(aot, "release_unused", lambda **kw: None)
+    monkeypatch.setattr(aot.ForwardCache, "_restore", lambda self, *a, **kw: (FakeBound(), tmp_path / "f.bin"))
+    monkeypatch.setattr(
+        aot.ForwardCache,
+        "_warm",
+        lambda self, bound, path, **kw: (observed_warmup_threads.append(torch._inductor.config.compile_threads) or bound),
+    )
+    monkeypatch.setattr("ignition.preparation.inductor_tuning.InductorSelections", FakeSelections)
+
+    cache.prepare_many({"f": lambda: None}, {"f": SimpleNamespace(kind="decode")}, _locked=True)
+    # prepare_many enters with compile_threads=24, but Warm compiled forwards caps it to <= 4!
+    assert observed_warmup_threads == [4]

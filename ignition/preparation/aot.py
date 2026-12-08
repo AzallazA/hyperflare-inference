@@ -53,9 +53,6 @@ _CHECK_ONLY = ContextVar("flare_check_only_load", default=False)
 _RETAIN_SERIALIZED = ContextVar("flare_retain_serialized_inductor", default=True)
 _RETAIN_FROZEN_SERIALIZED = ContextVar("flare_retain_frozen_serialized_inductor", default=True)
 _PREFETCHED_ARTIFACT = ContextVar("flare_prefetched_artifact", default=None)
-_PREFETCHED_BACKEND_PARTS = ContextVar("flare_prefetched_backend_parts", default=None)
-_PREFETCHED_INDUCTOR_ENTRY = ContextVar("flare_prefetched_inductor_entry", default=None)
-_DEFAULT_LOAD_COMPILED_FUNCTION = torch.compiler.load_compiled_function
 
 
 def _freeze_selections(selections, bound, *, update_serialized=True):
@@ -149,13 +146,13 @@ def _save_compiled_function(artifact, path):
         temporary.unlink(missing_ok=True)
 
 
-def _load_inductor(data, original, *, frozen=False, preloaded=None):
+def _load_inductor(data, original, *, frozen=False):
     runtime_patches.apply()
     from torch._functorch._aot_autograd.aot_autograd_result import deserialize_bundled_cache_entry
     from torch._functorch._aot_autograd.runtime_wrappers import SerializableCompiledFunction
     from torch._inductor.standalone_compile import AOTCompiledArtifact
 
-    entry, kernels, constants = pickle.loads(data) if preloaded is None else preloaded
+    entry, kernels, constants = pickle.loads(data)
     if kernels or constants:
         raise ValueError("compiled native launches must use runtime kernel bindings")
     execution_identity = getattr(entry.compiled_fw.result, "_flare_execution_identity", None)
@@ -214,84 +211,83 @@ def _load_inductor(data, original, *, frozen=False, preloaded=None):
 
 @dataclass
 class _PrefetchedArtifact:
-    """CPU-only prefetched serialized bytes and pre-unpickled payload for one compiled forward."""
+    """Pure disk-I/O prefetched raw bytes for one compiled forward archive."""
 
     path: Path
     raw_bytes: bytes | None = None
-    state: dict | None = None
-    backend_parts: tuple | None = None
-    inductor_entry: tuple | None = None
     error: BaseException | None = None
 
 
 def _prefetch_artifact_from_disk(path: Path) -> _PrefetchedArtifact:
-    """Read and unpickle one compiled forward archive on a worker thread with zero CUDA calls."""
-    from torch._dynamo.aot_compile import AOTCompileUnpickler
-
+    """Read raw archive bytes on a worker thread with zero Torch/Triton/pickle execution."""
     path = Path(path)
     try:
-        raw_bytes = path.read_bytes()
-        state = AOTCompileUnpickler({}, io.BytesIO(raw_bytes)).load()
-        backend_parts = None
-        inductor_entry = None
-        compiled_fn = state.get("compiled_fn") if isinstance(state, dict) else None
-        if (
-            isinstance(compiled_fn, tuple)
-            and len(compiled_fn) == 2
-            and compiled_fn[0] == StorageBackend.deserialize_compile_artifacts
-        ):
-            backend_parts = pickle.loads(compiled_fn[1])
-            if isinstance(backend_parts, tuple) and len(backend_parts) >= 1 and isinstance(backend_parts[0], bytes):
-                inductor_entry = pickle.loads(backend_parts[0])
-        return _PrefetchedArtifact(
-            path=path,
-            raw_bytes=raw_bytes,
-            state=state,
-            backend_parts=backend_parts,
-            inductor_entry=inductor_entry,
-        )
+        return _PrefetchedArtifact(path=path, raw_bytes=path.read_bytes())
     except BaseException as exc:  # noqa: BLE001 - Re-raised cleanly on the main thread if consumed.
         return _PrefetchedArtifact(path=path, error=exc)
 
 
 class _ForwardPrefetcher:
-    """Overlap disk read + CPU unpickling of forward i+1 with GPU warmup of forward i."""
+    """Overlap pure disk I/O of forward i+1 with GPU warmup of forward i.
 
-    def __init__(self):
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flare-forward-prefetch")
+    All unpickling and Torch/Triton/CUDA deserialization run strictly on the main thread
+    when the prefetched bytes are consumed.
+    """
+
+    def __init__(self, *, enabled: bool | None = None):
+        from .export_speed import prefetch_forwards_enabled
+
+        self._enabled = prefetch_forwards_enabled() if enabled is None else bool(enabled)
+        self._executor = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="flare-forward-prefetch")
+            if self._enabled
+            else None
+        )
         self._pending_path = None
         self._pending_future = None
 
+    def _drain_pending(self):
+        """Cancel or join any prior prefetch future so no worker thread is ever abandoned."""
+        future = self._pending_future
+        self._pending_future = None
+        self._pending_path = None
+        if future is None:
+            return
+        if not future.cancel():
+            try:
+                future.result()
+            except BaseException:  # noqa: BLE001 - Discarded prefetch errors are non-fatal.
+                pass
+
     def prefetch(self, path: Path | None):
-        if path is None:
+        if not self._enabled or path is None:
             return
         path = Path(path)
         if self._pending_path == path and self._pending_future is not None:
             return
-        if self._pending_future is not None:
-            self._pending_future.cancel()
+        self._drain_pending()
         self._pending_path = path
         self._pending_future = self._executor.submit(_prefetch_artifact_from_disk, path)
 
     def take(self, path: Path) -> _PrefetchedArtifact | None:
+        if not self._enabled:
+            return None
         path = Path(path)
         if self._pending_future is None:
             return None
+        if self._pending_path != path:
+            self._drain_pending()
+            return None
         future = self._pending_future
-        pending_path = self._pending_path
         self._pending_future = None
         self._pending_path = None
-        if pending_path != path:
-            future.cancel()
-            return None
         return future.result()
 
     def close(self):
-        if self._pending_future is not None:
-            self._pending_future.cancel()
-            self._pending_future = None
-            self._pending_path = None
-        self._executor.shutdown(wait=True, cancel_futures=True)
+        self._drain_pending()
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._executor = None
 
     def __enter__(self):
         return self
@@ -302,31 +298,12 @@ class _ForwardPrefetcher:
 
 
 def _deserialize_prefetched_compiled_function(prefetched: _PrefetchedArtifact):
-    """Finish AOTCompiledFunction construction on the main thread from a prefetched payload."""
-    from torch._dynamo.aot_compile import AOTCompiledFunction, CompileArtifacts
-    from torch._dynamo.package import SerializedCode
-
+    """Unpickle and build an AOTCompiledFunction strictly on the main thread from prefetched bytes."""
     if prefetched.error is not None:
         raise prefetched.error
-    if torch.compiler.load_compiled_function is not _DEFAULT_LOAD_COMPILED_FUNCTION or prefetched.state is None:
-        return torch.compiler.load_compiled_function(io.BytesIO(prefetched.raw_bytes))
-    state = dict(prefetched.state)
-    state["runtime_env"] = replace(
-        state["runtime_env"],
-        bytecode=SerializedCode.to_code_object(state["runtime_env"].bytecode),
-    )
-    deserializer, compiled_fn_state = state["compiled_fn"]
-    parts_token = _PREFETCHED_BACKEND_PARTS.set(prefetched.backend_parts)
-    entry_token = _PREFETCHED_INDUCTOR_ENTRY.set(prefetched.inductor_entry)
-    try:
-        with torch._inductor.config.patch(enable_autograd_for_aot=True):
-            state["compiled_fn"] = deserializer(compiled_fn_state)
-    finally:
-        _PREFETCHED_INDUCTOR_ENTRY.reset(entry_token)
-        _PREFETCHED_BACKEND_PARTS.reset(parts_token)
-    state["original_code"] = SerializedCode.to_code_object(state["original_code"])
-    artifacts = CompileArtifacts(**state)
-    return AOTCompiledFunction(artifacts, _extra_globals=None)
+    if prefetched.raw_bytes is None:
+        raise ValueError(f"prefetched artifact for {prefetched.path} contains no bytes")
+    return torch.compiler.load_compiled_function(io.BytesIO(prefetched.raw_bytes))
 
 
 class _BindingsChecked(Exception):
@@ -775,12 +752,7 @@ class StorageBackend(SerializableCallable):
     @classmethod
     def deserialize_compile_artifacts(cls, data):
         fn = cls.__new__(cls)
-        preloaded_parts = _PREFETCHED_BACKEND_PARTS.get()
-        if preloaded_parts is not None:
-            _PREFETCHED_BACKEND_PARTS.set(None)
-            artifact, fn.inputs, calls, fn.signature, fn._tuning_frozen, fn._cuda_allocation_sizes = preloaded_parts
-        else:
-            artifact, fn.inputs, calls, fn.signature, fn._tuning_frozen, fn._cuda_allocation_sizes = pickle.loads(data)
+        artifact, fn.inputs, calls, fn.signature, fn._tuning_frozen, fn._cuda_allocation_sizes = pickle.loads(data)
         devices = {item[4] for item in fn.signature if isinstance(item, tuple) and item[4].type == "cuda"}
         if len(devices) != 1:
             raise ValueError("compiled forwards require exactly one CUDA device")
@@ -813,18 +785,10 @@ class StorageBackend(SerializableCallable):
                     importlib.import_module(registration)
                 target = getattr(getattr(getattr(torch.ops, namespace), opname), overload)
             fn.invocations.append(_Invocation(target, leaves, tree, operands, integers))
-        preloaded_entry = _PREFETCHED_INDUCTOR_ENTRY.get()
-        if preloaded_entry is not None:
-            _PREFETCHED_INDUCTOR_ENTRY.set(None)
         with _artifact_kernel_table():
-            if preloaded_entry is not None:
-                fn.artifact, fn._serialized_artifact = _load_inductor(
-                    artifact, original_device, frozen=fn._tuning_frozen, preloaded=preloaded_entry,
-                )
-            else:
-                fn.artifact, fn._serialized_artifact = _load_inductor(
-                    artifact, original_device, frozen=fn._tuning_frozen,
-                )
+            fn.artifact, fn._serialized_artifact = _load_inductor(
+                artifact, original_device, frozen=fn._tuning_frozen,
+            )
         fn._execution_identity = getattr(fn.artifact, "_flare_execution_identity", None)
         fn._bound = None
         return fn
@@ -2034,6 +1998,9 @@ class ForwardCache:
                     while pending:
                         finish()
         release_unused()
+        if getattr(self.device, "type", None) == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
         if materialize is not None:
             materialize()
             for name in tuple(stages_map):
@@ -2053,7 +2020,12 @@ class ForwardCache:
             ordered_names = allocation_order(functions, sizes)
         else:
             ordered_names = tuple(functions)
-        with phase(progress, "Warm compiled forwards", total=len(functions)) as stage, _ForwardPrefetcher() as prefetcher:
+        warmup_compile_threads = max(1, min(4, os.cpu_count() or 4))
+        with (
+            phase(progress, "Warm compiled forwards", total=len(functions)) as stage,
+            torch._inductor.config.patch(compile_threads=warmup_compile_threads),
+            _ForwardPrefetcher() as prefetcher,
+        ):
             for index, name in enumerate(ordered_names):
                 forward = functions[name]
                 call_before_run = None if before_run is None else (lambda name=name: before_run(name))
@@ -2507,6 +2479,8 @@ class ForwardCache:
                         )
                     else:
                         outcome = None, outcome[1] or f"{type(failure).__name__}: {failure}"
+                finally:
+                    compiler = None
                 if heartbeat.collective_error is not None:
                     raise heartbeat.collective_error
                 status = _COMPILE_STATUS_FAILED if outcome[1] is not None else _COMPILE_STATUS_DONE
@@ -2533,6 +2507,9 @@ class ForwardCache:
         error, sizes = None, None
         try:
             release_unused()
+            if getattr(self.device, "type", None) == "cuda" and torch.cuda.is_available():
+                torch.cuda.synchronize(self.device)
+                torch.cuda.empty_cache()
             if materialize is not None:
                 materialize()
                 for name in tuple(stages_map):
@@ -2586,7 +2563,17 @@ class ForwardCache:
                 return None
             return candidate
 
-        with phase(progress, "Load and warm compiled forwards", total=len(functions)) as stage, _ForwardPrefetcher() as prefetcher:
+        from .rank_group import _enable_faulthandler
+
+        _enable_faulthandler()
+        local_host = coordinator.hosts[share]
+        local_ranks = sum(1 for host_name in coordinator.hosts if host_name == local_host)
+        warmup_compile_threads = max(1, min(4, (os.cpu_count() or 4) // max(1, local_ranks)))
+        with (
+            phase(progress, "Load and warm compiled forwards", total=len(functions)) as stage,
+            torch._inductor.config.patch(compile_threads=warmup_compile_threads),
+            _ForwardPrefetcher() as prefetcher,
+        ):
             for index, name in enumerate(ordered_names):
                 forward = functions[name]
                 call_before_run = None if before_run is None else (lambda name=name: before_run(name))

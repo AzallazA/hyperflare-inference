@@ -716,15 +716,10 @@ pub(super) struct CacheSizing {
     pub width: u64,
     /// Ordinary host memory for serialized prepared inputs; zero without image inputs.
     pub input_window: u64,
-    pub ceiling: Option<PageLimit>,
-    pub minimum_pages: u64,
     /// Device bytes each rank sets aside for host prefix cache transfer streams and intake.
     pub offload_bytes: u64,
     /// Host bytes the prefix cache occupies: retention memory, intake slots, input staging and index.
     pub offload_host: u64,
-    pub tier_host: u64,
-    /// Host bytes allocated after sizing, charged against integrated GPU budgets.
-    pub host_future: u64,
 }
 
 pub(super) fn cache_sizing(
@@ -778,7 +773,7 @@ pub(super) fn cache_sizing(
         active as u64 * 8192u64.div_ceil(page_tokens),
         |limit| limit.minimum,
     );
-    let (offload_bytes, offload_host, tier_host) = if options.prefix_cache.enabled() {
+    let (offload_bytes, offload_host) = if options.prefix_cache.enabled() {
         let codec_layout = if options.prefix_cache.compression != crate::offload::KvCompression::Off {
             Some(contract.cache.codec_layout.as_ref().ok_or_else(|| {
                 invalid("checkpoint compression requested, but the core was exported without a codec layout")
@@ -829,9 +824,9 @@ pub(super) fn cache_sizing(
             .checked_add(staging)
             .and_then(|n| n.checked_add(index))
             .ok_or_else(|| invalid("prepared input staging overflows host memory"))?;
-        (device, host, tier_host)
+        (device, host)
     } else {
-        (0, 0, 0)
+        (0, 0)
     };
     #[cfg(feature = "images")]
     let source_window = if input_window == 0 {
@@ -841,7 +836,7 @@ pub(super) fn cache_sizing(
     };
     #[cfg(not(feature = "images"))]
     let source_window = 0;
-    let host_future = offload_host
+    let _ = offload_host
         .checked_add(input_window)
         .and_then(|bytes| bytes.checked_add(source_window))
         .ok_or_else(|| invalid("CPU image input windows overflow host memory"))?;
@@ -851,12 +846,8 @@ pub(super) fn cache_sizing(
         contract,
         width,
         input_window,
-        ceiling,
-        minimum_pages,
         offload_bytes,
         offload_host,
-        tier_host,
-        host_future,
     })
 }
 

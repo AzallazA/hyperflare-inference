@@ -27,6 +27,7 @@ impl Entry {
         self.accessed & !PINNED
     }
 
+    #[cfg(test)]
     fn pinned(self) -> bool {
         self.accessed & PINNED != 0
     }

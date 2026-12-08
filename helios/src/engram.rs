@@ -20,6 +20,7 @@ use crate::{
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
 pub(crate) use reader::Plane;
+#[cfg(feature = "runtime-core")]
 pub(crate) use read_ahead::read_ahead_requested;
 pub(crate) use row_ids::RowHash;
 use read_ahead::Advisory;
@@ -1533,6 +1534,7 @@ impl Shared {
     }
 
     /// Load RAM-resident planes and initialize disk/cache readers on CPU without touching CUDA.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_readers(
         index: Index,
@@ -1559,6 +1561,7 @@ impl Shared {
 
     /// Load RAM-resident planes and initialize disk/cache readers on CPU, optionally accumulating
     /// loaded resident bytes into `progress`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_readers_with_progress(
         index: Index,
@@ -1748,6 +1751,7 @@ impl Shared {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         index: Index,

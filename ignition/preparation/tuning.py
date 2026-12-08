@@ -23,7 +23,15 @@ from b12x.preparation import (
     autotune_effort as b12x_autotune_effort,
 )
 from b12x.preparation.session import _declaration_key, _plans_of
-from b12x.preparation.types import FixedMemoryRequirements, _CompositePlan
+from b12x.preparation.types import _CompositePlan
+
+try:
+    from b12x.preparation.types import FixedMemoryRequirements
+except ImportError:
+    class _UnavailableFixedMemoryRequirements:
+        pass
+
+    FixedMemoryRequirements = _UnavailableFixedMemoryRequirements
 
 from .scratch import ScratchArena
 from .scratch_preference import from_environment as scratch_preference_from_environment
@@ -675,7 +683,7 @@ class RecordedPreparationSession(PreparationSession):
                 cov = coverage.get(request.name)
                 selections.append({"name": request.name, "component": request.plan.component_id,
                     "source": selection.source,
-                    "config": dict(encoded_config) if isinstance(encoded_config, dict) else encoded_config,
+                    "config": encoded_config,
                     "coverage": FrozenMapping(cov).to_dict() if cov else {}})
             if self._coordinator is not None and (self._sharded or self._coordinator.spans_hosts):
                 self._coordinator.agree_selections(selections)

@@ -375,10 +375,12 @@ fn has_resident_seals(seals: i32) -> bool {
 }
 
 impl Resident {
+    #[cfg(test)]
     pub(super) fn load(file: &File, plane: Plane) -> Result<Self> {
         Self::load_with_progress(file, plane, None)
     }
 
+    #[cfg(test)]
     pub(super) fn load_with_progress(
         file: &File,
         plane: Plane,
@@ -2526,6 +2528,8 @@ impl Reader {
         )
         .map(|reader| reader.with_gather_threads(4))
     }
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn from_files(
         files: &[Arc<File>],
         planes: &[Plane; 2],
@@ -2549,6 +2553,7 @@ impl Reader {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_files_with_progress(
         files: &[Arc<File>],

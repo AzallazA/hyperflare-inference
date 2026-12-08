@@ -11223,3 +11223,254 @@ fn w312_4b2_and_4a_chunk0_prewarm_tail_and_cold_full_suffix_discovery_and_prefil
         "TerminalPrefill(12288) in flight must emit post-anchor tail hint"
     );
 }
+
+#[test]
+fn w314_prewarm_hints_preserve_first_cut_and_anchor_cut_separately() {
+    use crate::execution::GraphDescriptor;
+
+    let caps = [16usize, 1536, 3072, 6144, 18432];
+    let term_caps = [6144usize, 18432];
+    let mut s = RequestScheduler::new(
+        [32; 32],
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 131_072,
+            prefill_chunk_size: 18_432,
+            pages: 4_096,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 1,
+            vocabulary: 1024,
+            page_tokens: 128,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.configure_policy(PolicyConfig {
+        checkpoint_extra_work_fraction: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
+    s.prefill_graphs(&caps).unwrap();
+    s.terminal_prefill_graphs(&term_caps).unwrap();
+    let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
+        GraphDescriptor {
+            name,
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        }
+    };
+    let mut graphs = vec![
+        make("init-1".into(), GraphKind::Init, 1, 1, 1),
+        make("decode-1".into(), GraphKind::Decode, 1, 1, 2),
+        make("snap-1".into(), GraphKind::Snapshot, 1, 1, 3),
+        make("restore-1".into(), GraphKind::Restore, 1, 1, 4),
+        make("resume-1".into(), GraphKind::Resume, 1, 1, 5),
+    ];
+    for (i, &c) in caps.iter().enumerate() {
+        graphs.push(make(format!("prefill{c}"), GraphKind::Prefill, 1, c, 100 + i));
+    }
+    for (i, &c) in term_caps.iter().enumerate() {
+        graphs.push(make(
+            format!("terminal_prefill{c}"),
+            GraphKind::TerminalPrefill,
+            1,
+            c,
+            200 + i,
+        ));
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.advance_to(MS).unwrap();
+    set_cost(&mut s, GraphKind::Init, 1, 1, MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 16, MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 1536, 20 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 3072, 35 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 6144, 70 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 18432, 200 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 6144, 75 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 18432, 210 * MS);
+
+    // 78,340-token reasoning prompt with earlier message cut at 56,832 (3*18432 + 1536)
+    // and anchor cut at 78,336 (56832 + 18432 + 3072), plus 4-token post-anchor tail.
+    let h = s
+        .admit(RequestSpec {
+            prompt: (0..78_340u32).collect(),
+            message_boundaries: vec![56_832, 78_336],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            tools: false,
+            reasoning_prompt: true,
+        })
+        .unwrap();
+    initialize(&mut s, h);
+    assert_eq!(s.checkpoint_cut(s.request(h).unwrap()), Some(56_832));
+    assert_eq!(s.request_anchor_endpoint(s.request(h).unwrap()), Some(78_336));
+
+    // Fill 2 pipeline frames (`0..18432` and `18432..36864`) so `pipeline_blocked == true`
+    // and both `first_cut` (56,832) and `anchor_cut` (78,336) lie beyond `cursor + first_work` (55,296).
+    let c0 = s.plan().unwrap();
+    assert_eq!((c0.kind, c0.token_capacity, c0.lanes[0].tokens), (GraphKind::Prefill, 18_432, 18_432));
+    let f0 = Fence(s.submitted.0 + 1);
+    s.commit(&c0, f0).unwrap();
+    let c1 = s.plan().unwrap();
+    assert_eq!((c1.kind, c1.token_capacity, c1.lanes[0].tokens), (GraphKind::Prefill, 18_432, 18_432));
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&c1, f1).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+
+    let hints = s.prefill_prewarm_hints();
+    assert_eq!(
+        hints,
+        vec![
+            super::PrefillPrewarmHint {
+                kind: GraphKind::Prefill,
+                token_capacity: 18_432,
+                start_position: 36_864,
+            },
+            super::PrefillPrewarmHint {
+                kind: GraphKind::Prefill,
+                token_capacity: 1536,
+                start_position: 55_296,
+            },
+            super::PrefillPrewarmHint {
+                kind: GraphKind::Prefill,
+                token_capacity: 3072,
+                start_position: 75_264,
+            },
+            super::PrefillPrewarmHint {
+                kind: GraphKind::Prefill,
+                token_capacity: 16,
+                start_position: 78_336,
+            },
+        ],
+        "nearer first_cut remainder (1536 @ 55296) must not be overwritten by later anchor_cut (3072 @ 75264)"
+    );
+}
+
+#[test]
+fn w314_prewarm_hints_keep_same_shape_at_distinct_start_position() {
+    use crate::execution::GraphDescriptor;
+
+    let caps = [18_432usize];
+    let mut s = RequestScheduler::new(
+        [33; 32],
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 131_072,
+            prefill_chunk_size: 18_432,
+            pages: 4_096,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 1,
+            vocabulary: 1024,
+            page_tokens: 128,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.configure_policy(PolicyConfig {
+        checkpoint_extra_work_fraction: 0.0,
+        ..Default::default()
+    })
+    .unwrap();
+    s.prefill_graphs(&caps).unwrap();
+    let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
+        GraphDescriptor {
+            name,
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        }
+    };
+    let graphs = vec![
+        make("init-1".into(), GraphKind::Init, 1, 1, 1),
+        make("decode-1".into(), GraphKind::Decode, 1, 1, 2),
+        make("snap-1".into(), GraphKind::Snapshot, 1, 1, 3),
+        make("restore-1".into(), GraphKind::Restore, 1, 1, 4),
+        make("resume-1".into(), GraphKind::Resume, 1, 1, 5),
+        make("prefill18432".into(), GraphKind::Prefill, 1, 18_432, 100),
+    ];
+    // Cold Prefill(18432) -> Chunk 0 requires_feedback -> pipeline_blocked == true.
+    s.measured_graph_durations(&graphs).unwrap();
+    set_cost(&mut s, GraphKind::Init, 1, 1, MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS);
+
+    // 55,296 = 3 * 18,432 tokens: Chunk 0 (0..18432) cold in flight; Chunk 1 (18432) is base
+    // context (<32768) while Chunk 2 (36864) crosses >=32768 (`-split-ctx32768`).
+    let h = s
+        .admit(RequestSpec {
+            prompt: (0..55_296u32).collect(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            tools: false,
+            reasoning_prompt: false,
+        })
+        .unwrap();
+    initialize(&mut s, h);
+    let c0 = s.plan().unwrap();
+    assert_eq!((c0.kind, c0.token_capacity, c0.lanes[0].tokens), (GraphKind::Prefill, 18_432, 18_432));
+    assert!(s.plan_requires_feedback(&c0));
+    let f0 = Fence(s.submitted.0 + 1);
+    s.commit(&c0, f0).unwrap();
+
+    let hints = s.prefill_prewarm_hints();
+    assert_eq!(
+        hints,
+        vec![
+            super::PrefillPrewarmHint {
+                kind: GraphKind::Prefill,
+                token_capacity: 18_432,
+                start_position: 18_432,
+            },
+            super::PrefillPrewarmHint {
+                kind: GraphKind::Prefill,
+                token_capacity: 18_432,
+                start_position: 36_864,
+            },
+        ],
+        "same (kind, token_capacity) at a distinct start_position (>=32768 context variant) must not be suppressed"
+    );
+}
