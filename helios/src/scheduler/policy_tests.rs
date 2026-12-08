@@ -91,7 +91,7 @@ fn equal_counts_from_different_cohorts_and_different_logical_prefixes_are_not_pr
     ready(&mut s, &handles);
     let candidate = Candidate { host_lengths: None, draft_tokens: 0, kind: GraphKind::Speculative, mask: 1 << handles[0].slot,
         batch: 1, capacity: 1, packed_token_capacity: 1, prefill_capacity: 0, prefill_slot: None,
-        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), unpenalized_rate: ValueRate::new(MS, 1.0, 0.0), feedback: true,
+        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), unpenalized_rate: ValueRate::new(MS, 1.0, 0.0), feedback: true, cold_seed_prefill: false,
         };
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, capacity: 4, draft_tokens: 3, packed_token_capacity: 16, ..candidate }));
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, packed_token_capacity: 4, mask: 1 << handles[1].slot, ..candidate }));
@@ -8399,6 +8399,32 @@ fn terminal_prefill_pipelines_behind_nonfeedback_prefill_and_blocks_following() 
     //    prewarms behind two full chunks (~580 ms runway) instead of overrunning the penultimate
     //    chunk. While only 1 frame is filled, still emit ONLY `lookahead=0` (FC29-2 invariant).
     let mut s = make_scheduler();
+    s.terminal_prefill_graphs(&[2048, 4096]).unwrap();
+    let mut graphs6 = super::tests::duration_graphs(2);
+    graphs6.retain(|g| !g.kind.is_prefill());
+    for (handle, name, kind, cap, dur) in [
+        (301, "prefill4096", GraphKind::Prefill, 4096, 40 * MS),
+        (302, "terminal_prefill4096", GraphKind::TerminalPrefill, 4096, 55 * MS),
+        (303, "terminal_prefill2048", GraphKind::TerminalPrefill, 2048, 30 * MS),
+    ] {
+        graphs6.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            handle,
+            name: name.into(),
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            confidence_width: 0,
+            sampling_mode: crate::execution::SamplingMode::General,
+            input_bindings: vec![],
+            estimated_duration_ns: dur,
+        });
+    }
+    s.measured_graph_durations(&graphs6).unwrap();
+    s.costs = super::tests::measured_costs(&graphs6);
     // 14336 prompt -> 4096 + 4096 + 4096 + 2048 (TerminalPrefill).
     let h_long = add(&mut s, 6, 14336, 16);
     initialize(&mut s, h_long);
@@ -9543,6 +9569,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
         rate: ValueRate::new(239 * MS, 1.0, age_price),
         unpenalized_rate: ValueRate::new(239 * MS, 1.0, age_price),
         feedback: true,
+        cold_seed_prefill: false,
     };
     let plan = s
         .available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)
@@ -9762,6 +9789,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
         rate: ValueRate::new(76 * MS, 1.0, age_price),
         unpenalized_rate: ValueRate::new(76 * MS, 1.0, age_price),
         feedback: true,
+        cold_seed_prefill: false,
     };
     let plan = s
         .available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)

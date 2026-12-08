@@ -889,7 +889,7 @@ impl RequestScheduler {
         Some(Candidate { host_lengths: Some(host_lengths), draft_tokens: shape.drafts, kind: GraphKind::Speculative,
             mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
             prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: shape.nanos,
-            rate, unpenalized_rate, feedback: false })
+            rate, unpenalized_rate, feedback: false, cold_seed_prefill: false })
     }
 
     #[cfg(test)]
@@ -1080,7 +1080,7 @@ impl RequestScheduler {
                 output.push(Candidate { host_lengths, draft_tokens: shape.drafts, kind: GraphKind::Speculative,
                     mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
                     prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: nanos,
-                    rate, unpenalized_rate, feedback: false,
+                    rate, unpenalized_rate, feedback: false, cold_seed_prefill: false,
                     });
             }
         }

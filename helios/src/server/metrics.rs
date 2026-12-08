@@ -215,7 +215,7 @@ pub(super) struct Metrics {
     total_pages: u64,
     page_tokens: u64,
     decode_weight_bytes: u64,
-    pub engram: Option<std::sync::Arc<crate::engram::Stats>>,
+    pub engram: Vec<std::sync::Arc<crate::engram::Stats>>,
     pub persistent_worker: Option<crate::execution::PersistentWorkerReader>,
     prefill_tokens: AtomicU64,
     generated_tokens: AtomicU64,
@@ -1031,9 +1031,7 @@ impl Metrics {
             );
         }
 
-        if let Some(stats) = &self.engram {
-            stats.render(&mut text);
-        }
+        crate::engram::Stats::render_all(&self.engram, &mut text);
         if let Some(worker) = self.persistent_worker_snapshot() {
             render_persistent_worker_metrics(&mut text, &worker);
         }

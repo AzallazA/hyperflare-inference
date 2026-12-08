@@ -1148,13 +1148,23 @@ impl Drop for DiskTimings<'_> {
 }
 
 impl DiskReader {
+    #[cfg(test)]
     fn from_files(files: &[Arc<File>], stats: Arc<Stats>, workers: usize) -> Result<Self> {
+        Self::from_files_with_depth(files, stats, workers, DEPTH)
+    }
+
+    fn from_files_with_depth(
+        files: &[Arc<File>],
+        stats: Arc<Stats>,
+        workers: usize,
+        #[cfg_attr(windows, allow(unused_variables))] total_depth: usize,
+    ) -> Result<Self> {
         if !matches!(workers, 1 | 2 | 4 | 8) {
             return Err("embedding table workers must be 1, 2, 4, or 8".into());
         }
         #[cfg(unix)]
         let lanes = {
-            let depth = DEPTH / workers;
+            let depth = (total_depth / workers).max(1);
             let mut lanes = Vec::with_capacity(workers);
             for _ in 0..workers {
                 lanes.push(UnixLane::new(depth, files)?);
@@ -2564,6 +2574,34 @@ impl Reader {
         )
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_files_with_depth(
+        files: &[Arc<File>],
+        planes: &[Plane; 2],
+        resident: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        total_depth: usize,
+    ) -> Result<Self> {
+        Self::from_files_impl(
+            files,
+            planes,
+            resident,
+            cache_bytes,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            None,
+            None,
+            total_depth,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_files_with_progress_cancel(
         files: &[Arc<File>],
@@ -2576,6 +2614,35 @@ impl Reader {
         resident_scales: bool,
         progress: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        Self::from_files_impl(
+            files,
+            planes,
+            resident,
+            cache_bytes,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            progress,
+            cancel,
+            DEPTH,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_files_impl(
+        files: &[Arc<File>],
+        planes: &[Plane; 2],
+        resident: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        progress: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        total_depth: usize,
     ) -> Result<Self> {
         if resident && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
@@ -2609,7 +2676,8 @@ impl Reader {
             })?;
             Data::Ram([Arc::new(weights), Arc::new(scales)])
         } else {
-            let mut disk = DiskReader::from_files(files, stats.clone(), workers)?;
+            let mut disk =
+                DiskReader::from_files_with_depth(files, stats.clone(), workers, total_depth)?;
             if resident_scales {
                 disk.resident_scales = Some(Resident::load_with_progress_cancel(
                     &files[planes[1].file],

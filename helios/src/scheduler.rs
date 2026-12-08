@@ -564,6 +564,7 @@ pub struct ScheduledPlan {
     /// Best cold (non-resident) lazy speculative shape that beat the chosen resident shape on
     /// unpenalized GPU rate, used by `commit()` to advance consecutive-demand streak tracking.
     cold_spec_demand: Option<SpecShapeKey>,
+    cold_seed_prefill: bool,
 }
 
 impl ScheduledPlan {
@@ -588,6 +589,7 @@ struct Submission {
     expected_tokens: [f64; REQUEST_LANES],
     origin: PlanOrigin,
     timing: SubmittedTiming,
+    cold_seed_prefill: bool,
 }
 impl std::ops::Deref for Submission {
     type Target = ScheduledStep;
@@ -2991,6 +2993,7 @@ impl RequestScheduler {
         if let PlanOrigin::RefreshStart(target) = origin {
             self.costs.record_attempt(target);
         }
+        let cold_seed_prefill = plan.cold_seed_prefill;
         let expected_finish_ns = self
             .now_ns
             .saturating_add(self.window_remaining().unwrap_or(0))
@@ -3027,6 +3030,7 @@ impl RequestScheduler {
                 expected_tokens,
                 origin,
                 timing: submitted_timing,
+                cold_seed_prefill,
             },
         );
         Ok(())
@@ -3247,6 +3251,11 @@ impl RequestScheduler {
         let submission = self.submissions.remove(&fence).unwrap();
         self.refresh.complete(submission.origin, timing);
         self.costs.observe(&submission.step, timing);
+        if submission.cold_seed_prefill
+            && !self.costs.has_measured_prefill_peer(submission.step.kind)
+        {
+            self.costs.arm_cold_seed_backoff(submission.step.kind);
+        }
         let step = submission.step;
         let now_ns = self.now_ns;
         // One population update per round: this path for host estimates, `observe_packed_forecasts` for GPU confidence.
@@ -3274,6 +3283,8 @@ impl RequestScheduler {
                 let Ok(request) = self.request_mut(lane.request) else {
                     continue;
                 };
+                let was_terminal_cleanup =
+                    kind == GraphKind::Snapshot && policy::terminal_cleanup(request);
                 request.pending -= 1;
                 if record.status == 3 {
                     request.error_code = Some(record.error_code);
@@ -3304,6 +3315,9 @@ impl RequestScheduler {
                         }
                     }
                     request.phase = request.prompt_phase();
+                }
+                if was_terminal_cleanup {
+                    self.costs.clear_cold_seed_backoff();
                 }
                 continue;
             }
@@ -3540,7 +3554,9 @@ impl RequestScheduler {
                     && request
                         .checkpoint_capture
                         .is_some_and(|capture| capture.endpoint > request.consumed_tokens);
-                (!keep).then(|| request.checkpoint_capture.take()).flatten()
+                let capture = (!keep).then(|| request.checkpoint_capture.take()).flatten()?;
+                request.checkpoints.refund_copy(capture.copy_ns);
+                Some(capture)
             });
             if let Some(capture) = release {
                 self.release_snapshot(capture.snapshot);
