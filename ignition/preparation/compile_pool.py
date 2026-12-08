@@ -147,7 +147,7 @@ def allocate_workers(resources, counts, hosts):
 @_defer_full_collection()
 def _compile_forward(payload, device, options, path, num_threads, grad_enabled, extra_roots=()):
     runtime_patches.apply()
-    from .aot import _save_compiled_function, aot_forward
+    from .aot import _StageCompilePayload, _save_compiled_function, aot_forward
     from .device_binding import bind_device
     from .forward_metadata import loads
     from .source_identity import source_roots as bind_source_roots
@@ -160,8 +160,16 @@ def _compile_forward(payload, device, options, path, num_threads, grad_enabled, 
     with bind_source_roots(extra_roots):
         # A lent forward's metadata names its owner's GPU; it loads bound to this worker's.
         with bind_device(device):
-            forward = loads(payload)
-        artifact = aot_forward(forward, options=options)
+            loaded = loads(payload)
+        if isinstance(loaded, _StageCompilePayload):
+            stage_options = dict(options)
+            if loaded.isolate_outputs and stage_options.get("memory_pool") == "combined":
+                # Keep returned stage carry tensors out of the expandable intermediate pool so
+                # downstream stages do not pin upstream intermediate pools in the CUDA graph pool.
+                stage_options["memory_pool"] = "intermediates"
+            artifact = aot_forward(loaded.forward, options=stage_options, example_args=loaded.example_args)
+        else:
+            artifact = aot_forward(loaded, options=options)
     _save_compiled_function(artifact, path)
 
 
@@ -192,10 +200,25 @@ class CompilePool:
             worker_options["worker_start_method"] = "subprocess"
         self.options = worker_options
 
-    def submit(self, forward, path):
+    @staticmethod
+    def compile_payload(forward, *, example_args=None, isolate_outputs=False):
+        from .aot import _StageCompilePayload
+
+        if example_args is None and not isolate_outputs:
+            return forward
+        return _StageCompilePayload(
+            forward,
+            None if example_args is None else tuple(example_args),
+            isolate_outputs=isolate_outputs,
+        )
+
+    def submit(self, forward, path, *, example_args=None, isolate_outputs=False):
         from .forward_metadata import dumps
 
-        return self.submit_payload(dumps(forward), path)
+        target = self.compile_payload(
+            forward, example_args=example_args, isolate_outputs=isolate_outputs,
+        )
+        return self.submit_payload(dumps(target), path)
 
     def submit_payload(self, payload, path):
         """Compile a forward serialized by `forward_metadata.dumps`, possibly on another rank, into `path`."""

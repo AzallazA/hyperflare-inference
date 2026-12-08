@@ -6,6 +6,7 @@
 
 import ast
 import inspect
+import re
 import symtable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -15,6 +16,29 @@ import torch
 
 _DEVICE = ContextVar("flare_compiled_device", default=None)
 _FREEZE_TUNING = ContextVar("flare_compiled_tuning_winners", default=False)
+
+# Non-backtracking marker scan for generated Inductor modules: matches only triple-quoted
+# string openers (so string bodies are skipped without regex backtracking) and the five
+# call prefixes that carry CUDA device ordinals or nested Triton kernel sources.
+_DEVICE_MARKERS = re.compile(
+    r"(?P<tstr>'''|\"\"\")"
+    r"|(?P<triton>\basync_compile\s*\.\s*triton\s*\()"
+    r"|(?P<call>\b(?:torch\.cuda\.(?:set_device|_DeviceGuard)|get_raw_stream|DeviceProperties)\s*\()"
+)
+_TRITON_ASSIGN_MARKERS = re.compile(
+    r"(?P<tstr>'''|\"\"\")"
+    r"|(?P<triton>\basync_compile\s*\.\s*triton\s*\()"
+)
+_LINE_GUARD = re.compile(
+    r"#[^\n]*"
+    r"|'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\""
+)
+_SKIP_EXPR = re.compile(
+    r"#[^\n]*"
+    r"|'''|\"\"\""
+    r"|'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\""
+    r"|[()]"
+)
 
 
 @contextmanager
@@ -46,51 +70,266 @@ def restore_prepared_device(kind, state):
     return value
 
 
-def _device_source(source, original, target, kernel_keys=None):
-    tree = ast.parse(source)
-    if kernel_keys is not None:
-        _validate_async_compile_ast(tree, source)
-    lines = source.splitlines(keepends=True)
+def _line_comment_or_string_end(source, pos):
+    line_start = source.rfind("\n", 0, pos) + 1
+    for match in _LINE_GUARD.finditer(source, line_start):
+        if match.start() >= pos:
+            return None
+        if match.end() > pos:
+            return match.end()
+    return None
+
+
+def _find_triple_string_end(source, start, quote):
+    pos = start + 3
+    while True:
+        idx = source.find(quote, pos)
+        if idx < 0:
+            raise SyntaxError("unterminated triple-quoted string in compiled forward source")
+        backslashes = 0
+        cursor = idx - 1
+        while cursor >= start + 3 and source[cursor] == "\\":
+            backslashes += 1
+            cursor -= 1
+        if backslashes % 2 == 0:
+            return idx + 3
+        pos = idx + 1
+
+
+def _find_call_end(source, open_paren):
+    depth = 1
+    pos = open_paren + 1
+    n = len(source)
+    while pos < n:
+        match = _SKIP_EXPR.search(source, pos)
+        if match is None:
+            break
+        token = match.group(0)
+        if token in ("'''", '"""'):
+            pos = _find_triple_string_end(source, match.start(), token)
+            continue
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth == 0:
+                return match.end()
+        pos = match.end()
+    raise SyntaxError("unclosed call in compiled forward source")
+
+
+def _line_byte_offsets(source):
     offsets, offset = [], 0
-    for line in lines:
+    for line in source.splitlines(keepends=True):
         offsets.append(offset)
         offset += len(line.encode())
-    replacements = []
+    return offsets
 
-    def replace(node, value):
-        start = offsets[node.lineno - 1] + node.col_offset
-        end = offsets[node.end_lineno - 1] + node.end_col_offset
-        replacements.append((start, end, value.encode()))
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+def _parse_triton_assignment(source, line_start, call_end, seen_targets):
+    """Validate a top-level `name = async_compile.triton(...)` statement and return `(name, call_node)`."""
+    line_end = source.find("\n", call_end)
+    trailing = source[call_end:(len(source) if line_end == -1 else line_end)].lstrip()
+    if trailing and not trailing.startswith("#"):
+        raise _unsupported_kernel_compilation(source[line_start:(len(source) if line_end == -1 else line_end)].strip())
+    raw_stmt = source[line_start:call_end]
+    if raw_stmt[:1] in (" ", "\t"):
+        raise _unsupported_kernel_compilation(raw_stmt.strip())
+    try:
+        parsed = ast.parse(raw_stmt).body
+    except SyntaxError as error:
+        raise _unsupported_kernel_compilation(raw_stmt.strip()) from error
+    if (len(parsed) != 1 or not isinstance(parsed[0], ast.Assign)
+            or not isinstance(parsed[0].value, ast.Call)
+            or ast.unparse(parsed[0].value.func) != "async_compile.triton"):
+        raise _unsupported_kernel_compilation(raw_stmt.strip())
+    node = parsed[0]
+    if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+        raise ValueError("unsupported generated Inductor kernel assignment")
+    target_name = node.targets[0].id
+    if target_name in seen_targets:
+        raise _unsupported_kernel_compilation(f"duplicate target {target_name!r}")
+    seen_targets.add(target_name)
+    return target_name, node.value
+
+
+def _iter_triton_assignments(source):
+    """Yield `(target_name, kernel_source)` for every top-level `name = async_compile.triton(...)` assignment."""
+    if "async_compile" not in source or "triton" not in source:
+        return
+    seen_targets = set()
+    pos, n = 0, len(source)
+    while pos < n:
+        match = _TRITON_ASSIGN_MARKERS.search(source, pos)
+        if match is None:
+            break
+        if match.lastgroup == "tstr":
+            guard_end = _line_comment_or_string_end(source, match.start())
+            if guard_end is not None:
+                pos = guard_end
+                continue
+            pos = _find_triple_string_end(source, match.start(), match.group(0))
             continue
-        name = ast.unparse(node.func)
-        if name in ("torch.cuda.set_device", "torch.cuda._DeviceGuard", "get_raw_stream"):
-            if len(node.args) != 1 or not isinstance(node.args[0], ast.Constant) or node.args[0].value != original:
-                raise ValueError(f"unsupported compiled CUDA device binding: {ast.unparse(node)}")
-            replace(node.args[0], str(target))
-        elif name == "DeviceProperties":
-            for keyword in node.keywords:
-                if keyword.arg == "index":
-                    if not isinstance(keyword.value, ast.Constant) or keyword.value.value != original:
-                        raise ValueError("compiled kernel spans multiple CUDA devices")
-                    replace(keyword.value, str(target))
-        elif name == "async_compile.triton":
+        guard_end = _line_comment_or_string_end(source, match.start())
+        if guard_end is not None:
+            pos = guard_end
+            continue
+        if match.start() > 0 and source[match.start() - 1] == ".":
+            pos = match.end()
+            continue
+        line_start = source.rfind("\n", 0, match.start()) + 1
+        call_end = _find_call_end(source, match.end() - 1)
+        target_name, call_node = _parse_triton_assignment(source, line_start, call_end, seen_targets)
+        _, source_arg = _triton_call_args(call_node)
+        yield target_name, source_arg.value
+        pos = call_end
+
+
+def _lexical_triton_keys(source):
+    if "async_compile" not in source or "triton" not in source:
+        return set()
+    from torch._inductor.async_compile import CompiledTritonKernels
+
+    return {
+        CompiledTritonKernels.key(kernel_source)
+        for _, kernel_source in _iter_triton_assignments(source)
+    }
+
+
+def _device_source(source, original, target, kernel_keys=None):
+    if (
+        ("async_compile" not in source or "triton" not in source)
+        and "set_device" not in source
+        and "_DeviceGuard" not in source
+        and "get_raw_stream" not in source
+        and "DeviceProperties" not in source
+    ):
+        return source
+    parts, pos, n = [], 0, len(source)
+    orig_str, target_str = str(original), str(target)
+    seen_targets = set() if kernel_keys is not None else None
+    while pos < n:
+        match = _DEVICE_MARKERS.search(source, pos)
+        if match is None:
+            parts.append(source[pos:])
+            break
+        kind = match.lastgroup
+        if kind == "tstr":
+            guard_end = _line_comment_or_string_end(source, match.start())
+            if guard_end is not None:
+                parts.append(source[pos:guard_end])
+                pos = guard_end
+                continue
+            end = _find_triple_string_end(source, match.start(), match.group(0))
+            parts.append(source[pos:end])
+            pos = end
+            continue
+        call_start = match.start()
+        guard_end = _line_comment_or_string_end(source, call_start)
+        if guard_end is not None:
+            parts.append(source[pos:guard_end])
+            pos = guard_end
+            continue
+        if call_start > 0 and source[call_start - 1] == ".":
+            parts.append(source[pos:match.end()])
+            pos = match.end()
+            continue
+        open_paren = match.end() - 1
+        # Fast path for single-integer device calls such as `get_raw_stream(0)`.
+        if kind == "call" and not source.startswith("DeviceProperties", call_start):
+            close = source.find(")", open_paren + 1)
+            if close > open_paren:
+                inner = source[open_paren + 1:close].strip()
+                if inner.isdigit() and "(" not in inner and "\n" not in inner:
+                    if inner != orig_str:
+                        raise ValueError(
+                            f"unsupported compiled CUDA device binding: {source[call_start:close + 1]}"
+                        )
+                    if original == target:
+                        parts.append(source[pos:close + 1])
+                    else:
+                        arg_start = source.index(inner, open_paren + 1, close)
+                        parts.append(source[pos:arg_start])
+                        parts.append(target_str)
+                        parts.append(source[arg_start + len(inner):close + 1])
+                    pos = close + 1
+                    continue
+        call_end = _find_call_end(source, open_paren)
+        if kind == "triton":
             from torch._inductor.async_compile import CompiledTritonKernels
 
-            _, kernel = _triton_call_args(node)
-            rebound = _device_source(kernel.value, original, target)
             if kernel_keys is not None:
+                line_start = source.rfind("\n", 0, call_start) + 1
+                raw_stmt = source[line_start:call_end]
+                _, node = _parse_triton_assignment(source, line_start, call_end, seen_targets)
+                _, kernel = _triton_call_args(node)
+                rebound = _device_source(kernel.value, original, target)
                 kernel_keys[CompiledTritonKernels.key(kernel.value)] = CompiledTritonKernels.key(rebound)
-            replace(kernel, repr(rebound))
-    data = source.encode()
-    parts, offset = [], 0
-    for start, end, value in sorted(replacements):
-        parts.extend((data[offset:start], value))
-        offset = end
-    parts.append(data[offset:])
-    return b"".join(parts).decode()
+                offsets = _line_byte_offsets(raw_stmt)
+                data = raw_stmt.encode()
+                prefix_bytes = len(raw_stmt[:call_start - line_start].encode())
+                start = offsets[kernel.lineno - 1] + kernel.col_offset
+                end = offsets[kernel.end_lineno - 1] + kernel.end_col_offset
+                rebuilt = (data[prefix_bytes:start] + repr(rebound).encode() + data[end:]).decode()
+            else:
+                call_src = source[call_start:call_end]
+                node = ast.parse(call_src, mode="eval").body
+                if not isinstance(node, ast.Call):
+                    parts.append(source[pos:call_end])
+                    pos = call_end
+                    continue
+                _, kernel = _triton_call_args(node)
+                rebound = _device_source(kernel.value, original, target)
+                offsets = _line_byte_offsets(call_src)
+                data = call_src.encode()
+                start = offsets[kernel.lineno - 1] + kernel.col_offset
+                end = offsets[kernel.end_lineno - 1] + kernel.end_col_offset
+                rebuilt = (data[:start] + repr(rebound).encode() + data[end:]).decode()
+        else:
+            call_src = source[call_start:call_end]
+            node = ast.parse(call_src, mode="eval").body
+            if not isinstance(node, ast.Call):
+                parts.append(source[pos:call_end])
+                pos = call_end
+                continue
+            name = ast.unparse(node.func)
+            offsets = _line_byte_offsets(call_src)
+            replacements = []
+            if name in ("torch.cuda.set_device", "torch.cuda._DeviceGuard", "get_raw_stream"):
+                if len(node.args) != 1 or not isinstance(node.args[0], ast.Constant) or node.args[0].value != original:
+                    raise ValueError(f"unsupported compiled CUDA device binding: {ast.unparse(node)}")
+                arg = node.args[0]
+                replacements.append((
+                    offsets[arg.lineno - 1] + arg.col_offset,
+                    offsets[arg.end_lineno - 1] + arg.end_col_offset,
+                    target_str.encode(),
+                ))
+            elif name == "DeviceProperties":
+                for keyword in node.keywords:
+                    if keyword.arg == "index":
+                        if not isinstance(keyword.value, ast.Constant) or keyword.value.value != original:
+                            raise ValueError("compiled kernel spans multiple CUDA devices")
+                        val = keyword.value
+                        replacements.append((
+                            offsets[val.lineno - 1] + val.col_offset,
+                            offsets[val.end_lineno - 1] + val.end_col_offset,
+                            target_str.encode(),
+                        ))
+            data = call_src.encode()
+            sub, sub_off = [], 0
+            for start, end, value in sorted(replacements):
+                sub.extend((data[sub_off:start], value))
+                sub_off = end
+            sub.append(data[sub_off:])
+            rebuilt = b"".join(sub).decode()
+        parts.append(source[pos:call_start])
+        parts.append(rebuilt)
+        pos = call_end
+    return "".join(parts)
+
+
+def _unsupported_kernel_compilation(detail):
+    return ValueError(f"unsupported generated Inductor kernel compilation: {detail}")
 
 
 def _triton_call_args(call):
@@ -98,23 +337,49 @@ def _triton_call_args(call):
     from torch._inductor.async_compile import AsyncCompile
 
     if any(isinstance(arg, ast.Starred) for arg in call.args) or any(kw.arg is None for kw in call.keywords):
-        raise ValueError(f"unsupported generated Inductor kernel compilation: {ast.unparse(call)}")
+        raise _unsupported_kernel_compilation(ast.unparse(call))
     keywords = {}
     for kw in call.keywords:
         if kw.arg in keywords:
-            raise ValueError(f"unsupported generated Inductor kernel compilation: {ast.unparse(call)}")
+            raise _unsupported_kernel_compilation(ast.unparse(call))
         keywords[kw.arg] = kw.value
     try:
         bound = inspect.signature(AsyncCompile.triton).bind(None, *call.args, **keywords)
     except TypeError as error:
-        raise ValueError(f"unsupported generated Inductor kernel compilation: {ast.unparse(call)}") from error
+        raise _unsupported_kernel_compilation(ast.unparse(call)) from error
     name_arg = bound.arguments.get("kernel_name")
     source_arg = bound.arguments.get("source_code")
     if not (isinstance(name_arg, ast.Constant) and isinstance(name_arg.value, str)):
-        raise ValueError(f"unsupported generated Inductor kernel compilation: {ast.unparse(call)}")
+        raise _unsupported_kernel_compilation(ast.unparse(call))
     if not (isinstance(source_arg, ast.Constant) and isinstance(source_arg.value, str)):
-        raise ValueError(f"unsupported generated Inductor kernel compilation: {ast.unparse(call)}")
+        raise _unsupported_kernel_compilation(ast.unparse(call))
     return name_arg.value, source_arg
+
+
+def _def_header_exprs(node):
+    """Yield header expressions evaluated in the enclosing scope of a def, class, or lambda."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        yield from node.decorator_list
+        yield from node.args.defaults
+        yield from (expr for expr in node.args.kw_defaults if expr is not None)
+        if node.returns is not None:
+            yield node.returns
+        yield from getattr(node, "type_params", ())
+        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+            if arg.annotation is not None:
+                yield arg.annotation
+        if node.args.vararg is not None and node.args.vararg.annotation is not None:
+            yield node.args.vararg.annotation
+        if node.args.kwarg is not None and node.args.kwarg.annotation is not None:
+            yield node.args.kwarg.annotation
+    elif isinstance(node, ast.ClassDef):
+        yield from node.decorator_list
+        yield from node.bases
+        yield from (kw.value for kw in node.keywords)
+        yield from getattr(node, "type_params", ())
+    elif isinstance(node, ast.Lambda):
+        yield from node.args.defaults
+        yield from (expr for expr in node.args.kw_defaults if expr is not None)
 
 
 def _is_allowed_async_compile_method(attr):
@@ -159,9 +424,7 @@ def _validate_async_compile_ast(tree, source, *, _table=None):
                     and isinstance(stmt.value.func, ast.Name)
                     and stmt.value.func.id == "AsyncCompile"):
                 if "async_compile" in allowed_stores:
-                    raise ValueError(
-                        "unsupported generated Inductor kernel compilation: duplicate target 'async_compile'"
-                    )
+                    raise _unsupported_kernel_compilation("duplicate target 'async_compile'")
                 allowed_stores["async_compile"] = target
                 direct_constructors.add(stmt.value.func)
             elif (isinstance(stmt.value, ast.Call)
@@ -170,9 +433,7 @@ def _validate_async_compile_ast(tree, source, *, _table=None):
                   and stmt.value.func.value.id == "async_compile"
                   and stmt.value.func.attr == "triton"):
                 if target.id in protected:
-                    raise ValueError(
-                        f"unsupported generated Inductor kernel compilation: duplicate target {target.id!r}"
-                    )
+                    raise _unsupported_kernel_compilation(f"duplicate target {target.id!r}")
                 allowed_stores[target.id] = target
                 protected.add(target.id)
                 direct_triton_calls.add(stmt.value)
@@ -193,33 +454,14 @@ def _validate_async_compile_ast(tree, source, *, _table=None):
     def _check_rebind(node):
         if node is None:
             return
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if node.name in protected:
-                raise ValueError(
-                    f"unsupported generated Inductor kernel compilation: rebound target {node.name!r}"
-                )
-            for expr in (*node.decorator_list, *node.args.defaults, *node.args.kw_defaults, node.returns,
-                         *getattr(node, "type_params", ())):
+                raise _unsupported_kernel_compilation(f"rebound target {node.name!r}")
+            for expr in _def_header_exprs(node):
                 _check_rebind(expr)
-            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                _check_rebind(arg.annotation)
-            if node.args.vararg is not None:
-                _check_rebind(node.args.vararg.annotation)
-            if node.args.kwarg is not None:
-                _check_rebind(node.args.kwarg.annotation)
-            return
-        if isinstance(node, ast.ClassDef):
-            if node.name in protected:
-                raise ValueError(
-                    f"unsupported generated Inductor kernel compilation: rebound target {node.name!r}"
-                )
-            for expr in (*node.decorator_list, *node.bases, *getattr(node, "type_params", ())):
-                _check_rebind(expr)
-            for kw in node.keywords:
-                _check_rebind(kw.value)
             return
         if isinstance(node, ast.Lambda):
-            for expr in (*node.args.defaults, *node.args.kw_defaults):
+            for expr in _def_header_exprs(node):
                 _check_rebind(expr)
             return
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
@@ -233,30 +475,20 @@ def _validate_async_compile_ast(tree, source, *, _table=None):
             return
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             if node.id in protected and node is not allowed_stores.get(node.id):
-                raise ValueError(
-                    f"unsupported generated Inductor kernel compilation: rebound target {node.id!r}"
-                )
+                raise _unsupported_kernel_compilation(f"rebound target {node.id!r}")
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del):
             if node.id in protected and node not in allowed_dels:
-                raise ValueError(
-                    f"unsupported generated Inductor kernel compilation: rebound target {node.id!r}"
-                )
+                raise _unsupported_kernel_compilation(f"rebound target {node.id!r}")
         elif isinstance(node, ast.alias):
             if node.name == "*":
-                raise ValueError("unsupported generated Inductor kernel compilation: wildcard import")
+                raise _unsupported_kernel_compilation("wildcard import")
             bound = node.asname or node.name.split(".")[0]
             if bound in protected and node not in allowed_imports:
-                raise ValueError(
-                    f"unsupported generated Inductor kernel compilation: rebound target {bound!r}"
-                )
+                raise _unsupported_kernel_compilation(f"rebound target {bound!r}")
         elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name in protected:
-            raise ValueError(
-                f"unsupported generated Inductor kernel compilation: rebound target {node.name!r}"
-            )
+            raise _unsupported_kernel_compilation(f"rebound target {node.name!r}")
         elif isinstance(node, ast.MatchMapping) and node.rest in protected:
-            raise ValueError(
-                f"unsupported generated Inductor kernel compilation: rebound target {node.rest!r}"
-            )
+            raise _unsupported_kernel_compilation(f"rebound target {node.rest!r}")
         for child in ast.iter_child_nodes(node):
             _check_rebind(child)
 
@@ -271,9 +503,7 @@ def _validate_async_compile_ast(tree, source, *, _table=None):
                 if (symbol.is_global()
                         and (symbol.is_assigned() or symbol.is_imported())
                         and symbol.get_name() in protected):
-                    raise ValueError(
-                        f"unsupported generated Inductor kernel compilation: rebound target {symbol.get_name()!r}"
-                    )
+                    raise _unsupported_kernel_compilation(f"rebound target {symbol.get_name()!r}")
             _check_nested_global_writes(child)
 
     _check_nested_global_writes(table)
@@ -283,22 +513,22 @@ def _validate_async_compile_ast(tree, source, *, _table=None):
             if node.level == 0 and node.module == "torch._inductor.async_compile":
                 for alias in node.names:
                     if alias.name in ("triton", "*") or (alias.name == "AsyncCompile" and alias.asname):
-                        raise ValueError(f"unsupported generated Inductor kernel compilation: {ast.unparse(node)}")
+                        raise _unsupported_kernel_compilation(ast.unparse(node))
             elif any(alias.name in ("async_compile", "AsyncCompile") for alias in node.names):
-                raise ValueError(f"unsupported generated Inductor kernel compilation: {ast.unparse(node)}")
+                raise _unsupported_kernel_compilation(ast.unparse(node))
             elif node.module and node.module.endswith("async_compile"):
-                raise ValueError(f"unsupported generated Inductor kernel compilation: {ast.unparse(node)}")
+                raise _unsupported_kernel_compilation(ast.unparse(node))
         elif isinstance(node, ast.Import):
             if any(alias.name.endswith(".async_compile") or alias.name == "async_compile" for alias in node.names):
-                raise ValueError(f"unsupported generated Inductor kernel compilation: {ast.unparse(node)}")
+                raise _unsupported_kernel_compilation(ast.unparse(node))
         elif isinstance(node, ast.Attribute) and node.attr in ("AsyncCompile", "async_compile"):
-            raise ValueError(f"unsupported generated Inductor kernel compilation: {ast.unparse(node)}")
+            raise _unsupported_kernel_compilation(ast.unparse(node))
         elif (isinstance(node, ast.Call)
               and isinstance(node.func, ast.Attribute)
               and isinstance(node.func.value, ast.Name)
               and node.func.value.id == "async_compile"):
             if not _is_allowed_async_compile_method(node.func.attr):
-                raise ValueError(f"unsupported generated Inductor kernel compilation: {ast.unparse(node)}")
+                raise _unsupported_kernel_compilation(ast.unparse(node))
             direct_receivers.add(node.func.value)
             if node.func.attr == "triton":
                 _triton_call_args(node)
@@ -309,237 +539,60 @@ def _validate_async_compile_ast(tree, source, *, _table=None):
                 and node.func.value.id == "async_compile"
                 and node.func.attr == "triton"
                 and node not in direct_triton_calls):
-            raise ValueError(f"unsupported generated Inductor kernel compilation: {ast.unparse(node)}")
+            raise _unsupported_kernel_compilation(ast.unparse(node))
         if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
             continue
         if node.id == "async_compile" and node not in direct_receivers:
-            raise ValueError("unsupported generated Inductor kernel compilation: indirect async_compile reference")
+            raise _unsupported_kernel_compilation("indirect async_compile reference")
         if node.id == "AsyncCompile" and node not in direct_constructors:
-            raise ValueError("unsupported generated Inductor kernel compilation: unsupported AsyncCompile binding")
+            raise _unsupported_kernel_compilation("unsupported AsyncCompile binding")
+
+
+def _mangle_class_name(cls_name, ident):
+    if ident.startswith("__") and not ident.endswith("__"):
+        prefix = cls_name.lstrip("_")
+        if prefix:
+            return f"_{prefix}{ident}"
+    return ident
 
 
 def _class_global_reads(tree, table):
-    """Collect names read in class bodies before an unconditional class-body binding."""
-    reads = set()
+    """Conservatively collect names loaded in class bodies (excluding enclosing closure vars)."""
     free_by_class = {}
 
     def _collect_class_free(scope):
         if scope.get_type() == "class":
-            free_by_class[(scope.get_lineno(), scope.get_name())] = frozenset(
-                sym.get_name() for sym in scope.get_symbols() if sym.is_free()
-            )
+            key = (scope.get_lineno(), scope.get_name())
+            free = frozenset(sym.get_name() for sym in scope.get_symbols() if sym.is_free())
+            free_by_class[key] = free_by_class[key] & free if key in free_by_class else free
         for child in scope.get_children():
             _collect_class_free(child)
 
     _collect_class_free(table)
+    reads = set()
 
-    def _collect_target_stores(target, out):
-        if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store):
-            out.add(target.id)
-        elif isinstance(target, (ast.Tuple, ast.List, ast.Starred)):
-            for child in ast.iter_child_nodes(target):
-                _collect_target_stores(child, out)
-
-    def _discard_unbinds(node, bound):
-        if node is None or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            return
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del):
-            bound.discard(node.id)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            bound.discard(node.name)
-        for child in ast.iter_child_nodes(node):
-            _discard_unbinds(child, bound)
-
-    def _visit_def_header(node, bound, *, in_comp=False):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for expr in (*node.decorator_list, *node.args.defaults, *node.args.kw_defaults, node.returns,
-                         *getattr(node, "type_params", ())):
-                _visit_expr(expr, bound, in_comp=in_comp)
-            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                _visit_expr(arg.annotation, bound, in_comp=in_comp)
-            if node.args.vararg is not None:
-                _visit_expr(node.args.vararg.annotation, bound, in_comp=in_comp)
-            if node.args.kwarg is not None:
-                _visit_expr(node.args.kwarg.annotation, bound, in_comp=in_comp)
-        elif isinstance(node, ast.ClassDef):
-            for expr in (*node.decorator_list, *node.bases, *getattr(node, "type_params", ())):
-                _visit_expr(expr, bound, in_comp=in_comp)
-            for kw in node.keywords:
-                _visit_expr(kw.value, bound, in_comp=in_comp)
-        elif isinstance(node, ast.Lambda):
-            for expr in (*node.args.defaults, *node.args.kw_defaults):
-                _visit_expr(expr, bound, in_comp=in_comp)
-
-    def _visit_delete_target(target, bound):
-        if isinstance(target, (ast.Tuple, ast.List)):
-            for elt in target.elts:
-                _visit_delete_target(elt, bound)
-        else:
-            _visit_expr(target, bound)
-            if isinstance(target, ast.Name):
-                bound.discard(target.id)
-
-    def _visit_expr(node, bound, *, in_comp=False):
-        if node is None:
-            return
+    def _scan_body(node, cls_name, class_free):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            _visit_def_header(node, bound, in_comp=in_comp)
-            return
-        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            _visit_expr(node.generators[0].iter, bound, in_comp=in_comp)
-            comp_bound = set(bound) if in_comp else set()
-            for index, gen in enumerate(node.generators):
-                if index > 0:
-                    _visit_expr(gen.iter, comp_bound, in_comp=True)
-                _visit_expr(gen.target, comp_bound, in_comp=True)
-                _collect_target_stores(gen.target, comp_bound)
-                for if_expr in gen.ifs:
-                    _visit_expr(if_expr, comp_bound, in_comp=True)
-            if isinstance(node, ast.DictComp):
-                _visit_expr(node.key, comp_bound, in_comp=True)
-                _visit_expr(node.value, comp_bound, in_comp=True)
-            else:
-                _visit_expr(node.elt, comp_bound, in_comp=True)
+            for expr in _def_header_exprs(node):
+                _scan_body(expr, cls_name, class_free)
             return
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            if node.id not in bound and node.id not in current_free:
-                reads.add(node.id)
+            eff_name = _mangle_class_name(cls_name, node.id)
+            if eff_name not in class_free:
+                reads.add(eff_name)
             return
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            eff_name = _mangle_class_name(cls_name, node.target.id)
+            if eff_name not in class_free:
+                reads.add(eff_name)
         for child in ast.iter_child_nodes(node):
-            _visit_expr(child, bound, in_comp=in_comp)
+            _scan_body(child, cls_name, class_free)
 
-    def _visit_stmt(stmt, bound):
-        if isinstance(stmt, ast.Assign):
-            _visit_expr(stmt.value, bound)
-            for target in stmt.targets:
-                _visit_expr(target, bound)
-                _collect_target_stores(target, bound)
-        elif isinstance(stmt, ast.AnnAssign):
-            if not isinstance(stmt.target, ast.Name):
-                _visit_expr(stmt.target, bound)
-            _visit_expr(stmt.annotation, bound)
-            _visit_expr(stmt.value, bound)
-            if isinstance(stmt.target, ast.Name) and stmt.value is not None:
-                bound.add(stmt.target.id)
-        elif isinstance(stmt, ast.AugAssign):
-            _visit_expr(stmt.target, bound)
-            _visit_expr(stmt.value, bound)
-            if isinstance(stmt.target, ast.Name):
-                if stmt.target.id not in bound and stmt.target.id not in current_free:
-                    reads.add(stmt.target.id)
-                bound.add(stmt.target.id)
-        elif isinstance(stmt, ast.Delete):
-            for target in stmt.targets:
-                _visit_delete_target(target, bound)
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            _visit_def_header(stmt, bound)
-            bound.add(stmt.name)
-        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
-            for alias in stmt.names:
-                if alias.name != "*":
-                    bound.add(alias.asname or alias.name.split(".")[0])
-        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-            _visit_expr(stmt.iter, bound)
-            _discard_unbinds(stmt, bound)
-            body_bound = set(bound)
-            _visit_expr(stmt.target, body_bound)
-            _collect_target_stores(stmt.target, body_bound)
-            for inner in stmt.body:
-                _visit_stmt(inner, body_bound)
-            else_bound = set(bound)
-            for inner in stmt.orelse:
-                _visit_stmt(inner, else_bound)
-        elif isinstance(stmt, ast.While):
-            _discard_unbinds(stmt, bound)
-            _visit_expr(stmt.test, bound)
-            body_bound = set(bound)
-            for inner in stmt.body:
-                _visit_stmt(inner, body_bound)
-            else_bound = set(bound)
-            for inner in stmt.orelse:
-                _visit_stmt(inner, else_bound)
-        elif isinstance(stmt, ast.If):
-            _visit_expr(stmt.test, bound)
-            then_bound = set(bound)
-            for inner in stmt.body:
-                _visit_stmt(inner, then_bound)
-            else_bound = set(bound)
-            for inner in stmt.orelse:
-                _visit_stmt(inner, else_bound)
-            _discard_unbinds(stmt, bound)
-            bound.update(then_bound & else_bound)
-        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-            body_bound = set(bound)
-            for item in stmt.items:
-                _visit_expr(item.context_expr, body_bound)
-                if item.optional_vars is not None:
-                    _visit_expr(item.optional_vars, body_bound)
-                    _collect_target_stores(item.optional_vars, body_bound)
-            for inner in stmt.body:
-                _visit_stmt(inner, body_bound)
-            _discard_unbinds(stmt, bound)
-        elif isinstance(stmt, (ast.Try, ast.TryStar)):
-            body_bound = set(bound)
-            for inner in stmt.body:
-                _visit_stmt(inner, body_bound)
-            orelse_bound = set(body_bound)
-            for inner in stmt.orelse:
-                _visit_stmt(inner, orelse_bound)
-            handler_entry = set(bound)
-            for inner in stmt.body:
-                _discard_unbinds(inner, handler_entry)
-            normal_exits = [orelse_bound]
-            for handler in stmt.handlers:
-                _visit_expr(handler.type, handler_entry)
-                handler_bound = set(handler_entry)
-                if handler.name:
-                    handler_bound.add(handler.name)
-                for inner in handler.body:
-                    _visit_stmt(inner, handler_bound)
-                if handler.name:
-                    handler_bound.discard(handler.name)
-                normal_exits.append(handler_bound)
-                if isinstance(stmt, ast.TryStar):
-                    _discard_unbinds(handler, handler_entry)
-            after_try_except = set.intersection(*normal_exits)
-            finally_entry = set(bound)
-            for branch in (stmt.body, stmt.handlers, stmt.orelse):
-                for inner in branch:
-                    _discard_unbinds(inner, finally_entry)
-            finally_bound = set(finally_entry)
-            for inner in stmt.finalbody:
-                _visit_stmt(inner, finally_bound)
-            post_bound = set(after_try_except)
-            for inner in stmt.finalbody:
-                _discard_unbinds(inner, post_bound)
-            post_bound.update(finally_bound)
-            bound.clear()
-            bound.update(post_bound)
-        elif isinstance(stmt, ast.Match):
-            _visit_expr(stmt.subject, bound)
-            for case in stmt.cases:
-                _visit_expr(case.pattern, bound)
-                case_bound = set(bound)
-                for pat in ast.walk(case.pattern):
-                    if isinstance(pat, (ast.MatchAs, ast.MatchStar)) and pat.name:
-                        case_bound.add(pat.name)
-                    elif isinstance(pat, ast.MatchMapping) and pat.rest:
-                        case_bound.add(pat.rest)
-                _visit_expr(case.guard, case_bound)
-                for inner in case.body:
-                    _visit_stmt(inner, case_bound)
-            _discard_unbinds(stmt, bound)
-        else:
-            _discard_unbinds(stmt, bound)
-            _visit_expr(stmt, bound)
-
-    current_free = frozenset()
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
-            current_free = free_by_class.get((node.lineno, node.name), frozenset())
-            bound = set()
+            class_free = free_by_class.get((node.lineno, node.name), frozenset())
             for stmt in node.body:
-                _visit_stmt(stmt, bound)
+                _scan_body(stmt, node.name, class_free)
     return reads
 
 
@@ -585,29 +638,41 @@ def _needs_relocate_or_freeze(original, freeze_tuning):
     return (target is not None and target != original) or freeze_tuning or _FREEZE_TUNING.get()
 
 
+def _dedup_last_by_key(entries):
+    """Keep the final snapshot per cache_key, preserving last-occurrence key order."""
+    deduped = {}
+    for entry in entries:
+        deduped.pop(entry.cache_key, None)
+        deduped[entry.cache_key] = entry
+    return deduped
+
+
+def _selected_flag(config, config_state, name):
+    if config_state is not None:
+        return config_state.get(name, getattr(type(config), name, False))
+    return getattr(config, name, False)
+
+
 def _filter_static_autotuners(bundle, source, bound_keys=None):
     # Epilogue-fusion benchmarking bundles template candidates that final code never names;
     # only static autotuners still named in the generated module require an async_compile binding.
     entries = () if bundle is None else bundle.static_autotuners
+    if bound_keys is None:
+        bound_keys = _lexical_triton_keys(source)
     if not entries:
-        if bound_keys is None and ("async_compile" in source or "AsyncCompile" in source):
-            _, bound_keys = _source_kernel_refs(source, include_keys=True)
         if bound_keys:
             raise ValueError(
                 "compiled forward is missing static Inductor kernels: "
                 + ", ".join(sorted(bound_keys))
             )
         return []
-    referenced_names = None
-    if bound_keys is None:
-        referenced_names, bound_keys = _source_kernel_refs(source, include_keys=True)
     # Torch loads duplicate cache keys in list order (last snapshot wins); keep only the
     # effective snapshot per bound key while validating every unbound entry against source refs.
-    retained = {}
+    referenced_names = None
+    bound_entries = []
     for entry_kernel in entries:
         if entry_kernel.cache_key in bound_keys:
-            retained.pop(entry_kernel.cache_key, None)
-            retained[entry_kernel.cache_key] = entry_kernel
+            bound_entries.append(entry_kernel)
             continue
         if referenced_names is None:
             referenced_names = _source_kernel_refs(source)
@@ -616,6 +681,7 @@ def _filter_static_autotuners(bundle, source, bound_keys=None):
                 "compiled forward has unbound static Inductor kernels: "
                 f"{entry_kernel.kernel_name} ({entry_kernel.cache_key})"
             )
+    retained = _dedup_last_by_key(bound_entries)
     missing = [key for key in bound_keys if key not in retained]
     if missing:
         raise ValueError(
@@ -635,10 +701,7 @@ def _freeze_tuning_winners(bundle):
     """
     # Torch loads duplicate cache keys in list order. Only the final snapshot
     # for each key is effective; preceding snapshots can predate autotuning.
-    entries = {}
-    for entry in bundle.static_autotuners:
-        entries.pop(entry.cache_key, None)
-        entries[entry.cache_key] = entry
+    entries = _dedup_last_by_key(bundle.static_autotuners)
     validated = []
     for entry in entries.values():
         kernel = entry.kernel
@@ -648,16 +711,8 @@ def _freeze_tuning_winners(bundle):
         config = result.config
         config_state = result._flare_config_state if hasattr(result, "_flare_config_state") else None
         metadata = kernel.inductor_meta
-        found_by_coordesc = (
-            config_state.get("found_by_coordesc", getattr(type(config), "found_by_coordesc", False))
-            if config_state is not None
-            else getattr(config, "found_by_coordesc", False)
-        )
-        found_by_combo = (
-            config_state.get("found_by_combo_autotune", getattr(type(config), "found_by_combo_autotune", False))
-            if config_state is not None
-            else getattr(config, "found_by_combo_autotune", False)
-        )
+        found_by_coordesc = _selected_flag(config, config_state, "found_by_coordesc")
+        found_by_combo = _selected_flag(config, config_state, "found_by_combo_autotune")
         if (metadata.get("coordinate_descent_tuning", False)
                 and kernel._should_coordesc_tune
                 and not found_by_coordesc):
@@ -703,22 +758,32 @@ def relocate_inductor(entry, original, *, freeze_tuning=False):
     rebound_source = _device_source(graph.source_code, original.index, target.index, kernel_keys)
     bundle = graph._triton_bundle
     retained = _filter_static_autotuners(bundle, rebound_source, kernel_keys)
+    staged = None
+    rebound_artifacts = None
+    if bundle:
+        staged = [
+            (
+                entry_kernel.kernel,
+                entry_kernel.kernel.device_props._replace(index=target.index),
+                replace(entry_kernel, cache_key=kernel_keys[entry_kernel.cache_key]),
+            )
+            for entry_kernel in retained
+        ]
+        rebound_artifacts = [replace(item, device=target.index) for item in bundle.kernel_artifacts]
     if bundle is not None and freeze_tuning:
         frozen_bundle = replace(bundle, static_autotuners=retained)
         _freeze_tuning_winners(frozen_bundle)
-        retained = frozen_bundle.static_autotuners
     graph.source_code = rebound_source
     graph.cache_key = code_hash(rebound_source)
     graph.device_idxs = OrderedSet((target.index,))
     if bundle:
-        autotuners = []
-        for entry_kernel in retained:
-            kernel = entry_kernel.kernel
-            kernel.device_props = kernel.device_props._replace(index=target.index)
+        for kernel, new_props, _ in staged:
+            kernel.device_props = new_props
             kernel.triton_meta["device"] = target.index
             for result in kernel.compile_results:
                 result.compile_meta["device"] = target.index
-            autotuners.append(replace(entry_kernel, cache_key=kernel_keys[entry_kernel.cache_key]))
-        graph._triton_bundle = replace(bundle,
-            kernel_artifacts=[replace(item, device=target.index) for item in bundle.kernel_artifacts],
-            static_autotuners=autotuners)
+        graph._triton_bundle = replace(
+            bundle,
+            kernel_artifacts=rebound_artifacts,
+            static_autotuners=[rebound_entry for _, _, rebound_entry in staged],
+        )

@@ -83,8 +83,8 @@ def main():
             unused_static=[dict(name=item.kernel_name, source_key=key)
                            for key, item in static.items() if key not in generated.values()])
         if args.load:
-            ordinal, = graph.device_idxs
             try:
+                ordinal, = graph.device_idxs
                 with (torch.no_grad(), torch._inductor.config.patch(compile_threads=1),
                       bind_device('cuda:0'), _guard_code_cache(path.parent / 'guards')):
                     artifact, _ = _load_inductor(compiled, torch.device('cuda', ordinal), frozen=frozen)

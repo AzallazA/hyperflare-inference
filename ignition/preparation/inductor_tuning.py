@@ -4,7 +4,6 @@
 
 """Agree and retain compiled Inductor kernel selections before graph capture."""
 
-import ast
 import copy
 import inspect
 import hashlib
@@ -16,7 +15,7 @@ from pathlib import Path
 import torch
 
 from .device_binding import (_device_source, _filter_static_autotuners, _freeze_tuning_winners,
-                             _triton_call_args, _validate_async_compile_ast)
+                             _iter_triton_assignments)
 
 
 def _prune_static_compile_results(tuner, *, require_single=True):
@@ -91,6 +90,16 @@ def _materialize_selected_cubin(result):
         write_atomic(path, raw)
 
 
+def _tuner_matches_winner(tuner, winner_key):
+    if winner_key is None or len(tuner.compile_results) != 1 or len(getattr(tuner, "launchers", ())) != 1:
+        return False
+    result = tuner.compile_results[0]
+    raw = getattr(getattr(result, "kernel", None), "cubin_raw", None)
+    if raw is None:
+        return False
+    return (vars(result.config), raw) == winner_key
+
+
 def _install(tuner, encoded):
     result = pickle.loads(encoded)
     result.config.__dict__.clear()
@@ -159,8 +168,10 @@ class InductorSelections:
         self.lock_gpu_clocks = lock_gpu_clocks
         self.source_identity = source_identity
         self.winners = {}
+        self.winner_keys = {}
         self.instances = {}
         self.forwards = {}
+        self._installed_updates = set()
 
     def _gather(self, value):
         if self.coordinator is None:
@@ -187,19 +198,10 @@ class InductorSelections:
                    {entry.cache_key: entry for entry in graph._triton_bundle.static_autotuners})
         module = _kernel_globals(graph) if entries else {}
         bindings = {}
+        replaced = False
         discovered = []
-        tree = ast.parse(graph.source_code)
-        _validate_async_compile_ast(tree, graph.source_code)
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
-                    and ast.unparse(node.value.func) == 'async_compile.triton'):
-                continue
-            if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
-                raise ValueError("unsupported generated Inductor kernel assignment")
-            _, source_arg = _triton_call_args(node.value)
-            source = source_arg.value
+        for name, source in _iter_triton_assignments(graph.source_code):
             cache_key = CompiledTritonKernels.key(source)
-            name = node.targets[0].id
             tuner = module.get(name)
             if not isinstance(tuner, CachingAutotuner) or cache_key not in entries:
                 kind = f'{type(tuner).__module__}.{type(tuner).__qualname__}'
@@ -218,9 +220,10 @@ class InductorSelections:
             for identity, tuner in discovered:
                 instances = self.instances.get(identity)
                 if instances is None or id(tuner) not in instances:
-                    if identity in self.winners:
+                    if identity in self.winners and not _tuner_matches_winner(tuner, self.winner_keys.get(identity)):
                         saved_tuners.append((tuner, dict(tuner.__dict__)))
                         _install(tuner, self.winners[identity])
+                        replaced = True
                     self.instances.setdefault(identity, {})[id(tuner)] = tuner
                     installed.append((identity, id(tuner)))
         except BaseException:
@@ -235,6 +238,8 @@ class InductorSelections:
                         self.instances.pop(identity, None)
             raise
         self.forwards[id(bound)] = backend, graph, bindings
+        if replaced:
+            self._installed_updates.add(id(bound))
 
     @contextmanager
     def _tuning(self, bindings, *, frozen):
@@ -298,38 +303,68 @@ class InductorSelections:
                 else:
                     delattr(tuner, name)
 
-    def warm(self, bound, warmup, *, before_run=None):
-        bindings = self.forwards[id(bound)][2]
-        inventory = sorted({identity for identity, _, _ in bindings.values()})
+    def _warm_bounds(self, bounds, run_fn, warmup, *, variant_tag, before_run=None):
+        from .aot import BindingMismatch
+
+        bounds = tuple(bounds)
+        combined_bindings = {}
+        per_bound_was_frozen = []
+        per_bound_installed = []
+        per_bound_identities = []
+        for bound in bounds:
+            backend, _, bindings = self.forwards[id(bound)]
+            per_bound_was_frozen.append(bool(backend._tuning_frozen))
+            per_bound_installed.append(id(bound) in self._installed_updates)
+            per_bound_identities.append({identity for identity, _, _ in bindings.values()})
+            for cache_key, entry in bindings.items():
+                combined_bindings[(id(bound), cache_key)] = entry
+        was_all_frozen = all(per_bound_was_frozen)
+        inventory = sorted({identity for identity, _, _ in combined_bindings.values()})
         variants = {}
-        for variant, identities in self._gather((getattr(bound.owner, 'compilation_variant', 'shared'), inventory)):
+        for variant, identities in self._gather((variant_tag, inventory)):
             if variant in variants and variants[variant] != identities:
                 raise RuntimeError(f"equivalent compiled forward variant {variant!r} has different Inductor kernels")
             variants[variant] = identities
         failure = None
         try:
-            with warmup(), self._tuning(bindings, frozen=self.forwards[id(bound)][0]._tuning_frozen):
+            with warmup(), self._tuning(combined_bindings, frozen=was_all_frozen):
                 if before_run is not None:
                     before_run()
-                bound()
+                run_fn()
             torch.cuda.current_stream(self.device).synchronize()
         except Exception as error:
+            if self.coordinator is None and isinstance(error, BindingMismatch):
+                raise
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
-        self._reconcile(bindings)
-        failure = None
-        try:
-            with warmup(), self._tuning(bindings, frozen=True):
-                if before_run is not None:
-                    before_run()
-                bound()
-            torch.cuda.current_stream(self.device).synchronize()
-        except Exception as error:
-            failure = f"{type(error).__name__}: {error}"
-        self._check(failure)
+        reconciled_identities = self._reconcile_identities(combined_bindings)
+        local_bound_modified = tuple(
+            (not was_frozen) or installed or bool(identities & reconciled_identities)
+            for was_frozen, installed, identities in zip(
+                per_bound_was_frozen, per_bound_installed, per_bound_identities, strict=True
+            )
+        )
+        gathered_flags = self._gather(local_bound_modified)
+        any_bound_modified = tuple(
+            any(rank_flags[index] for rank_flags in gathered_flags)
+            for index in range(len(bounds))
+        )
+        if any(any_bound_modified):
+            failure = None
+            try:
+                with warmup(), self._tuning(combined_bindings, frozen=True):
+                    if before_run is not None:
+                        before_run()
+                    run_fn()
+                torch.cuda.current_stream(self.device).synchronize()
+            except Exception as error:
+                if self.coordinator is None and isinstance(error, BindingMismatch):
+                    raise
+                failure = f"{type(error).__name__}: {error}"
+            self._check(failure)
         actual, failure = {}, None
         try:
-            for identity, _, tuner in bindings.values():
+            for identity, _, tuner in combined_bindings.values():
                 selected = _selected(tuner)
                 actual[identity] = vars(selected.config), selected.kernel.cubin_raw
         except Exception as error:
@@ -342,8 +377,25 @@ class InductorSelections:
                 if identity in agreed and agreed[identity] != selection:
                     raise RuntimeError("equivalent Inductor kernels disagree after frozen warmup")
                 agreed[identity] = selection
+        for bound in bounds:
+            self._installed_updates.discard(id(bound))
+        return frozenset(id(bound) for bound, modified in zip(bounds, any_bound_modified, strict=True) if modified)
 
-    def _reconcile(self, bindings):
+    def warm(self, bound, warmup, *, before_run=None):
+        variant_tag = getattr(bound.owner, 'compilation_variant', 'shared')
+        return bool(self._warm_bounds((bound,), bound, warmup, variant_tag=variant_tag, before_run=before_run))
+
+    def warm_composite(self, bounds, run_fn, warmup, *, before_run=None):
+        """Warm and reconcile a sequence of compiled stage templates executed together via ``run_fn``."""
+        bounds = tuple(bounds)
+        variant_tag = tuple(
+            bound.variant if getattr(bound, 'variant', None) is not None
+            else getattr(bound.owner, 'compilation_variant', 'shared')
+            for bound in bounds
+        )
+        return self._warm_bounds(bounds, run_fn, warmup, variant_tag=variant_tag, before_run=before_run)
+
+    def _reconcile_identities(self, bindings):
         import torch.distributed as dist
 
         local = {identity: tuner for identity, _, tuner in bindings.values()}
@@ -358,7 +410,11 @@ class InductorSelections:
         try:
             for identity, owner in owners.items():
                 if owner == me:
-                    payload[identity] = pickle.dumps(_selected(local[identity]))
+                    selected = _selected(local[identity])
+                    payload[identity] = (
+                        pickle.dumps(selected),
+                        (vars(selected.config), selected.kernel.cubin_raw),
+                    )
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
@@ -367,29 +423,37 @@ class InductorSelections:
             if self.coordinator is not None:
                 dist.broadcast_object_list(message, src=self.coordinator.ranks[owner],
                                            group=self.coordinator.group)
-            self.winners.update(message[0])
+            for identity, (encoded, winner_key) in message[0].items():
+                self.winners[identity] = encoded
+                self.winner_keys[identity] = winner_key
+        changed = set()
         failure = None
         try:
             for identity in set(local) | set(owners):
+                winner_key = self.winner_keys.get(identity)
                 for tuner in self.instances.get(identity, {}).values():
-                    _install(tuner, self.winners[identity])
+                    if not _tuner_matches_winner(tuner, winner_key):
+                        _install(tuner, self.winners[identity])
+                        changed.add(identity)
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
+        return changed
 
-    def freeze(self, bound):
+    def freeze(self, bound, *, update_serialized=True):
         import zlib
 
         backend, graph, bindings = self.forwards[id(bound)]
-        snapshots = [_snapshot(entry, tuner) for _, entry, tuner in bindings.values()]
-        bundle = graph._triton_bundle
-        if bundle is not None:
-            bundle = replace(bundle, static_autotuners=snapshots)
-            _sanitize_static_bundle(bundle, frozen=True)
-            _freeze_tuning_winners(bundle)
-        entry, kernels, constants = pickle.loads(zlib.decompress(backend._serialized_artifact))
-        entry.compiled_fw.result._triton_bundle = bundle
-        backend._serialized_artifact = zlib.compress(pickle.dumps((entry, kernels, constants)), level=1)
+        if update_serialized:
+            snapshots = [_snapshot(entry, tuner) for _, entry, tuner in bindings.values()]
+            bundle = graph._triton_bundle
+            if bundle is not None:
+                bundle = replace(bundle, static_autotuners=snapshots)
+                _sanitize_static_bundle(bundle, frozen=True)
+                _freeze_tuning_winners(bundle)
+            entry, kernels, constants = pickle.loads(zlib.decompress(backend._serialized_artifact))
+            entry.compiled_fw.result._triton_bundle = bundle
+            backend._serialized_artifact = zlib.compress(pickle.dumps((entry, kernels, constants)), level=1)
         backend._tuning_frozen = True
         if self.source_identity is not None:
             from torch.utils._pytree import tree_map
@@ -407,6 +471,11 @@ class InductorSelections:
                 description)
 
     def release(self, bound):
-        self.forwards.pop(id(bound))
+        _, _, bindings = self.forwards.pop(id(bound))
+        self._installed_updates.discard(id(bound))
+        for identity, _, tuner in bindings.values():
+            instances = self.instances.get(identity)
+            if instances is not None:
+                instances.pop(id(tuner), None)
         if not self.forwards:
             self.instances.clear()
