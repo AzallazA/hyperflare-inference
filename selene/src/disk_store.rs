@@ -100,6 +100,9 @@ pub enum TransportEvent {
     Fetched {
         id: super::JobId,
         result: Result<u64>,
+        /// Non-overlapping copier wait excluded from active transfer pricing
+        /// (worker queue wait, execution-gate wait, and host poll delay).
+        excluded_wait: Duration,
     },
     Truncated {
         id: super::JobId,
@@ -1779,7 +1782,11 @@ impl Staged {
             {
                 self.completed_packed_reads.insert(id, packed);
             }
-            self.events.push(TransportEvent::Fetched { id, result });
+            self.events.push(TransportEvent::Fetched {
+                id,
+                result,
+                excluded_wait: Duration::ZERO,
+            });
         }
     }
 
@@ -1858,10 +1865,7 @@ impl Staged {
         }
     }
 
-    /// Absorb every reply and advance every pipeline.
-    fn step(&mut self) {
-        let mut replies = Vec::new();
-        self.resources.disk.poll(&mut replies);
+    fn apply_disk_replies(&mut self, replies: Vec<disk::Reply>) {
         for reply in replies {
             self.resources.disk_outstanding = self.resources.disk_outstanding.saturating_sub(1);
             match self.owners.get(&reply.id).copied() {
@@ -1884,6 +1888,9 @@ impl Staged {
                 None => {}
             }
         }
+    }
+
+    fn step_transfers(&mut self) {
         if self.resources.pool.is_some() {
             let mut replies = Vec::new();
             lock(&self.resources.transfers).poll(&mut replies);
@@ -1900,6 +1907,59 @@ impl Staged {
                 }
             }
         }
+    }
+
+    /// True when any transfer-thread job is active, so blocking solely on the
+    /// disk thread could delay observing transfer completions.
+    fn has_active_transfers(&self) -> bool {
+        self.device.busy()
+            || self.outbound.values().any(|record| {
+                record
+                    .active
+                    .iter()
+                    .any(|window| window.phase == OutPhase::Transferring)
+            })
+    }
+
+    /// Block up to `timeout` for at least one disk reply, apply it, and pump
+    /// every pipeline. Returns `true` when this call either produced progress
+    /// (including queued events when `return_if_events_queued` is true) or
+    /// actually blocked for `timeout`; returns `false` when it could not wait
+    /// (closed, active transfers, idle/disconnected worker, or zero timeout) so
+    /// callers can fall back to bounded polling sleep without busy-spinning.
+    fn wait_disk_reply_inner(&mut self, timeout: Duration, return_if_events_queued: bool) -> bool {
+        if self.closed || self.has_active_transfers() {
+            return false;
+        }
+        if return_if_events_queued && !self.events.is_empty() {
+            return true;
+        }
+        let mut replies = Vec::new();
+        match self.resources.disk.wait_reply(timeout, &mut replies) {
+            disk::WaitStatus::Replied => {
+                self.apply_disk_replies(replies);
+                self.step_transfers();
+                self.pump_all();
+                true
+            }
+            disk::WaitStatus::TimedOut => true,
+            disk::WaitStatus::Unavailable => false,
+        }
+    }
+
+    /// Block up to `timeout` for at least one disk reply, apply it, and pump
+    /// every pipeline. Returns `false` when callers must fall back to a bounded
+    /// sleep instead of looping immediately.
+    pub fn wait_disk_reply(&mut self, timeout: Duration) -> bool {
+        self.wait_disk_reply_inner(timeout, true)
+    }
+
+    /// Absorb every reply and advance every pipeline.
+    fn step(&mut self) {
+        let mut replies = Vec::new();
+        self.resources.disk.poll(&mut replies);
+        self.apply_disk_replies(replies);
+        self.step_transfers();
         self.pump_all();
     }
 
@@ -2005,10 +2065,19 @@ impl DiskTransport for Staged {
         let deadline = Instant::now() + copier::CLOSE_TIMEOUT;
         loop {
             self.step();
-            if !self.busy() || Instant::now() >= deadline {
+            if !self.busy() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let waited = self.wait_disk_reply_inner(
+                remaining.min(crate::store::DRAIN_WAIT_CAP),
+                false,
+            );
+            if !waited {
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
         }
         self.closed = true;
         let maintenance_jobs = self
@@ -2156,6 +2225,7 @@ pub struct DiskStore {
     evicted: Vec<PrefixKey>,
     outbound_rate: Rate,
     inbound_rate: Rate,
+    active_inbound_rate: Rate,
     announce: Option<Announce>,
     /// Eviction hands records to the pool's manager instead of unlinking them.
     spill: bool,
@@ -2343,6 +2413,7 @@ impl DiskStore {
             evicted: Vec::new(),
             outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
+            active_inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             announce: None,
             spill: false,
             preserve_committed: false,
@@ -2585,6 +2656,13 @@ impl DiskStore {
 
     pub fn transport_mut(&mut self) -> &mut dyn DiskTransport {
         self.transport.as_mut()
+    }
+
+    /// Wait up to `timeout` for at least one disk reply on the staged transport.
+    pub(crate) fn wait_disk_reply(&mut self, timeout: Duration) -> bool {
+        self.transport
+            .staged_mut()
+            .is_some_and(|staged| staged.wait_disk_reply(timeout))
     }
 
     pub fn pending_store_key(&self, id: JobId) -> Option<PrefixKey> {
@@ -3606,7 +3684,7 @@ impl DiskStore {
             Some((disk_rate, memory_rate)) => {
                 raw_bytes as f64 / disk_rate.max(1.0) + raw_bytes as f64 / memory_rate.max(1.0)
             }
-            None => raw_bytes as f64 / self.inbound_rate.get().max(1.0),
+            None => raw_bytes as f64 / self.active_inbound_rate.get().max(1.0),
         };
         (
             crate::store::standalone_spill_profitable(transfer_seconds, checkpoint.prefill_saved_ns),
@@ -3848,7 +3926,11 @@ impl DiskStore {
             TransportEvent::StoreInvalidated { id, error } => {
                 self.finish_outbound(id, Err(error), None, false, events);
             }
-            TransportEvent::Fetched { id, result } => {
+            TransportEvent::Fetched {
+                id,
+                result,
+                excluded_wait,
+            } => {
                 let Some(job) = self.inbound.remove(&id) else {
                     return;
                 };
@@ -3869,13 +3951,18 @@ impl DiskStore {
                         self.stats.reused_tokens += job.tokens;
                         if *bytes > 0 && job.has_pages {
                             let elapsed = job.started.elapsed();
-                            let should_observe = !job.rode_preexisting
-                                || (!elapsed.is_zero()
-                                    && (job.logical_bytes as f64 / elapsed.as_secs_f64())
-                                        < self.inbound_rate.get());
-                            if should_observe {
-                                self.inbound_rate.observe(job.logical_bytes, elapsed);
-                            }
+                            observe_inbound_rate(
+                                &mut self.inbound_rate,
+                                job.logical_bytes,
+                                elapsed,
+                                job.rode_preexisting,
+                            );
+                            observe_inbound_rate(
+                                &mut self.active_inbound_rate,
+                                job.logical_bytes,
+                                elapsed.saturating_sub(excluded_wait),
+                                job.rode_preexisting,
+                            );
                         }
                     }
                     Err(error) => {
@@ -4029,6 +4116,19 @@ impl DiskStore {
     }
 }
 
+fn observe_inbound_rate(
+    rate: &mut Rate,
+    logical_bytes: u64,
+    elapsed: Duration,
+    rode_preexisting: bool,
+) {
+    let should_observe = !rode_preexisting
+        || (!elapsed.is_zero() && (logical_bytes as f64 / elapsed.as_secs_f64()) < rate.get());
+    if should_observe {
+        rate.observe(logical_bytes, elapsed);
+    }
+}
+
 impl HostStore for DiskStore {
     fn reused(&mut self, key: PrefixKey) {
         self.index.touch(&key);
@@ -4098,6 +4198,7 @@ impl HostStore for DiskStore {
         let has_pages = pages > 0;
         if has_pages && !rode_preexisting {
             self.inbound_rate.started();
+            self.active_inbound_rate.started();
         }
         self.inbound.insert(
             id,
@@ -4918,6 +5019,7 @@ mod tests {
         log.borrow_mut().events.push(TransportEvent::Fetched {
             id: JobId(1),
             result: Ok(hit.bytes),
+            excluded_wait: Duration::ZERO,
         });
         let mut events = Vec::new();
         store.poll(&mut events).unwrap();
@@ -5876,6 +5978,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: JobId(1),
                 result: Err(invalid("copy cancelled")),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -5913,6 +6016,7 @@ mod tests {
         log.borrow_mut().events.push(TransportEvent::Fetched {
             id: JobId(1),
             result: Err(invalid("page checksum mismatch").with_record_read()),
+            excluded_wait: Duration::ZERO,
         });
         let mut events = Vec::new();
         store.poll(&mut events).unwrap();
@@ -6050,6 +6154,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: JobId(1),
                 result: Ok(bytes),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -6074,6 +6179,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: JobId(2),
                 result: Err("checksum".into()),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -7101,7 +7207,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(2));
                 assert_eq!(
                     *result.as_ref().unwrap(),
@@ -7128,7 +7234,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(3));
                 assert_eq!(*result.as_ref().unwrap(), 2 * layout.page_record_bytes);
             }
@@ -7151,7 +7257,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(4));
                 assert!(result.as_ref().unwrap_err().is_record_read());
             }
@@ -7173,7 +7279,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(5));
                 assert!(result.as_ref().unwrap_err().is_record_read());
                 assert!(
@@ -7212,7 +7318,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(7));
                 assert!(result.is_err());
             }
@@ -7378,7 +7484,7 @@ mod tests {
             .unwrap();
         assert_eq!(free(&staged), count - 4);
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(3));
                 assert!(!result.as_ref().unwrap_err().is_record_read());
                 assert!(
@@ -7400,7 +7506,7 @@ mod tests {
         other.header = device.clone();
         staged.fetch(JobId(4), vec![other], &ticket).unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(4));
                 assert!(
                     result
@@ -7489,6 +7595,56 @@ mod tests {
         );
         staged.close().unwrap();
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn staged_close_waits_for_remaining_disk_jobs_even_with_queued_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-staged-close-queued-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let geometry = geometry();
+        let transfers = StoppedCopier::shared(&geometry).unwrap();
+        let (gate, ready, release) = crate::disk::IoGate::new();
+        let disk = DiskThread::start_with_faults(
+            "staged-close-queued",
+            crate::disk::Faults {
+                io_gate: Some(gate),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut staged = Staged::new(None, transfers, disk);
+        // First job (Unlink) finishes immediately without hitting IoGate, queuing an event.
+        staged.unlink(JobId(1), dir.join("missing.ckpt")).unwrap();
+        let wait_first = Instant::now();
+        while staged.events.is_empty() {
+            assert!(wait_first.elapsed() < Duration::from_secs(5));
+            staged.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!staged.events.is_empty());
+        // Second job (Truncate) blocks on IoGate while `self.events` is non-empty.
+        let target = dir.join("second.ckpt");
+        fs::write(&target, b"0123456789").unwrap();
+        staged.truncate(JobId(2), target.clone(), 4).unwrap();
+        staged.step();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            release.send(()).unwrap();
+        });
+        // `wait_disk_reply_inner(..., false)` must actually block rather than spinning on queued events.
+        let before = Instant::now();
+        assert!(staged.wait_disk_reply_inner(Duration::from_secs(5), false));
+        assert!(before.elapsed() >= Duration::from_millis(10));
+        assert!(before.elapsed() < Duration::from_secs(2));
+        releaser.join().unwrap();
+        staged.close().unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().len(), 4);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8909,7 +9065,8 @@ mod tests {
             e,
             TransportEvent::Fetched {
                 id: JobId(12),
-                result: Ok(_)
+                result: Ok(_),
+                ..
             }
         )));
         assert!(events.iter().any(|e| matches!(
@@ -9707,6 +9864,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: row_fetch_id,
                 result: Ok(store.layout().row_record_bytes),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -9737,6 +9895,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: page_fetch_id,
                 result: Ok(logical_bytes),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -10533,5 +10692,107 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_disk_spill_uses_active_inbound_rate_while_hit_keeps_wall_rate() {
+        let full = history(500);
+        let rec_header = header(&geometry(), &full, 2 * PAGE_TOKENS, None);
+        let (mut store, log) = store_with(
+            vec![scanned(&directory(), rec_header.clone(), 0, true)],
+            1 << 30,
+        );
+        let dir = store.directory().to_path_buf();
+
+        // Restore completes after 200 ms wall time, of which 199 ms was excluded copier
+        // gate/queue wait and ~1 ms was active NVMe+copy transfer.
+        let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        let bytes = hit.bytes;
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: rec_header.key,
+                    pages: pages(0..2),
+                    slot: StateSlotId(1),
+                },
+            )
+            .unwrap();
+        let fetch_id = last_job_id(&log);
+        store.inbound.get_mut(&fetch_id).unwrap().started =
+            Instant::now() - Duration::from_millis(200);
+        complete(
+            &log,
+            TransportEvent::Fetched {
+                id: fetch_id,
+                result: Ok(bytes),
+                excluded_wait: Duration::from_millis(199),
+            },
+            &mut store,
+        );
+
+        // Online restore admission (`DiskStore::hit` and `StoreStats::inbound_rate`) retains wall clock.
+        let contended_hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(
+            !crate::worth_restore(contended_hit.estimated_seconds, 0.100),
+            "DiskStore::hit lost wall-clock wait: estimated={}s (inbound_rate={})",
+            contended_hit.estimated_seconds,
+            store.stats().inbound_rate
+        );
+
+        // Standalone write-side NVMe spill profitability uses active_inbound_rate.
+        let mut ids = Ids::new();
+        let mut candidate = checkpoint(
+            &mut ids,
+            &full,
+            2 * PAGE_TOKENS,
+            None,
+            pages(20..22),
+            2,
+            StateSlotId(9),
+        );
+        candidate.prefill_saved_ns = 100_000_000;
+        assert!(
+            store.spill_eligible_nvme_with_rates(&candidate, true, None).0,
+            "standalone DiskStore spill must use active_inbound_rate ({}) rather than contended wall rate ({})",
+            store.active_inbound_rate.get(),
+            store.stats().inbound_rate
+        );
+
+        // Genuine slow NVMe (zero excluded_wait) still degrades active_inbound_rate and rejects spills.
+        for seq in 0..3u32 {
+            let h = store.lookup(&full, 0, u64::MAX).unwrap();
+            let b = h.bytes;
+            store
+                .fetch(
+                    h,
+                    InboundTicket {
+                        key: rec_header.key,
+                        pages: pages(10 + seq * 2..12 + seq * 2),
+                        slot: StateSlotId(2 + seq),
+                    },
+                )
+                .unwrap();
+            let id = last_job_id(&log);
+            store.inbound.get_mut(&id).unwrap().started =
+                Instant::now() - Duration::from_millis(200);
+            complete(
+                &log,
+                TransportEvent::Fetched {
+                    id,
+                    result: Ok(b),
+                    excluded_wait: Duration::ZERO,
+                },
+                &mut store,
+            );
+        }
+        assert!(
+            !store.spill_eligible_nvme_with_rates(&candidate, true, None).0,
+            "genuine slow NVMe must degrade active_inbound_rate ({}) and skip unprofitable spills",
+            store.active_inbound_rate.get()
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
     }
 }

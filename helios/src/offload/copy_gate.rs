@@ -308,6 +308,25 @@ impl CopyEngineGate {
             .unwrap_or_else(|e| e.into_inner())
             .offload_batches_waiting
     }
+
+    #[cfg(test)]
+    pub(crate) fn wait_offload_waiting(&self, count: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.offload_batches_waiting < count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out after {timeout:?} waiting for {count} offload batch(es) at CopyEngineGate (saw {})",
+                state.offload_batches_waiting
+            );
+            let (guard, _) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+        }
+    }
 }
 
 /// Active peer-copy graph lease; dropping resumes paused offload batches once the
