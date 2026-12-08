@@ -2755,8 +2755,7 @@ impl RequestScheduler {
             }
         }
         if self.refresh_ready() {
-            let active_spec_bin = self.active_decode_spec_bin();
-            let mut targets: Vec<_> = self.costs.stale_keys_for_spec_bin(active_spec_bin).filter(|key| *key != ordinary.cost_key())
+            let mut targets: Vec<_> = self.costs.stale_keys_any_bin().filter(|key| *key != ordinary.cost_key())
                 .map(|key| (self.costs.refresh_order(key), key)).collect();
             targets.sort_by_key(|(order, _)| *order);
             let mut best: Option<(u64, cost::Key, Candidate)> = None;
@@ -2766,6 +2765,14 @@ impl RequestScheduler {
                 choices.clear();
                 choices.extend(candidates.iter().copied().filter(|candidate| {
                     if candidate.cost_key() != target {
+                        return false;
+                    }
+                    if candidate.kind == GraphKind::Speculative
+                        && self.costs.is_fresh_for_spec_bin(
+                            target,
+                            self.active_spec_bin_for_mask(candidate.mask),
+                        )
+                    {
                         return false;
                     }
                     // Wave 30 FC30-1: Do not evict a warm speculative slot purely for a

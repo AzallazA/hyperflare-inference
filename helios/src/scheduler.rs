@@ -1459,7 +1459,7 @@ impl RequestScheduler {
             PlanOrigin::Ordinary if !kind_requires_feedback => {
                 self.costs.duration_key(key).is_none_or(|ns| ns == 0)
             }
-            _ => !self.costs.is_fresh(key),
+            _ => !self.costs.is_fresh_for_step(plan, key),
         };
         plan.requires_feedback
             || kind_requires_feedback
@@ -2884,7 +2884,9 @@ impl RequestScheduler {
             return Err("acceptance learning requires an adaptive speculative choice".into());
         }
         if let PlanOrigin::RefreshStart(target) = origin {
-            if self.costs.duration_key(target).is_none_or(|duration| duration == 0) || self.costs.is_fresh(target) {
+            if self.costs.duration_key(target).is_none_or(|duration| duration == 0)
+                || self.costs.is_fresh_for_step(step, target)
+            {
                 return Err("refresh target must have a stale measured cost".into());
             }
             if target != key {

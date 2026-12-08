@@ -1597,6 +1597,25 @@ impl ActionCosts {
         self.entry(key).is_some_and(|estimate| estimate.fresh(self.now_ns, self.ttl_ns))
     }
 
+    pub fn is_fresh_for_spec_bin(&self, key: Key, spec_bin: usize) -> bool {
+        let bin = spec_bin.min(1);
+        self.entry(key).is_some_and(|estimate| {
+            if key.kind == GraphKind::Speculative && estimate.spec_bin_nanos[bin] != 0 {
+                estimate.spec_bin_fresh(bin, self.now_ns, self.ttl_ns)
+            } else {
+                estimate.fresh(self.now_ns, self.ttl_ns)
+            }
+        })
+    }
+
+    pub fn is_fresh_for_step(&self, step: &ScheduledStep, key: Key) -> bool {
+        if key.kind == GraphKind::Speculative {
+            self.is_fresh_for_spec_bin(key, spec_context_bin(step))
+        } else {
+            self.is_fresh(key)
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn fresh_duration(&self, kind: GraphKind, tokens: usize) -> Option<u64> {
         let batch = self.batches(kind).first().copied()?;
@@ -1621,6 +1640,7 @@ impl ActionCosts {
         self.stale_keys_for_spec_bin(0)
     }
 
+    #[cfg(test)]
     pub fn stale_keys_for_spec_bin(&self, spec_bin: usize) -> impl Iterator<Item = Key> + '_ {
         let bin = spec_bin.min(1);
         self.entries.iter().filter(move |(key, estimate)| {
@@ -1632,6 +1652,25 @@ impl ActionCosts {
                 }
             } else {
                 estimate.nanos != 0 && !estimate.fresh(self.now_ns, self.ttl_ns)
+            }
+        }).map(|(key, _)| *key)
+    }
+
+    pub fn stale_keys_any_bin(&self) -> impl Iterator<Item = Key> + '_ {
+        self.entries.iter().filter(|(key, estimate)| {
+            if estimate.nanos == 0 {
+                return false;
+            }
+            if key.kind == GraphKind::Speculative {
+                (0..2).any(|bin| {
+                    if estimate.spec_bin_nanos[bin] != 0 {
+                        !estimate.spec_bin_fresh(bin, self.now_ns, self.ttl_ns)
+                    } else {
+                        !estimate.fresh(self.now_ns, self.ttl_ns)
+                    }
+                })
+            } else {
+                !estimate.fresh(self.now_ns, self.ttl_ns)
             }
         }).map(|(key, _)| *key)
     }
@@ -3500,6 +3539,21 @@ mod tests {
             !costs.stale_keys_for_spec_bin(1).any(|k| k == key36),
             "fresh bin-1 entry must not be reported stale in bin 1"
         );
+        assert!(!costs.is_fresh_for_step(&step(36, 32_768), key36));
+        assert!(costs.is_fresh_for_step(&step(36, 131_072), key36));
+        assert!(costs.stale_keys_any_bin().any(|k| k == key36));
+
+        // Confirming wider P=55 at bin 1 with faster duration than narrower P=41 at bin 1
+        // marks P=41 stale in bin 1 while leaving P=41 fresh in bin 0; `is_fresh_for_step`
+        // must match `stale_keys_any_bin` so bin-1 RefreshStart validation accepts it.
+        costs.advance_to(35 * MS, ttl);
+        for _ in 0..3 {
+            costs.observe(&step(55, 131_072), gpu_timing(16 * MS));
+        }
+        let key41 = super::Key::from_step(&step(41, 131_072));
+        assert!(costs.is_fresh_for_step(&step(41, 32_768), key41));
+        assert!(!costs.is_fresh_for_step(&step(41, 131_072), key41));
+        assert!(costs.stale_keys_any_bin().any(|k| k == key41));
 
         // Restoring saved bin-0 priors and then observing bin 1 must keep the restored
         // shallow prior intact in bin 0 while updating bin 1 cleanly.
