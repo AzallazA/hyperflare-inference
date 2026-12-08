@@ -514,9 +514,11 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             needs_prime = (
                 peak_work >= (32 << 20)
                 and peak_carry > 0
-                and (peak_work + peak_carry + (32 << 20)) > largest_overall
+                and (peak_work + peak_carry) > largest_overall
             )
-            prime_work = peak_work if needs_prime else 0
+            # Never prime _work smaller than largest_overall (the first captured graph), or the
+            # first graph misses the primed segment and cudaMallocs a second full-size segment.
+            prime_work = max(peak_work, largest_overall) if needs_prime else 0
             prime_carry = peak_carry if needs_prime else 0
         else:
             prime_work = 0
