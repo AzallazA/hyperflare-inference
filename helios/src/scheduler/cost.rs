@@ -3228,4 +3228,169 @@ mod tests {
             "Prefill(18432) h=0 must remain ~400ms, got {p18432}"
         );
     }
+
+    #[test]
+    fn speculative_two_bin_isolation_prevents_bin1_leak_and_tracks_revision() {
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+        const MS: u64 = 1_000_000;
+        let graphs = vec![speculative_graph(6)];
+        let mut costs = ActionCosts::prepared(&graphs, 6).unwrap();
+        let ttl = super::super::PolicyConfig::default().estimate_ttl_ns;
+        let step_at = |start_position: u64| ScheduledStep {
+            draft_tokens: 5,
+            kind: GraphKind::Speculative,
+            batch_capacity: 1,
+            token_capacity: 6,
+            packed_token_capacity: 6,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle {
+                    slot: 0,
+                    generation: 1,
+                },
+                start_position,
+                tokens: 6,
+            }],
+            requires_feedback: true,
+        };
+
+        let rev0 = costs.cost_revision();
+        assert_eq!(rev0, 0);
+
+        // Observe bin 0 (shallow context < 65536) at 10 ms.
+        costs.advance_to(100 * MS, ttl);
+        costs.observe(&step_at(1024), gpu_timing(10 * MS));
+        let rev1 = costs.cost_revision();
+        assert!(rev1 > rev0, "initial observation must bump cost_revision");
+        assert_eq!(costs.get(&step_at(1024)), Some(10 * MS));
+        assert_eq!(costs.packed_round_duration(1, 6), Some(10 * MS));
+
+        // Observe bin 1 (deep context >= 65536) at 18 ms.
+        // Wave 31 FC-M2: bin-1 observation MUST bump cost_revision, update bin 1,
+        // and MUST NOT overwrite bin-0 `estimate.nanos` or leak into `packed_round_shapes`!
+        costs.advance_to(150 * MS, ttl);
+        costs.observe(&step_at(65_536), gpu_timing(18 * MS));
+        let rev2 = costs.cost_revision();
+        assert!(rev2 > rev1, "bin-1 update must bump cost_revision");
+        assert_eq!(costs.get(&step_at(1024)), Some(10 * MS));
+        assert_eq!(costs.get(&step_at(65_536)), Some(18 * MS));
+        assert_eq!(costs.packed_round_duration(1, 6), Some(10 * MS));
+        let shape_nanos = costs
+            .packed_round_shapes()
+            .find(|s| s.batch == 1 && s.width == 6)
+            .unwrap()
+            .nanos;
+        assert_eq!(
+            shape_nanos,
+            10 * MS,
+            "bin-1 timing must not leak into bin-0 estimate.nanos / packed_round_shapes"
+        );
+
+        // Cold graph build check uses per-bin freshness: with bin 0 fresh and bin 1 fresh,
+        // observing bin 1 again with a huge cold_graph_build spike must NOT overwrite bin 1 or bin 0.
+        let mut spike = gpu_timing(200 * MS);
+        spike.wall_ns = 200 * MS;
+        spike.cold_graph_build = true;
+        costs.advance_to(160 * MS, ttl);
+        costs.observe(&step_at(65_536), spike);
+        assert_eq!(costs.get(&step_at(65_536)), Some(18 * MS));
+        assert_eq!(costs.get(&step_at(1024)), Some(10 * MS));
+
+        // Subsequent bin-0 EMA update still advances cost_revision.
+        costs.advance_to(170 * MS, ttl);
+        costs.observe(&step_at(1024), gpu_timing(12 * MS));
+        assert!(
+            costs.cost_revision() > rev2,
+            "EMA refinement on already-measured graph must bump cost_revision"
+        );
+    }
+
+    #[test]
+    fn active_age_cold_seed_discovery_and_upward_prefill_secant() {
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+        const MS: u64 = 1_000_000;
+        let make_graph = |kind, cap: usize| GraphDescriptor {
+            name: format!("{kind:?}{cap}"),
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: cap,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let graphs = vec![
+            make_graph(GraphKind::Decode, 1),
+            make_graph(GraphKind::Prefill, 256),
+            make_graph(GraphKind::Prefill, 512),
+            make_graph(GraphKind::Prefill, 1024),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        let ttl = super::super::PolicyConfig::default().estimate_ttl_ns;
+        costs.advance_to(10 * MS, ttl);
+
+        assert!(!costs.has_measured_decode());
+        let avail0 = costs.prefill_discovery_availability();
+        assert!(!avail0.has_measured_decode);
+        assert!(!avail0.has_measured_prefill_peer(GraphKind::Prefill));
+
+        // Observe Decode(1) and two smaller prefill buckets (256 -> 20ms, 512 -> 36ms).
+        let decode_step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Decode,
+            batch_capacity: 1,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle {
+                    slot: 0,
+                    generation: 1,
+                },
+                start_position: 0,
+                tokens: 1,
+            }],
+            requires_feedback: true,
+        };
+        let prefill_step = |cap: usize| ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle {
+                    slot: 0,
+                    generation: 1,
+                },
+                start_position: 0,
+                tokens: cap,
+            }],
+            requires_feedback: true,
+        };
+        costs.observe(&decode_step, gpu_timing(5 * MS));
+        costs.observe(&prefill_step(256), gpu_timing(20 * MS));
+        costs.observe(&prefill_step(512), gpu_timing(36 * MS));
+
+        assert!(costs.has_measured_decode());
+        let avail1 = costs.prefill_discovery_availability();
+        assert!(avail1.has_measured_decode);
+        assert!(avail1.has_measured_prefill_peer(GraphKind::Prefill));
+
+        // Upward secant extrapolation from (256->20ms, 512->36ms) to unmeasured 1024:
+        // slope = (36 - 20) / 256 = 16/256 ms/tok -> at 1024: 36 + 512 * (16/256) = 68ms.
+        let est1024 = costs
+            .interpolated_prefill_duration(GraphKind::Prefill, 1024, 1024, 0)
+            .expect("upward secant must estimate larger unmeasured prefill");
+        assert!(
+            (est1024 as i64 - 68 * MS as i64).abs() <= MS as i64,
+            "expected upward secant ~68ms for Prefill(1024), got {est1024}"
+        );
+    }
 }

@@ -256,6 +256,26 @@ impl Cache {
     pub(super) fn save(&self, scheduler: &RequestScheduler) -> CacheResult<usize> {
         self.write_records_if_unprofiled(&scheduler.retained_graph_costs(), profiler_active())
     }
+
+    #[cfg(test)]
+    pub(super) fn for_test(path: PathBuf) -> Self {
+        Self {
+            path,
+            scope: Scope {
+                core: [0u8; 32],
+                gpus: vec![[0u8; 16]],
+                executable: [0u8; 32],
+                cuda_driver: 0,
+                kernel_driver: None,
+                abi: 0,
+                prepared_sequence_tokens: 0,
+                max_sequence_tokens: 0,
+                max_active: 0,
+                prefill_chunk_size: 0,
+                graphs: Vec::new(),
+            },
+        }
+    }
 }
 
 #[cfg(test)]

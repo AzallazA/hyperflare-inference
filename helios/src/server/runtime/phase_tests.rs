@@ -12305,3 +12305,84 @@ fn grammar_constrained_request_honors_string_stops_and_flushes_on_eos() {
         Some((3, "stop", crate::output::Termination::Eos, None))
     );
 }
+
+#[cfg(all(feature = "runtime-core", target_os = "linux"))]
+#[test]
+fn maybe_flush_cost_cache_idle_flushes_on_revision_change_and_backs_off_on_error() {
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flare-cost-cache-test-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cache_file = tmp_dir.join("costs.json");
+
+    // 1. Attach valid cache path and observe a graph timing so cost_revision advances.
+    worker.attach_cost_cache(cost_cache::Cache::for_test(cache_file.clone()));
+    let step = ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Decode,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![],
+        requires_feedback: true,
+    };
+    let mut timing = crate::execution::ExecutionTiming::default();
+    timing.gpu_ns[0] = Some(5_000_000);
+    worker.scheduler.observe_execution(&step, timing);
+    let rev1 = worker.scheduler.graph_cost_revision();
+    assert!(rev1 > 0);
+
+    // First idle poll starts the 2s grace timer without flushing yet.
+    worker.maybe_flush_cost_cache_idle();
+    assert!(worker.idle_since.is_some());
+    assert!(!cache_file.exists());
+
+    // Simulate >2s elapsed idle: flushes once and updates `last_saved_cost_revision`.
+    worker.idle_since = Some(Instant::now() - Duration::from_secs(3));
+    worker.maybe_flush_cost_cache_idle();
+    assert!(cache_file.exists(), "idle flush must write cache file after grace");
+    assert_eq!(worker.last_saved_cost_revision, rev1);
+    assert!(worker.idle_since.is_none());
+
+    // Second idle poll with unchanged revision is a no-op (does not re-arm idle_since).
+    worker.maybe_flush_cost_cache_idle();
+    assert!(worker.idle_since.is_none());
+
+    // 2. Point cache path through a regular file so `create_dir_all` fails, then refine EMA.
+    let blocker = tmp_dir.join("not-a-dir");
+    std::fs::write(&blocker, b"file").unwrap();
+    worker.attach_cost_cache(cost_cache::Cache::for_test(blocker.join("costs.json")));
+    // Re-sync `last_saved_cost_revision` and bump EMA revision.
+    timing.gpu_ns[0] = Some(6_000_000);
+    worker.scheduler.observe_execution(&step, timing);
+    let rev2 = worker.scheduler.graph_cost_revision();
+    assert!(rev2 > rev1, "EMA refinement must bump graph_cost_revision");
+
+    worker.idle_since = Some(Instant::now() - Duration::from_secs(3));
+    worker.maybe_flush_cost_cache_idle();
+    assert!(
+        worker.cost_cache_retry_after.is_some(),
+        "failed save() must schedule backoff retry_after"
+    );
+    assert_eq!(
+        worker.cost_cache_backoff,
+        Duration::from_secs(20),
+        "first failure must double backoff from 10s to 20s"
+    );
+    assert_eq!(worker.last_saved_cost_revision, rev1);
+
+    // While inside backoff window, idle poll must immediately return without resetting idle_since.
+    worker.maybe_flush_cost_cache_idle();
+    assert!(worker.idle_since.is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

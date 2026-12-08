@@ -2116,4 +2116,54 @@ mod tests {
         assert_eq!(handle, 140);
         assert_eq!(created.len(), before);
     }
+
+    #[test]
+    fn deferred_destroyer_catches_unwind_and_destroys_sync_after_shutdown_and_clamps_slots() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Wave 31 FC-M3: Release-safe max_slots floor enforces >= MIN_LAZY_PREFILL_CACHE_SLOTS (3).
+        let tiny_cache = LazyGraphCache::<usize>::new(1);
+        assert_eq!(tiny_cache.max_slots, MIN_LAZY_PREFILL_CACHE_SLOTS);
+        assert!(tiny_cache.max_slots >= 3);
+
+        // Retire after shutdown destroys synchronously instead of leaking the handle.
+        let destroyed = Arc::new(Mutex::new(Vec::new()));
+        let destroyed_w = destroyed.clone();
+        let mut destroyer = DeferredDestroyer::<usize, &'static str>::spawn(
+            "test-sync-fallback".into(),
+            move |h| {
+                destroyed_w.lock().unwrap().push(h);
+                Ok(())
+            },
+        )
+        .unwrap();
+        destroyer.retire(10).unwrap();
+        destroyer.shutdown().unwrap();
+        destroyer.retire(20).unwrap();
+        assert_eq!(*destroyed.lock().unwrap(), vec![10, 20]);
+
+        // Panicking destroy inside background reaper is caught via `catch_unwind` without
+        // deadlocking `flush()` or `shutdown()`, and subsequent `retire()` runs synchronously.
+        let should_panic = Arc::new(AtomicBool::new(true));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let panic_w = should_panic.clone();
+        let seen_w = seen.clone();
+        let mut panicking = DeferredDestroyer::<usize, &'static str>::spawn(
+            "test-panic-reap".into(),
+            move |h| {
+                if panic_w.swap(false, Ordering::AcqRel) {
+                    panic!("simulated cuGraphExecDestroy panic");
+                }
+                seen_w.lock().unwrap().push(h);
+                Ok(())
+            },
+        )
+        .unwrap();
+        panicking.retire(1).unwrap();
+        panicking.flush();
+        // After reaper panicked and exited, retiring handle 2 executes synchronously.
+        panicking.retire(2).unwrap();
+        panicking.shutdown().unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![2]);
+    }
 }

@@ -4944,6 +4944,92 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn valid_host_embed_partitions_validates_full_asymmetric_coverage() {
+        use crate::host_embed::{Binding, GraphLayout};
+
+        let make_manifest = |rank: usize, layout: GraphLayout| {
+            let mut m = super::super::tests::manifest();
+            m.host_embed = Some(Binding {
+                rank,
+                world: 3,
+                ready_event: 1,
+                layouts: vec![layout],
+            });
+            m
+        };
+
+        // Valid 13, 12, 11 partition covering 0..36 of token_capacity=72.
+        let r0 = make_manifest(
+            0,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 0,
+                shard_rows: 13,
+            },
+        );
+        let r1 = make_manifest(
+            1,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 13,
+                shard_rows: 12,
+            },
+        );
+        let r2 = make_manifest(
+            2,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 25,
+                shard_rows: 11,
+            },
+        );
+        assert!(valid_host_embed_partitions(&r0, &[r1.clone(), r2.clone()]));
+
+        // Gap in coverage (rank 2 starts at 26 instead of 25).
+        let r2_gap = make_manifest(
+            2,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 26,
+                shard_rows: 10,
+            },
+        );
+        assert!(!valid_host_embed_partitions(&r0, &[r1.clone(), r2_gap]));
+
+        // Overlap (rank 1 starts at 12 instead of 13).
+        let r1_overlap = make_manifest(
+            1,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 12,
+                shard_rows: 13,
+            },
+        );
+        assert!(!valid_host_embed_partitions(&r0, &[r1_overlap, r2.clone()]));
+
+        // Incomplete coverage (sum < half=36).
+        let r2_short = make_manifest(
+            2,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 25,
+                shard_rows: 10,
+            },
+        );
+        assert!(!valid_host_embed_partitions(&r0, &[r1.clone(), r2_short]));
+
+        // Mixed layout across ranks (rank 1 claims uniform ShardedHalfPair).
+        let r1_uniform = make_manifest(
+            1,
+            GraphLayout::ShardedHalfPair {
+                token_capacity: 72,
+                shard_rows: 12,
+            },
+        );
+        assert!(!valid_host_embed_partitions(&r0, &[r1_uniform, r2]));
+    }
 }
 
 #[cfg(all(test, feature = "runtime-core"))]

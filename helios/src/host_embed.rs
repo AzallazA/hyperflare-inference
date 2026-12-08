@@ -2503,4 +2503,270 @@ mod tests {
             assert!(slot.lock().unwrap().is_none());
         }
     }
+
+    #[test]
+    fn asym_sharded_half_pair_rank1_does_not_misclassify_uniform_and_rejects_bad_peers() {
+        let row_bytes = 5120 * 2;
+        // Wave 31 FC-H4: DS41 TP3 asymmetric split 13, 12, 11 for half=36 (token_capacity=72).
+        // Rank 1 has 12 rows/half (24 total = 72/3), matching the uniform divisor, so it MUST
+        // check all peers first and resolve to AsymShardedHalfPair with shard_offset=13 (NOT 12).
+        let peers = [26 * row_bytes, 24 * row_bytes, 22 * row_bytes];
+        let r0 = resolve_graph_layout_with_peers(peers[0], row_bytes, 64, 72, 0, 3, Some(&peers))
+            .unwrap();
+        let r1 = resolve_graph_layout_with_peers(peers[1], row_bytes, 64, 72, 1, 3, Some(&peers))
+            .unwrap();
+        let r2 = resolve_graph_layout_with_peers(peers[2], row_bytes, 64, 72, 2, 3, Some(&peers))
+            .unwrap();
+        assert_eq!(
+            r0,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 0,
+                shard_rows: 13,
+            }
+        );
+        assert_eq!(
+            r1,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 13,
+                shard_rows: 12,
+            }
+        );
+        assert_eq!(
+            r2,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 72,
+                shard_offset: 25,
+                shard_rows: 11,
+            }
+        );
+
+        // Uniform peers (12, 12, 12) resolve to ShardedHalfPair.
+        let uniform = [24 * row_bytes, 24 * row_bytes, 24 * row_bytes];
+        assert_eq!(
+            resolve_graph_layout_with_peers(uniform[1], row_bytes, 64, 72, 1, 3, Some(&uniform))
+                .unwrap(),
+            GraphLayout::ShardedHalfPair {
+                token_capacity: 72,
+                shard_rows: 12,
+            }
+        );
+
+        // Zero on one peer while others are nonzero MUST be rejected.
+        let zero_mismatch = [0, 24 * row_bytes, 24 * row_bytes];
+        assert!(resolve_graph_layout_with_peers(
+            0,
+            row_bytes,
+            64,
+            72,
+            0,
+            3,
+            Some(&zero_mismatch)
+        )
+        .is_err());
+
+        // Peer shards not summing to half=36 MUST be rejected.
+        let bad_sum = [26 * row_bytes, 24 * row_bytes, 20 * row_bytes];
+        assert!(resolve_graph_layout_with_peers(
+            bad_sum[0],
+            row_bytes,
+            64,
+            72,
+            0,
+            3,
+            Some(&bad_sum)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn wide_gather_pool_assigns_dense_worker_chunk_indices() {
+        // Wave 31 FC-C3: With 4 total threads (main chunk 0 + 3 helper workers 1..=3),
+        // every chunk across an uneven large payload must be populated with zero gaps.
+        let row_bytes = 5120 * 2;
+        let table_rows = 96usize;
+        let mut table = vec![0u8; table_rows * row_bytes];
+        for r in 0..table_rows {
+            for b in 0..row_bytes {
+                table[r * row_bytes + b] = ((r * 31 + b * 11 + 3) & 0xFF) as u8;
+            }
+        }
+        // 601 rows (~6 MiB) is not divisible by 4, exercising uneven chunk boundaries.
+        let ids: Vec<i64> = (0..601).map(|i| (i * 19 % table_rows) as i64).collect();
+        let mut expected = vec![0u8; ids.len() * row_bytes];
+        copy_wide_rows(&table, row_bytes, &ids, &mut expected);
+
+        let pool = WideGatherPool::new(1, 4);
+        assert_eq!(pool.workers.len(), 3);
+        let mut actual = vec![0xEEu8; ids.len() * row_bytes];
+        pool.gather(&table, row_bytes, &ids, &mut actual);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn input_mirror_apply_and_live_guards_bounds_overflow_and_alignment() {
+        // Wave 31 FC-H3: Out-of-bounds base, misaligned offsets, and usize overflow must not panic.
+        let manifest = ExecutionManifest {
+            engram: None,
+            host_embed: None,
+            collectives: None,
+            cache: None,
+            offload: None,
+            abi_version: crate::execution::ABI_VERSION,
+            completion_token_capacity: 4,
+            context: 1,
+            device: 0,
+            max_active: 2,
+            input_frame_bytes: 64,
+            buffers: vec![
+                BufferDescriptor {
+                    name: "token_ids".into(),
+                    address: 0x1000,
+                    nbytes: 4 * 8,
+                    dtype: Dtype::Int64,
+                    shape: vec![4],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "query_lengths".into(),
+                    address: 0x2000,
+                    nbytes: 2 * 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![2],
+                    strides: vec![1],
+                },
+            ],
+            graphs: vec![GraphDescriptor {
+                confidence_width: 0,
+                draft_tokens: 0,
+                name: "prefill4".into(),
+                kind: GraphKind::Prefill,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 1,
+                token_capacity: 4,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            }],
+            tuning_graphs: vec![],
+            peer_copy_graphs: vec![],
+            lazy_graphs: vec![],
+            persistent_workers: vec![],
+        };
+        let mut mirror = InputMirror::from_manifest(&manifest);
+        let tok_bytes = 42i64.to_le_bytes();
+        let ql_bytes = 3i32.to_le_bytes();
+        // Misaligned offset (3), out-of-bounds offset (64), and near-MAX overflow offset.
+        let uploads = [
+            Upload {
+                buffer: "token_ids",
+                offset: 3,
+                bytes: &tok_bytes,
+            },
+            Upload {
+                buffer: "token_ids",
+                offset: 64,
+                bytes: &tok_bytes,
+            },
+            Upload {
+                buffer: "token_ids",
+                offset: usize::MAX - 7,
+                bytes: &tok_bytes,
+            },
+            Upload {
+                buffer: "query_lengths",
+                offset: 2,
+                bytes: &ql_bytes,
+            },
+            Upload {
+                buffer: "query_lengths",
+                offset: 100,
+                bytes: &ql_bytes,
+            },
+        ];
+        let live = mirror.apply_and_live(&manifest.graphs[0], &uploads);
+        assert_eq!(live, 0);
+        assert_eq!(mirror.token_ids, vec![0, 0, 0, 0]);
+        assert_eq!(mirror.query_lengths, vec![0, 0]);
+
+        // Valid upload still works cleanly afterward.
+        let valid = [Upload {
+            buffer: "token_ids",
+            offset: 8,
+            bytes: &tok_bytes,
+        }];
+        let live = mirror.apply_and_live(&manifest.graphs[0], &valid);
+        assert_eq!(live, 2);
+        assert_eq!(mirror.token_ids, vec![0, 42, 0, 0]);
+    }
+
+    #[test]
+    fn cancellation_during_release_wait_does_not_zero_live_stage_buffer() {
+        // Wave 31 FC-C2: When `wait_consumed_i64` exits due to cancellation, the GPU may still
+        // be reading `stage`, so the worker must NOT overwrite `stage` with zeros.
+        let table = vec![7u8; 32];
+        let mut stage = vec![0xAAu8; 32];
+        let consumed = AtomicI64::new(0);
+        let ready = [AtomicU32::new(0), AtomicU32::new(0)];
+        let errors: Arc<[Mutex<Option<Error>>; STAGING_FRAMES]> =
+            Arc::new(std::array::from_fn(|_| Mutex::new(None)));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<GatherJob>(STAGING_FRAMES);
+
+        let table_ptr = table.as_ptr() as usize;
+        let stage_ptr = stage.as_mut_ptr() as usize;
+        let consumed_ptr = &consumed as *const AtomicI64 as usize;
+        let ready_ptrs = [
+            ReadySlotPtrs {
+                ready_ptr: &ready[0] as *const AtomicU32 as usize,
+            },
+            ReadySlotPtrs {
+                ready_ptr: &ready[1] as *const AtomicU32 as usize,
+            },
+        ];
+
+        let worker_errors = errors.clone();
+        let worker_cancelled = cancelled.clone();
+        let handle = thread::spawn(move || {
+            run_worker_loop(
+                table_ptr,
+                32,
+                stage_ptr,
+                32,
+                16,
+                ReleaseWait::InGraphConsumed { ptr: consumed_ptr },
+                0,
+                ready_ptrs,
+                worker_errors,
+                WideGatherPool::new(0, 1),
+                rx,
+                worker_cancelled,
+            );
+        });
+
+        // Job waits for `consumed >= 1` which will never arrive; cancel instead.
+        tx.send(GatherJob {
+            frame: 0,
+            generation: 1,
+            sequence: 2,
+            prev_sequence: 1,
+            ids: vec![0, 1],
+        })
+        .unwrap();
+        thread::sleep(Duration::from_millis(5));
+        cancelled.store(true, Ordering::Release);
+        drop(tx);
+        handle.join().unwrap();
+
+        assert!(
+            stage.iter().all(|&b| b == 0xAA),
+            "cancelled worker must not zero stage buffer while GPU may still read it"
+        );
+        assert_eq!(ready[0].load(Ordering::Acquire), 1);
+        assert!(errors[0].lock().unwrap().is_some());
+    }
 }
