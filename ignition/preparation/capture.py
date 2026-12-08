@@ -15,7 +15,7 @@ from ignition.progress import graph_catalog, phase
 from .aot import ForwardCache, allocation_order
 from .collectives import warmup_wait
 from .compilation import _defer_full_collection
-from .export_speed import forward_compile_settings
+from .export_speed import forward_compile_settings, retain_compiled_forwards
 from .host_memory import release_unused
 from .memory_inventory import _cublas_workspace_sizes
 from .runtime_core import capture_graph, instantiate_graph, record_export_graph
@@ -380,7 +380,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             forward_ns = getattr(session, "forward_namespace", None)
             if forward_ns is None:
                 forward_ns = session.namespace
-            cache = ForwardCache(namespace=forward_ns.to_dict(), device=device, root=cache_root,
+            namespace_dict = forward_ns.to_dict() if hasattr(forward_ns, "to_dict") else dict(forward_ns)
+            cache = ForwardCache(namespace=namespace_dict, device=device, root=cache_root,
                                  headroom_bytes=getattr(session, "headroom_bytes", 0),
                                  options=compile_options,
                                  compile_workers=compile_workers,
@@ -389,7 +390,10 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                                  lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune)
             forwards = {name: function for name, function in functions.items()
                         if name in names and signatures[name].kind in compile_kinds}
-            stream_compiled = not retain_forwards
+            stream_compiled = (
+                not retain_forwards
+                and not retain_compiled_forwards(coordinator=coordinator)
+            )
             hold_lock = stream_compiled and bool(forwards) and hasattr(cache, "_publication_lock")
             if hold_lock:
                 if hasattr(cache, "_catalog_roots"):
@@ -409,6 +413,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         prepare_kwargs["stream"] = True
                     if hold_lock:
                         prepare_kwargs["_locked"] = True
+                    if not retain_forwards and isinstance(ForwardCache, type) and isinstance(cache, ForwardCache):
+                        prepare_kwargs["require_identity"] = False
                     compiled = cache.prepare_many(forwards, signatures, **prepare_kwargs)
                 warm.synchronize()
                 if trim_cublas:
@@ -433,26 +439,43 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             release_unused()
         elif materialize is not None:
             materialize()
+        local_to_warm = [name for name in names if name not in compiled or before_run is not None]
+        if (
+            coordinator is not None
+            and getattr(coordinator, "group", None) is not None
+            and torch.distributed.is_initialized()
+        ):
+            gathered_warm = [None] * len(coordinator.ranks)
+            torch.distributed.all_gather_object(gathered_warm, local_to_warm, group=coordinator.group)
+            to_warm = set().union(*gathered_warm)
+        else:
+            to_warm = set(local_to_warm)
         retain = getattr(warmup_storage, "retain_transient_backing", None)
         warm_retention = (
             nullcontext()
-            if retain is None or getattr(warmup_storage, "_retention_scope", False)
+            if not to_warm or retain is None or getattr(warmup_storage, "_retention_scope", False)
             else retain()
         )
         with warm_retention, phase(progress, "Warm serving graphs", total=len(names)) as stage:
-            for name in names:
-                function = functions[name]
-                if coordinator is not None:
-                    coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
-                warm.wait_stream(torch.cuda.current_stream(device))
-                warm.wait_stream(stream)
-                with warmup(), torch.cuda.stream(warm):
-                    if before_run is not None:
-                        before_run(name)
-                    if name not in compiled:
-                        function()
-                warm.synchronize()
-                stage.update(advance=1)
+            if not to_warm:
+                stage.update(advance=len(names))
+            else:
+                for name in names:
+                    if name not in to_warm:
+                        stage.update(advance=1)
+                        continue
+                    function = functions[name]
+                    if coordinator is not None:
+                        coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
+                    warm.wait_stream(torch.cuda.current_stream(device))
+                    warm.wait_stream(stream)
+                    with warmup(), torch.cuda.stream(warm):
+                        if before_run is not None:
+                            before_run(name)
+                        if name not in compiled:
+                            function()
+                    warm.synchronize()
+                    stage.update(advance=1)
         stream.wait_stream(warm)
         if trim_cublas:
             side_streams.update(_active_cublas_workspace_streams(device, (warm, stream)))

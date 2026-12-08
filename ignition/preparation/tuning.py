@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import gc
+import hashlib
+import pickle
 import warnings
 from collections import Counter
 from collections.abc import Hashable
@@ -21,7 +23,7 @@ from b12x.preparation import (
     autotune_effort as b12x_autotune_effort,
 )
 from b12x.preparation.session import _declaration_key, _plans_of
-from b12x.preparation.types import _CompositePlan
+from b12x.preparation.types import FixedMemoryRequirements, _CompositePlan
 
 from .scratch import ScratchArena
 from .scratch_preference import from_environment as scratch_preference_from_environment
@@ -39,6 +41,19 @@ _COLLECTIVES_PER_JOB = 96
 _REQUESTS_PER_JOB = 192
 
 
+class _Sha256Sink:
+    """File-like sink feeding pickle bytes directly into SHA-256 without buffering."""
+
+    __slots__ = ("digest",)
+
+    def __init__(self):
+        self.digest = hashlib.sha256()
+
+    def write(self, data):
+        self.digest.update(data)
+        return len(data)
+
+
 def _local_tuning_catalog(requests):
     # Include the producer of each local dependency even if it is collective.
     # Independent collectives may legitimately have different subgroups.
@@ -51,9 +66,84 @@ def _local_tuning_catalog(requests):
             continue
         needed.add(name)
         pending.extend(by_name[name].dependencies)
-    return tuple((r.name, portable_declaration(r.plan), r.dependencies,
+    memo = {}
+
+    def _decl(plan):
+        key = id(plan)
+        value = memo.get(key)
+        if value is None:
+            value = memo[key] = portable_declaration(plan)
+        return value
+
+    return tuple((r.name, _decl(r.plan), r.dependencies,
                   None if r.collective is None else r.collective.ranks)
                  for r in requests if r.name in needed)
+
+
+def _local_tuning_catalog_digest(requests) -> bytes:
+    """Compact SHA-256 of the local tuning catalog with deduplicated portable declarations.
+
+    Collapses repeated per-layer declarations (e.g. 49,574 requests -> ~2,150 unique
+    declarations) before hashing locally so multi-rank catalog agreement exchanges 32 bytes
+    over Gloo instead of broadcasting tens of megabytes of nested tuples.
+    """
+    by_name = {r.name: r for r in requests}
+    needed = set()
+    pending = [r.name for r in requests if r.collective is None]
+    while pending:
+        name = pending.pop()
+        if name in needed or name not in by_name:
+            continue
+        needed.add(name)
+        pending.extend(by_name[name].dependencies)
+    plan_decl_id = {}
+    decl_to_id = {}
+    unique_decls = []
+    entries = []
+    for request in requests:
+        if request.name not in needed:
+            continue
+        plan_id = id(request.plan)
+        decl_id = plan_decl_id.get(plan_id)
+        if decl_id is None:
+            decl = portable_declaration(request.plan)
+            decl_id = decl_to_id.get(decl)
+            if decl_id is None:
+                decl_id = len(unique_decls)
+                decl_to_id[decl] = decl_id
+                unique_decls.append(decl)
+            plan_decl_id[plan_id] = decl_id
+        entries.append((
+            request.name,
+            decl_id,
+            request.dependencies,
+            None if request.collective is None else request.collective.ranks,
+        ))
+    sink = _Sha256Sink()
+    # Acyclic metadata; disable pickle memoization so distinct object sharing across ranks
+    # yields identical bytes for equal declarations.
+    pickler = pickle.Pickler(sink, protocol=5)
+    pickler.fast = True
+    pickler.dump(("local-tuning-catalog-v1", tuple(unique_decls), tuple(entries)))
+    return sink.digest.digest()
+
+
+def _scratch_binding_key(request):
+    """Deduplication key preserving every distinct memory binding inside one declaration group."""
+    plan = request.plan
+    ranks = None if request.collective is None else request.collective.ranks
+    if isinstance(plan, _CompositePlan):
+        children = tuple(
+            (count, (child._memory_requirements, child.shared)
+             if type(child._memory_requirements) is FixedMemoryRequirements
+             else id(child))
+            for count, child in plan.variants.items()
+        )
+        return ("composite", children, ranks, request.finalist_policy)
+    memory = plan._memory_requirements
+    if type(memory) is FixedMemoryRequirements:
+        return ("fixed", memory, plan.shared, ranks, request.finalist_policy)
+    return ("dynamic", id(plan), ranks, request.finalist_policy)
 
 
 def _prepare_compiler_toolchain():
@@ -388,10 +478,17 @@ class RecordedPreparationSession(PreparationSession):
         if self._scratch_arena is None:
             return {}
         arena = self._scratch_arena
-        groups, keys, envelopes = {}, {}, {}
+        groups, keys, envelopes, seen_bindings = {}, {}, {}, set()
         for request in requests:
-            key = _declaration_key(request.plan)
-            keys[id(request.plan)] = key
+            plan_id = id(request.plan)
+            key = keys.get(plan_id)
+            if key is None:
+                key = _declaration_key(request.plan)
+                keys[plan_id] = key
+            dedup_key = (key, _scratch_binding_key(request))
+            if dedup_key in seen_bindings:
+                continue
+            seen_bindings.add(dedup_key)
             # Memory bounds are independent of execution order. Each subset must
             # stand alone while the tuning batch retains its dependency graph.
             if request.dependencies:
@@ -480,7 +577,8 @@ class RecordedPreparationSession(PreparationSession):
 
                 # Candidate shards must cover the same local races on every rank.
                 self._sharded = self._coordinator.same_on_every_rank(
-                    (torch.cuda.get_device_properties(self.device.ordinal).name, _local_tuning_catalog(requests)))
+                    (torch.cuda.get_device_properties(self.device.ordinal).name,
+                     _local_tuning_catalog_digest(requests)))
                 # Seed every host with rank zero's cached selections before tuning,
                 # whether the catalog is fully sharded or partially sharded, so
                 # independent host caches cannot diverge on warm retries.
@@ -564,14 +662,21 @@ class RecordedPreparationSession(PreparationSession):
                             self.configure_tuning_shard(shard_rank, self._coordinator.ranks)
             selections = []
             coverage = {name: value for result in results for name, value in result.coverage.items()}
+            config_cache = {}
             for request in requests:
                 selection = request.plan.selection
                 if selection is None or (self.autotune and selection.source == "default"):
                     raise RuntimeError(f"request {request.name!r} has no completed tuning selection")
+                config_key = (id(request.plan.contract), id(selection.config))
+                encoded_config = config_cache.get(config_key)
+                if encoded_config is None:
+                    encoded_config = request.plan.contract.config_payload(selection.config).to_dict()
+                    config_cache[config_key] = encoded_config
+                cov = coverage.get(request.name)
                 selections.append({"name": request.name, "component": request.plan.component_id,
                     "source": selection.source,
-                    "config": request.plan.contract.config_payload(selection.config).to_dict(),
-                    "coverage": FrozenMapping(coverage.get(request.name, {})).to_dict()})
+                    "config": dict(encoded_config) if isinstance(encoded_config, dict) else encoded_config,
+                    "coverage": FrozenMapping(cov).to_dict() if cov else {}})
             if self._coordinator is not None and (self._sharded or self._coordinator.spans_hosts):
                 self._coordinator.agree_selections(selections)
             self._tune_status = "finalizing"
@@ -579,7 +684,22 @@ class RecordedPreparationSession(PreparationSession):
                 if self._scratch_arena.nbytes != scratch_arena["candidate_reserved_bytes"]:
                     raise RuntimeError("candidate binding exceeded the planned scratch envelope")
                 self._synchronize()
-                selected = MemoryRequirements.sequential(request.plan.memory_requirements() for request in requests)
+                unique_reqs = []
+                seen_plans = set()
+                seen_fixed = set()
+                for request in requests:
+                    plan = request.plan
+                    plan_id = id(plan)
+                    if plan_id in seen_plans:
+                        continue
+                    seen_plans.add(plan_id)
+                    mem = getattr(plan, "_memory_requirements", None)
+                    if type(mem) is FixedMemoryRequirements:
+                        if mem in seen_fixed:
+                            continue
+                        seen_fixed.add(mem)
+                    unique_reqs.append(plan.memory_requirements())
+                selected = MemoryRequirements.sequential(unique_reqs)
                 parallel = self._scratch_arena.parallel_nbytes(lambda plan:
                     plan.memory_requirements().scratch_nbytes)
                 required = max(selected.scratch_nbytes, parallel)

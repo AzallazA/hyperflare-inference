@@ -4,6 +4,7 @@
 
 """Bootstrap coordination of b12x collectives over an established Gloo group."""
 
+import hashlib
 import json
 import pickle
 import struct
@@ -25,6 +26,13 @@ class _CollectiveTuningHeader:
     key: object
     ranks: tuple[int, ...]
     step: object
+
+
+@dataclass(frozen=True)
+class _ReadyCacheHeader:
+    """Lightweight cache-readiness descriptor exchanged during progress polling."""
+
+    ranks: tuple[int, ...]
 
 
 def _all_gather_pickled(group, value, packet, received):
@@ -277,11 +285,20 @@ def _selected_plan_catalog(requests):
 
     by_name = {request.name: request for request in requests}
     identities = {}
+    decl_cache = {}
+    payload_cache = {}
+
+    def _decl(plan):
+        plan_id = id(plan)
+        value = decl_cache.get(plan_id)
+        if value is None:
+            value = decl_cache[plan_id] = portable_declaration(plan)
+        return value
 
     def identity(name):
         if name not in identities:
             request = by_name[name]
-            identities[name] = (portable_declaration(request.plan),
+            identities[name] = (_decl(request.plan),
                                 tuple(identity(dependency) for dependency in request.dependencies))
         return identities[name]
 
@@ -293,7 +310,11 @@ def _selected_plan_catalog(requests):
                 selected(child, (key, count))
         else:
             config = plan.selection.config
-            entries.append((plan, key, plan.contract.config_payload(config), config))
+            cache_key = (id(plan.contract), id(config))
+            payload = payload_cache.get(cache_key)
+            if payload is None:
+                payload = payload_cache[cache_key] = plan.contract.config_payload(config)
+            entries.append((plan, key, payload, config))
 
     for request in requests:
         if request.collective is None:
@@ -344,6 +365,24 @@ class CollectivePreparation:
                 getattr(requirement, "step", None),
             )
         return requirement
+
+    def _pack_ready_cache(self, ready_cache):
+        if ready_cache is None:
+            return None
+        ranks = tuple(getattr(ready_cache, "ranks", self.ranks))
+        control_groups = getattr(self, "control_groups", None)
+        if control_groups and ranks in control_groups:
+            return _ReadyCacheHeader(ranks)
+        return ready_cache
+
+    def _exchange_subgroup_cache(self, local_cache, ranks):
+        """Hash-first cache snapshot exchange: skip multi-MB Gloo transfer when all ranks match."""
+        encoded = pickle.dumps(local_cache, protocol=pickle.DEFAULT_PROTOCOL)
+        digest = hashlib.sha256(encoded).digest()
+        digests = self._exchange_subgroup_payload(digest, ranks)
+        if all(peer == digest for peer in digests):
+            return (local_cache,) * len(ranks)
+        return self._exchange_subgroup_payload(local_cache, ranks)
 
     def _exchange_subgroup_payload(self, value, ranks):
         group = self.control_groups[ranks]
@@ -451,11 +490,58 @@ class CollectivePreparation:
 
     def agree_selections(self, selections):
         """Fail before compilation when ranks selected different kernels for the same request."""
-        local = {item["name"]: (item["component"], json.dumps(item["config"], sort_keys=True))
-                 for item in selections}
-        gathered = [None] * len(self.ranks)
-        dist.all_gather_object(gathered, local, group=self.group)
+        json_cache = {}
+        local = {}
         operation_ranks = getattr(self, "operation_ranks", {})
+        by_group = {}
+        for item in selections:
+            config = item["config"]
+            cache_key = id(config) if isinstance(config, (dict, list)) else None
+            encoded = None if cache_key is None else json_cache.get(cache_key)
+            if encoded is None:
+                encoded = json.dumps(config, sort_keys=True)
+                if cache_key is not None:
+                    json_cache[cache_key] = encoded
+            entry = (item["component"], encoded)
+            name = item["name"]
+            local[name] = entry
+            ranks = tuple(operation_ranks.get(name, self.ranks))
+            by_group.setdefault(ranks, []).append((name, entry))
+        local_digests = {}
+        for ranks, items in by_group.items():
+            items.sort(key=lambda pair: pair[0])
+            hasher = hashlib.sha256()
+            for name, (component, encoded) in items:
+                hasher.update(name.encode("utf-8"))
+                hasher.update(b"\0")
+                hasher.update(component.encode("utf-8"))
+                hasher.update(b"\0")
+                hasher.update(encoded.encode("utf-8"))
+                hasher.update(b"\0")
+            local_digests[ranks] = hasher.digest()
+        probe = [None] * len(self.ranks)
+        dist.all_gather_object(probe, ("_flare_selection_digests_v1", local_digests), group=self.group)
+        if all(
+            isinstance(item, tuple) and len(item) == 2 and item[0] == "_flare_selection_digests_v1"
+            for item in probe
+        ):
+            digest_maps = [item[1] for item in probe]
+            all_groups = {ranks for mapping in digest_maps for ranks in mapping}
+            agreed = True
+            for ranks in all_groups:
+                positions = [index for index, rank in enumerate(self.ranks) if rank in ranks]
+                if not positions:
+                    continue
+                root_digest = digest_maps[positions[0]].get(ranks)
+                if any(digest_maps[pos].get(ranks) != root_digest for pos in positions[1:]):
+                    agreed = False
+                    break
+            if agreed:
+                return
+            gathered = [None] * len(self.ranks)
+            dist.all_gather_object(gathered, local, group=self.group)
+        else:
+            gathered = probe
         differing = set()
         for name in local:
             ranks = operation_ranks.get(name, self.ranks)
@@ -483,8 +569,34 @@ class CollectivePreparation:
         local = {}
         for _, key, payload, config in entries:
             local.setdefault(key, {}).setdefault(payload, config)
-        gathered = [None] * len(self.ranks)
-        dist.all_gather_object(gathered, local, group=self.group)
+        local_digest = None
+        if all(len(values) == 1 for values in local.values()):
+            hashed_items = []
+            for key, values in local.items():
+                only_payload = next(iter(values))
+                hashed_items.append((
+                    hashlib.sha256(pickle.dumps(key, protocol=5)).digest(),
+                    hashlib.sha256(pickle.dumps(only_payload, protocol=5)).digest(),
+                ))
+            hashed_items.sort()
+            digest = hashlib.sha256()
+            for key_hash, payload_hash in hashed_items:
+                digest.update(key_hash)
+                digest.update(payload_hash)
+            local_digest = digest.digest()
+        probe = [None] * len(self.ranks)
+        dist.all_gather_object(probe, ("_flare_reconcile_digest_v1", local_digest), group=self.group)
+        if all(
+            isinstance(item, tuple) and len(item) == 2 and item[0] == "_flare_reconcile_digest_v1"
+            for item in probe
+        ):
+            digests = [item[1] for item in probe]
+            if digests[0] is not None and all(peer == digests[0] for peer in digests[1:]):
+                return {}, False
+            gathered = [None] * len(self.ranks)
+            dist.all_gather_object(gathered, local, group=self.group)
+        else:
+            gathered = probe
         chosen, participants = {}, {}
         for catalog in gathered:
             for key, values in catalog.items():
@@ -560,10 +672,11 @@ class CollectivePreparation:
                 except Exception as exc:  # noqa: BLE001 - Every rank must receive preparation failures.
                     error = exc
                 pending = () if state is None else tuple((item.key, item.ranks) for item in state.ready_collectives)
+                local_cache = None if state is None else state.ready_cache
                 local_tuning = None if state is None else state.ready_collective_tuning
                 local = (state is not None and state.done, pending,
                          None if error is None else f"{type(error).__name__}: {error}",
-                         None if state is None else state.ready_cache, () if state is None else tuple(state.ready_tuning),
+                         self._pack_ready_cache(local_cache), () if state is None else tuple(state.ready_tuning),
                          self._pack_collective_tuning(local_tuning))
                 states = self._exchange_progress(local)
                 self._remember_operation_ranks(states)
@@ -610,7 +723,12 @@ class CollectivePreparation:
                     if not any(item[3] is None or tuple(getattr(item[3], "ranks", self.ranks)) != local_ranks
                                for item in members):
                         # Each operation reconciles its own group's cached selections, first rank first.
-                        authorization = {"cache": tuple(item[3] for item in members)}
+                        if isinstance(local[3], _ReadyCacheHeader):
+                            authorization = {
+                                "cache": self._exchange_subgroup_cache(local_cache, local_ranks)
+                            }
+                        else:
+                            authorization = {"cache": tuple(item[3] for item in members)}
                 elif ready and operation == 4:
                     contributions = [item[4] for item in members]
                     if not any({tuple(getattr(contribution, "ranks", self.ranks)) for contribution in group} != {local_ranks}

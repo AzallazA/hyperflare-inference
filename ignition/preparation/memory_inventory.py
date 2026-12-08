@@ -44,6 +44,27 @@ def _source(cls):
     return f"{path}:{line}"
 
 
+@lru_cache(maxsize=1)
+def _non_owner_metadata_types():
+    """Return optional preparation/compiler metadata classes that hold no retained GPU storage."""
+    types = []
+    try:
+        from b12x.preparation import PreparationSession, TuningContract
+        from b12x.preparation.types import FixedMemoryRequirements, MemoryRequirements, Selection
+    except ImportError:
+        pass
+    else:
+        types.extend((PreparationSession, TuningContract, Selection, MemoryRequirements, FixedMemoryRequirements))
+    try:
+        from triton.compiler import CompiledKernel
+        from triton.runtime import JITFunction
+    except ImportError:
+        pass
+    else:
+        types.extend((CompiledKernel, JITFunction))
+    return tuple(types)
+
+
 def owner_claims(prepared):
     """Walk retained fields and function closures, never properties or module globals.
 
@@ -52,15 +73,50 @@ def owner_claims(prepared):
     bounds traversal; overlapping tensor elements use their first owning field.
     """
     import torch
-    from .aot import BoundForward
+    from .aot import (
+        BoundForward,
+        CompiledCompositeForward,
+        DeferredCompiledForward,
+        DeferredCompositeForward,
+        ForwardCache,
+    )
     from .scratch import GraphBufferPool, ScratchArena
+
+    forward_wrappers = (
+        BoundForward,
+        CompiledCompositeForward,
+        DeferredCompiledForward,
+        DeferredCompositeForward,
+    )
+    skip_types = (
+        str,
+        bytes,
+        bytearray,
+        memoryview,
+        int,
+        float,
+        complex,
+        bool,
+        type,
+        ModuleType,
+        Path,
+        range,
+        slice,
+        torch.dtype,
+        torch.device,
+        torch.layout,
+        torch.memory_format,
+        torch.Size,
+        ForwardCache,
+        *_non_owner_metadata_types(),
+    )
 
     seen, covered, result = set(), [], []
     pending = deque()
 
     def enqueue(entries):
         for value, path, source in entries:
-            if id(value) in seen or value is None or isinstance(value, (str, bytes, int, float, bool, type, ModuleType)):
+            if id(value) in seen or value is None or isinstance(value, skip_types):
                 continue
             seen.add(id(value))
             pending.append((value, path, source))
@@ -69,8 +125,8 @@ def owner_claims(prepared):
     enqueue(((prepared.buffers, "buffers", ""),))
     while pending:
         value, path, source = pending.popleft()
-        if isinstance(value, BoundForward):
-            # Runtime operands belong to the bound owner; compiler IR and guards describe them again.
+        if isinstance(value, forward_wrappers):
+            # Runtime operands belong to the bound owner; compiler IR, templates, caches, and guards describe them again.
             enqueue(((value.owner, f"{path}.owner", source),))
             continue
         if isinstance(value, torch.Tensor):
@@ -79,12 +135,20 @@ def owner_claims(prepared):
                 if not value.numel():
                     continue
                 start = value.data_ptr()
-                end = start + value.element_size() * (1 + sum(
-                    (size - 1) * stride for size, stride in zip(value.shape, value.stride())))
-                previous = bisect_right(covered, start, key=lambda span: span[0]) - 1
-                if previous >= 0 and covered[previous][1] >= end:
-                    continue
-                for start, end in tensor_ranges(value):
+                if value.is_contiguous():
+                    end = start + value.nbytes
+                    previous = bisect_right(covered, start, key=lambda span: span[0]) - 1
+                    if previous >= 0 and covered[previous][1] >= end:
+                        continue
+                    ranges = ((start, end),)
+                else:
+                    end = start + value.element_size() * (1 + sum(
+                        (size - 1) * stride for size, stride in zip(value.shape, value.stride())))
+                    previous = bisect_right(covered, start, key=lambda span: span[0]) - 1
+                    if previous >= 0 and covered[previous][1] >= end:
+                        continue
+                    ranges = tensor_ranges(value)
+                for start, end in ranges:
                     first = max(0, bisect_left(covered, start, key=lambda span: span[0]) - 1)
                     stop = bisect_right(covered, end, key=lambda span: span[0])
                     overlaps = covered[first:stop]
@@ -119,12 +183,16 @@ def owner_claims(prepared):
                 enqueue(((child, f"{path}.{name}", source),))
         else:
             cls = type(value)
-            source = _source(cls) or source
-            path = f"{path}<{cls.__name__}>"
+            if cls.__module__.startswith("cutlass._mlir."):
+                continue
             if is_dataclass(value):
                 children = ((f.name, getattr(value, f.name)) for f in fields(value))
+            elif hasattr(value, "__dict__"):
+                children = vars(value).items()
             else:
-                children = vars(value).items() if hasattr(value, "__dict__") else ()
+                continue
+            source = _source(cls) or source
+            path = f"{path}<{cls.__name__}>"
             enqueue((child, f"{path}.{name}", source) for name, child in children)
     return result
 
@@ -218,9 +286,10 @@ def collect_inventory(prepared, storage, core, *, external=()):
     """
     import flare_heliopause
     import torch
+    from .export_speed import memory_inventory_mode
 
     native = flare_heliopause.memory_inventory()
-    claims = owner_claims(prepared)
+    claims = [] if memory_inventory_mode() == "fast" else owner_claims(prepared)
     claims.extend(Claim(start, end, "Weights / numeric constants", "checkpoint tensors", priority=30)
                   for start, end in storage.numeric_storage.ranges())
     claims.extend(Claim(start, start + size, "Disposable storage", "export_zero_ranges", priority=10)
@@ -369,4 +438,7 @@ def print_inventory(reports, *, console=None):
     from rich.console import Console
     import sys
 
+    reports = [report for report in reports if report is not None]
+    if not reports:
+        return
     (console or Console(file=sys.stderr)).print(format_inventory(reports), markup=False, highlight=False)

@@ -31,6 +31,17 @@ FLARE_EXPORT_TUNING_MARGIN_MIB=M
     tuning_limits). Intended for warm-cache exports with tight pre-tuning VRAM (e.g. high
     HOT with --row-shard-attention) where declaration buffers are released immediately after
     tuning. Unset keeps the upstream reservation. Zero is allowed.
+FLARE_EXPORT_RETAIN_FORWARDS=1|0
+    Whether compiled forwards remain in host RAM between "Load and warm compiled forwards"
+    and "Prepare serving graphs" instead of being released and reloaded from disk during
+    capture. ``1`` forces retention; ``0`` forces streaming reload; unset auto-enables
+    retention when host MemAvailable (minimum across ranks) is at least 32 GiB. Retained
+    forwards are still retired immediately after each graph capture so serving VRAM and
+    ``graph_pool`` are unchanged.
+FLARE_EXPORT_MEMORY_INVENTORY=1|fast|0
+    Controls post-capture GPU memory inventory collection. ``1`` (default) runs the full
+    inventory; ``fast`` skips the Python object-graph ``owner_claims()`` BFS while keeping
+    all physical/pool/category totals; ``0`` skips inventory collection entirely.
 
 None of these values reaches a cache key, a tuning namespace or the package: the compiled
 forward cache key is (namespace, Inductor options without compile_threads, torch, runtime
@@ -46,6 +57,9 @@ FORWARD_WORKER_GIB_ENV = "FLARE_EXPORT_FORWARD_WORKER_GIB"
 FORWARD_WORKER_VRAM_MIB_ENV = "FLARE_EXPORT_FORWARD_WORKER_VRAM_MIB"
 TUNE_ONLY_ENV = "FLARE_EXPORT_TUNE_ONLY"
 TUNING_MARGIN_MIB_ENV = "FLARE_EXPORT_TUNING_MARGIN_MIB"
+RETAIN_FORWARDS_ENV = "FLARE_EXPORT_RETAIN_FORWARDS"
+RETAIN_FORWARDS_MIN_HOST_BYTES = 32 << 30
+MEMORY_INVENTORY_ENV = "FLARE_EXPORT_MEMORY_INVENTORY"
 
 
 def _positive_int(name):
@@ -95,6 +109,49 @@ def tune_only():
     if text not in ("", "0", "1"):
         raise ValueError(f"{TUNE_ONLY_ENV} must be 1 or 0, not {text!r}")
     return text == "1"
+
+
+def retain_compiled_forwards(*, coordinator=None, min_available_bytes=RETAIN_FORWARDS_MIN_HOST_BYTES):
+    """Whether compiled forwards should remain in host RAM between warmup and graph capture.
+
+    Controlled by ``FLARE_EXPORT_RETAIN_FORWARDS``:
+      - ``1``/``true``/``on``/``yes``: force retain (``stream_compiled=False``).
+      - ``0``/``false``/``off``/``no``: force streaming reload (``stream_compiled=True``).
+      - unset/empty: auto-enable when host available memory (minimum across ranks when
+        ``coordinator`` is provided) is at least ``min_available_bytes`` (default 32 GiB).
+    """
+    raw = os.environ.get(RETAIN_FORWARDS_ENV, "").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if raw != "":
+        raise ValueError(f"{RETAIN_FORWARDS_ENV} must be 1 or 0, not {raw!r}")
+    from .host_memory import available_bytes
+
+    try:
+        available = available_bytes()
+    except (OSError, RuntimeError):
+        available = 0
+    if coordinator is not None:
+        group = getattr(coordinator, "group", None)
+        if group is not None:
+            from .rank_group import minimum_across_ranks
+
+            available = minimum_across_ranks(available, group)
+    return available >= min_available_bytes
+
+
+def memory_inventory_mode():
+    """Return ``'full'``, ``'fast'``, or ``'off'`` for post-capture GPU memory inventory."""
+    raw = os.environ.get(MEMORY_INVENTORY_ENV, "").strip().lower()
+    if raw in ("", "1", "true", "on", "yes", "full"):
+        return "full"
+    if raw in ("fast", "summary"):
+        return "fast"
+    if raw in ("0", "false", "off", "no"):
+        return "off"
+    raise ValueError(f"{MEMORY_INVENTORY_ENV} must be 1, fast, or 0, not {raw!r}")
 
 
 def forward_compile_settings(session):
