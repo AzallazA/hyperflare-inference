@@ -2706,34 +2706,43 @@ fn resolve_weight_payload(
         std::sync::mpsc::sync_channel::<(helios_core::core::cache::PayloadObject, u64)>(
             verify_workers * 2,
         );
-    let shared_rx = std::sync::Mutex::new(verify_rx);
+    let shared_rx = std::sync::Arc::new(std::sync::Mutex::new(verify_rx));
     let failed = std::sync::atomic::AtomicBool::new(false);
     let capture_result: ExportResult<()> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(if probe_hits { verify_workers } else { 0 });
         if probe_hits {
             for _ in 0..verify_workers {
-                let rx = &shared_rx;
+                let rx = std::sync::Arc::clone(&shared_rx);
                 let failed = &failed;
                 handles.push(scope.spawn(move || -> ExportResult<()> {
                     loop {
-                        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        if failed.load(std::sync::atomic::Ordering::Acquire) {
                             return Ok(());
                         }
-                        let job = { rx.lock().unwrap().recv() };
+                        let job = match rx.lock() {
+                            Ok(guard) => guard.recv(),
+                            Err(_) => return Err(invalid("cache verification worker mutex poisoned")),
+                        };
                         let Ok((object, length)) = job else {
                             return Ok(());
                         };
                         if let Err(error) = object.verify(length) {
-                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            failed.store(true, std::sync::atomic::Ordering::Release);
                             return Err(error.into());
                         }
                     }
                 }));
             }
         }
+        // Drop main thread's Arc so verify_rx closes immediately if all workers exit on error,
+        // preventing verify_tx.send from ever deadlocking when the bounded channel fills.
+        drop(shared_rx);
 
         let loop_result: ExportResult<()> = (|| {
             for (is_weight, name, storage, spans) in payloads.drain(..) {
+                if failed.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 if let Some(root) = &root {
                     if probe_hits && is_weight {
                         let mut download = device_reader
@@ -2760,6 +2769,9 @@ fn resolve_weight_payload(
                         {
                             consecutive_misses = 0;
                             let identity = super::io::Identity::of(object.file())?;
+                            if failed.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
                             verify_tx
                                 .send((object.clone(), length))
                                 .map_err(|_| invalid("cache verification worker stopped early"))?;
