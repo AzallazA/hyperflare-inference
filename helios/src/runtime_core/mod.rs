@@ -789,6 +789,17 @@ impl NativeResources {
                 wants_worker.map(|w| w.worker_sm_count),
                 reserve_codec_partition,
             )?;
+            let check_ctx = |operation: &str, status| -> Result<()> {
+                let result = driver.check(operation, status);
+                #[cfg(target_os = "linux")]
+                let result = result.map_err(|error| {
+                    let meminfo = (integrated != 0 && status == driver::CUDA_ERROR_OUT_OF_MEMORY)
+                        .then(memory::LinuxMemInfo::read)
+                        .flatten();
+                    memory::enrich_integrated_ctx_oom(error, meminfo)
+                });
+                result
+            };
             let mut context = null_mut();
             let primary_context = if let Some(request) = partition_request {
                 if driver.green_ctx.is_none() {
@@ -813,13 +824,13 @@ impl NativeResources {
                         driver.check("cuDevicePrimaryCtxSetFlags_v2", status)?;
                     }
                 }
-                driver.check(
+                check_ctx(
                     "cuDevicePrimaryCtxRetain",
                     (driver.primary_ctx_retain)(&mut context, device),
                 )?;
                 true
             } else {
-                driver.check(
+                check_ctx(
                     "cuCtxCreate_v2",
                     (driver.context_create)(&mut context, core.context.flags, device),
                 )?;

@@ -22,13 +22,31 @@ impl<const WRAPPING_NEWLINES: bool> ToolDialect for FunctionTags<WRAPPING_NEWLIN
     const FUNCTION: Option<(&'static str, &'static str)> = Some(("<function=", "</function>"));
     const TOOL_ENDS_REASONING: bool = true;
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        Ok(vec![parse_tool(body, tools, WRAPPING_NEWLINES, false)?])
+        parse_tool(body, tools, WRAPPING_NEWLINES, false)
     }
     fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
-        parse_tool_candidate(body, tools, WRAPPING_NEWLINES, true, true)
+        parse_tool_candidate(body, tools, WRAPPING_NEWLINES, true)
+    }
+    fn scan_value_end(tail: &str) -> std::result::Result<usize, usize> {
+        for (at, _) in tail.match_indices('<') {
+            let suffix = &tail[at..];
+            if let Some(rest) = parameter_end(suffix) {
+                return Ok(at + suffix.len() - rest.len());
+            }
+            if parameter_start(suffix).is_some() || suffix.starts_with("</function>") {
+                return Ok(at);
+            }
+            if possible_parameter_end(suffix)
+                || possible_parameter_start(suffix)
+                || "</function>".starts_with(suffix)
+            {
+                return Err(at);
+            }
+        }
+        Err(tail.len())
     }
     fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        Ok(vec![parse_tool(body, tools, WRAPPING_NEWLINES, true)?])
+        parse_tool(body, tools, WRAPPING_NEWLINES, true)
     }
     fn starts_call(text: &str) -> Option<bool> {
         // Calls continue with `<function=NAME>` and a parameter or closing tag; quoted
@@ -79,6 +97,27 @@ fn possible_parameter_start(text: &str) -> bool {
     text.is_empty() || text.starts_with('=')
 }
 
+fn possible_parameter_end(text: &str) -> bool {
+    let Some(text) = text.strip_prefix('<') else {
+        return false;
+    };
+    let text = text.trim_start();
+    if text.is_empty() {
+        return true;
+    }
+    let Some(text) = text.strip_prefix('/') else {
+        return false;
+    };
+    let text = text.trim_start();
+    if "parameter".starts_with(text) {
+        return true;
+    }
+    let Some(text) = text.strip_prefix("parameter") else {
+        return false;
+    };
+    text.trim_start().is_empty()
+}
+
 pub type ChatMlOutput = TaggedOutput<FunctionTags<true>>;
 pub type CompactChatMlOutput = TaggedOutput<FunctionTags<false>>;
 
@@ -87,9 +126,9 @@ fn parse_tool(
     tools: &[Value],
     wrapped_parameters: bool,
     allow_unclosed_function: bool,
-) -> Result<(String, String)> {
-    match parse_tool_candidate(body, tools, wrapped_parameters, allow_unclosed_function, false)? {
-        Candidate::Complete(mut calls) => Ok(calls.remove(0)),
+) -> Result<Vec<(String, String)>> {
+    match parse_tool_candidate(body, tools, wrapped_parameters, allow_unclosed_function)? {
+        Candidate::Complete(calls) => Ok(calls),
         Candidate::InJsonString => Err("incomplete JSON parameter".into()),
         Candidate::IncompleteValue => Err("unterminated tool parameter value".into()),
     }
@@ -100,7 +139,6 @@ fn parse_tool_candidate(
     tools: &[Value],
     wrapped_parameters: bool,
     allow_unclosed_function: bool,
-    allow_incomplete_value: bool,
 ) -> Result<Candidate> {
     let body = body
         .trim()
@@ -166,11 +204,7 @@ fn parse_tool_candidate(
                 None
             }
         }) else {
-            return if allow_incomplete_value {
-                Ok(Candidate::IncompleteValue)
-            } else {
-                Err("unterminated tool parameter value".into())
-            };
+            return Ok(Candidate::IncompleteValue);
         };
         let (value, tail) = (&tail[..end], &tail[end + consumed..]);
         let value = if wrapped_parameters {
@@ -1396,6 +1430,14 @@ mod tests {
                 &[("lookup", json!({"city": "grep </tool_call> pattern"}))],
             ),
             (
+                "</think><tool_call><function=lookup><parameter=city>a</tool_call>b</function></tool_call>",
+                &[("lookup", json!({"city": "a</tool_call>b"}))],
+            ),
+            (
+                "</think><tool_call><function=lookup><parameter=city>a</tool_call>b</ parameter ></function></tool_call>",
+                &[("lookup", json!({"city": "a</tool_call>b"}))],
+            ),
+            (
                 "</think><tool_call><function=lookup><parameter=city>a</tool_call>b</parameter></function></tool_call><tool_call><function=lookup><parameter=city>c</parameter></function></tool_call>",
                 &[
                     ("lookup", json!({"city": "a</tool_call>b"})),
@@ -1510,5 +1552,28 @@ mod tests {
             ))
             .unwrap();
         assert!(parser.finish(Termination::Eos).is_err());
+
+        // Many literal `</tool_call>` markers inside one `<parameter>` scan linearly.
+        let repeated = "</tool_call>".repeat(40_000);
+        let large = format!(
+            "</think><tool_call><function=lookup><parameter=city>{repeated}</parameter></function></tool_call>"
+        );
+        let mut parser = ChatMlOutput::new(config());
+        let mut output = Accumulator::new("chatml-linear".into());
+        for chunk in large.as_bytes().chunks(4096) {
+            let s = std::str::from_utf8(chunk).unwrap();
+            output.apply(parser.push(Input::Text(s)).unwrap()).unwrap();
+        }
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        let args: Value = serde_json::from_str(
+            output.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["city"].as_str().unwrap(), repeated);
     }
 }

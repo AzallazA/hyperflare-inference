@@ -83,11 +83,7 @@ impl ArgumentTags {
                 continue;
             }
             let Some((value, tail)) = value.split_once("</arg_value>") else {
-                return if eos {
-                    Err("unterminated GLM argument value".into())
-                } else {
-                    Ok(Candidate::IncompleteValue)
-                };
+                return Ok(Candidate::IncompleteValue);
             };
             if let Some(raw_json) = strict_nonstring_raw(value, schema.filter(|_| strict)) {
                 arguments.insert(key.to_owned(), raw_json);
@@ -109,7 +105,7 @@ impl ToolDialect for ArgumentTags {
     const CLOSE: &'static str = "</tool_call>";
 
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        match Self::parse_candidate(body, tools)? {
+        match Self::parse_body(body, tools, false)? {
             Candidate::Complete(calls) => Ok(calls),
             Candidate::InJsonString => Err("incomplete JSON argument".into()),
             Candidate::IncompleteValue => Err("unterminated GLM argument value".into()),
@@ -117,6 +113,13 @@ impl ToolDialect for ArgumentTags {
     }
     fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
         Self::parse_body(body, tools, false)
+    }
+    fn scan_value_end(tail: &str) -> std::result::Result<usize, usize> {
+        const CLOSE: &str = "</arg_value>";
+        match tail.find(CLOSE) {
+            Some(at) => Ok(at + CLOSE.len()),
+            None => Err(tail.len() - super::tagged::partial_marker(tail, &[CLOSE])),
+        }
     }
     fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         match Self::parse_body(body, tools, true)? {
@@ -908,5 +911,28 @@ mod tests {
                 .unwrap();
             assert!(parser.finish(cause).unwrap().is_empty(), "{cause:?}");
         }
+
+        // Many literal `</tool_call>` markers inside one `<arg_value>` scan linearly without quadratic reparsing.
+        let repeated = "</tool_call>".repeat(40_000);
+        let large = format!(
+            "</think><tool_call>run<arg_key>text</arg_key><arg_value>{repeated}</arg_value></tool_call>"
+        );
+        let mut parser = ArgumentTagOutput::new(config());
+        let mut output = Accumulator::new("linear-scan".into());
+        for chunk in large.as_bytes().chunks(4096) {
+            let s = std::str::from_utf8(chunk).unwrap();
+            output.apply(parser.push(Input::Text(s)).unwrap()).unwrap();
+        }
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        let args: Value = serde_json::from_str(
+            output.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["text"].as_str().unwrap(), repeated);
     }
 }

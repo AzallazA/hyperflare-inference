@@ -136,7 +136,7 @@ impl Checkpoint {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lookup {
     pub checkpoint: Option<CheckpointId>,
     pub consumed_tokens: u64,
@@ -300,7 +300,6 @@ impl PrefixCheckpointCache {
         })
     }
 
-    #[cfg(feature = "server")]
     pub(crate) fn has_pins(&self) -> bool {
         self.nodes.values().any(|node| node.direct_pins != 0)
     }
@@ -581,12 +580,7 @@ impl PrefixCheckpointCache {
             .max_by_key(|node| node.prefix.consumed_tokens)
             .map(|node| node.id);
         match selected {
-            None => Ok(Lookup {
-                checkpoint: None,
-                consumed_tokens: 0,
-                pages: Vec::new(),
-                snapshot: None,
-            }),
+            None => Ok(Lookup::default()),
             Some(id) => {
                 let node = &self.nodes[&id];
                 Ok(Lookup {

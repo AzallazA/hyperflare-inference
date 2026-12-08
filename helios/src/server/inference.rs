@@ -61,6 +61,9 @@ pub struct Tool {
     pub namespace_description: Option<String>,
     pub description: String,
     pub parameters: Value,
+    /// Raw JSON text of `parameters` for `strict: true` tools when decoded from
+    /// wire bytes, preserving exact decimal tokens prior to binary64 parsing.
+    pub raw_parameters: Option<String>,
     /// Whether the client declared `parameters`; `parameters` holds an empty
     /// object schema otherwise.
     pub declared_parameters: bool,
@@ -120,6 +123,8 @@ pub enum Effort {
     /// Below low. Prompt formats without a minimal level render low effort.
     Minimal,
     Low,
+    /// Between low and high. Prompt formats without a distinct medium level render high effort.
+    Medium,
     High,
     Max,
 }

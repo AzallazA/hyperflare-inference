@@ -155,6 +155,8 @@ pub const CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE: c_uint = 2;
 pub const CU_GREEN_CTX_DEFAULT_STREAM: c_uint = 1;
 /// `CU_STREAM_NON_BLOCKING`: required flag for streams created on a green context.
 pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
+/// `CUDA_ERROR_OUT_OF_MEMORY`: device or unified-memory allocation failed.
+pub const CUDA_ERROR_OUT_OF_MEMORY: c_int = 2;
 /// `CUDA_ERROR_NOT_READY`: asynchronous stream or event operation has not completed.
 pub const CUDA_ERROR_NOT_READY: c_int = 600;
 /// `CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE`: primary context flags were already fixed by an active user.

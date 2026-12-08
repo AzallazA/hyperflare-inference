@@ -11,12 +11,13 @@ use serde_json::{Map, Value};
 const QUOTE: &str = "<|\"|>";
 
 enum ParseError {
-    IncompleteValue,
-    Error(crate::Error),
+    UnterminatedQuote,
+    Other(crate::Error),
 }
+
 impl From<&str> for ParseError {
     fn from(message: &str) -> Self {
-        Self::Error(message.into())
+        Self::Other(message.into())
     }
 }
 
@@ -28,7 +29,7 @@ fn quoted<'a>(text: &mut &'a str) -> Option<std::result::Result<&'a str, ParseEr
             *text = rest;
             Ok(value)
         }
-        None => Err(ParseError::IncompleteValue),
+        None => Err(ParseError::UnterminatedQuote),
     })
 }
 
@@ -120,12 +121,7 @@ fn value(
 
 pub struct GemmaCall;
 impl GemmaCall {
-    fn parse_body(
-        body: &str,
-        tools: &[Value],
-        eos: bool,
-        allow_incomplete_value: bool,
-    ) -> Result<Candidate> {
+    fn parse_body(body: &str, tools: &[Value], eos: bool) -> Result<Candidate> {
         let body = body.trim_start();
         let call = body
             .strip_prefix("call:")
@@ -149,13 +145,8 @@ impl GemmaCall {
         let schema = function.and_then(|function| function.get("parameters"));
         let arguments = match value(&mut rest, schema, 0) {
             Ok(arguments) => arguments,
-            Err(ParseError::IncompleteValue) if allow_incomplete_value => {
-                return Ok(Candidate::IncompleteValue);
-            }
-            Err(ParseError::IncompleteValue) => {
-                return Err("unterminated tool call string".into());
-            }
-            Err(ParseError::Error(err)) => return Err(err),
+            Err(ParseError::UnterminatedQuote) => return Ok(Candidate::IncompleteValue),
+            Err(ParseError::Other(error)) => return Err(error),
         };
         if !rest.trim().is_empty() {
             return Err("unexpected content after tool call arguments".into());
@@ -173,22 +164,26 @@ impl super::tagged::ToolDialect for GemmaCall {
     const CLOSE: &'static str = "<tool_call|>";
 
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        match Self::parse_body(body, tools, false, false)? {
+        match Self::parse_body(body, tools, false)? {
             Candidate::Complete(calls) => Ok(calls),
-            Candidate::InJsonString | Candidate::IncompleteValue => {
-                Err("unterminated tool call string".into())
-            }
+            Candidate::IncompleteValue => Err("unterminated tool call string".into()),
+            Candidate::InJsonString => Err("incomplete JSON argument".into()),
         }
     }
     fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
-        Self::parse_body(body, tools, false, true)
+        Self::parse_body(body, tools, false)
+    }
+    fn scan_value_end(tail: &str) -> std::result::Result<usize, usize> {
+        match tail.find(QUOTE) {
+            Some(at) => Ok(at + QUOTE.len()),
+            None => Err(tail.len() - super::tagged::partial_marker(tail, &[QUOTE])),
+        }
     }
     fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        match Self::parse_body(body, tools, true, false)? {
+        match Self::parse_body(body, tools, true)? {
             Candidate::Complete(calls) => Ok(calls),
-            Candidate::InJsonString | Candidate::IncompleteValue => {
-                Err("unterminated tool call string".into())
-            }
+            Candidate::IncompleteValue => Err("unterminated tool call string".into()),
+            Candidate::InJsonString => Err("incomplete JSON argument".into()),
         }
     }
 }
@@ -438,11 +433,36 @@ mod tests {
         let mut parser = TaggedOutput::<GemmaCall>::new(OutputConfig {
             structured: false,
             start: OutputStart::Content,
-            tools,
+            tools: tools.clone(),
         });
         let pushed = parser.push(Input::Text(
             "<|tool_call>call:lookup{q:<|\"|>unfinished<tool_call|>",
         ));
         assert!(pushed.is_err() || parser.finish(Termination::Eos).is_err());
+
+        // Many literal `<tool_call|>` markers inside one `<|"|>` string scan linearly.
+        let repeated = "<tool_call|>".repeat(40_000);
+        let large = format!("<|tool_call>call:lookup{{q:<|\"|>{repeated}<|\"|>}}<tool_call|>");
+        let mut parser = TaggedOutput::<GemmaCall>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools,
+        });
+        let mut output = Accumulator::new("gemma-linear".into());
+        for chunk in large.as_bytes().chunks(4096) {
+            let s = std::str::from_utf8(chunk).unwrap();
+            output.apply(parser.push(Input::Text(s)).unwrap()).unwrap();
+        }
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        let args: Value = serde_json::from_str(
+            output.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["q"].as_str().unwrap(), repeated);
     }
 }
