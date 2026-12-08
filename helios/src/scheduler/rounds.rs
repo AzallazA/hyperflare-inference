@@ -682,13 +682,45 @@ impl RequestScheduler {
         curve.into_iter().map(|p| p.powf(alpha)).collect()
     }
 
+    pub(super) fn active_spec_bin_for_slots(&self, slots: &[usize]) -> usize {
+        let max_pos = slots
+            .iter()
+            .filter_map(|&slot| self.slots[slot].request.as_ref())
+            .map(|r| r.scheduled_consumed)
+            .max()
+            .unwrap_or(0);
+        cost::spec_context_bin_for_pos(max_pos)
+    }
+
+    pub(super) fn active_spec_bin_for_mask(&self, mask: u64) -> usize {
+        let max_pos = bits(mask)
+            .filter_map(|slot| self.slots[slot].request.as_ref())
+            .map(|r| r.scheduled_consumed)
+            .max()
+            .unwrap_or(0);
+        cost::spec_context_bin_for_pos(max_pos)
+    }
+
+    pub(super) fn active_decode_spec_bin(&self) -> usize {
+        let max_pos = self
+            .slots
+            .iter()
+            .filter_map(|entry| entry.request.as_ref())
+            .filter(|r| r.phase == RequestPhase::Decode)
+            .map(|r| r.scheduled_consumed)
+            .max()
+            .unwrap_or(0);
+        cost::spec_context_bin_for_pos(max_pos)
+    }
+
     pub(super) fn speculative_duration(&self, request: &LiveRequest, batch: usize, width: usize) -> Option<u64> {
+        let spec_bin = cost::spec_context_bin_for_pos(request.scheduled_consumed);
         if self.speculative_fixed_width.is_none() {
             // The full B x W graph is among the rounds this table minimizes over.
-            return self.costs.packed_round_duration(batch, width);
+            return self.costs.packed_round_duration_for_bin(spec_bin, batch, width);
         }
         let length = self.speculative_tokens(request, width);
-        self.costs.packed_round_shapes().filter(|shape| shape.batch == batch && shape.width == width
+        self.costs.packed_round_shapes_for_bin(spec_bin).filter(|shape| shape.batch == batch && shape.width == width
             && shape.drafts + 1 >= length && shape.tokens >= length)
             .fold(None, |best, shape| cost::min_measured_duration(best, shape.nanos))
     }
@@ -911,7 +943,8 @@ impl RequestScheduler {
         let mut host_rankings = HashMap::new();
         let mut order = Vec::with_capacity(available.len());
         let mut frontier = std::collections::BinaryHeap::new();
-        for shape in self.costs.packed_round_shapes() {
+        let spec_bin = self.active_spec_bin_for_slots(&available);
+        for shape in self.costs.packed_round_shapes_for_bin(spec_bin) {
             if shape.batch > self.limits.request_slots
                 || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
             let alpha = self.policy.alpha_for_batch(shape.batch);

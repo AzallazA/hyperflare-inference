@@ -147,10 +147,11 @@ impl RequestScheduler {
                 }
             };
             if matches!(kind, GraphKind::Speculative) {
+                let spec_bin = self.active_spec_bin_for_mask(mask);
                 if self.speculative_fixed_width.is_some() {
                     let mut eligible_lanes = [(0usize, 0usize); REQUEST_LANES];
                     let mut sorted_lengths = [0usize; REQUEST_LANES];
-                    for shape in self.costs.packed_round_shapes() {
+                    for shape in self.costs.packed_round_shapes_for_bin(spec_bin) {
                         if shape.nanos == 0 {
                             continue;
                         }
@@ -213,7 +214,7 @@ impl RequestScheduler {
                 } else {
                     for &(batch, ref widths) in &self.speculative_catalog {
                         for &width in widths {
-                            if let Some(ns) = self.costs.packed_round_duration(batch, width) {
+                            if let Some(ns) = self.costs.packed_round_duration_for_bin(spec_bin, batch, width) {
                                 consider(&mut best, ns, batch, mask);
                                 consider_decode(ns, batch.min(streams));
                             }

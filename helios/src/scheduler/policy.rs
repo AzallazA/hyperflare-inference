@@ -1068,8 +1068,9 @@ impl RequestScheduler {
                     }
                 }
             } else {
+                let spec_bin = self.active_decode_spec_bin();
                 let mut saw_packed = false;
-                for shape in self.costs.packed_round_shapes() {
+                for shape in self.costs.packed_round_shapes_for_bin(spec_bin) {
                     saw_packed = true;
                     if shape.nanos == 0
                         || shape.batch > self.limits.request_slots
@@ -1742,7 +1743,7 @@ impl RequestScheduler {
             }
             let ns = if following == GraphKind::Speculative {
                 // The full B x W graph is already included in the packed round aggregate.
-                self.costs.packed_round_duration(batch, width)
+                self.costs.packed_round_duration_for_bin(self.active_decode_spec_bin(), batch, width)
             } else if following == GraphKind::Mixed {
                 Some(mixed_predictor.map_or(0, |p| p.predict(0, 0)))
             } else {
@@ -2132,7 +2133,11 @@ impl RequestScheduler {
             });
             return;
         }
-        let Some(duration_ns) = self.costs.duration(kind, batch, capacity) else {
+        let Some(duration_ns) = (if kind == GraphKind::Speculative {
+            self.costs.speculative_duration_for_bin(self.active_spec_bin_for_mask(mask), batch, capacity)
+        } else {
+            self.costs.duration(kind, batch, capacity)
+        }) else {
             return;
         };
         let mut offers = [(0usize, 0.0); REQUEST_LANES];
@@ -2750,7 +2755,8 @@ impl RequestScheduler {
             }
         }
         if self.refresh_ready() {
-            let mut targets: Vec<_> = self.costs.stale_keys().filter(|key| *key != ordinary.cost_key())
+            let active_spec_bin = self.active_decode_spec_bin();
+            let mut targets: Vec<_> = self.costs.stale_keys_for_spec_bin(active_spec_bin).filter(|key| *key != ordinary.cost_key())
                 .map(|key| (self.costs.refresh_order(key), key)).collect();
             targets.sort_by_key(|(order, _)| *order);
             let mut best: Option<(u64, cost::Key, Candidate)> = None;
