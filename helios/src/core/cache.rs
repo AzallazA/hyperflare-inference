@@ -210,6 +210,11 @@ impl PayloadObject {
     pub fn slice(&self) -> &Slice {
         &self.slice
     }
+
+    /// Verify that this leased object's length and on-disk SHA-256 match its identity.
+    pub fn verify(&self, expected_length: u64) -> Result<()> {
+        validate_hit(self, self.id, expected_length, None)
+    }
 }
 
 /// The configured cache root.
@@ -1680,6 +1685,20 @@ impl Root {
         }))
     }
 
+    /// Whether the cache currently holds at least one installed payload blob.
+    /// Used as an O(1) hint to avoid hit-probing against an empty cache.
+    pub fn has_any_blobs(&self) -> bool {
+        let Ok(mut entries) = fs::read_dir(self.root.join("blobs")) else {
+            return false;
+        };
+        entries.any(|entry| {
+            entry
+                .ok()
+                .and_then(|entry| entry.file_type().ok())
+                .is_some_and(|kind| kind.is_file())
+        })
+    }
+
     /// Return an installed payload object after verifying its length and SHA-256
     /// digest on disk, without re-reading or re-hashing a caller-provided stream.
     /// Used when the caller already computed `declared` and `length` in a prior
@@ -1726,7 +1745,7 @@ impl Root {
             let placeholder = [0u8; crate::core::container::ALIGNMENT as usize];
             file.write_all(&placeholder).map_err(failure)?;
             let mut writer = StreamingPayloadWriter {
-                output: io::BufWriter::with_capacity(crate::core::container::IO_CHUNK, file),
+                output: io::BufWriter::with_capacity(4 << 20, file),
                 digest: DigestContext::new(&SHA256),
                 length: 0,
             };
@@ -3514,6 +3533,25 @@ impl StreamingPayloadWriter {
     }
 }
 
+impl io::Write for StreamingPayloadWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let written = self.output.write(bytes)?;
+        self.length = self
+            .length
+            .checked_add(written as u64)
+            .ok_or_else(|| io::Error::other("streaming payload length overflow"))?;
+        self.digest.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
 /// Streams one verified payload slice into the object store.
 struct SliceReader {
     slice: Slice,
@@ -4378,19 +4416,7 @@ fn verify_slice(
     declared: PayloadId,
     progress: Option<&progress::AcquisitionProgress>,
 ) -> Result<()> {
-    let mut context = DigestContext::new(&SHA256);
-    let mut buffer = vec![0; 1 << 20];
-    let mut offset = 0u64;
-    while offset < slice.len() {
-        let count = (slice.len() - offset).min(buffer.len() as u64) as usize;
-        slice.read_at(offset, &mut buffer[..count])?;
-        context.update(&buffer[..count]);
-        if let Some(progress) = progress {
-            progress.record_verification_bytes(count as u64);
-        }
-        offset += count as u64;
-    }
-    if PayloadId::from_digest(context.finish()) != declared {
+    if slice.digest_with(progress)? != declared {
         return Err(format!("installed object {declared} does not match its payload bytes").into());
     }
     Ok(())
@@ -4399,7 +4425,7 @@ fn verify_slice(
 /// Hash a supplied source and compare it with an installed object's identity.
 fn verify_stream(declared: PayloadId, length: u64, mut source: impl Read) -> Result<()> {
     let mut context = DigestContext::new(&SHA256);
-    let mut buffer = vec![0; 1 << 20];
+    let mut buffer = vec![0; 4 << 20];
     let mut read = 0u64;
     loop {
         let count = match source.read(&mut buffer) {
@@ -4424,7 +4450,7 @@ fn verify_stream(declared: PayloadId, length: u64, mut source: impl Read) -> Res
 fn hash_file(path: &Path, release: bool) -> Result<PayloadId> {
     let mut file = File::open(path).map_err(failure)?;
     let mut context = DigestContext::new(&SHA256);
-    let mut buffer = vec![0; 1 << 20];
+    let mut buffer = vec![0; 4 << 20];
     let read = loop {
         let count = match file.read(&mut buffer) {
             Ok(0) => break Ok(()),

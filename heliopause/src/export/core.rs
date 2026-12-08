@@ -222,6 +222,9 @@ struct Sources {
     /// Platform identity detected on the preparing device.
     #[serde(default)]
     hardware: Option<String>,
+    /// File identities of cache blobs verified during capture.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    verified_blobs: BTreeMap<String, super::io::Identity>,
 }
 pub(crate) fn write_sources(path: &Path, rank: &RankOutput) -> Result<()> {
     let length = validate_payload(&rank.payload)?;
@@ -236,6 +239,7 @@ pub(crate) fn write_sources(path: &Path, rank: &RankOutput) -> Result<()> {
             payload: rank.payload.clone(),
             weight_payload: rank.weight_payload.clone(),
             hardware: rank.hardware.clone(),
+            verified_blobs: rank.verified_blobs.clone(),
         },
     )?;
     output.flush()?;
@@ -285,6 +289,7 @@ pub(crate) fn read_sources(path: &Path) -> Result<RankOutput> {
         external: vec![],
         staging: None,
         weight_payload: record.weight_payload,
+        verified_blobs: record.verified_blobs,
     })
 }
 pub(crate) fn validate_payload(parts: &[FilePart]) -> Result<u64> {
@@ -558,6 +563,7 @@ fn export_write_sources(
                 external: vec![],
                 staging: None,
                 weight_payload,
+                verified_blobs: Default::default(),
             },
         )
     })
@@ -798,6 +804,7 @@ fn publish_payload_with_fd_limits(
         };
         let mut leases: LeaseMap = BTreeMap::new();
         let mut engram_payloads = Vec::new();
+        let mut verified_engram_ids: BTreeSet<helios_core::core::PayloadId> = BTreeSet::new();
         let engram = if let Some(engram) = reused_engram {
             Some(cached_engram(
                 engram,
@@ -813,7 +820,7 @@ fn publish_payload_with_fd_limits(
                 .engram
                 .as_ref()
                 .map(|engram| {
-                    core_engram(
+                    core_engram_with_mode(
                         engram,
                         root_payload,
                         &staging,
@@ -821,6 +828,9 @@ fn publish_payload_with_fd_limits(
                         &mut engram_payloads,
                         cache_root.as_ref(),
                         &mut leases,
+                        cache_root.is_some(),
+                        cache_root.is_some() && !no_weights,
+                        Some(&mut verified_engram_ids),
                     )
                 })
                 .transpose()?
@@ -897,6 +907,59 @@ fn publish_payload_with_fd_limits(
         let cached_sources: Vec<_> = cached_weights.iter().map(|object|
             super::io::Source::from_file(object.file().clone(), object.slice().offset(), object.length()))
             .collect::<Result<_>>()?;
+        let cached_weight_ids: BTreeSet<_> =
+            cached_weights.iter().map(|object| object.id()).collect();
+        let mut verified_ids: BTreeSet<helios_core::core::PayloadId> = BTreeSet::new();
+        let mut verified_objects: Vec<helios_core::core::cache::PayloadObject> = Vec::new();
+        if cache_root.is_some() {
+            for id in verified_engram_ids {
+                if !cached_weight_ids.contains(&id)
+                    && verified_ids.insert(id)
+                    && let Some(object) = leases.get(&id)
+                {
+                    verified_objects.push(object.clone());
+                }
+            }
+            for rank in ranks {
+                for (id_hex, recorded) in &rank.verified_blobs {
+                    let Ok(bytes) = hex_bytes(id_hex) else {
+                        continue;
+                    };
+                    let Ok(id_bytes): std::result::Result<[u8; 32], _> = bytes.as_slice().try_into()
+                    else {
+                        continue;
+                    };
+                    let id = helios_core::core::PayloadId::from_bytes(id_bytes);
+                    if cached_weight_ids.contains(&id) || verified_ids.contains(&id) {
+                        continue;
+                    }
+                    let Some(object) = leases.get(&id) else {
+                        continue;
+                    };
+                    let Ok(current) = super::io::Identity::of(object.file()) else {
+                        continue;
+                    };
+                    let readonly = object
+                        .file()
+                        .metadata()
+                        .is_ok_and(|meta| meta.permissions().readonly());
+                    if current == *recorded && readonly {
+                        verified_ids.insert(id);
+                        verified_objects.push(object.clone());
+                    }
+                }
+            }
+        }
+        let verified_sources: Vec<_> = verified_objects
+            .iter()
+            .map(|object| {
+                super::io::Source::from_file(
+                    object.file().clone(),
+                    object.slice().offset(),
+                    object.length(),
+                )
+            })
+            .collect::<Result<_>>()?;
         if let Some(root) = cache_root {
             // The cache owns model-key encoding: an unusable identity is an
             // error, never a lossy rewrite that could merge two models.
@@ -908,15 +971,22 @@ fn publish_payload_with_fd_limits(
             )
             .ok_or_else(|| invalid("export naming requires a supported platform"))?;
             let mut staging_entry = root.stage_named(&model, &candidate)?;
-            let published = if reuse { payload_export::publish_reusing_cached_weights(
-                &request, publisher.signing_key(),
-                payload_export::Destination::Cache(&root, &mut staging_entry), &cached_weights,
-            )? } else { payload_export::publish(
-                &request,
-                publisher.signing_key(),
-                payload_export::Destination::Cache(&root, &mut staging_entry),
-            )? };
-            for source in &cached_sources {
+            let published = if reuse || !verified_objects.is_empty() {
+                payload_export::publish_with_verified_objects(
+                    &request,
+                    publisher.signing_key(),
+                    payload_export::Destination::Cache(&root, &mut staging_entry),
+                    reuse.then_some(cached_weights.as_slice()),
+                    &verified_objects,
+                )?
+            } else {
+                payload_export::publish(
+                    &request,
+                    publisher.signing_key(),
+                    payload_export::Destination::Cache(&root, &mut staging_entry),
+                )?
+            };
+            for source in cached_sources.iter().chain(&verified_sources) {
                 if !source.identity().same_content(&super::io::Identity::of(&source.file)?) {
                     return Err(invalid("cached weight source changed during publication"));
                 }
@@ -1174,6 +1244,73 @@ fn materialize_pieces(
     materialize_pieces_to_file(pieces, nbytes, file, path)
 }
 
+fn copy_pieces_to_writer(
+    pieces: &[FileSource],
+    writer: &mut helios_core::core::cache::StreamingPayloadWriter,
+) -> Result<u64> {
+    use std::io::{Read, Seek};
+
+    let total = pieces
+        .iter()
+        .fold(0u64, |sum, piece| sum.saturating_add(piece.nbytes));
+    let capacity = usize::try_from(total)
+        .unwrap_or(ENGRAM_IO_BUFFER_BYTES)
+        .clamp(4096, ENGRAM_IO_BUFFER_BYTES);
+    let mut buffer = vec![0u8; capacity];
+    let mut copied = 0u64;
+    for piece in pieces {
+        let mut source = File::open(&piece.path)?;
+        source.seek(std::io::SeekFrom::Start(piece.offset))?;
+        let mut remaining = piece.nbytes;
+        while remaining > 0 {
+            let chunk = remaining.min(buffer.len() as u64) as usize;
+            source.read_exact(&mut buffer[..chunk])?;
+            writer.write_all(&buffer[..chunk])?;
+            copied += chunk as u64;
+            remaining -= chunk as u64;
+        }
+    }
+    Ok(copied)
+}
+
+fn capture_pieces_into_cache(
+    root: &helios_core::core::cache::Root,
+    pieces: &[FileSource],
+    expected_nbytes: u64,
+    expected_id: Option<helios_core::core::PayloadId>,
+) -> Result<(
+    helios_core::core::PayloadId,
+    u64,
+    helios_core::core::cache::PayloadObject,
+)> {
+    let mut copy_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+    let captured = root.capture_streaming_payload(|writer| {
+        if let Err(error) = copy_pieces_to_writer(pieces, writer) {
+            let message = error.to_string();
+            copy_error = Some(error);
+            return Err(message.into());
+        }
+        Ok(())
+    });
+    if let Some(error) = copy_error {
+        return Err(error);
+    }
+    let Some((object, length)) = captured? else {
+        return Err(invalid("engram payload is empty"));
+    };
+    if length != expected_nbytes {
+        return Err(invalid(format!(
+            "engram payload length {length} differs from declared span {expected_nbytes}"
+        )));
+    }
+    if let Some(declared) = expected_id
+        && object.id() != declared
+    {
+        return Err(invalid("engram source changed during cache capture"));
+    }
+    Ok((object.id(), length, object))
+}
+
 fn resolve_payload_source(
     payload: &[FilePart],
     span: &wire::Span,
@@ -1181,32 +1318,102 @@ fn resolve_payload_source(
     name: &str,
     cache: Option<(&helios_core::core::cache::Root, &LeaseMap)>,
 ) -> Result<ResolvedPlane> {
+    let (resolved, _) =
+        resolve_payload_source_with_mode(payload, span, staging, name, cache, false, false)?;
+    Ok(resolved)
+}
+
+fn resolve_payload_source_with_mode(
+    payload: &[FilePart],
+    span: &wire::Span,
+    staging: &Path,
+    name: &str,
+    cache: Option<(&helios_core::core::cache::Root, &LeaseMap)>,
+    verify_hits: bool,
+    capture_misses: bool,
+) -> Result<(ResolvedPlane, bool)> {
     use helios_core::core::{container::Slice, export::pin_file};
     let pieces = locate(payload, span)?;
     if let [piece] = pieces.as_slice() {
+        if let Some((root, existing_leases)) = cache {
+            if capture_misses && span.nbytes > 0 && !root.has_any_blobs() {
+                let (id, nbytes, object) =
+                    capture_pieces_into_cache(root, &pieces, span.nbytes, None)?;
+                let slice = object.slice().clone();
+                return Ok((((id, nbytes, slice), Some(object)), true));
+            }
+            let source = Slice::new(
+                std::sync::Arc::new(File::open(&piece.path)?),
+                piece.offset,
+                piece.nbytes,
+            )?;
+            let id = source.digest()?;
+            if verify_hits {
+                if let Some(existing) = existing_leases.get(&id)
+                    && existing.length() == span.nbytes
+                {
+                    existing.verify(span.nbytes)?;
+                    return Ok((((id, span.nbytes, existing.slice().clone()), None), true));
+                }
+                if let Some(object) = root.verified_payload(id, span.nbytes)? {
+                    let slice = object.slice().clone();
+                    return Ok((((id, span.nbytes, slice), Some(object)), true));
+                }
+                if capture_misses && span.nbytes > 0 {
+                    let (captured_id, nbytes, object) =
+                        capture_pieces_into_cache(root, &pieces, span.nbytes, Some(id))?;
+                    let slice = object.slice().clone();
+                    return Ok((((captured_id, nbytes, slice), Some(object)), true));
+                }
+            }
+            return Ok((((id, span.nbytes, source), None), false));
+        }
         let source = Slice::new(
             std::sync::Arc::new(File::open(&piece.path)?),
             piece.offset,
             piece.nbytes,
         )?;
-        return Ok(((source.digest()?, span.nbytes, source), None));
+        return Ok((((source.digest()?, span.nbytes, source), None), false));
     }
     if let Some((root, existing_leases)) = cache {
+        if capture_misses && span.nbytes > 0 && !root.has_any_blobs() {
+            let (id, nbytes, object) =
+                capture_pieces_into_cache(root, &pieces, span.nbytes, None)?;
+            let slice = object.slice().clone();
+            return Ok((((id, nbytes, slice), Some(object)), true));
+        }
         let id = stream_pieces(&pieces, None)?;
         if let Some(existing) = existing_leases.get(&id)
             && existing.length() == span.nbytes
         {
-            return Ok(((id, span.nbytes, existing.slice().clone()), None));
+            if verify_hits {
+                existing.verify(span.nbytes)?;
+            }
+            return Ok((
+                ((id, span.nbytes, existing.slice().clone()), None),
+                verify_hits,
+            ));
         }
-        if let Some(object) = root.payload(id)?
+        if verify_hits {
+            if let Some(object) = root.verified_payload(id, span.nbytes)? {
+                let slice = object.slice().clone();
+                return Ok((((id, span.nbytes, slice), Some(object)), true));
+            }
+            if capture_misses && span.nbytes > 0 {
+                let (captured_id, nbytes, object) =
+                    capture_pieces_into_cache(root, &pieces, span.nbytes, Some(id))?;
+                let slice = object.slice().clone();
+                return Ok((((captured_id, nbytes, slice), Some(object)), true));
+            }
+        } else if let Some(object) = root.payload(id)?
             && object.length() == span.nbytes
         {
             let slice = object.slice().clone();
-            return Ok(((id, span.nbytes, slice), Some(object)));
+            return Ok((((id, span.nbytes, slice), Some(object)), false));
         }
     }
     let (id, nbytes, path) = materialize_pieces(&pieces, span.nbytes, staging, name)?;
-    Ok(((id, nbytes, pin_file(&path, nbytes)?), None))
+    Ok((((id, nbytes, pin_file(&path, nbytes)?), None), false))
 }
 
 fn payload_source(
@@ -1629,6 +1836,7 @@ fn cached_engram(
     Ok(engram.clone())
 }
 
+#[cfg(test)]
 fn core_engram(
     engram: &wire::Engram,
     payload: &[FilePart],
@@ -1637,6 +1845,24 @@ fn core_engram(
     installed: &mut Vec<helios_core::core::export::PublishPayload>,
     cache: Option<&helios_core::core::cache::Root>,
     leases: &mut LeaseMap,
+) -> Result<helios_core::core::schema::wire::Engram> {
+    core_engram_with_mode(
+        engram, payload, staging, deployment, installed, cache, leases, false, false, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn core_engram_with_mode(
+    engram: &wire::Engram,
+    payload: &[FilePart],
+    staging: &Path,
+    deployment: &str,
+    installed: &mut Vec<helios_core::core::export::PublishPayload>,
+    cache: Option<&helios_core::core::cache::Root>,
+    leases: &mut LeaseMap,
+    verify_hits: bool,
+    capture_misses: bool,
+    mut verified_ids: Option<&mut BTreeSet<helios_core::core::PayloadId>>,
 ) -> Result<helios_core::core::schema::wire::Engram> {
     use helios_core::core::schema::wire as pwire;
 
@@ -1737,12 +1963,14 @@ fn core_engram(
         |index| jobs[index].span.nbytes,
         |index| {
             let job = &jobs[index];
-            resolve_payload_source(
+            resolve_payload_source_with_mode(
                 payload,
                 job.span,
                 staging,
                 &job.staging_name,
                 cache.map(|root| (root, existing_leases)),
+                verify_hits,
+                capture_misses,
             )
         },
         |error| invalid(format!("spawn Engram plane worker: {error}")),
@@ -1758,7 +1986,7 @@ fn core_engram(
         }
     };
 
-    for (job, ((id, _, slice), opened)) in jobs.iter().zip(&mut resolved) {
+    for (job, (((id, _, slice), opened), verified)) in jobs.iter().zip(&mut resolved) {
         let source = if let Some(object) = opened.take() {
             let leased = leases.entry(*id).or_insert(object).slice().clone();
             *slice = leased.clone();
@@ -1766,6 +1994,12 @@ fn core_engram(
         } else {
             slice.clone()
         };
+        if *verified
+            && let Some(ids) = verified_ids.as_deref_mut()
+            && leases.contains_key(id)
+        {
+            ids.insert(*id);
+        }
         installed.push(helios_core::core::export::PublishPayload {
             role: pwire::PayloadRole::Weights,
             relative: job.relative.clone(),
@@ -1790,8 +2024,8 @@ fn core_engram(
                 weights_idx,
                 scales_idx,
             } => {
-                let ((w_id, w_len, _), _) = &resolved[weights_idx];
-                let ((s_id, s_len, _), _) = &resolved[scales_idx];
+                let (((w_id, w_len, _), _), _) = &resolved[weights_idx];
+                let (((s_id, s_len, _), _), _) = &resolved[scales_idx];
                 (
                     Some(use_of(w_id, *w_len)),
                     Some(use_of(s_id, *s_len)),
@@ -1801,8 +2035,8 @@ fn core_engram(
             TablePlan::Partitioned(shard_plans) => {
                 let mut shards = Vec::with_capacity(shard_plans.len());
                 for (rank, first_row, rows, weights_idx, scales_idx) in shard_plans {
-                    let ((w_id, w_len, _), _) = &resolved[weights_idx];
-                    let ((s_id, s_len, _), _) = &resolved[scales_idx];
+                    let (((w_id, w_len, _), _), _) = &resolved[weights_idx];
+                    let (((s_id, s_len, _), _), _) = &resolved[scales_idx];
                     shards.push(pwire::EngramTableShard {
                         rank,
                         first_row,
@@ -2975,6 +3209,7 @@ mod payload_export_tests {
             external: vec![],
             staging: None,
             weight_payload: None,
+            verified_blobs: Default::default(),
         }
     }
 
@@ -5378,6 +5613,7 @@ mod payload_export_tests {
             external: Vec::new(),
             staging: None,
             weight_payload: None,
+            verified_blobs: Default::default(),
         };
         let mut engram_rank = bare_rank.clone();
         engram_rank.index.engram = Some(engram);
@@ -5971,6 +6207,7 @@ mod payload_export_tests {
             external: vec![],
             staging: None,
             weight_payload: None,
+            verified_blobs: Default::default(),
         }
     }
 
@@ -6334,6 +6571,347 @@ mod payload_export_tests {
         assert_ne!(
             plan.body.modules[0].globals[0].contents.as_ref().unwrap().slice.as_ref().unwrap().offset,
             plan.body.modules[1].globals[0].contents.as_ref().unwrap().slice.as_ref().unwrap().offset,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave31_1_c3_verified_capture_skips_staging_on_warm_hit_and_rejects_tampering() {
+        use helios_core::core::{PayloadId, cache::Root};
+        let base = tempfile::tempdir().unwrap();
+        let cache = base.path().join("cache");
+        let stage = base.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+
+        let weight_bytes = vec![0x5au8; 128 << 10];
+        let state_bytes = vec![0xa5u8; 4096];
+        let mut backing = Vec::with_capacity(weight_bytes.len() + state_bytes.len());
+        backing.extend_from_slice(&weight_bytes);
+        backing.extend_from_slice(&state_bytes);
+        let source_path = base.path().join("alloc.bin");
+        std::fs::write(&source_path, &backing).unwrap();
+
+        let make_rank = |stage_dir: &Path| {
+            let mut rank = staged_rank(stage_dir);
+            let alloc_nbytes = backing.len() as u64;
+            let alloc_offset = rank
+                .payload
+                .iter()
+                .map(|part| part.offset + part.source.nbytes)
+                .max()
+                .unwrap_or(0);
+            rank.payload.push(FilePart {
+                offset: alloc_offset,
+                source: FileSource {
+                    path: source_path.clone(),
+                    offset: 0,
+                    nbytes: alloc_nbytes,
+                },
+            });
+            rank.index.ranks[0].resources.insert(
+                "alloc.bin".into(),
+                wire::Span {
+                    offset: alloc_offset,
+                    nbytes: alloc_nbytes,
+                    filename: String::new(),
+                },
+            );
+            rank.index.ranks[0].allocations = vec![wire::Allocation {
+                name: "device-0".into(),
+                nbytes: alloc_nbytes,
+                alignment: 256,
+                file: Some("alloc.bin".into()),
+                address: Some(0x1000_0000),
+                memory: wire::Memory::Device as i32,
+                data_spans: vec![wire::Span {
+                    offset: 0,
+                    nbytes: alloc_nbytes,
+                    filename: String::new(),
+                }],
+                ..Default::default()
+            }];
+            rank.allocations = vec![super::super::Allocation {
+                name: "device-0".into(),
+                address: 0x1000_0000,
+                nbytes: alloc_nbytes,
+                alignment: 256,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address: false,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: None,
+            }];
+            rank.staging = Some(stage_dir.to_path_buf());
+            let request: super::super::CaptureRequest = serde_json::from_value(serde_json::json!({
+                "path": base.path().join("out"),
+                "context": 0,
+                "graphs": [],
+                "allocations": [],
+                "weight_payload": {
+                    "version": 1,
+                    "views": [{
+                        "name": "weights.layer0",
+                        "group": "layer-000",
+                        "storage": "stable",
+                        "element_bytes": 1,
+                        "shape": [weight_bytes.len()],
+                        "stride": [1],
+                        "address": 0x1000_0000u64,
+                    }]
+                },
+                "options": {"cache": cache, "no_weights": false},
+            }))
+            .unwrap();
+            (request, rank)
+        };
+
+        // 1. Cold capture into empty cache populates verified_blobs, then publish reads 0 bytes from blobs.
+        let stage1 = base.path().join("stage1");
+        std::fs::create_dir_all(&stage1).unwrap();
+        let (req1, mut rank1) = make_rank(&stage1);
+        rank1.weight_payload = super::super::capture::resolve_staged_weight_payload(&req1, &mut rank1).unwrap();
+        let weight_id = PayloadId::of(&weight_bytes);
+        assert!(rank1.verified_blobs.contains_key(&weight_id.to_string()));
+        let root = Root::open(&cache).unwrap();
+        let blob_path = root.payload(weight_id).unwrap().unwrap().path().to_path_buf();
+        let (pub1, reads1) = helios_core::core::container::count_payload_reads(
+            std::slice::from_ref(&blob_path),
+            || {
+                publish_payload(
+                    Path::new(""),
+                    std::slice::from_ref(&rank1),
+                    vec![],
+                    None,
+                    &publisher(),
+                    Some(cache.clone()),
+                    false,
+                    "directory",
+                )
+            },
+        );
+        pub1.unwrap();
+        assert_eq!(reads1, 0, "publish must reuse verified blob without re-hashing");
+
+        // 2. Warm hit probes and verifies in parallel without writing staging/wrapped files, and publish reads 0 bytes.
+        let stage2 = base.path().join("stage2");
+        std::fs::create_dir_all(&stage2).unwrap();
+        let (req2, mut rank2) = make_rank(&stage2);
+        let locks_before = std::fs::read_dir(cache.join("locks/staging")).unwrap().count();
+        rank2.weight_payload = super::super::capture::resolve_staged_weight_payload(&req2, &mut rank2).unwrap();
+        assert!(rank2.verified_blobs.contains_key(&weight_id.to_string()));
+        assert_eq!(std::fs::read_dir(cache.join("staging/wrapped")).unwrap().count(), 0);
+        // Only initial_state (not weights) may create a staging transaction on warm hit.
+        let locks_after = std::fs::read_dir(cache.join("locks/staging")).unwrap().count();
+        assert!(locks_after <= locks_before + 1);
+        let (pub2, reads2) = helios_core::core::container::count_payload_reads(
+            std::slice::from_ref(&blob_path),
+            || {
+                publish_payload(
+                    Path::new(""),
+                    std::slice::from_ref(&rank2),
+                    vec![],
+                    None,
+                    &publisher(),
+                    Some(cache.clone()),
+                    false,
+                    "directory",
+                )
+            },
+        );
+        pub2.unwrap();
+        assert_eq!(reads2, 0, "warm publish must link verified blob with 0 reads");
+
+        // 3. Corrupting the blob on disk causes BOTH post-capture publish AND next warm-hit capture to fail!
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let raw = std::fs::read(&blob_path).unwrap();
+            let mut corrupted = raw.clone();
+            let last = corrupted.len() - 1;
+            corrupted[last] ^= 0xff;
+            std::fs::set_permissions(&blob_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::write(&blob_path, &corrupted).unwrap();
+            std::fs::set_permissions(&blob_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        assert!(
+            publish_payload(
+                Path::new(""),
+                std::slice::from_ref(&rank2),
+                vec![],
+                None,
+                &publisher(),
+                Some(cache.clone()),
+                false,
+                "directory",
+            )
+            .is_err(),
+            "publish must reject blob tampered between capture and publish"
+        );
+        let stage3 = base.path().join("stage3");
+        std::fs::create_dir_all(&stage3).unwrap();
+        let (req3, mut rank3) = make_rank(&stage3);
+        assert!(
+            super::super::capture::resolve_staged_weight_payload(&req3, &mut rank3).is_err(),
+            "warm-hit capture parallel verifier must reject corrupted cached blob"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave31_1_c3_engram_single_and_multi_piece_captures_directly_and_rejects_corruption() {
+        use helios_core::core::{PayloadId, cache::Root};
+        let base = tempfile::tempdir().unwrap();
+        let cache = base.path().join("cache");
+        let sources = base.path().join("sources");
+        std::fs::create_dir_all(&sources).unwrap();
+
+        let single_w = vec![0x11u8; 8192];
+        let single_s = vec![0x22u8; 4096];
+        let multi_w_a = vec![0x33u8; 4096];
+        let multi_w_b = vec![0x44u8; 4096];
+        let mut multi_w = Vec::new();
+        multi_w.extend_from_slice(&multi_w_a);
+        multi_w.extend_from_slice(&multi_w_b);
+
+        let p_sw = sources.join("sw.bin");
+        let p_ss = sources.join("ss.bin");
+        let p_mwa = sources.join("mwa.bin");
+        let p_mwb = sources.join("mwb.bin");
+        std::fs::write(&p_sw, &single_w).unwrap();
+        std::fs::write(&p_ss, &single_s).unwrap();
+        std::fs::write(&p_mwa, &multi_w_a).unwrap();
+        std::fs::write(&p_mwb, &multi_w_b).unwrap();
+
+        let mut rank = staged_rank(&sources);
+        let base_off = rank
+            .payload
+            .iter()
+            .map(|p| p.offset + p.source.nbytes)
+            .max()
+            .unwrap_or(0);
+        let mut cursor = base_off;
+        let sw_off = cursor;
+        rank.payload.push(FilePart {
+            offset: cursor,
+            source: FileSource { path: p_sw, offset: 0, nbytes: single_w.len() as u64 },
+        });
+        cursor += single_w.len() as u64;
+        let ss_off = cursor;
+        rank.payload.push(FilePart {
+            offset: cursor,
+            source: FileSource { path: p_ss, offset: 0, nbytes: single_s.len() as u64 },
+        });
+        cursor += single_s.len() as u64;
+        let mw_off = cursor;
+        rank.payload.push(FilePart {
+            offset: cursor,
+            source: FileSource { path: p_mwa, offset: 0, nbytes: multi_w_a.len() as u64 },
+        });
+        cursor += multi_w_a.len() as u64;
+        rank.payload.push(FilePart {
+            offset: cursor,
+            source: FileSource { path: p_mwb, offset: 0, nbytes: multi_w_b.len() as u64 },
+        });
+
+        rank.index.engram = Some(wire::Engram {
+            token_map: vec![1, 2],
+            pad_token_id: 0,
+            compressed_vocabulary: 4,
+            tables: vec![
+                wire::EngramTable {
+                    layer: 1,
+                    rows: 1,
+                    embedding_width: 160,
+                    scale_block: 16,
+                    weights: Some(wire::Span { offset: sw_off, nbytes: single_w.len() as u64, filename: String::new() }),
+                    scales: Some(wire::Span { offset: ss_off, nbytes: single_s.len() as u64, filename: String::new() }),
+                    hash: Some(wire::EngramHash { method: wire::engram_hash::Method::XorModulo as i32, ..Default::default() }),
+                    weight_buffer: "sw".into(),
+                    scale_buffer: "ss".into(),
+                    hash_buffer: "sh".into(),
+                    ready_event: "sr".into(),
+                    encoding: wire::engram_table::Encoding::Nvfp4E4m3Global as i32,
+                    request_buffer: "sq".into(),
+                    prefetch_buffer: String::new(),
+                    global_scale: 1.0,
+                    shards: vec![],
+                },
+                wire::EngramTable {
+                    layer: 2,
+                    rows: 1,
+                    embedding_width: 160,
+                    scale_block: 16,
+                    weights: Some(wire::Span { offset: mw_off, nbytes: multi_w.len() as u64, filename: String::new() }),
+                    scales: Some(wire::Span { offset: ss_off, nbytes: single_s.len() as u64, filename: String::new() }),
+                    hash: Some(wire::EngramHash { method: wire::engram_hash::Method::XorModulo as i32, ..Default::default() }),
+                    weight_buffer: "mw".into(),
+                    scale_buffer: "ms".into(),
+                    hash_buffer: "mh".into(),
+                    ready_event: "mr".into(),
+                    encoding: wire::engram_table::Encoding::Nvfp4E4m3Global as i32,
+                    request_buffer: "mq".into(),
+                    prefetch_buffer: String::new(),
+                    global_scale: 1.0,
+                    shards: vec![],
+                },
+            ],
+        });
+
+        // 1. Cold publish captures both single-piece and multi-piece Engram directly into blobs/.
+        publish_payload(
+            Path::new(""),
+            std::slice::from_ref(&rank),
+            vec![],
+            None,
+            &publisher(),
+            Some(cache.clone()),
+            false,
+            "directory",
+        )
+        .unwrap();
+        let root = Root::open(&cache).unwrap();
+        let sw_id = PayloadId::of(&single_w);
+        let mw_id = PayloadId::of(&multi_w);
+        assert!(root.payload(sw_id).unwrap().is_some());
+        assert!(root.payload(mw_id).unwrap().is_some());
+
+        // 2. Warm publish succeeds and verifies cached blobs.
+        publish_payload(
+            Path::new(""),
+            std::slice::from_ref(&rank),
+            vec![],
+            None,
+            &publisher(),
+            Some(cache.clone()),
+            false,
+            "directory",
+        )
+        .unwrap();
+
+        // 3. Corrupting the cached single-piece Engram blob on disk is rejected!
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let blob_path = root.payload(sw_id).unwrap().unwrap().path().to_path_buf();
+            let mut raw = std::fs::read(&blob_path).unwrap();
+            let last = raw.len() - 1;
+            raw[last] ^= 0xff;
+            std::fs::set_permissions(&blob_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::write(&blob_path, &raw).unwrap();
+            std::fs::set_permissions(&blob_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        assert!(
+            publish_payload(
+                Path::new(""),
+                std::slice::from_ref(&rank),
+                vec![],
+                None,
+                &publisher(),
+                Some(cache.clone()),
+                false,
+                "directory",
+            )
+            .is_err(),
+            "publish must reject corrupted cached Engram blob"
         );
     }
 }

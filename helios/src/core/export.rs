@@ -333,7 +333,7 @@ pub fn publish(
     key: &ring::signature::Ed25519KeyPair,
     destination: Destination<'_>,
 ) -> Result<Published, crate::Error> {
-    publish_inner(request, key, destination, None)
+    publish_inner(request, key, destination, None, &[])
 }
 
 /// Publish using immutable cached weight objects selected from a previous core.
@@ -352,7 +352,35 @@ pub fn publish_reusing_cached_weights(
             "weight reuse requires publication into the core cache",
         ));
     }
-    publish_inner(request, key, destination, Some(weights))
+    publish_inner(request, key, destination, Some(weights), &[])
+}
+
+/// Publish into the core cache while linking cache objects whose bytes were
+/// already hashed and verified during this export without re-hashing them.
+///
+/// Every entry in `verified_objects` must match the payload's exact identity,
+/// pinned file `Arc<File>`, offset, and length; any other payload retains full
+/// verification. Optional `reused_weights` preserves `--reuse-weights`
+/// semantics and byte accounting.
+pub fn publish_with_verified_objects(
+    request: &PublishRequest,
+    key: &ring::signature::Ed25519KeyPair,
+    destination: Destination<'_>,
+    reused_weights: Option<&[crate::core::cache::PayloadObject]>,
+    verified_objects: &[crate::core::cache::PayloadObject],
+) -> Result<Published, crate::Error> {
+    if !matches!(destination, Destination::Cache(_, _)) {
+        return Err(invalid(
+            "verified object publication requires publication into the core cache",
+        ));
+    }
+    publish_inner(
+        request,
+        key,
+        destination,
+        reused_weights,
+        verified_objects,
+    )
 }
 
 fn publish_inner(
@@ -360,6 +388,7 @@ fn publish_inner(
     key: &ring::signature::Ed25519KeyPair,
     mut destination: Destination<'_>,
     weights: Option<&[crate::core::cache::PayloadObject]>,
+    verified_objects: &[crate::core::cache::PayloadObject],
 ) -> Result<Published, crate::Error> {
     if request.deployments.is_empty() {
         return Err(invalid(
@@ -469,65 +498,161 @@ fn publish_inner(
                     "deployments/{}/rank-{}/{name}.safetensors",
                     body.deployment_id, rank_body.rank
                 );
-                let scratch = staging_name(&destination, &format!(".sealing-{}", rank_body.rank));
-                let mut output = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&scratch)
-                    .map_err(|e| io("create executable payload", e))?;
                 let mut stored_end = 0u64;
                 let mut plaintext_bytes = 0u64;
                 let mut spans = Vec::with_capacity(indices.len());
-                for position in indices {
-                    let resource = &rank.resources[position];
-                    executable_phase.detail(format!("compressing {}", resource.path.display()));
-                    let compressed = compress_stream(
-                        std::io::BufReader::new(
-                            File::open(&resource.path)
-                                .map_err(|e| io("open executable plaintext", e))?,
-                        ),
-                        resource.nbytes,
-                        &mut output,
-                    )?;
-                    stored_end = stored_end
-                        .checked_add(compressed.stored_nbytes)
-                        .ok_or_else(|| invalid("executable payload length overflow"))?;
-                    spans.push((
-                        resource_id,
-                        resource.nbytes,
-                        stored_end,
-                        compressed.chunk_sha256,
-                    ));
-                    resource_id += 1;
-                    plaintext_bytes += resource.nbytes;
-                }
-                output
-                    .sync_all()
-                    .map_err(|e| io("sync executable payload", e))?;
-                drop(output);
-                let payload_len = std::fs::metadata(&scratch)
-                    .map_err(|e| io("stat executable payload", e))?
-                    .len();
-                if payload_len != stored_end {
-                    return Err(invalid(
-                        "executable payload length disagrees with its stored ranges",
-                    ));
-                }
-                if payload_len == 0 {
-                    return Err(invalid("executable payload is empty"));
-                }
+                let (id, payload_len, cached_object, scratch) = match &destination {
+                    Destination::Cache(root, _) => {
+                        let mut compress_error: Option<crate::Error> = None;
+                        let captured = root.capture_streaming_payload(|writer| {
+                            for &position in &indices {
+                                let resource = &rank.resources[position];
+                                executable_phase
+                                    .detail(format!("compressing {}", resource.path.display()));
+                                let file = match File::open(&resource.path) {
+                                    Ok(file) => file,
+                                    Err(e) => {
+                                        let err = io("open executable plaintext", e);
+                                        let msg = err.to_string();
+                                        compress_error = Some(err);
+                                        return Err(msg.into());
+                                    }
+                                };
+                                let compressed = match compress_stream(
+                                    std::io::BufReader::new(file),
+                                    resource.nbytes,
+                                    writer,
+                                ) {
+                                    Ok(compressed) => compressed,
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        compress_error = Some(err);
+                                        return Err(msg.into());
+                                    }
+                                };
+                                stored_end = match stored_end.checked_add(compressed.stored_nbytes)
+                                {
+                                    Some(end) => end,
+                                    None => {
+                                        let err = invalid("executable payload length overflow");
+                                        let msg = err.to_string();
+                                        compress_error = Some(err);
+                                        return Err(msg.into());
+                                    }
+                                };
+                                spans.push((
+                                    resource_id,
+                                    resource.nbytes,
+                                    stored_end,
+                                    compressed.chunk_sha256,
+                                ));
+                                resource_id += 1;
+                                plaintext_bytes += resource.nbytes;
+                            }
+                            Ok(())
+                        });
+                        if let Some(err) = compress_error {
+                            return Err(err);
+                        }
+                        let Some((object, payload_len)) = captured? else {
+                            return Err(invalid("executable payload is empty"));
+                        };
+                        if payload_len != stored_end {
+                            return Err(invalid(
+                                "executable payload length disagrees with its stored ranges",
+                            ));
+                        }
+                        (object.id(), payload_len, Some(object), None)
+                    }
+                    Destination::Directory(_) => {
+                        let scratch =
+                            staging_name(&destination, &format!(".sealing-{}", rank_body.rank));
+                        let mut output = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&scratch)
+                            .map_err(|e| io("create executable payload", e))?;
+                        let mut hasher = Sha256::new();
+                        let result = (|| -> Result<(), crate::Error> {
+                            let mut writer = HashingWriter {
+                                inner: &mut output,
+                                hasher: &mut hasher,
+                            };
+                            for &position in &indices {
+                                let resource = &rank.resources[position];
+                                executable_phase
+                                    .detail(format!("compressing {}", resource.path.display()));
+                                let compressed = compress_stream(
+                                    std::io::BufReader::new(
+                                        File::open(&resource.path)
+                                            .map_err(|e| io("open executable plaintext", e))?,
+                                    ),
+                                    resource.nbytes,
+                                    &mut writer,
+                                )?;
+                                stored_end = stored_end
+                                    .checked_add(compressed.stored_nbytes)
+                                    .ok_or_else(|| {
+                                        invalid("executable payload length overflow")
+                                    })?;
+                                spans.push((
+                                    resource_id,
+                                    resource.nbytes,
+                                    stored_end,
+                                    compressed.chunk_sha256,
+                                ));
+                                resource_id += 1;
+                                plaintext_bytes += resource.nbytes;
+                            }
+                            output
+                                .sync_all()
+                                .map_err(|e| io("sync executable payload", e))?;
+                            Ok(())
+                        })();
+                        drop(output);
+                        if let Err(error) = result {
+                            let _ = std::fs::remove_file(&scratch);
+                            return Err(error);
+                        }
+                        let payload_len = std::fs::metadata(&scratch)
+                            .map_err(|e| io("stat executable payload", e))?
+                            .len();
+                        if payload_len != stored_end {
+                            let _ = std::fs::remove_file(&scratch);
+                            return Err(invalid(
+                                "executable payload length disagrees with its stored ranges",
+                            ));
+                        }
+                        if payload_len == 0 {
+                            let _ = std::fs::remove_file(&scratch);
+                            return Err(invalid("executable payload is empty"));
+                        }
+                        (
+                            PayloadId::from_bytes(hasher.finish()),
+                            payload_len,
+                            None,
+                            Some(scratch),
+                        )
+                    }
+                };
                 // Hash every fresh occurrence before deduplication. Identical rank groups
                 // share one companion; later occurrences still verify their bytes and length.
-                executable_phase.detail(format!("verifying and installing {payload_len} compressed bytes"));
-                let id = hash_file(&scratch, payload_len)?;
+                executable_phase
+                    .detail(format!("verifying and installing {payload_len} compressed bytes"));
                 if !located.contains_key(&id) {
-                    install_path_bytes(
-                        &scratch,
-                        id,
-                        payload_len,
-                        &relative,
-                        &mut destination,
-                    )?;
+                    if let (Some(object), Destination::Cache(_, staging)) =
+                        (&cached_object, &mut destination)
+                    {
+                        staging.link(object, &relative)?;
+                    } else if let Some(scratch_path) = scratch.as_deref() {
+                        install_path_bytes(
+                            scratch_path,
+                            id,
+                            payload_len,
+                            &relative,
+                            &mut destination,
+                        )?;
+                    }
                     locations.push(wire::PayloadLocation {
                         payload_id: id.as_bytes().to_vec(),
                         file: relative.clone(),
@@ -535,12 +660,18 @@ fn publish_inner(
                     });
                     located.insert(id, ());
                 } else if published.get(&id).is_none_or(|payload| payload.nbytes != payload_len) {
+                    if let Some(scratch_path) = scratch.as_deref() {
+                        let _ = std::fs::remove_file(scratch_path);
+                    }
                     return Err(invalid(format!(
                         "executable payload {} length differs from its first occurrence",
                         id
                     )));
                 }
-                std::fs::remove_file(&scratch).map_err(|e| io("remove sealed scratch", e))?;
+                if let Some(scratch_path) = scratch.as_deref() {
+                    std::fs::remove_file(scratch_path)
+                        .map_err(|e| io("remove sealed scratch", e))?;
+                }
                 executable_phase.advance_bytes(plaintext_bytes);
                 let descriptor = wire::PayloadDescriptor {
                     id: id.as_bytes().to_vec(),
@@ -584,9 +715,10 @@ fn publish_inner(
                 &format!("{} rank {} data", if weights.is_some() { "Publish" } else { "Verify and publish" }, rank.body.rank),
                 Some(payload_bytes),
             );
-            let reused_bytes = install_phase_payloads(
+            let reused_bytes = install_phase_payloads_with_verified(
                 &rank.payloads,
                 weights,
+                verified_objects,
                 &mut destination,
                 &mut locations,
                 &mut located,
@@ -630,9 +762,10 @@ fn publish_inner(
         }
         let payload_bytes = deployment.payloads.iter().map(|payload| payload.nbytes()).sum();
         let data_phase = progress.phase(if weights.is_some() { "Publish shared data" } else { "Verify and publish shared data" }, Some(payload_bytes));
-        let reused_bytes = install_phase_payloads(
+        let reused_bytes = install_phase_payloads_with_verified(
             &deployment.payloads,
             weights,
+            verified_objects,
             &mut destination,
             &mut locations,
             &mut located,
@@ -832,10 +965,6 @@ fn write_primary_to_file(
         .map_err(|e| io("stat staged primary", e))?
         .len();
     Ok(nbytes)
-}
-
-fn hash_file(path: &Path, nbytes: u64) -> Result<PayloadId, crate::Error> {
-    hash_reader(File::open(path).map_err(|e| io("open payload", e))?, nbytes)
 }
 
 /// Merge adjacent initializer runs without changing their covered bytes or order.
@@ -1175,6 +1304,7 @@ where
 ///
 /// Cache publication and directory installations run their payloads concurrently;
 /// locations are recorded in listed order.
+#[cfg(test)]
 fn install_phase_payloads(
     payloads: &[PublishPayload],
     weights: Option<&[crate::core::cache::PayloadObject]>,
@@ -1184,9 +1314,40 @@ fn install_phase_payloads(
     no_weights: bool,
     phase: &crate::startup::Phase,
 ) -> Result<u64, crate::Error> {
+    install_phase_payloads_with_verified(
+        payloads,
+        weights,
+        &[],
+        destination,
+        locations,
+        located,
+        no_weights,
+        phase,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_phase_payloads_with_verified(
+    payloads: &[PublishPayload],
+    weights: Option<&[crate::core::cache::PayloadObject]>,
+    verified_objects: &[crate::core::cache::PayloadObject],
+    destination: &mut Destination<'_>,
+    locations: &mut Vec<wire::PayloadLocation>,
+    located: &mut BTreeMap<PayloadId, ()>,
+    no_weights: bool,
+    phase: &crate::startup::Phase,
+) -> Result<u64, crate::Error> {
     if let Destination::Cache(root, staging) = destination {
         return install_cache_phase_payloads(
-            payloads, weights, root, staging, locations, located, no_weights, phase,
+            payloads,
+            weights,
+            verified_objects,
+            root,
+            staging,
+            locations,
+            located,
+            no_weights,
+            phase,
         );
     }
     let directory = match destination {
@@ -1260,9 +1421,11 @@ fn install_phase_payloads(
 /// After the first error no new payload starts and that error is returned once
 /// running workers finish; objects already inserted stay in the cache as
 /// verified, unreferenced objects.
+#[allow(clippy::too_many_arguments)]
 fn install_cache_phase_payloads(
     payloads: &[PublishPayload],
     weights: Option<&[crate::core::cache::PayloadObject]>,
+    verified_objects: &[crate::core::cache::PayloadObject],
     root: &crate::core::cache::Root,
     staging: &mut crate::core::cache::Staging,
     locations: &mut Vec<wire::PayloadLocation>,
@@ -1292,14 +1455,23 @@ fn install_cache_phase_payloads(
                     reused_bytes.fetch_add(payload.nbytes(), Ordering::Relaxed);
                     installs[index].then(|| object.clone())
                 }
-                None => {
-                    verify_payload_source(payload)?;
-                    if installs[index] {
-                        Some(resolve_cache_object(root, payload, no_weights && is_weight(payload))?)
-                    } else {
-                        None
+                None => match verified_object(payload, verified_objects) {
+                    Some(object) => installs[index].then(|| object.clone()),
+                    None => {
+                        if !installs[index] {
+                            verify_payload_source(payload)?;
+                            None
+                        } else {
+                            let cached_only = no_weights && is_weight(payload);
+                            if cached_only || root.payload(payload.id)?.is_some() {
+                                verify_payload_source(payload)?;
+                                Some(resolve_cache_object(root, payload, cached_only)?)
+                            } else {
+                                Some(insert_cache_object_single_pass(root, payload)?)
+                            }
+                        }
                     }
-                }
+                },
             };
             if let Some(object) = object {
                 staging
@@ -1324,6 +1496,53 @@ fn install_cache_phase_payloads(
         }
     }
     Ok(reused_bytes.into_inner())
+}
+
+/// Insert an uncached payload into `root` in a single read pass, hashing while
+/// writing instead of pre-hashing and re-reading the same source bytes twice.
+fn insert_cache_object_single_pass(
+    root: &crate::core::cache::Root,
+    payload: &PublishPayload,
+) -> Result<crate::core::cache::PayloadObject, crate::Error> {
+    let object = root
+        .insert_payload(payload.id, payload.nbytes(), payload.reader())
+        .map_err(|error| {
+            let text = error.to_string();
+            if text.contains("does not match its declared identity")
+                || text.contains("supplied payload does not match object")
+                || text.contains("supplied payload is longer than")
+            {
+                invalid(format!(
+                    "payload {} bytes do not match the assigned identity",
+                    payload.relative
+                ))
+            } else if text.contains("does not match its payload bytes") {
+                invalid(format!(
+                    "cached payload {} bytes do not match their identity",
+                    payload.id
+                ))
+            } else {
+                error
+            }
+        })?;
+    if object.id() != payload.id {
+        return Err(invalid(
+            "cache payload identity differs from the signed identity",
+        ));
+    }
+    Ok(object)
+}
+
+fn verified_object<'a>(
+    payload: &PublishPayload,
+    verified: &'a [crate::core::cache::PayloadObject],
+) -> Option<&'a crate::core::cache::PayloadObject> {
+    verified.iter().find(|object| {
+        object.id() == payload.id
+            && std::sync::Arc::ptr_eq(object.file(), payload.source.file())
+            && object.slice().offset() == payload.source.offset()
+            && object.length() == payload.nbytes()
+    })
 }
 
 fn is_weight(payload: &PublishPayload) -> bool {
@@ -1642,21 +1861,6 @@ fn write_verified_companion(
 fn container_base(path: &Path) -> Result<u64, crate::Error> {
     let container = container::Container::open(path)?;
     Ok(container.tensor(container::COMPANION_TENSOR)?.offset())
-}
-
-fn hash_reader(mut reader: impl Read, nbytes: u64) -> Result<PayloadId, crate::Error> {
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut remaining = nbytes;
-    while remaining > 0 {
-        let chunk = remaining.min(buffer.len() as u64) as usize;
-        reader
-            .read_exact(&mut buffer[..chunk])
-            .map_err(|e| io("read payload", e))?;
-        hasher.update(&buffer[..chunk]);
-        remaining -= chunk as u64;
-    }
-    Ok(PayloadId::from_bytes(hasher.finish()))
 }
 
 struct HashingWriter<'a, W: Write> {

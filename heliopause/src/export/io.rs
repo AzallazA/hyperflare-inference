@@ -458,7 +458,7 @@ impl IoBudget {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Identity {
     pub(crate) size: u64,
     #[cfg(unix)]

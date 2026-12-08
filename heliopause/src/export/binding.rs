@@ -1394,7 +1394,7 @@ mod tests {
             },
             allocations: vec![serde_json::from_value(serde_json::json!({"name":"weights","address":4096,"nbytes":64})).unwrap()],
             payload: vec![], module_globals: vec![], external: vec![], staging: None,
-            weight_payload: None,
+            weight_payload: None, verified_blobs: Default::default(),
         };
         let mut valid = output.clone();
         finish_rank(&request, &mut valid).unwrap();

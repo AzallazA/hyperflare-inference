@@ -1343,6 +1343,7 @@ mod tests {
             external: vec![],
             staging: None,
             weight_payload: None,
+            verified_blobs: Default::default(),
         }
     }
     fn roundtrip(

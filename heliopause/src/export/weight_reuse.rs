@@ -977,6 +977,7 @@ mod tests {
             weight_payload: None,
             hardware: None,
             payload_leases: Default::default(),
+            verified_blobs: Default::default(),
         };
         output.index.ranks.push(wire::BundleIndex {
             allocations: vec![wire::Allocation {
@@ -1149,6 +1150,7 @@ mod tests {
             weight_payload: None,
             hardware: None,
             payload_leases: Default::default(),
+            verified_blobs: Default::default(),
         };
         output.index.ranks.push(wire::BundleIndex {
             allocations: vec![wire::Allocation {

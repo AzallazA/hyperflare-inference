@@ -703,3 +703,121 @@ fn verify_actual_tp16_cached_payloads() {
             .min(MAX_PAYLOAD_INSTALL_WORKERS)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn verified_objects_link_without_reading_and_cold_miss_reads_source_once() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    assert!(!root.has_any_blobs());
+
+    // 1. Cold cache miss streams source in a single read pass (1x, not 2x).
+    let cold_bytes = vec![0x3cu8; 256 << 10];
+    let cold_path = scratch.0.join("cold-weight");
+    std::fs::write(&cold_path, &cold_bytes).unwrap();
+    let cold_payload = PublishPayload {
+        role: wire::PayloadRole::Weights,
+        relative: "weights/cold.safetensors".into(),
+        source: pin_file(&cold_path, cold_bytes.len() as u64).unwrap(),
+        id: PayloadId::of(&cold_bytes),
+        tensor: None,
+    };
+    let mut staging = root.stage("model", "cold-single-pass").unwrap();
+    let mut locations = Vec::new();
+    let mut located = BTreeMap::new();
+    let progress = crate::startup::StartupProgress::silent();
+    let phase = progress.phase("Verify test payloads", None);
+    let (result, cold_reads) = container::count_payload_reads(std::slice::from_ref(&cold_path), || {
+        install_phase_payloads_with_verified(
+            std::slice::from_ref(&cold_payload),
+            None,
+            &[],
+            &mut Destination::Cache(&root, &mut staging),
+            &mut locations,
+            &mut located,
+            false,
+            &phase,
+        )
+    });
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(
+        cold_reads,
+        cold_bytes.len() as u64,
+        "cold miss must read source exactly once"
+    );
+    assert!(root.has_any_blobs());
+
+    // 2. Passing the exact leased PayloadObject in verified_objects links with 0 bytes read.
+    let cached = root.payload(cold_payload.id).unwrap().unwrap();
+    let verified_payload = PublishPayload {
+        role: wire::PayloadRole::Weights,
+        relative: "weights/verified.safetensors".into(),
+        source: cached.slice().clone(),
+        id: cached.id(),
+        tensor: None,
+    };
+    let mut staging2 = root.stage("model", "verified-zero-read").unwrap();
+    let mut locations2 = Vec::new();
+    let mut located2 = BTreeMap::new();
+    let (result2, verified_reads) =
+        container::count_payload_reads(&[cached.path().to_path_buf()], || {
+            install_phase_payloads_with_verified(
+                std::slice::from_ref(&verified_payload),
+                None,
+                std::slice::from_ref(&cached),
+                &mut Destination::Cache(&root, &mut staging2),
+                &mut locations2,
+                &mut located2,
+                false,
+                &phase,
+            )
+        });
+    assert_eq!(result2.unwrap(), 0);
+    assert_eq!(verified_reads, 0, "verified cache object must link with 0 reads");
+    assert!(staging2.directory().join("weights/verified.safetensors").is_file());
+
+    // 3. A different Arc<File> with the same id does NOT bypass verification via verified_objects.
+    let mut mismatched_source = scratch.payload("other-arc", &cold_bytes, wire::PayloadRole::Weights);
+    mismatched_source.id = cached.id();
+    let mut staging3 = root.stage("model", "other-arc").unwrap();
+    let (result3, fallback_reads) =
+        container::count_payload_reads(&[scratch.0.join("other-arc")], || {
+            install_phase_payloads_with_verified(
+                std::slice::from_ref(&mismatched_source),
+                None,
+                std::slice::from_ref(&cached),
+                &mut Destination::Cache(&root, &mut staging3),
+                &mut Vec::new(),
+                &mut BTreeMap::new(),
+                false,
+                &phase,
+            )
+        });
+    assert_eq!(result3.unwrap(), 0);
+    assert_eq!(
+        fallback_reads,
+        cold_bytes.len() as u64,
+        "unleased source must still verify its own bytes"
+    );
+
+    // 4. Cold miss with mismatched identity returns expected error string.
+    let mut bad = scratch.payload("bad-cold", b"wrong bytes", wire::PayloadRole::InitialState);
+    bad.id = PayloadId::of(b"expected bytes");
+    let mut staging4 = root.stage("model", "bad-cold").unwrap();
+    let err = install_phase_payloads_with_verified(
+        std::slice::from_ref(&bad),
+        None,
+        &[],
+        &mut Destination::Cache(&root, &mut staging4),
+        &mut Vec::new(),
+        &mut BTreeMap::new(),
+        false,
+        &phase,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("bytes do not match the assigned identity"),
+        "{err}"
+    );
+}

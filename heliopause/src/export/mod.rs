@@ -388,4 +388,7 @@ pub(crate) struct RankOutput {
     /// Live object leases; serialized rank sources carry none.
     #[serde(skip)]
     pub payload_leases: PayloadLeases,
+    /// File identities of cache blobs verified during capture (payload id hex -> file identity).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verified_blobs: BTreeMap<String, io::Identity>,
 }

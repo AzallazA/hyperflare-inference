@@ -2694,107 +2694,232 @@ fn resolve_weight_payload(
         Vec<u8>,
         u64,
     )> = Vec::with_capacity(payloads.len());
-    for (is_weight, name, storage, spans) in payloads.drain(..) {
-        if let Some(root) = &root {
-            let mut download = device_reader
-                .as_deref_mut()
-                .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
-                .transpose()?;
-            let mut cache_reader = RetainedReader::new(&retained, &parts);
-            let Some((object, mapped, length)) = capture_group_into_cache(
-                root,
-                request.options.no_weights,
-                is_weight,
-                &name,
-                spans,
-                &mut |allocation, destination, buffer| match download.as_mut() {
-                    Some(download) => download.read_into(allocation, destination, buffer),
-                    None => cache_reader.read_into(allocation, destination, buffer),
-                },
-            )?
-            else {
-                continue;
-            };
-            let payload_id = object.id();
-            output.payload_leases.0.push(object);
-            resolved.push((
-                is_weight,
-                name,
-                storage,
-                mapped,
-                payload_id.as_bytes().to_vec(),
-                length,
-            ));
-            continue;
-        }
-        let file = format!("weight-{}.bin", resolved.len());
-        let path = stage.join(&file);
-        let mut writer = BufWriter::new(File::create(&path)?);
-        let mut written = 0u64;
-        let mut mapped = Vec::new();
-        weight_payload::for_each_owner_block(
-            spans,
-            &mut |allocation, destination, buffer| {
-                reader.read_into(allocation, destination, buffer)
-            },
-            &mut |span, offset, block| {
-                writer.write_all(block)?;
-                let destination = span
-                    .destination_offset
-                    .checked_add(offset)
-                    .ok_or_else(|| invalid("weight span offset overflow"))?;
-                mapped.push((
-                    span.allocation.clone(),
-                    destination,
-                    written,
-                    block.len() as u64,
-                ));
-                written = written
-                    .checked_add(block.len() as u64)
-                    .ok_or_else(|| invalid("staged weight length overflow"))?;
-                Ok(())
-            },
-        )?;
-        writer.flush()?;
-        drop(writer);
-        if written == 0 {
-            let _ = fs::remove_file(&path);
-            resolved.push((is_weight, name, storage, Vec::new(), Vec::new(), 0));
-            continue;
-        }
-        append_resource(
-            output,
-            file.clone(),
-            FileSource {
-                path: path.clone(),
-                offset: 0,
-                nbytes: written,
-            },
-        )?;
-        let base = output.index.ranks[0]
-            .resources
-            .get(&file)
-            .ok_or_else(|| invalid("staged weight resource missing"))?
-            .offset;
-        resolved.push((
-            is_weight,
-            name,
-            storage,
-            mapped
-                .into_iter()
-                .map(|(allocation, destination_offset, file_offset, nbytes)| {
-                    WeightPayloadSourceSpan {
-                        allocation,
-                        destination_offset,
-                        source_offset: base + file_offset,
-                        nbytes,
+    let mut verified_blobs: BTreeMap<String, super::io::Identity> = BTreeMap::new();
+    let verify_workers = helios_core::core::export::MAX_PAYLOAD_INSTALL_WORKERS
+        .clamp(1, 8);
+    let mut probe_hits = root
+        .as_ref()
+        .is_some_and(|root| !request.options.no_weights && root.has_any_blobs());
+    let mut consecutive_misses = 0usize;
+
+    let (verify_tx, verify_rx) =
+        std::sync::mpsc::sync_channel::<(helios_core::core::cache::PayloadObject, u64)>(
+            verify_workers * 2,
+        );
+    let shared_rx = std::sync::Mutex::new(verify_rx);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let capture_result: ExportResult<()> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(if probe_hits { verify_workers } else { 0 });
+        if probe_hits {
+            for _ in 0..verify_workers {
+                let rx = &shared_rx;
+                let failed = &failed;
+                handles.push(scope.spawn(move || -> ExportResult<()> {
+                    loop {
+                        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        let job = { rx.lock().unwrap().recv() };
+                        let Ok((object, length)) = job else {
+                            return Ok(());
+                        };
+                        if let Err(error) = object.verify(length) {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Err(error.into());
+                        }
                     }
-                })
-                .collect(),
-            Vec::new(),
-            written,
-        ));
-    }
+                }));
+            }
+        }
+
+        let loop_result: ExportResult<()> = (|| {
+            for (is_weight, name, storage, spans) in payloads.drain(..) {
+                if let Some(root) = &root {
+                    if probe_hits && is_weight {
+                        let mut download = device_reader
+                            .as_deref_mut()
+                            .map(|downloader| {
+                                WeightDownload::new(downloader, device_allocations, spans)
+                            })
+                            .transpose()?;
+                        let mut cache_reader = RetainedReader::new(&retained, &parts);
+                        let (payload_id, length, blocks) = scan_group_blocks(
+                            &mut |allocation, destination, buffer| match download.as_mut() {
+                                Some(download) => {
+                                    download.read_into(allocation, destination, buffer)
+                                }
+                                None => cache_reader.read_into(allocation, destination, buffer),
+                            },
+                            spans,
+                        )?;
+                        if length == 0 {
+                            continue;
+                        }
+                        if let Some(object) = root.payload(payload_id)?
+                            && object.length() == length
+                        {
+                            consecutive_misses = 0;
+                            let identity = super::io::Identity::of(object.file())?;
+                            verify_tx
+                                .send((object.clone(), length))
+                                .map_err(|_| invalid("cache verification worker stopped early"))?;
+                            verified_blobs.insert(payload_id.to_string(), identity);
+                            let mapped = blocks
+                                .into_iter()
+                                .map(|(allocation, destination_offset, source_offset, nbytes)| {
+                                    WeightPayloadSourceSpan {
+                                        allocation,
+                                        destination_offset,
+                                        source_offset,
+                                        nbytes,
+                                    }
+                                })
+                                .collect();
+                            output.payload_leases.0.push(object);
+                            resolved.push((
+                                is_weight,
+                                name,
+                                storage,
+                                mapped,
+                                payload_id.as_bytes().to_vec(),
+                                length,
+                            ));
+                            continue;
+                        }
+                        consecutive_misses += 1;
+                        if consecutive_misses >= 2 {
+                            probe_hits = false;
+                        }
+                    }
+                    let mut download = device_reader
+                        .as_deref_mut()
+                        .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
+                        .transpose()?;
+                    let mut cache_reader = RetainedReader::new(&retained, &parts);
+                    let Some((object, mapped, length)) = capture_group_into_cache(
+                        root,
+                        request.options.no_weights,
+                        is_weight,
+                        &name,
+                        spans,
+                        &mut |allocation, destination, buffer| match download.as_mut() {
+                            Some(download) => download.read_into(allocation, destination, buffer),
+                            None => cache_reader.read_into(allocation, destination, buffer),
+                        },
+                    )?
+                    else {
+                        continue;
+                    };
+                    let payload_id = object.id();
+                    verified_blobs.insert(
+                        payload_id.to_string(),
+                        super::io::Identity::of(object.file())?,
+                    );
+                    output.payload_leases.0.push(object);
+                    resolved.push((
+                        is_weight,
+                        name,
+                        storage,
+                        mapped,
+                        payload_id.as_bytes().to_vec(),
+                        length,
+                    ));
+                    continue;
+                }
+                let file = format!("weight-{}.bin", resolved.len());
+                let path = stage.join(&file);
+                let mut writer = BufWriter::new(File::create(&path)?);
+                let mut written = 0u64;
+                let mut mapped = Vec::new();
+                weight_payload::for_each_owner_block(
+                    spans,
+                    &mut |allocation, destination, buffer| {
+                        reader.read_into(allocation, destination, buffer)
+                    },
+                    &mut |span, offset, block| {
+                        writer.write_all(block)?;
+                        let destination = span
+                            .destination_offset
+                            .checked_add(offset)
+                            .ok_or_else(|| invalid("weight span offset overflow"))?;
+                        mapped.push((
+                            span.allocation.clone(),
+                            destination,
+                            written,
+                            block.len() as u64,
+                        ));
+                        written = written
+                            .checked_add(block.len() as u64)
+                            .ok_or_else(|| invalid("staged weight length overflow"))?;
+                        Ok(())
+                    },
+                )?;
+                writer.flush()?;
+                drop(writer);
+                if written == 0 {
+                    let _ = fs::remove_file(&path);
+                    resolved.push((is_weight, name, storage, Vec::new(), Vec::new(), 0));
+                    continue;
+                }
+                append_resource(
+                    output,
+                    file.clone(),
+                    FileSource {
+                        path: path.clone(),
+                        offset: 0,
+                        nbytes: written,
+                    },
+                )?;
+                let base = output.index.ranks[0]
+                    .resources
+                    .get(&file)
+                    .ok_or_else(|| invalid("staged weight resource missing"))?
+                    .offset;
+                resolved.push((
+                    is_weight,
+                    name,
+                    storage,
+                    mapped
+                        .into_iter()
+                        .map(|(allocation, destination_offset, file_offset, nbytes)| {
+                            WeightPayloadSourceSpan {
+                                allocation,
+                                destination_offset,
+                                source_offset: base + file_offset,
+                                nbytes,
+                            }
+                        })
+                        .collect(),
+                    Vec::new(),
+                    written,
+                ));
+            }
+            Ok(())
+        })();
+
+        drop(verify_tx);
+        let mut verify_error = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    if verify_error.is_none() {
+                        verify_error = Some(error);
+                    }
+                }
+                Err(_) => {
+                    if verify_error.is_none() {
+                        verify_error = Some(invalid("cache verification worker panicked"));
+                    }
+                }
+            }
+        }
+        if let Some(error) = verify_error {
+            return Err(error);
+        }
+        loop_result
+    });
+    capture_result?;
 
     let mut groups = Vec::new();
     let mut initial_state = None;
@@ -2821,6 +2946,7 @@ fn resolve_weight_payload(
     });
     let cached = reused.as_ref().map(|groups| groups.iter().map(|group|
         helios_core::core::schema::wire::PayloadDescriptor { id: group.payload_id.clone(), nbytes: group.nbytes }).collect()).unwrap_or_default();
+    output.verified_blobs.extend(verified_blobs);
     let sources = WeightPayloadSources {
         cached, engram: output.weight_payload.as_ref().and_then(|sources| sources.engram.clone()),
         groups: reused.unwrap_or(groups),
@@ -3881,6 +4007,7 @@ pub(crate) fn capture_rank(
         weight_payload: None,
         hardware: None,
         payload_leases: Default::default(),
+        verified_blobs: Default::default(),
     };
     let mut roots = request.roots.clone();
     roots.extend(
@@ -4406,6 +4533,7 @@ mod tests {
         let output = RankOutput {
             hardware: Some("gb202".to_string()),
             payload_leases: Default::default(),
+            verified_blobs: Default::default(),
             index: wire::ModelIndex {
                 version: 4,
                 ranks: vec![bundle],
