@@ -447,8 +447,13 @@ class RecordedPreparationSession(PreparationSession):
         self._check_thread()
         if self._tune_status != "tuning":
             raise RuntimeError("benchmark fixtures can only be retired during tuning")
+        dropped = sum(1 for key in self._benchmark_resources if key not in self._benchmark_restorers)
         self._benchmark_resources = {key: value for key, value in self._benchmark_resources.items()
                                      if key in self._benchmark_restorers}
+        if dropped:
+            gc.collect()
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
         torch.accelerator.memory.empty_host_cache()
 
     def register_benchmark_resource(self, key: Hashable, resource, *, restore):
