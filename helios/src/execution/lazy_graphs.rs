@@ -59,10 +59,17 @@ pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 9;
 pub const MIN_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 4;
 pub const MAX_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 64;
 
+/// Wave 31.2 (4B-1): Base non-terminal `prefill` graphs at or below this token capacity
+/// (e.g. `prefill16`, `prefill32`, `prefill64`, `prefill128`) are pinned eager alongside
+/// `pinned_prefill` when `eager_terminal_prefill` is enabled. Each tiny prefill graph uses
+/// minimal CUDA graph exec RAM (0 MiB pool0) and eliminates cold instantiation stalls on
+/// short prompts and post-anchor `<Assistant><think>` tails.
+pub const EAGER_TINY_PREFILL_MAX_TOKENS: usize = 128;
+
 /// Wave 27 PF27-1/PF27-7: Keep the largest base `prefill` graph (`prefill18432` on DS41; falling
-/// back to the largest `terminal_prefill` when no `prefill` graph exists) eagerly instantiated and
-/// uploaded at startup (`1` default, `0` defer) — net 0 MiB swap from rarely-hit
-/// `terminal_prefill18432` that eliminates cold upload stalls and cost poisoning on 18K chunks.
+/// back to the largest `terminal_prefill` when no `prefill` graph exists) and tiny base `prefill`
+/// graphs (`token_capacity <= 128`) eagerly instantiated and uploaded at startup (`1` default,
+/// `0` defer) — eliminates cold upload stalls and cost poisoning on 18K chunks and tiny tails.
 pub const LAZY_EAGER_TERMINAL_PREFILL_ENV: &str = "FLARE_LAZY_EAGER_TERMINAL_PREFILL";
 
 /// Wave 28 PF28-2: Pre-instantiate and upload the next known lazy prefill/tail bucket across all
@@ -481,12 +488,24 @@ pub(crate) fn select_deferred_graphs<'a>(
     } else {
         None
     };
+    // Wave 31.2 (4B-1): Also keep base non-terminal `prefill` graphs with `token_capacity <= 128`
+    // (e.g. `prefill16`, `prefill32`, `prefill128`, excluding `-split-ctx` variants and
+    // `scored_prefill`/`terminal_prefill`) pinned eager alongside `pinned_prefill`.
+    let is_pinned_tiny_prefill = |g: &LazyGraphSpec<'a>| {
+        eager_terminal_prefill
+            && g.kind == "prefill"
+            && g.token_capacity <= EAGER_TINY_PREFILL_MAX_TOKENS
+            && crate::model::catalog::context_variant(g.name).is_none()
+    };
 
     for g in graphs {
         if excluded.contains(g.name) {
             continue;
         }
-        if is_lazy_graph_kind(g.kind) && Some(g.name) != pinned_prefill {
+        if is_lazy_graph_kind(g.kind)
+            && Some(g.name) != pinned_prefill
+            && !is_pinned_tiny_prefill(g)
+        {
             selection.prefill.insert(g.name);
         }
     }
@@ -1343,11 +1362,14 @@ mod tests {
             .collect();
         let excluded = HashSet::new();
 
-        // Wave 27 PF27-1/PF27-7: Pin largest non-terminal `prefill` (`prefill18432`) eager
-        // (net 0 MiB swap from `terminal_prefill18432`) + V1 HotOnly speculative.
+        // Wave 27 PF27-1/PF27-7 + Wave 31.2 4B-1: Pin largest non-terminal `prefill`
+        // (`prefill18432`) and tiny base `prefill` (`token_capacity <= 128`, `prefill128`) eager
+        // + V1 HotOnly speculative.
         let sel = select_deferred_graphs(&specs, &excluded, true, true, LazySpecPolicy::HotOnly);
         assert!(!sel.prefill.contains("prefill18432"));
-        assert_eq!(sel.prefill.len(), 19);
+        assert!(!sel.prefill.contains("prefill128"));
+        assert!(sel.prefill.contains("prefill256"));
+        assert_eq!(sel.prefill.len(), 18);
         assert!(sel.prefill.contains("terminal_prefill18432"));
         assert!(sel.prefill.contains("vision9216"));
 
@@ -1538,6 +1560,120 @@ mod tests {
         assert!(!sel.prefill.contains("prefill18432"));
         assert!(sel.prefill.contains("prefill18432-split-ctx32768"));
         assert!(sel.prefill.contains("terminal_prefill18432"));
+    }
+
+    #[test]
+    fn eager_pin_keeps_tiny_base_prefill_up_to_128_and_defers_variants_and_scored() {
+        let specs = [
+            LazyGraphSpec {
+                name: "prefill16",
+                kind: "prefill",
+                batch_capacity: 1,
+                token_capacity: 16,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "prefill32",
+                kind: "prefill",
+                batch_capacity: 1,
+                token_capacity: 32,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "prefill64",
+                kind: "prefill",
+                batch_capacity: 1,
+                token_capacity: 64,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "prefill128",
+                kind: "prefill",
+                batch_capacity: 1,
+                token_capacity: 128,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "prefill256",
+                kind: "prefill",
+                batch_capacity: 1,
+                token_capacity: 256,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "prefill18432",
+                kind: "prefill",
+                batch_capacity: 1,
+                token_capacity: 18432,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "prefill32-split-ctx32768",
+                kind: "prefill",
+                batch_capacity: 1,
+                token_capacity: 32,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "prefill128-split-ctx32768",
+                kind: "prefill",
+                batch_capacity: 1,
+                token_capacity: 128,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "scored_prefill32",
+                kind: "scored_prefill",
+                batch_capacity: 1,
+                token_capacity: 32,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "scored_prefill128",
+                kind: "scored_prefill",
+                batch_capacity: 1,
+                token_capacity: 128,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "terminal_prefill128",
+                kind: "terminal_prefill",
+                batch_capacity: 1,
+                token_capacity: 128,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+        ];
+
+        let sel = select_deferred_graphs(&specs, &HashSet::new(), true, true, LazySpecPolicy::HotOnly);
+        for eager in ["prefill16", "prefill32", "prefill64", "prefill128", "prefill18432"] {
+            assert!(!sel.prefill.contains(eager), "{eager} must stay pinned eager");
+        }
+        for deferred in [
+            "prefill256",
+            "prefill32-split-ctx32768",
+            "prefill128-split-ctx32768",
+            "scored_prefill32",
+            "scored_prefill128",
+            "terminal_prefill128",
+        ] {
+            assert!(sel.prefill.contains(deferred), "{deferred} must remain deferred");
+        }
+
+        // Disabling `eager_terminal_prefill` defers every prefill graph including tiny buckets.
+        let all_lazy =
+            select_deferred_graphs(&specs, &HashSet::new(), true, false, LazySpecPolicy::HotOnly);
+        assert_eq!(all_lazy.prefill.len(), specs.len());
     }
 
     #[test]

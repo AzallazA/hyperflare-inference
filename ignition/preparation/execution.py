@@ -35,7 +35,8 @@ class GraphSignature:
                              "decode", "resume", "vision", "speculative", "mixed"):
             raise ValueError("unknown prepared graph operation")
         if self.kind == "scored_prefill" and (self.batch_capacity != 1
-                or self.token_capacity < 64 or self.token_capacity % 64
+                or (self.token_capacity not in (16, 32)
+                    and (self.token_capacity < 64 or self.token_capacity % 64))
                 or "prompt_target_tokens" not in self.inputs):
             raise ValueError("scored prefill requires aligned prompt rows and next-token targets")
         if "prompt_logprobs" in self.inputs:

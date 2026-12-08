@@ -11012,3 +11012,214 @@ fn fc30_cold_spec_penalty_prefers_resident_superset_and_admits_on_sustained_dema
     let plan_off = s.plan().unwrap();
     assert_eq!(plan_off.packed_token_capacity, 12);
 }
+
+#[test]
+fn w312_4b2_and_4a_chunk0_prewarm_tail_and_cold_full_suffix_discovery_and_prefill32() {
+    use crate::execution::GraphDescriptor;
+
+    // DS41 catalog with tiny prefill16/prefill32 + prefill_skip_suffix=[6144..18432].
+    let caps = [
+        16usize, 32, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
+        18432,
+    ];
+    let term_caps = [6144usize, 8448, 9216, 12288, 15360, 18432];
+    let mut s = RequestScheduler::new(
+        [31; 32],
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 131_072,
+            prefill_chunk_size: 18_432,
+            pages: 4_096,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 1,
+            vocabulary: 1024,
+            page_tokens: 128,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(&caps).unwrap();
+    s.terminal_prefill_graphs(&term_caps).unwrap();
+    let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
+        GraphDescriptor {
+            name,
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        }
+    };
+    let mut graphs = vec![
+        make("init-1".into(), GraphKind::Init, 1, 1, 1),
+        make("decode-1".into(), GraphKind::Decode, 1, 1, 2),
+        make("snap-1".into(), GraphKind::Snapshot, 1, 1, 3),
+        make("restore-1".into(), GraphKind::Restore, 1, 1, 4),
+        make("resume-1".into(), GraphKind::Resume, 1, 1, 5),
+    ];
+    for (i, &c) in caps.iter().enumerate() {
+        graphs.push(make(format!("prefill{c}"), GraphKind::Prefill, 1, c, 100 + i));
+    }
+    for (i, &c) in term_caps.iter().enumerate() {
+        graphs.push(make(
+            format!("terminal_prefill{c}"),
+            GraphKind::TerminalPrefill,
+            1,
+            c,
+            200 + i,
+        ));
+    }
+    // Cold server (all prefill durations start at 0, like FLARE_COST_CACHE=0).
+    s.measured_graph_durations(&graphs).unwrap();
+    set_cost(&mut s, GraphKind::Init, 1, 1, MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS);
+
+    // 1) 38,254-token reasoning prompt (no tools) with interior anchor at 38,250 and 4-token tail.
+    let h32k = s
+        .admit(RequestSpec {
+            prompt: (0..38_254u32).collect(),
+            message_boundaries: vec![38_250],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            tools: false,
+            reasoning_prompt: true,
+        })
+        .unwrap();
+    initialize(&mut s, h32k);
+
+    // Chunk 0 (0..18432) is cold (unmeasured -> requires_feedback = true -> submissions.len() == 1).
+    let c0 = s.plan().unwrap();
+    assert_eq!((c0.kind, c0.token_capacity, c0.lanes[0].tokens), (GraphKind::Prefill, 18_432, 18_432));
+    assert!(s.plan_requires_feedback(&c0));
+    let f0 = Fence(s.submitted.0 + 1);
+    s.commit(&c0, f0).unwrap();
+    assert_eq!(s.submissions.len(), 1);
+    // 4B-2: Cold Chunk 0 (`submissions.len() == 1`, `requires_feedback == true`) must emit
+    // lookahead=0 (`prefill18432`), pre-anchor remainder (`prefill1536`), AND post-anchor tail (`prefill16`).
+    let hints0 = s.prefill_prewarm_hints();
+    assert!(
+        hints0.iter().any(|h| h.kind == GraphKind::Prefill && h.token_capacity == 18_432 && h.start_position == 18_432),
+        "expected lookahead=0 prefill18432 hint, got {hints0:?}"
+    );
+    assert!(
+        hints0.iter().any(|h| h.kind == GraphKind::Prefill && h.token_capacity == 1536 && h.start_position == 36_864),
+        "expected pre-anchor remainder prefill1536 hint during cold Chunk 0, got {hints0:?}"
+    );
+    assert!(
+        hints0.iter().any(|h| h.kind == GraphKind::Prefill && h.token_capacity == 16 && h.start_position == 38_250),
+        "expected post-anchor tail prefill16 hint during cold Chunk 0, got {hints0:?}"
+    );
+    let mut t0 = crate::execution::ExecutionTiming::default();
+    t0.gpu_ns[0] = Some(255 * MS);
+    complete_timed(&mut s, &c0, f0, 0, false, t0);
+    assert!(s.request(h32k).unwrap().deferred_prefill);
+
+    // Chunk 1 (18432..36864) runs Prefill(18432).
+    let c1 = s.plan().unwrap();
+    assert_eq!((c1.kind, c1.token_capacity, c1.lanes[0].tokens), (GraphKind::Prefill, 18_432, 18_432));
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&c1, f1).unwrap();
+    let mut t1 = crate::execution::ExecutionTiming::default();
+    t1.gpu_ns[0] = Some(275 * MS);
+    complete_timed(&mut s, &c1, f1, 0, false, t1);
+    assert!(s.request(h32k).unwrap().deferred_prefill);
+
+    // Chunk 2 (36864..38250, 1386 tokens): even with `deferred_prefill == true` and cold costs,
+    // `plan()` MUST pick `Prefill(1536)` (full-suffix, matches prewarm!) instead of over-padding
+    // to `TerminalPrefill(6144)`!
+    let c2 = s.plan().unwrap();
+    assert_eq!(
+        (c2.kind, c2.token_capacity, c2.lanes[0].tokens),
+        (GraphKind::Prefill, 1536, 1386),
+        "cold full-suffix remainder under deferred_prefill must select prewarmed Prefill(1536), not TerminalPrefill(6144)"
+    );
+    let f2 = Fence(s.submitted.0 + 1);
+    s.commit(&c2, f2).unwrap();
+    // While Chunk 2 (landing on anchor cut -> requires_feedback) is in flight, post-anchor tail is hinted!
+    let hints2 = s.prefill_prewarm_hints();
+    assert!(
+        hints2.iter().any(|h| h.kind == GraphKind::Prefill && h.token_capacity == 16 && h.start_position == 38_250),
+        "expected post-anchor tail prefill16 hint while pre-anchor chunk is in flight, got {hints2:?}"
+    );
+    let mut t2 = crate::execution::ExecutionTiming::default();
+    t2.gpu_ns[0] = Some(26 * MS);
+    complete_timed(&mut s, &c2, f2, 0, false, t2);
+    assert!(!s.request(h32k).unwrap().deferred_prefill, "full-suffix Prefill(1536) must clear deferred_prefill");
+
+    // Anchor Snapshot at 38,250.
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    let fs = Fence(s.submitted.0 + 1);
+    s.commit(&snap, fs).unwrap();
+    complete(&mut s, &snap, fs, 0, false);
+
+    // Post-anchor tail (38250..38254, 4 tokens) MUST select tiny `Prefill(16)` (not `Prefill(128)`!).
+    let tail = s.plan().unwrap();
+    assert_eq!(
+        (tail.kind, tail.token_capacity, tail.lanes[0].tokens),
+        (GraphKind::Prefill, 16, 4),
+        "4-token post-anchor tail must select tiny Prefill(16)"
+    );
+    let ft = Fence(s.submitted.0 + 1);
+    s.commit(&tail, ft).unwrap();
+    complete(&mut s, &tail, ft, 1, false);
+    assert_eq!(s.request(h32k).unwrap().phase, RequestPhase::Snapshot);
+
+    // 2) Single-chunk 8K prompt (9589 tokens, anchor at 9585, 4-token tail) running `TerminalPrefill(12288)`:
+    //    `prefill_prewarm_hints` must also fire while `TerminalPrefill` is in flight!
+    // Drain h32k prompt-end snapshot before admitting h8k.
+    let snap_end = s.plan().unwrap();
+    assert_eq!(snap_end.kind, GraphKind::Snapshot);
+    let fse = Fence(s.submitted.0 + 1);
+    s.commit(&snap_end, fse).unwrap();
+    complete(&mut s, &snap_end, fse, 0, false);
+
+    let h8k = s
+        .admit(RequestSpec {
+            prompt: (100_000..109_589u32).collect(),
+            message_boundaries: vec![9_585],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            tools: false,
+            reasoning_prompt: true,
+        })
+        .unwrap();
+
+    initialize(&mut s, h8k);
+    let p8k = s.phase_plan(GraphKind::TerminalPrefill, Some(h8k));
+    assert_eq!((p8k.kind, p8k.token_capacity, p8k.lanes[0].tokens), (GraphKind::TerminalPrefill, 12_288, 9_585));
+    let f8k = Fence(s.submitted.0 + 1);
+    s.commit(&p8k, f8k).unwrap();
+    let hints8k = s.prefill_prewarm_hints();
+    assert_eq!(
+        hints8k,
+        vec![super::PrefillPrewarmHint {
+            kind: GraphKind::Prefill,
+            token_capacity: 16,
+            start_position: 9_585,
+        }],
+        "TerminalPrefill(12288) in flight must emit post-anchor tail hint"
+    );
+}

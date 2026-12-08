@@ -556,15 +556,41 @@ fn prefill_buckets_mask_capacity_and_allocate_only_live_pages() {
 
 #[test]
 fn prefill_uses_only_declared_capacities() {
-    for (capacities, expected) in [(vec![128, 512], 512), (vec![128, 384, 512], 384)] {
+    for (capacities, prompt, expected) in [
+        (vec![128, 512], 300, 512),
+        (vec![128, 384, 512], 300, 384),
+        (vec![16, 32, 128, 512], 12, 16),
+        (vec![16, 32, 128, 512], 24, 32),
+        (vec![32, 128, 512], 12, 32),
+    ] {
         let mut scheduler = scheduler(1, 32, 2);
+        let mut graphs = duration_graphs(1);
+        graphs.retain(|g| g.kind != GraphKind::Prefill);
+        for (i, &cap) in capacities.iter().enumerate() {
+            graphs.push(crate::execution::GraphDescriptor {
+                tuned_bindings: vec![],
+                confidence_width: 0,
+                draft_tokens: 0,
+                packed_token_capacity: 0,
+                name: format!("prefill-{cap}"),
+                kind: GraphKind::Prefill,
+                sampling_mode: crate::execution::SamplingMode::General,
+                handle: 500 + i,
+                batch_capacity: 1,
+                token_capacity: cap,
+                prefill_capacity: 0,
+                estimated_duration_ns: 1_000_000,
+                input_bindings: vec![],
+            });
+        }
         scheduler.prefill_graphs(&capacities).unwrap();
-        scheduler.admit(spec(300, 3)).unwrap();
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        scheduler.admit(spec(prompt, 3)).unwrap();
         init(&mut scheduler, 1);
         let step = scheduler.plan().unwrap();
         assert_eq!(
             (step.kind, step.token_capacity, step.lanes[0].tokens),
-            (GraphKind::Prefill, expected, 300)
+            (GraphKind::Prefill, expected, prompt)
         );
     }
     for capacities in [
@@ -573,6 +599,8 @@ fn prefill_uses_only_declared_capacities() {
         vec![128, 513],
         vec![128, 128, 512],
         vec![0, 512],
+        vec![24, 512],
+        vec![48, 512],
     ] {
         assert!(scheduler(1, 32, 2).prefill_graphs(&capacities).is_err());
     }

@@ -76,6 +76,13 @@ impl SchedulerLimits {
     }
 }
 
+/// Wave 31.2 (4A-Rust): Valid token capacities for one-lane `Prefill` / `TerminalPrefill` /
+/// `ScoredPrefill` graphs — standard 64-aligned capacities (`>= 64`) plus tiny prefill tail
+/// buckets (`16`, `32`).
+pub(crate) fn is_aligned_prefill_capacity(tokens: usize) -> bool {
+    matches!(tokens, 16 | 32) || (tokens >= 64 && tokens.is_multiple_of(64))
+}
+
 /// Required token capacities for a validated, 64-aligned prefill chunk limit.
 /// Prepared prefill token capacities: doubling from 128 to a step of at least 512 tokens and about an
 /// eighth of the chunk, then growing by that step, then the chunk size itself. A partial chunk pads
@@ -876,7 +883,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if catalog.last() != Some(&self.limits.prefill_chunk_size)
-            || catalog.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
+            || catalog.iter().any(|&n| !is_aligned_prefill_capacity(n))
             || catalog.windows(2).any(|pair| pair[0] == pair[1])
         {
             return Err(
@@ -997,7 +1004,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if !catalog.is_empty() && (catalog.last() != Some(&self.limits.prefill_chunk_size)
-            || catalog.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
+            || catalog.iter().any(|&n| !is_aligned_prefill_capacity(n))
             || catalog.windows(2).any(|p| p[0] == p[1])) {
             return Err("scored prefill capacities must cover the chunk size".into());
         }
@@ -1011,8 +1018,8 @@ impl RequestScheduler {
         }
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
-        if catalog.iter().any(|n| {
-            *n == 0 || !n.is_multiple_of(64) || *n > self.limits.prefill_chunk_size
+        if catalog.iter().any(|&n| {
+            !is_aligned_prefill_capacity(n) || n > self.limits.prefill_chunk_size
         }) || catalog.windows(2).any(|p| p[0] == p[1])
         {
             return Err(
@@ -1098,6 +1105,25 @@ impl RequestScheduler {
         work: usize,
         cut: Option<usize>,
     ) -> GraphKind {
+        self.resolve_prefill_kind_with_deferred(
+            request,
+            start,
+            capacity,
+            work,
+            cut,
+            request.deferred_prefill,
+        )
+    }
+
+    pub(super) fn resolve_prefill_kind_with_deferred(
+        &self,
+        request: &LiveRequest,
+        start: usize,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+        deferred_prefill: bool,
+    ) -> GraphKind {
         if request.prompt_logprobs {
             return GraphKind::ScoredPrefill;
         }
@@ -1110,7 +1136,7 @@ impl RequestScheduler {
         let needs_terminal =
             end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
         if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
-            return if request.deferred_prefill
+            return if deferred_prefill
                 && !self.completes_deferred_prefill(GraphKind::Prefill, capacity, work)
             {
                 GraphKind::TerminalPrefill

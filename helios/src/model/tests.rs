@@ -2764,3 +2764,76 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
     };
     assert!(validate_continuation_prompt_data(&cfg, &span_tokens, &bad_span_end, 6).is_err());
 }
+
+#[test]
+fn catalog_accepts_tiny_prefill16_and_prefill32_and_rejects_unaligned() {
+    let mut cfg = config();
+    let mut m = manifest(&cfg);
+    m.graphs.retain(|graph| {
+        graph.kind != GraphKind::Speculative
+            && (graph.kind != GraphKind::Prefill || graph.batch_capacity == 1)
+    });
+    let template_graph = m
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+        .unwrap()
+        .clone();
+    let template_contract = cfg
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.graph == template_graph.name)
+        .unwrap()
+        .clone();
+
+    for cap in [16usize, 32] {
+        let name = format!("prefill{cap}");
+        let mut g = template_graph.clone();
+        g.name = name.clone();
+        g.token_capacity = cap;
+        m.graphs.push(g);
+        let mut cg = template_contract.clone();
+        cg.graph = name;
+        cfg.contract.graphs.push(cg);
+    }
+    let names: std::collections::HashSet<_> = m.graphs.iter().map(|g| g.name.clone()).collect();
+    cfg.contract.graphs.retain(|g| names.contains(&g.graph));
+    for (idx, g) in m.graphs.iter_mut().enumerate() {
+        g.handle = idx + 1;
+    }
+
+    catalog::validate(&cfg, &m).unwrap();
+    for cap in [16usize, 32] {
+        let idx = catalog::select_shape_with_drafts(
+            &cfg,
+            &m,
+            GraphKind::Prefill,
+            1,
+            cap,
+            0,
+            0,
+            0,
+            crate::execution::SamplingMode::General,
+        )
+        .unwrap();
+        assert_eq!(m.graphs[idx].token_capacity, cap);
+    }
+    for bad in [0usize, 15, 24, 31, 33, 48, 63, 65] {
+        assert!(
+            catalog::select_shape_with_drafts(
+                &cfg,
+                &m,
+                GraphKind::Prefill,
+                1,
+                bad,
+                0,
+                0,
+                0,
+                crate::execution::SamplingMode::General,
+            )
+            .is_err(),
+            "capacity {bad} must be rejected"
+        );
+    }
+}

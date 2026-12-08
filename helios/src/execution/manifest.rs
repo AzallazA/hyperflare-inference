@@ -956,7 +956,7 @@ impl ExecutionManifest {
                 }
                 GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
                     graph.batch_capacity == 1
-                        && ([1, 16].contains(&graph.token_capacity)
+                        && ([1, 16, 32].contains(&graph.token_capacity)
                             || (graph.token_capacity >= 64
                                 && graph.token_capacity.is_multiple_of(64)))
                 }

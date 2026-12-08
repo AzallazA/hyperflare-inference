@@ -367,7 +367,7 @@ pub fn select_shape_with_drafts(
                 batch == 1
                     && tokens > 0
                     && tokens <= config.limits.prefill_chunk_size
-                    && tokens.is_multiple_of(64)
+                    && crate::scheduler::is_aligned_prefill_capacity(tokens)
             }
             GraphKind::Vision => {
                 batch == 1 && config.contract.vision.patch_capacities.contains(&tokens)

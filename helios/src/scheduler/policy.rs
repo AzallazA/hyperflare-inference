@@ -694,21 +694,44 @@ impl RequestScheduler {
         best.map(|(natural_fit, _, seed)| PrefillDiscoveryFit { natural_fit, seed })
     }
 
-    /// Predict the upcoming prefill/terminal-prefill remainder bucket(s) for requests that
-    /// currently have a `Prefill` chunk executing on the GPU, so the runtime can pre-instantiate
-    /// and upload cold lazy executables behind the in-flight chunk.
+    /// Predict the upcoming prefill/terminal-prefill remainder and post-anchor tail bucket(s)
+    /// for requests that currently have a `Prefill` or `TerminalPrefill` chunk executing on the
+    /// GPU, so the runtime can pre-instantiate and upload cold lazy executables behind the
+    /// in-flight chunk.
     pub fn prefill_prewarm_hints(&self) -> Vec<super::PrefillPrewarmHint> {
         let mut hints = Vec::new();
+        let is_prewarm_source =
+            |kind: GraphKind| matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill);
         if !self
             .submissions
             .values()
-            .any(|step| step.kind == GraphKind::Prefill)
+            .any(|step| is_prewarm_source(step.kind))
         {
             return hints;
         }
+        // Wave 29 FC29-2 / Wave 30.6 PF30.6-3 / Wave 31.2 4B-2:
+        // Always emit the immediate next unsubmitted chunk (`lookahead=0`) first.
+        // Emit lookahead remainder + post-anchor tail hints whenever the 2-frame pipeline cannot
+        // accept another submission (`submissions.len() >= 2`, OR an in-flight submission requires
+        // feedback — e.g. cold Chunk 0, TerminalPrefill, or active age-priced decode), so Chunk 0
+        // utilizes its GPU runway to prewarm cold remainder/tail buckets without ever starving
+        // Chunk N+1 when Frame 2 is open.
+        let pipeline_blocked = self.submissions.len() >= 2
+            || self.submissions.values().any(|step| step.requires_feedback);
+        let mut push_hint = |kind: GraphKind, token_capacity: usize, start_position: usize| {
+            let hint = super::PrefillPrewarmHint {
+                kind,
+                token_capacity,
+                start_position: start_position as u64,
+            };
+            if !hints.contains(&hint) {
+                hints.push(hint);
+            }
+            hints.len() >= 4
+        };
         let mut seen_slots = 0u64;
         for submission in self.submissions.values() {
-            if submission.kind != GraphKind::Prefill {
+            if !is_prewarm_source(submission.kind) {
                 continue;
             }
             for lane in &submission.lanes {
@@ -728,87 +751,114 @@ impl RequestScheduler {
                 };
                 let cursor = Self::prefill_cursor(request);
                 let limit = request.prefill_limit().min(request.prompt_tokens);
+                if cursor >= limit {
+                    continue;
+                }
                 let base_catalog = self.prefill_catalog_for_terminal(request.prefill_kind(), false);
                 let term_catalog = if request.prefill_kind() == GraphKind::Prefill {
                     self.terminal_prefill_catalog.as_slice()
                 } else {
                     &[]
                 };
-                // Wave 29 FC29-2: Always emit the immediate next unsubmitted chunk (`lookahead=0`)
-                // first, and never jump ahead while only 1 pipeline frame is filled (preventing
-                // Chunk N+1 starvation).
-                // Wave 30.6 PF30.6-3: Once 2+ pipeline frames are full (`submissions.len() >= 2`,
-                // ~580 ms of GPU work already queued), also emit the request's final remainder
-                // tail chunk as a secondary hint. When `lookahead=0` is already eager/cached
-                // (e.g. `prefill18432`), `prewarm_next_prefill_graph` skips it in nanoseconds and
-                // instantiates the cold tail bucket (~298 ms) cleanly behind two full chunks
-                // instead of overrunning the penultimate chunk by 11.6-15.1 ms.
-                if cursor < limit {
-                    let cut = self.checkpoint_cut(request);
-                    let best_at = |start: usize| -> Option<(GraphKind, usize, usize)> {
-                        let mut best: Option<(GraphKind, usize, usize)> = None;
-                        for &capacity in base_catalog.iter().chain(term_catalog.iter()) {
-                            let work = self.prefill_work_from(request, start, capacity, cut);
-                            if work == 0 {
-                                continue;
-                            }
-                            let kind = self.resolve_prefill_kind_from(
-                                request, start, capacity, work, cut,
-                            );
-                            if self.costs.duration(kind, 1, capacity).is_none() {
-                                continue;
-                            }
-                            if best.is_none_or(|(_, best_cap, best_work)| {
-                                work > best_work || (work == best_work && capacity < best_cap)
-                            }) {
-                                best = Some((kind, capacity, work));
-                            }
+                let advance_deferred =
+                    |deferred: bool, kind: GraphKind, cap: usize, work: usize| {
+                        if self.completes_deferred_prefill(kind, cap, work) {
+                            false
+                        } else if self.is_non_terminal_prefill(kind, cap) {
+                            true
+                        } else {
+                            deferred
                         }
-                        best
                     };
-                    if let Some((kind, token_capacity, first_work)) = best_at(cursor) {
-                        let hint = super::PrefillPrewarmHint {
-                            kind,
-                            token_capacity,
-                            start_position: cursor as u64,
+                let mut deferred_at_cursor = request.deferred_prefill;
+                for inflight in self.submissions.values() {
+                    if let Some(inflight_lane) =
+                        inflight.lanes.iter().find(|l| l.request == lane.request)
+                    {
+                        deferred_at_cursor = advance_deferred(
+                            deferred_at_cursor,
+                            inflight.kind,
+                            inflight.token_capacity,
+                            inflight_lane.tokens,
+                        );
+                    }
+                }
+                let first_cut = self
+                    .checkpoint_cut(request)
+                    .filter(|&c| c > cursor && c < limit);
+                let anchor_cut = self
+                    .request_anchor_endpoint(request)
+                    .filter(|&a| a > cursor && a < limit);
+                let best_at = |start: usize,
+                               step_cut: Option<usize>,
+                               deferred: bool|
+                 -> Option<(GraphKind, usize, usize)> {
+                    let mut best: Option<(GraphKind, usize, usize)> = None;
+                    for &capacity in base_catalog.iter().chain(term_catalog.iter()) {
+                        let work = self.prefill_work_from(request, start, capacity, step_cut);
+                        if work == 0 {
+                            continue;
+                        }
+                        let kind = self.resolve_prefill_kind_with_deferred(
+                            request, start, capacity, work, step_cut, deferred,
+                        );
+                        if self.costs.duration(kind, 1, capacity).is_none() {
+                            continue;
+                        }
+                        if best.is_none_or(|(_, best_cap, best_work)| {
+                            work > best_work || (work == best_work && capacity < best_cap)
+                        }) {
+                            best = Some((kind, capacity, work));
+                        }
+                    }
+                    best
+                };
+                let Some((kind, token_capacity, first_work)) =
+                    best_at(cursor, first_cut, deferred_at_cursor)
+                else {
+                    continue;
+                };
+                if push_hint(kind, token_capacity, cursor) {
+                    return hints;
+                }
+                if pipeline_blocked && cursor + first_work < limit {
+                    let mut pos = cursor + first_work;
+                    let mut deferred =
+                        advance_deferred(deferred_at_cursor, kind, token_capacity, first_work);
+                    let mut pre_cut_final: Option<(GraphKind, usize, usize)> = None;
+                    let mut post_cut_final: Option<(GraphKind, usize, usize)> = None;
+                    let mut steps = 0usize;
+                    while pos < limit && steps < 64 {
+                        let step_cut = first_cut
+                            .filter(|&c| pos < c)
+                            .or_else(|| anchor_cut.filter(|&a| pos < a));
+                        let Some((tkind, tcap, twork)) = best_at(pos, step_cut, deferred) else {
+                            break;
                         };
-                        if !hints.contains(&hint) {
-                            hints.push(hint);
+                        if step_cut.is_some() {
+                            pre_cut_final = Some((tkind, tcap, pos));
+                        } else {
+                            post_cut_final = Some((tkind, tcap, pos));
                         }
-                        if hints.len() >= 4 {
-                            return hints;
+                        if twork == 0 || pos + twork >= limit {
+                            break;
                         }
-                        if self.submissions.len() >= 2 && cursor + first_work < limit {
-                            let mut pos = cursor + first_work;
-                            let mut final_step: Option<(GraphKind, usize, usize)> = None;
-                            let mut steps = 0usize;
-                            while pos < limit && steps < 64 {
-                                let Some((tkind, tcap, twork)) = best_at(pos) else {
-                                    break;
-                                };
-                                final_step = Some((tkind, tcap, pos));
-                                if twork == 0 || pos + twork >= limit {
-                                    break;
-                                }
-                                pos += twork;
-                                steps += 1;
-                            }
-                            if let Some((fkind, fcap, fpos)) = final_step
-                                && (fkind != kind || fcap != token_capacity)
-                            {
-                                let tail_hint = super::PrefillPrewarmHint {
-                                    kind: fkind,
-                                    token_capacity: fcap,
-                                    start_position: fpos as u64,
-                                };
-                                if !hints.contains(&tail_hint) {
-                                    hints.push(tail_hint);
-                                }
-                                if hints.len() >= 4 {
-                                    return hints;
-                                }
-                            }
-                        }
+                        deferred = advance_deferred(deferred, tkind, tcap, twork);
+                        pos += twork;
+                        steps += 1;
+                    }
+                    if let Some((fkind, fcap, fpos)) = pre_cut_final
+                        && (fkind != kind || fcap != token_capacity)
+                        && push_hint(fkind, fcap, fpos)
+                    {
+                        return hints;
+                    }
+                    if let Some((tkind, tcap, tpos)) = post_cut_final
+                        && (tkind != kind || tcap != token_capacity)
+                        && pre_cut_final.is_none_or(|(fk, fc, _)| fk != tkind || fc != tcap)
+                        && push_hint(tkind, tcap, tpos)
+                    {
+                        return hints;
                     }
                 }
             }
@@ -850,10 +900,13 @@ impl RequestScheduler {
             return Some((p.predict(work, request.scheduled_consumed), false));
         }
         let fit = *plan.fit.get_or_insert_with(|| {
-            let catalog = self.prefill_catalog_for_terminal(
-                kind,
-                plan.terminal_only || request.deferred_prefill,
-            );
+            // Wave 31.2 (4B-2): Do NOT force `terminal_prefill_catalog` purely from
+            // `request.deferred_prefill`: `plan.terminal_only` already reflects
+            // `prefill_requires_terminal_completion_for_age` (including full-suffix
+            // `completes_deferred_prefill` capacities like `prefill1536` on DS41), and
+            // `resolve_prefill_kind` inside `prefill_discovery_capacities_for_terminal`
+            // excludes `<= SUFFIX_REPLAY_WINDOW` capacities whenever `deferred_prefill` is set.
+            let catalog = self.prefill_catalog_for_terminal(kind, plan.terminal_only);
             self.prefill_discovery_capacities_for_terminal(
                 request,
                 catalog,
@@ -1291,8 +1344,7 @@ impl RequestScheduler {
         if r.consumed_tokens < r.prompt_tokens as u64 {
             let cut = self.estimated_checkpoint_cut(r);
             let terminal_only = self.prefill_requires_terminal_completion(r, cut);
-            let catalog = self
-                .prefill_catalog_for_terminal(r.prefill_kind(), terminal_only || r.deferred_prefill);
+            let catalog = self.prefill_catalog_for_terminal(r.prefill_kind(), terminal_only);
             let mut natural_fit = None;
             for &capacity in catalog {
                 let work = self.prefill_work_through(r, capacity, cut);
