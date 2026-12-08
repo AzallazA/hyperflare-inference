@@ -27,6 +27,40 @@ enum RankExecutorInner {
 }
 
 impl RankExecutorInner {
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        match self {
+            Self::Local(executor) => executor.submit_step(
+                graph,
+                uploads,
+                cleared_pages,
+                requires_empty_queue,
+                blocks_following,
+            ),
+            // Multi-process / cross-node socket ranks (`RankPeers::Processes`) retain the
+            // single-flag wire protocol and conservatively drain the queue before any
+            // `blocks_following` step.
+            Self::Parallel(executor) => {
+                executor.submit(graph, uploads, cleared_pages, requires_empty_queue || blocks_following)
+            }
+            Self::Threaded(executor) => executor.submit_step(
+                graph,
+                uploads,
+                cleared_pages,
+                requires_empty_queue,
+                blocks_following,
+            ),
+        }
+    }
+
+    #[allow(dead_code)]
     fn submit(
         &mut self,
         graph: usize,
@@ -75,6 +109,27 @@ impl RankExecutorInner {
     }
 
     #[cfg(feature = "server")]
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        match self {
+            Self::Local(executor) => {
+                executor.can_submit_step(graph, requires_empty_queue, blocks_following)
+            }
+            Self::Parallel(executor) => {
+                executor.can_submit(requires_empty_queue || blocks_following)
+            }
+            Self::Threaded(executor) => {
+                executor.can_submit_step(graph, requires_empty_queue, blocks_following)
+            }
+        }
+    }
+
+    #[cfg(all(feature = "server", test))]
+    #[allow(dead_code)]
     fn can_submit(&self, grammar: bool) -> bool {
         match self {
             Self::Local(executor) => executor.can_submit(grammar),
@@ -188,6 +243,28 @@ impl RankExecutor {
         })
     }
 
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        let guard = self.leases.enter(graph)?;
+        let submitted = self.inner.submit_step(
+            graph,
+            uploads,
+            cleared_pages,
+            requires_empty_queue,
+            blocks_following,
+        )?;
+        self.leases.track(submitted, guard);
+        Ok(submitted)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn submit(
         &mut self,
         graph: usize,
@@ -224,6 +301,20 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
+    pub(crate) fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        !self.leases.should_drain_for_offload()
+            && self
+                .inner
+                .can_submit_step(graph, requires_empty_queue, blocks_following)
+    }
+
+    #[cfg(all(feature = "server", test))]
+    #[allow(dead_code)]
     pub(crate) fn can_submit(&self, grammar: bool) -> bool {
         !self.leases.should_drain_for_offload() && self.inner.can_submit(grammar)
     }
@@ -316,7 +407,7 @@ mod tests {
         impl PendingFrame for StubPending {
             fn fence(&self) -> Fence { self.fence }
             fn graph(&self) -> usize { self.graph }
-            fn grammar(&self) -> bool { self.grammar }
+            fn blocks_following(&self) -> bool { self.grammar }
             fn committed(&self) -> bool { true }
             fn ready(&self) -> &[bool] { &self.ready }
             fn ready_mut(&mut self) -> &mut [bool] { &mut self.ready }

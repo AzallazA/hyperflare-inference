@@ -13,6 +13,7 @@ mod cooperative_tests;
 mod describe;
 pub use describe::InspectionOptions;
 pub mod address_space;
+mod va_guard;
 mod device_memory;
 pub mod driver;
 mod engram;
@@ -208,9 +209,10 @@ pub struct NativeResources {
     integrated: bool,
     events: HashMap<String, Handle>,
     cache: Option<flare_selene::CacheGeometry>,
-    /// Largest per-thread stack requirement (bytes, kernel) among the registered kernels, read
-    /// from the module images by `prepare_kernels`; consulted only under a stack-limit override.
-    kernel_stack: std::result::Result<(u64, String), String>,
+    /// Largest per-thread stack requirement `(bytes, kernel)` among the registered kernels (and
+    /// any shared GPU codec cubin), computed once from the loaded module images by `prepare_kernels`.
+    kernel_stack: std::result::Result<Option<(u64, String)>, String>,
+    applied_stack_limit: Option<stack_limit::AutoStackLimit>,
     #[cfg(windows)]
     host_mappings: Vec<(u64, usize)>,
     #[cfg(unix)]
@@ -720,10 +722,12 @@ impl NativeResources {
             ));
         }
         let phase = StartupProgress::silent().phase("Load model", None);
+        let va_guard = va_guard::acquire(std::slice::from_ref(&core));
         let mut owner = unsafe { Self::initialize(&core, ordinal)? };
         unsafe {
             owner.reserve(&core)?;
             owner.allocate(&core, &phase)?;
+            drop(va_guard);
             owner.load_payload(files, &core, &phase, 1)?;
             owner.prepare_kernels(files, &core, &phase, None, false)?;
             owner.prepare_graphs(files, &core, &phase)?;
@@ -863,6 +867,7 @@ impl NativeResources {
                 events: HashMap::new(),
                 cache: None,
                 kernel_stack: Err("kernels are not prepared".into()),
+                applied_stack_limit: None,
                 #[cfg(windows)]
                 host_mappings: Vec::new(),
                 #[cfg(unix)]
@@ -872,7 +877,16 @@ impl NativeResources {
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
-                    apply_driver_context_limits(&owner.driver, device, &core.context.limits)?;
+                    // Defer CU_LIMIT_STACK_SIZE until prepare_kernels analyzes the cubins
+                    // once in memory so we never pre-size the context at the inflated default.
+                    let deferred: Vec<_> = core
+                        .context
+                        .limits
+                        .iter()
+                        .copied()
+                        .filter(|[id, _]| *id != stack_limit::STACK_LIMIT_ID)
+                        .collect();
+                    apply_driver_context_limits(&owner.driver, device, &deferred)?;
                     owner.driver.check(
                         "cuCtxSetCacheConfig",
                         (owner.driver.context_cache)(core.context.cache),
@@ -1340,18 +1354,45 @@ impl NativeResources {
         reserve_codec_partition: bool,
     ) -> Result<()> {
         unsafe {
-            self.prepare_kernels_with_preloaded(
+            self.prepare_kernels_with_preloaded_and_codec(
                 files,
                 core,
                 phase,
                 skip_module,
                 reserve_codec_partition,
                 None,
+                None,
+                None,
             )
         }
     }
 
-    unsafe fn prepare_kernels_with_preloaded<F: payload::Files>(
+    #[cfg(test)]
+    unsafe fn prepare_kernels_with_codec<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+        phase: &Phase,
+        skip_module: Option<&str>,
+        reserve_codec_partition: bool,
+        codec_cubin: Option<&[u8]>,
+    ) -> Result<()> {
+        unsafe {
+            self.prepare_kernels_with_preloaded_and_codec(
+                files,
+                core,
+                phase,
+                skip_module,
+                reserve_codec_partition,
+                None,
+                codec_cubin,
+                None,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn prepare_kernels_with_preloaded_and_codec<F: payload::Files>(
         &mut self,
         files: &F,
         core: &Core,
@@ -1359,10 +1400,42 @@ impl NativeResources {
         skip_module: Option<&str>,
         reserve_codec_partition: bool,
         mut preloaded: Option<PreloadedKernels>,
+        codec_cubin: Option<&[u8]>,
+        explicit_stack_limit: Option<usize>,
     ) -> Result<()> {
         let driver = self.driver.clone();
-        let mut stack_needs = HashMap::new();
         unsafe {
+            // Read and decompress each non-skipped cubin once (reusing PreloadedKernels when
+            // overlapped with GPU weight loading) so static ELF64 stack-limit analysis and
+            // cuModuleLoadData share the in-memory bytes without a second read or parse.
+            let mut loaded_modules: Vec<(
+                &format::Module,
+                Vec<u8>,
+                std::result::Result<stack_limit::StackNeeds, String>,
+                Option<std::vec::IntoIter<Vec<u8>>>,
+            )> = Vec::with_capacity(core.modules.len());
+            for module in &core.modules {
+                if skip_module == Some(module.name.as_str()) {
+                    continue;
+                }
+                let (image, stack_need, preloaded_globals) = match preloaded
+                    .as_mut()
+                    .and_then(|cache| cache.modules.remove(&module.name))
+                {
+                    Some((image, stack_need, globals)) => {
+                        (image, stack_need, Some(globals.into_iter()))
+                    }
+                    None => {
+                        let image = files.read(core, &module.file)?;
+                        if !image.starts_with(b"\x7fELF") {
+                            return Err(invalid("module image is not a compiled cubin"));
+                        }
+                        let stack_need = stack_limit::kernel_stack_needs(&image);
+                        (image, stack_need, None)
+                    }
+                };
+                loaded_modules.push((module, image, stack_need, preloaded_globals));
+            }
             // Configure recorded limits and Green Context partitions after VA
             // reservations and mappings so cuCtxSetLimit cannot claim core VA.
             let worker = core
@@ -1378,8 +1451,44 @@ impl NativeResources {
                     "green context partitioning requires primary-context initialization",
                 ));
             }
+            // CUDA Green Contexts derived via `cuCtxFromGreenCtx` share `CU_LIMIT_STACK_SIZE`
+            // with the underlying primary context and sibling Green Contexts. Always include
+            // `codec_cubin` in the static stack analysis whenever supplied, and fail closed to
+            // the recorded limit if a codec partition is requested without supplying the codec
+            // cubin so `codec_context` is never under-sized and never clobbers serving contexts.
+            let stack_needs_by_name: HashMap<&str, std::result::Result<stack_limit::StackNeeds, String>> =
+                loaded_modules
+                    .iter()
+                    .map(|(module, _, need, _)| (module.name.as_str(), need.clone()))
+                    .collect();
+            let kernel_stack = stack_limit::analyze_stack_need_from_needs(
+                core,
+                &stack_needs_by_name,
+                codec_cubin,
+            );
+            if let Some(limit) = explicit_stack_limit {
+                stack_limit::check_stack_limit(limit, self.rank, &kernel_stack)?;
+            }
+            let auto_stack = if explicit_stack_limit.is_some()
+                || (reserve_codec_partition && codec_cubin.is_none())
+            {
+                None
+            } else {
+                stack_limit::automatic_stack_limit(&core.context.limits, &kernel_stack)
+            };
+            let effective_context = format::Context {
+                flags: core.context.flags,
+                cache: core.context.cache,
+                limits: if let Some(limit) = explicit_stack_limit {
+                    stack_limit::with_stack_limit(&core.context.limits, limit)
+                } else if let Some(ref auto) = auto_stack {
+                    stack_limit::with_stack_limit(&core.context.limits, auto.target)
+                } else {
+                    core.context.limits.clone()
+                },
+            };
             if self.primary_context {
-                apply_context_settings(&driver, self.device, self.context, &core.context)?;
+                apply_context_settings(&driver, self.device, self.context, &effective_context)?;
                 if let Some(request) = partition_request {
                     let worker_graph = worker.map(|w| w.graph.as_str());
                     let (min_compute_sms, max_cluster_size) = core
@@ -1406,43 +1515,56 @@ impl NativeResources {
                     );
                     self.green_partition = Some(partition);
                     if !worker_context.is_null() {
-                        apply_context_settings(&driver, self.device, worker_context, &core.context)?;
+                        apply_context_settings(
+                            &driver,
+                            self.device,
+                            worker_context,
+                            &effective_context,
+                        )?;
                     }
-                    apply_context_settings(&driver, self.device, compute_context, &core.context)?;
+                    apply_context_settings(
+                        &driver,
+                        self.device,
+                        compute_context,
+                        &effective_context,
+                    )?;
                     if !codec_context.is_null() {
-                        apply_context_settings(&driver, self.device, codec_context, &core.context)?;
+                        apply_context_settings(
+                            &driver,
+                            self.device,
+                            codec_context,
+                            &effective_context,
+                        )?;
                     }
                 }
             }
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
+            if !self.primary_context
+                && let Some(stack_bytes) =
+                    stack_limit::recorded_stack_limit(&effective_context.limits)
+            {
+                driver.check(
+                    "cuCtxSetLimit",
+                    (driver.context_limit)(stack_limit::STACK_LIMIT_ID as i32, stack_bytes),
+                )?;
+            }
+            self.applied_stack_limit = auto_stack;
+            self.kernel_stack = kernel_stack;
             let (peer_refs, peer_ref_intervals) = collect_peer_referencing_allocations(
                 core,
                 &self.allocations,
                 &self.peer_table_allocations,
             );
             let mut modules = HashMap::new();
+            let mut loaded_iter = loaded_modules.into_iter();
             for module in &core.modules {
                 if skip_module == Some(module.name.as_str()) {
                     phase.advance(1);
                     continue;
                 }
-                let (image, stack_need, mut preloaded_globals) = match preloaded
-                    .as_mut()
-                    .and_then(|cache| cache.modules.remove(&module.name))
-                {
-                    Some((image, stack_need, globals)) => {
-                        (image, stack_need, Some(globals.into_iter()))
-                    }
-                    None => {
-                        let image = files.read(core, &module.file)?;
-                        if !image.starts_with(b"\x7fELF") {
-                            return Err(invalid("module image is not a compiled cubin"));
-                        }
-                        let stack_need = stack_limit::kernel_stack_needs(&image);
-                        (image, stack_need, None)
-                    }
-                };
-                stack_needs.insert(&module.name, stack_need);
+                let (_, image, _, mut preloaded_globals) = loaded_iter
+                    .next()
+                    .expect("loaded module images match non-skipped core.modules");
                 let mut handle = null_mut();
                 driver.check(
                     "cuModuleLoadData",
@@ -1531,22 +1653,14 @@ impl NativeResources {
                 phase.advance(1);
             }
         }
-        self.kernel_stack = stack_limit::registered_stack_need(core.functions.iter().map(
-            |function| {
-                (
-                    function.symbol.as_str(),
-                    stack_needs[&function.module].as_ref(),
-                )
-            },
-        ));
         Ok(())
     }
 
     /// Refuse a CUDA stack-limit override below the largest stack of this rank's kernels;
-    /// returns that largest stack in bytes.
-    pub(super) fn check_stack_limit(&self, limit: usize) -> Result<u64> {
+    /// returns `(bytes, symbol)` of the largest verified kernel stack.
+    pub(super) fn check_stack_limit(&self, limit: usize) -> Result<Option<(u64, String)>> {
         stack_limit::check_stack_limit(limit, self.rank, &self.kernel_stack)?;
-        Ok(self.kernel_stack.as_ref().map(|(bytes, _)| *bytes).unwrap_or(0))
+        Ok(self.kernel_stack.as_ref().ok().cloned().flatten())
     }
 
     unsafe fn prepare_graphs<F: payload::Files>(

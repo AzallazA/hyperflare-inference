@@ -293,7 +293,7 @@ impl NativeResources {
                 copy_bytes,
                 row_bytes,
                 max_stage_rows,
-                graph.token_capacity,
+                crate::host_embed::effective_token_capacity(graph),
                 rank,
                 world,
                 peer_slice,

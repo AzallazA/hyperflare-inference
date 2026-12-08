@@ -69,6 +69,7 @@ pub(super) struct ArmedCapture {
     pub endpoint: u64,
     pub role: RetentionRole,
     pub copy_ns: u64,
+    pub fence: Fence,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +80,7 @@ pub(super) struct CapturePlan {
     cut: Option<Cut>,
     quote: Option<cache_memory::SnapshotQuote>,
     reserve_guard: bool,
+    wait_snapshots: usize,
     unknown: bool,
     budget: bool,
 }
@@ -86,6 +88,16 @@ pub(super) struct CapturePlan {
 impl CapturePlan {
     pub(super) fn requires_feedback(&self) -> bool {
         self.cut.is_some() || self.reserve_guard
+    }
+
+    #[cfg(test)]
+    pub(super) fn quote(&self) -> Option<&cache_memory::SnapshotQuote> {
+        self.quote.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_snapshots(&self) -> usize {
+        self.wait_snapshots
     }
 }
 
@@ -929,6 +941,20 @@ impl RequestScheduler {
 
     pub(super) fn plan_checkpoints(&self, step: &ScheduledStep) -> Vec<CapturePlan> {
         let mut plans = Vec::new();
+        let non_terminal = self.is_non_terminal_prefill_step(
+            step.kind,
+            step.batch_capacity,
+            step.token_capacity,
+            step.packed_token_capacity,
+        );
+        let multi_prefill = step
+            .lanes
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| step.lane_kind(*row).is_prefill())
+            .count()
+            > 1;
+        let mut pool: Option<cache_memory::SnapshotQuotePool<'_>> = None;
         for (row, lane) in step.lanes.iter().enumerate() {
             let request = self.request(lane.request).unwrap();
             let kind = step.lane_kind(row);
@@ -942,9 +968,13 @@ impl RequestScheduler {
                 .find(|cut| cut.role == RetentionRole::Anchor)
                 .map_or_else(|| request.checkpoint_anchor(), |cut| cut.endpoint);
             let end = lane.start_position as usize + lane.tokens;
-            let deferred_after = (request.deferred_prefill
-                || self.is_non_terminal_prefill(kind, step.token_capacity))
-                && !self.completes_deferred_prefill(kind, step.token_capacity, lane.tokens);
+            let deferred_after = (request.deferred_prefill || non_terminal)
+                && !self.completes_deferred_prefill_step(
+                    kind,
+                    step.batch_capacity,
+                    step.token_capacity,
+                    lane.tokens,
+                );
             let cut = accounting
                 .cuts
                 .iter()
@@ -967,21 +997,64 @@ impl RequestScheduler {
             let protected_budget = cut
                 .filter(|cut| cut.role == RetentionRole::Endpoint)
                 .map(|cut| (cut.endpoint as u64).saturating_sub(request.prefix_tokens));
-            let quote = if cut.is_some_and(|cut| cut.role == RetentionRole::Anchor)
-                && request.anchor_guard.is_some()
-            {
-                None
-            } else if rows > 0 {
-                self.quote_snapshots_preserving_with_budget(
-                    rows,
-                    planned_rows,
-                    0,
-                    rank,
-                    protected_budget,
-                )
+            let wait_snapshots = pool.as_ref().map_or(1, |pool| {
+                self.free_snapshots
+                    .len()
+                    .saturating_sub(pool.free_snapshot_count())
+                    + 1
+            });
+            let needs_quote = !(cut.is_some_and(|cut| cut.role == RetentionRole::Anchor)
+                && request.anchor_guard.is_some())
+                && rows > 0;
+            let quote = if needs_quote {
+                if multi_prefill {
+                    let pool = pool.get_or_insert_with(|| self.snapshot_quote_pool());
+                    pool.quote_snapshots_preserving_with_budget(
+                        rows,
+                        planned_rows,
+                        0,
+                        rank,
+                        protected_budget,
+                    )
+                } else {
+                    self.quote_snapshots_preserving_with_budget(
+                        rows,
+                        planned_rows,
+                        0,
+                        rank,
+                        protected_budget,
+                    )
+                }
             } else {
                 None
             };
+            if needs_quote
+                && let Some(pool) = pool.as_mut()
+            {
+                // Mirror the exact reservation `commit_checkpoint_plans` performs for this
+                // lane so subsequent lanes in a packed prefill step quote disjoint snapshots.
+                let committed_quote = if cut.is_some_and(|cut| cut.role == RetentionRole::Anchor) {
+                    if rows == 1 && planned_rows == 1 {
+                        quote.clone()
+                    } else {
+                        pool.quote_snapshots(1, 0, rank)
+                    }
+                } else if quote.is_some() {
+                    quote.clone()
+                } else if reserve_guard && request.anchor_guard.is_none() {
+                    let guard_rank = RetentionRank {
+                        use_epoch: accounting.demand_epoch,
+                        role: RetentionRole::Anchor,
+                        consumed_tokens: anchor as u64,
+                    };
+                    pool.quote_snapshots(1, 0, guard_rank)
+                } else {
+                    None
+                };
+                if let Some(committed) = committed_quote {
+                    pool.apply_quote(&committed);
+                }
+            }
             plans.push(CapturePlan {
                 handle: lane.request,
                 accounting,
@@ -989,6 +1062,7 @@ impl RequestScheduler {
                 cut,
                 quote,
                 reserve_guard,
+                wait_snapshots,
                 unknown,
                 budget,
             });
@@ -1005,7 +1079,7 @@ impl RequestScheduler {
                         .request(plan.handle)
                         .is_ok_and(|request| request.anchor_guard.is_none())
                     && plan.quote.is_none()
-                    && self.pending_resources(self.decode_growth_pages(), 1)
+                    && self.pending_resources(self.decode_growth_pages(), plan.wait_snapshots)
             })
     }
 
@@ -1041,7 +1115,11 @@ impl RequestScheduler {
         Ok(())
     }
 
-    pub(super) fn commit_checkpoint_plans(&mut self, plans: &[CapturePlan]) -> Result<()> {
+    pub(super) fn commit_checkpoint_plans(
+        &mut self,
+        plans: &[CapturePlan],
+        fence: Fence,
+    ) -> Result<()> {
         for plan in plans {
             let handle = plan.handle;
             let mut accounting = plan.accounting.clone();
@@ -1114,6 +1192,7 @@ impl RequestScheduler {
                     endpoint: cut.endpoint as u64,
                     role: cut.role,
                     copy_ns: cut.copy_ns,
+                    fence,
                 };
                 self.request_mut(handle)?.checkpoint_capture = Some(capture);
             } else {
@@ -5805,6 +5884,7 @@ mod tests {
                 endpoint: 9999,
                 role: RetentionRole::Message,
                 copy_ns,
+                fence: Fence(2),
             });
         }
         let lane = &prefill.lanes[0];

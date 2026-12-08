@@ -2228,6 +2228,199 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
 }
 
 #[test]
+fn terminal_prefill_with_committed_cursor_populates_completion_inputs_and_requires_empty_queue() {
+    use crate::execution::{ExecutionTiming, TokenVector};
+    for source in [
+        Some(ValueSource::ConsumedTokens),
+        Some(ValueSource::SnapshotConsumedTokens),
+        None,
+    ] {
+        let mut cfg = config();
+        cfg.limits.max_active = 1;
+        cfg.speculative_widths.clear();
+        cfg.speculative_token_capacity = 0;
+
+        let chunk_tokens = cfg.limits.prefill_chunk_size;
+        let base_contract = cfg
+            .contract
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphOperation::Prefill && g.graph == "Prefill-1-1")
+            .unwrap()
+            .clone();
+        let mut term_contract = base_contract.clone();
+        term_contract.graph = format!("TerminalPrefill-1-{chunk_tokens}");
+        term_contract.kind = GraphOperation::TerminalPrefill;
+        if let Some(source) = source {
+            term_contract.inputs.push(testing::binding(
+                "terminal_cursor",
+                source,
+                InputIndexing::SubmissionRow,
+                0,
+                0,
+            ));
+        }
+        cfg.contract.graphs.push(term_contract);
+
+        let mut m = manifest(&cfg);
+        m.graphs.retain(|g| {
+            !matches!(
+                g.kind,
+                GraphKind::Speculative | GraphKind::Mixed | GraphKind::Vision
+            ) && (g.kind != GraphKind::Prefill
+                || (g.batch_capacity == 1 && g.token_capacity == chunk_tokens))
+        });
+        for (index, graph) in m.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        let names: std::collections::HashSet<_> =
+            m.graphs.iter().map(|graph| graph.name.clone()).collect();
+        cfg.contract
+            .graphs
+            .retain(|graph| names.contains(&graph.graph));
+        let term_graph = m
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::TerminalPrefill)
+            .unwrap()
+            .clone();
+
+        catalog::validate(&cfg, &m).unwrap();
+        let mut inputs = Inputs::new(&cfg, &m).unwrap();
+        let capabilities = scheduler_capabilities_with_manifest(&cfg, &m).unwrap();
+        if source.is_some() {
+            assert_eq!(
+                capabilities.completion_inputs,
+                vec![(
+                    (
+                        GraphKind::TerminalPrefill,
+                        term_graph.batch_capacity,
+                        term_graph.draft_tokens,
+                        term_graph.token_capacity,
+                        term_graph.packed_token_capacity,
+                        term_graph.prefill_capacity,
+                    ),
+                    vec!["terminal_cursor".to_owned()],
+                )]
+            );
+        } else {
+            assert!(capabilities.completion_inputs.is_empty());
+        }
+
+        let prompt_len = chunk_tokens * 2;
+        let mut scheduler =
+            RequestScheduler::new(cfg.identity, cfg.limits, capabilities).unwrap();
+        scheduler.prefill_graphs(&[chunk_tokens]).unwrap();
+        scheduler.terminal_prefill_graphs(&[chunk_tokens]).unwrap();
+        scheduler.measured_graph_durations(&m.graphs).unwrap();
+        let handle = scheduler
+            .admit(RequestSpec {
+                message_boundaries: vec![],
+                prompt: vec![7; prompt_len],
+                conditioning: vec![],
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                tools: false,
+                reasoning_prompt: false,
+            })
+            .unwrap();
+        let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+        admissions[handle.slot as usize] = Some(Admission {
+            handle,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 16,
+            prompt: vec![7; prompt_len],
+            data: PromptData {
+                positions: (0..prompt_len as i64).map(|position| [position; 3]).collect(),
+                vision_token_indices: vec![-1; prompt_len],
+                ..Default::default()
+            },
+            grammar_mask: None,
+            grammar_enabled: false,
+            ignore_eos: true,
+            prompt_logprobs: false,
+        });
+
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(1000);
+        let mut seq = 0u64;
+        // Advance past init / state ops until the first non-terminal Prefill chunk.
+        let chunk0 = loop {
+            let plan = scheduler.plan().unwrap();
+            if plan.kind == GraphKind::Prefill {
+                break plan;
+            }
+            seq += 1;
+            let fence = Fence(seq);
+            scheduler.commit(&plan, fence).unwrap();
+            let mut records = vec![CompletionRecord::default(); 4];
+            records[handle.slot as usize] = CompletionRecord {
+                generation: handle.generation as i64,
+                submission_sequence: fence.0 as i64,
+                consumed_tokens: 0,
+                generated_tokens: 0,
+                token_id: -1,
+                status: 1,
+                vector: Some(TokenVector::default()),
+                ..Default::default()
+            };
+            scheduler.complete(fence, &records, timing).unwrap();
+        };
+        assert!(!scheduler.plan_requires_feedback(&chunk0));
+        assert!(!scheduler.plan_requires_empty_queue(&chunk0));
+        seq += 1;
+        let chunk0_fence = Fence(seq);
+        scheduler.commit(&chunk0, chunk0_fence).unwrap();
+
+        if source.is_some() {
+            // While chunk 0 is in flight, TerminalPrefill binding ConsumedTokens or
+            // SnapshotConsumedTokens must require an empty queue and wait for chunk 0.
+            assert!(
+                scheduler.plan().is_none(),
+                "TerminalPrefill with {source:?} must not chain behind an in-flight Prefill chunk"
+            );
+            let mut records = vec![CompletionRecord::default(); 4];
+            records[handle.slot as usize] = CompletionRecord {
+                generation: handle.generation as i64,
+                submission_sequence: chunk0_fence.0 as i64,
+                consumed_tokens: chunk_tokens as i64,
+                generated_tokens: 0,
+                token_id: -1,
+                status: 1,
+                vector: Some(TokenVector::default()),
+                ..Default::default()
+            };
+            scheduler.complete(chunk0_fence, &records, timing).unwrap();
+            let tail = scheduler.plan().unwrap();
+            assert_eq!(tail.kind, GraphKind::TerminalPrefill);
+            assert!(scheduler.plan_requires_feedback(&tail));
+            assert!(scheduler.plan_requires_empty_queue(&tail));
+            seq += 1;
+            scheduler.commit(&tail, Fence(seq)).unwrap();
+            pack_inputs(&mut inputs, &cfg, &scheduler, &tail, &admissions).unwrap();
+            let uploads = inputs.uploads();
+            let cursor = uploads
+                .iter()
+                .find(|upload| upload.buffer == "terminal_cursor")
+                .unwrap();
+            assert_eq!(
+                i64::from_le_bytes(cursor.bytes[..8].try_into().unwrap()),
+                chunk_tokens as i64
+            );
+        } else {
+            // Control: without completion-dependent inputs, TerminalPrefill chains behind chunk 0.
+            let tail = scheduler.plan().unwrap();
+            assert_eq!(tail.kind, GraphKind::TerminalPrefill);
+            assert!(scheduler.plan_requires_feedback(&tail));
+            assert!(!scheduler.plan_requires_empty_queue(&tail));
+        }
+    }
+}
+
+#[test]
 fn prompt_lookahead_contract_validation_rejects_malformed_bindings() {
     let base_with_lookahead = || {
         let mut cfg = config();
@@ -2836,4 +3029,289 @@ fn catalog_accepts_tiny_prefill16_and_prefill32_and_rejects_unaligned() {
             "capacity {bad} must be rejected"
         );
     }
+}
+
+#[test]
+fn packed_prefill_contract_validation_and_multi_lane_packing() {
+    let mut cfg = config();
+    cfg.limits.max_active = 4;
+    cfg.limits.request_slots = 4;
+    cfg.limits.prefill_chunk_size = 512;
+    cfg.speculative_widths.clear();
+    cfg.speculative_token_capacity = 0;
+
+    // Build a valid base catalog (B == 1 prefill + decode + lifecycle), then add packed
+    // TerminalPrefill (B=4, W=128, P=512).
+    let mut m = testing::manifest(&cfg);
+    m.graphs.retain(|g| {
+        !matches!(g.kind, GraphKind::Speculative | GraphKind::Mixed | GraphKind::Vision)
+            && (g.kind != GraphKind::Prefill || g.batch_capacity == 1)
+    });
+    cfg.contract
+        .graphs
+        .retain(|g| m.graphs.iter().any(|mg| mg.name == g.graph));
+
+    let base_prefill_graph = m
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+        .unwrap()
+        .clone();
+    let base_prefill_contract = cfg
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.graph == base_prefill_graph.name)
+        .unwrap()
+        .clone();
+
+    // Add packed TerminalPrefill (B=4, W=128, P=512) without vision bindings.
+    let mut packed_graph = base_prefill_graph.clone();
+    packed_graph.name = "terminal-prefill-b4-w128-p512".into();
+    packed_graph.kind = GraphKind::TerminalPrefill;
+    packed_graph.handle = m.graphs.iter().map(|g| g.handle).max().unwrap_or(0) + 1;
+    packed_graph.batch_capacity = 4;
+    packed_graph.token_capacity = 128;
+    packed_graph.packed_token_capacity = 512;
+    packed_graph.input_bindings.retain(|b| {
+        !matches!(
+            b.buffer_name.as_str(),
+            "vision_token_indices" | "vision_feature_slot"
+        )
+    });
+    m.graphs.push(packed_graph.clone());
+    // Also register a tight packed shape (B=4, W=128, P=256 < B*W) to verify aggregate P caps.
+    let mut tight_packed_graph = packed_graph.clone();
+    tight_packed_graph.name = "terminal-prefill-b4-w128-p256".into();
+    tight_packed_graph.packed_token_capacity = 256;
+    m.graphs.push(tight_packed_graph.clone());
+    for (index, graph) in m.graphs.iter_mut().enumerate() {
+        graph.handle = index + 1;
+    }
+
+    let mut packed_contract = base_prefill_contract.clone();
+    packed_contract.graph = packed_graph.name.clone();
+    packed_contract.kind = GraphOperation::TerminalPrefill;
+    packed_contract.inputs.retain(|i| {
+        !matches!(
+            i.source,
+            ValueSource::ImageFeatureIndex
+                | ValueSource::ImageFeatureSlot
+                | ValueSource::ImageLeftContext
+                | ValueSource::ImageRightContext
+        )
+    });
+    cfg.contract.graphs.push(packed_contract.clone());
+    let mut tight_packed_contract = packed_contract.clone();
+    tight_packed_contract.graph = tight_packed_graph.name.clone();
+    cfg.contract.graphs.push(tight_packed_contract);
+
+    catalog::validate(&cfg, &m).unwrap();
+
+    // Reject vision bindings on B >= 2 packed prefill graphs.
+    for bad_binding in [
+        testing::binding(
+            "vision_feature_slot",
+            ValueSource::ImageFeatureSlot,
+            InputIndexing::Scalar,
+            0,
+            -1,
+        ),
+        testing::binding(
+            "vision_token_indices",
+            ValueSource::ImageFeatureIndex,
+            InputIndexing::PackedToken,
+            0,
+            0,
+        ),
+    ] {
+        let mut bad_cfg = cfg.clone();
+        let mut bad_m = m.clone();
+        let g = bad_cfg
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == packed_graph.name)
+            .unwrap();
+        g.inputs.push(bad_binding.clone());
+        let buf = bad_m
+            .buffers
+            .iter()
+            .find(|b| b.name == bad_binding.buffer)
+            .unwrap()
+            .clone();
+        bad_m
+            .graphs
+            .iter_mut()
+            .find(|g| g.name == packed_graph.name)
+            .unwrap()
+            .input_bindings
+            .push(crate::execution::InputBinding {
+                buffer_name: buf.name,
+                host_offset: 0,
+                nbytes: buf.nbytes,
+            });
+        assert!(
+            Inputs::new(&bad_cfg, &bad_m).is_err(),
+            "expected {:?} on B>=2 packed prefill to be rejected",
+            bad_binding.source
+        );
+    }
+
+    // Reject P > prefill_chunk_size in catalog::validate.
+    {
+        let mut over_m = m.clone();
+        over_m
+            .graphs
+            .iter_mut()
+            .find(|g| g.name == packed_graph.name)
+            .unwrap()
+            .packed_token_capacity = 576;
+        assert!(catalog::validate(&cfg, &over_m).is_err());
+    }
+
+    // Pack 3 active lanes (finishing 64, continuing 100/200, finishing 32) + 1 inactive row.
+    let mut inputs = Inputs::new(&cfg, &m).unwrap();
+    let mut caps = scheduler_capabilities(&cfg);
+    caps.vision.feature_slots = 4;
+    caps.vision.features_per_request = 16;
+    caps.vision.max_images = 1;
+    caps.vision.patches_per_feature = 4;
+    caps.vision.patch_capacities = vec![4];
+    let mut scheduler = RequestScheduler::new(cfg.identity, cfg.limits, caps).unwrap();
+    scheduler
+        .prefill_graphs(&[cfg.limits.prefill_chunk_size])
+        .unwrap();
+    scheduler
+        .packed_prefill_graphs(&[
+            (GraphKind::TerminalPrefill, 4, 128, 256),
+            (GraphKind::TerminalPrefill, 4, 128, 512),
+        ])
+        .unwrap();
+    scheduler.measured_graph_durations(&m.graphs).unwrap();
+
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    let mut admit = |start_tok: u32, len: usize| {
+        let prompt: Vec<u32> = (start_tok..start_tok + len as u32).collect();
+        let h = scheduler
+            .admit(RequestSpec {
+                prompt: prompt.clone(),
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                tools: false,
+                reasoning_prompt: false,
+            })
+            .unwrap();
+        admissions[h.slot as usize] = Some(Admission {
+            handle: h,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 16,
+            prompt,
+            data: PromptData {
+                positions: (0..len).map(|p| [p as i64; 3]).collect(),
+                vision_token_indices: vec![-1; len],
+                ..Default::default()
+            },
+            grammar_mask: None,
+            grammar_enabled: false,
+            ignore_eos: false,
+            prompt_logprobs: false,
+        });
+        h
+    };
+    let h0 = admit(1000, 64);
+    let h1 = admit(2000, 200);
+    let h2 = admit(3000, 32);
+    let h3 = admit(4000, 128);
+    drop(admit);
+
+    let step = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::TerminalPrefill,
+        batch_capacity: 4,
+        token_capacity: 128,
+        packed_token_capacity: 512,
+        mixed: None,
+        lanes: vec![
+            crate::scheduler::ScheduledLane { request: h0, start_position: 0, tokens: 64 },
+            crate::scheduler::ScheduledLane { request: h1, start_position: 0, tokens: 100 },
+            crate::scheduler::ScheduledLane { request: h2, start_position: 0, tokens: 32 },
+        ],
+        requires_feedback: true,
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &step, &admissions).unwrap();
+    let ups = inputs.uploads();
+    let read_i32 = |name: &str| -> Vec<i32> {
+        ups.iter()
+            .find(|u| u.buffer == name)
+            .unwrap()
+            .bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    let read_i64 = |name: &str| -> Vec<i64> {
+        let mut out = Vec::new();
+        for u in ups.iter().filter(|u| u.buffer == name) {
+            out.extend(
+                u.bytes
+                    .chunks_exact(8)
+                    .map(|c| i64::from_le_bytes(c.try_into().unwrap())),
+            );
+        }
+        out
+    };
+    assert_eq!(read_i32("live_rows"), vec![3]);
+    assert_eq!(read_i32("query_lengths"), vec![64, 100, 32, 0]);
+    assert_eq!(read_i32("sample_enabled"), vec![1, 0, 1, 0]);
+    assert_eq!(
+        read_i32("row_slot_ids"),
+        vec![h0.slot as i32, h1.slot as i32, h2.slot as i32, -1]
+    );
+    let expected_tokens: Vec<i64> = (1000i64..1064)
+        .chain(2000i64..2100)
+        .chain(3000i64..3032)
+        .collect();
+    assert_eq!(read_i64("token_ids"), expected_tokens);
+
+    // Reject a lane exceeding W_req (128).
+    let mut bad_lane = step.clone();
+    bad_lane.lanes[1].tokens = 129;
+    assert!(pack_inputs(&mut inputs, &cfg, &scheduler, &bad_lane, &admissions).is_err());
+
+    // Reject aggregate packed tokens exceeding P (256) even when every lane fits W_req (128).
+    let over_p = crate::scheduler::ScheduledStep {
+        packed_token_capacity: 256,
+        lanes: vec![
+            crate::scheduler::ScheduledLane { request: h0, start_position: 0, tokens: 64 },
+            crate::scheduler::ScheduledLane { request: h1, start_position: 0, tokens: 128 },
+            crate::scheduler::ScheduledLane { request: h3, start_position: 0, tokens: 128 },
+        ],
+        ..step.clone()
+    };
+    over_p
+        .validate_mixed()
+        .expect_err("packed prefill must enforce aggregate packed token capacity");
+    let err = pack_inputs(&mut inputs, &cfg, &scheduler, &over_p, &admissions)
+        .expect_err("packed prefill must enforce aggregate packed token capacity");
+    assert!(
+        err.to_string()
+            .contains("packed prefill lanes exceed their captured geometry"),
+        "unexpected error: {err}"
+    );
+
+    // Reject an image-conditioned lane submitted to a B >= 2 packed prefill graph.
+    scheduler.set_vision_images(h2, &[4]).unwrap();
+    let err = pack_inputs(&mut inputs, &cfg, &scheduler, &step, &admissions)
+        .expect_err("packed prefill must reject image-conditioned lanes");
+    assert!(
+        err.to_string()
+            .contains("packed prefill graph does not support image-conditioned lanes"),
+        "unexpected error: {err}"
+    );
 }

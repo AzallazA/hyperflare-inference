@@ -8,6 +8,7 @@
 
 mod lazy_graphs;
 mod manifest;
+pub(crate) use manifest::valid_packed_prefill_geometry;
 mod parallel;
 mod rank_stream;
 mod ranks;

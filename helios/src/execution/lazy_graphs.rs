@@ -472,7 +472,7 @@ pub(crate) fn select_deferred_graphs<'a>(
     let pick_largest_base = |kind: &str| {
         graphs
             .iter()
-            .filter(|g| g.kind == kind && !excluded.contains(g.name))
+            .filter(|g| g.kind == kind && g.batch_capacity == 1 && !excluded.contains(g.name))
             .max_by(|a, b| {
                 a.token_capacity
                     .cmp(&b.token_capacity)
@@ -490,13 +490,14 @@ pub(crate) fn select_deferred_graphs<'a>(
     } else {
         None
     };
-    // Wave 31.2 (4B-1) / Wave 31.3: Also keep base non-terminal `prefill` graphs with
-    // `token_capacity <= EAGER_TINY_PREFILL_MAX_TOKENS` (64, e.g. `prefill16`, `prefill32`,
-    // `prefill64`, excluding `-split-ctx` variants and `scored_prefill`/`terminal_prefill`)
-    // pinned eager alongside `pinned_prefill`.
+    // Wave 31.2 (4B-1) / Wave 31.3 / Wave 31.5: Also keep solo (`batch_capacity == 1`) base
+    // non-terminal `prefill` graphs with `token_capacity <= EAGER_TINY_PREFILL_MAX_TOKENS` (64,
+    // e.g. `prefill16`, `prefill32`, `prefill64`, excluding `-split-ctx` variants and
+    // `scored_prefill`/`terminal_prefill`/packed `B >= 2`) pinned eager alongside `pinned_prefill`.
     let is_pinned_tiny_prefill = |g: &LazyGraphSpec<'a>| {
         eager_terminal_prefill
             && g.kind == "prefill"
+            && g.batch_capacity == 1
             && g.token_capacity <= EAGER_TINY_PREFILL_MAX_TOKENS
             && crate::model::catalog::context_variant(g.name).is_none()
     };
@@ -2305,5 +2306,58 @@ mod tests {
         panicking.retire(2).unwrap();
         panicking.shutdown().unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn packed_prefill_graphs_are_never_pinned_eager_even_when_width_is_tiny() {
+        let specs = [
+            LazyGraphSpec {
+                name: "prefill64",
+                kind: "prefill",
+                batch_capacity: 1,
+                token_capacity: 64,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "prefill4096",
+                kind: "prefill",
+                batch_capacity: 1,
+                token_capacity: 4096,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "prefill_packed_b8_w64_p512",
+                kind: "prefill",
+                batch_capacity: 8,
+                token_capacity: 64,
+                packed_token_capacity: 512,
+                draft_tokens: 0,
+            },
+            LazyGraphSpec {
+                name: "terminal_prefill_packed_b8_w128_p1024",
+                kind: "terminal_prefill",
+                batch_capacity: 8,
+                token_capacity: 128,
+                packed_token_capacity: 1024,
+                draft_tokens: 0,
+            },
+        ];
+        let selection = select_deferred_graphs(
+            &specs,
+            &HashSet::new(),
+            true,
+            true,
+            LazySpecPolicy::HotOnly,
+        );
+        // Solo tiny `prefill64` and largest solo `prefill4096` remain pinned eager.
+        assert!(!selection.prefill.contains("prefill64"));
+        assert!(!selection.prefill.contains("prefill4096"));
+        // Packed `B >= 2` graphs must ALWAYS be deferred into `selection.prefill`, never pinned eager.
+        assert!(selection.prefill.contains("prefill_packed_b8_w64_p512"));
+        assert!(selection
+            .prefill
+            .contains("terminal_prefill_packed_b8_w128_p1024"));
     }
 }

@@ -900,7 +900,7 @@ struct Pending {
     prompt_rows: usize,
     fence: Fence,
     graph_index: usize,
-    grammar: bool,
+    blocks_following: bool,
     dispatched: Instant,
     queued: bool,
     cold_graph_build: bool,
@@ -1476,7 +1476,7 @@ impl GraphExecutor {
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .any(|pending| pending.grammar)
+                .any(|pending| pending.blocks_following)
             && (!grammar_constrained
                 || resources.frames.iter().all(|frame| frame.pending.is_none()))
     }
@@ -1588,6 +1588,68 @@ impl GraphExecutor {
         })
     }
 
+    fn pending_all_non_feedback_prefill(&self) -> bool {
+        let Some(resources) = &self.resources else {
+            return false;
+        };
+        resources
+            .frames
+            .iter()
+            .filter_map(|frame| frame.pending.as_ref())
+            .all(|pending| {
+                !pending.blocks_following
+                    && self.manifest.graphs[pending.graph_index].kind == GraphKind::Prefill
+            })
+    }
+
+    fn pending_all_non_feedback_pipelining(&self) -> bool {
+        let Some(resources) = &self.resources else {
+            return false;
+        };
+        resources
+            .frames
+            .iter()
+            .filter_map(|frame| frame.pending.as_ref())
+            .all(|pending| {
+                !pending.blocks_following
+                    && self.manifest.graphs[pending.graph_index].kind.pipelines()
+            })
+    }
+
+    fn submission_step_constraints(
+        &self,
+        graph_index: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<(bool, bool)> {
+        let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
+            Error::execution(ExecutionError::State, "graph index out of range")
+        })?;
+        let blocks_following = blocks_following || !graph.kind.pipelines();
+        let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
+            graph.kind,
+            requires_empty_queue,
+            blocks_following,
+            self.pending_all_non_feedback_prefill(),
+            self.pending_all_non_feedback_pipelining(),
+        );
+        Ok((must_be_empty, blocks_following))
+    }
+
+    pub(crate) fn can_submit_step(
+        &self,
+        graph_index: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        let Ok((must_be_empty, _)) =
+            self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)
+        else {
+            return false;
+        };
+        self.can_submit(must_be_empty)
+    }
+
     /// Validate a coordinated submission without touching CUDA or advancing its fence.
     pub(super) fn validate_submission(
         &mut self,
@@ -1596,10 +1658,29 @@ impl GraphExecutor {
         cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
+        let requires_empty_queue = grammar
+            || !self
+                .manifest
+                .graphs
+                .get(graph)
+                .is_some_and(|g| g.kind.pipelines());
+        self.validate_submission_step(graph, uploads, cleared_pages, requires_empty_queue, grammar)
+    }
+
+    pub(super) fn validate_submission_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
         validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
         validate_cleared_pages(&self.manifest, cleared_pages)?;
-        if !self.can_submit(grammar || self.manifest.graphs[graph].kind.requires_empty_queue()) {
+        let (must_be_empty, _) =
+            self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
+        if !self.can_submit(must_be_empty) {
             return Ok(None);
         }
         if let Some(host_embed) = self
@@ -1609,7 +1690,8 @@ impl GraphExecutor {
         {
             host_embed.validate(fence.0, graph)?;
         }
-        if crate::engram::consumes(self.manifest.graphs[graph].kind) {
+        let kind = self.manifest.graphs[graph].kind;
+        if crate::engram::consumes(kind) {
             if let Some(engram) = self.resources.as_ref().and_then(|resources| resources.engram.as_ref()) {
                 engram.validate(fence.0, self.manifest.graphs[graph].packed_tokens(), uploads)?;
             }
@@ -1639,7 +1721,39 @@ impl GraphExecutor {
         cleared_pages: &[PageId],
         grammar_constrained: bool,
     ) -> Result<Option<Fence>> {
-        self.submit_inner(graph_index, uploads, cleared_pages, grammar_constrained, true)
+        let requires_empty_queue = grammar_constrained
+            || !self
+                .manifest
+                .graphs
+                .get(graph_index)
+                .is_some_and(|g| g.kind.pipelines());
+        self.submit_step(
+            graph_index,
+            uploads,
+            cleared_pages,
+            requires_empty_queue,
+            grammar_constrained,
+        )
+    }
+
+    /// Submit a graph separating whether it requires an empty queue ahead of it from
+    /// whether it blocks following submissions until completion.
+    pub(crate) fn submit_step(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        self.submit_inner(
+            graph_index,
+            uploads,
+            cleared_pages,
+            requires_empty_queue,
+            blocks_following,
+            true,
+        )
     }
 
     /// Submit a step that was already validated by [`Self::validate_submission`] on the same
@@ -1652,7 +1766,37 @@ impl GraphExecutor {
         cleared_pages: &[PageId],
         grammar_constrained: bool,
     ) -> Result<Option<Fence>> {
-        self.submit_inner(graph_index, uploads, cleared_pages, grammar_constrained, false)
+        let requires_empty_queue = grammar_constrained
+            || !self
+                .manifest
+                .graphs
+                .get(graph_index)
+                .is_some_and(|g| g.kind.pipelines());
+        self.submit_prepared_step(
+            graph_index,
+            uploads,
+            cleared_pages,
+            requires_empty_queue,
+            grammar_constrained,
+        )
+    }
+
+    pub(super) fn submit_prepared_step(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        self.submit_inner(
+            graph_index,
+            uploads,
+            cleared_pages,
+            requires_empty_queue,
+            blocks_following,
+            false,
+        )
     }
 
     fn submit_inner(
@@ -1660,7 +1804,8 @@ impl GraphExecutor {
         graph_index: usize,
         uploads: &[Upload<'_>],
         cleared_pages: &[PageId],
-        grammar_constrained: bool,
+        requires_empty_queue: bool,
+        blocks_following: bool,
         validate_engram: bool,
     ) -> Result<Option<Fence>> {
         if let Some(error) = &self.poison {
@@ -1676,16 +1821,13 @@ impl GraphExecutor {
                 "startup tuning has not completed",
             ));
         }
+        let (must_be_empty, blocks_following) =
+            self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
         let resources = self
             .resources
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
-        let graph =
-            self.manifest.graphs.get(graph_index).ok_or_else(|| {
-                Error::execution(ExecutionError::State, "graph index out of range")
-            })?;
-        let requires_empty = grammar_constrained || graph.kind.requires_empty_queue();
-        let blocks_following = grammar_constrained || graph.kind.blocks_following();
+        let graph = &self.manifest.graphs[graph_index];
         let mut resolved = validate_uploads(
             &self.manifest,
             graph_index,
@@ -1693,12 +1835,12 @@ impl GraphExecutor {
             &mut self.resolved_uploads,
         )?;
         validate_cleared_pages(&self.manifest, cleared_pages)?;
-        if (resources.frames.iter().any(|frame| frame.pending.is_some()) && requires_empty)
+        if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
             || resources
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .any(|pending| pending.grammar)
+                .any(|pending| pending.blocks_following)
         {
             return Ok(None);
         }
@@ -1749,7 +1891,7 @@ impl GraphExecutor {
             prompt_rows,
             fence,
             graph_index,
-            grammar: blocks_following,
+            blocks_following,
             dispatched,
             queued,
             cold_graph_build: false,

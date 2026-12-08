@@ -11,6 +11,7 @@ use super::*;
 #[cfg(test)]
 thread_local! {
     pub(super) static STORAGE_SIMULATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SNAPSHOT_POOL_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Reusable scratch buffers for read-only backing and snapshot-fit projections.
@@ -62,12 +63,310 @@ fn fill_projection_prefixes(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SnapshotQuote {
     pub(super) snapshots: Vec<SnapshotId>,
-    victims: Vec<CheckpointId>,
+    pub(super) victims: Vec<CheckpointId>,
     planned_rows: usize,
     witness: Vec<SnapshotId>,
     keep_pages: usize,
     rank: crate::cache::RetentionRank,
     protected_token_budget: Option<u64>,
+}
+
+/// Read-only snapshot-pool simulation that advances across lanes of one step so
+/// multi-lane prefill plans quote disjoint snapshots and account for cumulative
+/// evictions and aliased backing pages without mutating scheduler state.
+#[derive(Clone)]
+pub(super) struct SnapshotQuotePool<'a> {
+    scheduler: &'a RequestScheduler,
+    cache: PrefixCheckpointCache,
+    backing: Vec<bool>,
+    available_pages: usize,
+    free_snapshots: BTreeSet<SnapshotId>,
+    refs: Vec<u32>,
+}
+
+impl<'a> SnapshotQuotePool<'a> {
+    pub(super) fn free_snapshot_count(&self) -> usize {
+        self.free_snapshots.len()
+    }
+
+    pub(super) fn quote_snapshots(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+    ) -> Option<SnapshotQuote> {
+        self.quote_snapshots_preserving_with_budget(rows, rows, keep_pages, rank, None)
+    }
+
+    pub(super) fn quote_snapshots_preserving_with_budget(
+        &self,
+        rows: usize,
+        planned_rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+    ) -> Option<SnapshotQuote> {
+        if rows > planned_rows {
+            return None;
+        }
+        if rows == planned_rows {
+            return self.quote_or_simulate(rows, keep_pages, rank, protected_token_budget, None);
+        }
+        let future = self.quote_or_simulate(
+            planned_rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            None,
+        )?;
+        let candidates = future.snapshots.iter().copied().collect();
+        let mut current = self.quote_or_simulate(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            Some(&candidates),
+        )?;
+        current.planned_rows = planned_rows;
+        current.witness = future.snapshots;
+        Some(current)
+    }
+
+    /// Read-only zero-eviction fast path: select snapshots directly from the current pool
+    /// state without cloning the pool when enough free snapshots and backing pages exist.
+    fn try_select_immediate(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        let keep_pages = keep_pages.max(self.scheduler.decode_growth_pages());
+        let candidates =
+            allowed.map(|allowed| self.free_snapshots.intersection(allowed).copied().collect());
+        let active_candidates = candidates.as_ref().unwrap_or(&self.free_snapshots);
+        if self.available_pages < keep_pages || active_candidates.len() < rows {
+            return None;
+        }
+        let snapshots = select_snapshots(
+            &self.backing,
+            &self.refs,
+            &self.scheduler.snapshot_pages,
+            active_candidates,
+            keep_pages,
+            rows,
+        )?;
+        Some(SnapshotQuote {
+            witness: snapshots.clone(),
+            snapshots,
+            victims: Vec::new(),
+            planned_rows: rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+        })
+    }
+
+    fn quote_or_simulate(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        if let Some(quote) =
+            self.try_select_immediate(rows, keep_pages, rank, protected_token_budget, allowed)
+        {
+            return Some(quote);
+        }
+        if self
+            .cache
+            .evictable_snapshots(Some(rank), true, protected_token_budget)
+            .next()
+            .is_none()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        SNAPSHOT_POOL_CLONES.set(SNAPSHOT_POOL_CLONES.get() + 1);
+        self.clone().simulate_quote_after_check(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            allowed,
+            true,
+        )
+    }
+
+    pub(super) fn apply_quote(&mut self, quote: &SnapshotQuote) {
+        for &id in &quote.victims {
+            let _ = self.cache.evict_checkpoint(id);
+        }
+        if let Ok(update) = self.cache.advance_completed(self.scheduler.completed) {
+            self.release_reusable(update.reusable);
+        }
+        for &id in &quote.snapshots {
+            assert!(self.free_snapshots.remove(&id));
+            if let Some(range) = self.scheduler.snapshot_pages.get(id.0 as usize) {
+                for page in range.clone() {
+                    if let Some(slot) = self.backing.get_mut(page as usize)
+                        && *slot
+                    {
+                        *slot = false;
+                        self.available_pages -= 1;
+                    }
+                    self.refs[page as usize] += 1;
+                }
+            }
+        }
+    }
+
+    fn release_reusable(&mut self, reusable: crate::cache::ReclaimedResources) {
+        // Eviction only ever returns pages, so the array and free count stay exact
+        // and no per-round rescan of `backing` is needed.
+        for page in reusable.pages {
+            if let Some(slot) = self.backing.get_mut(page.0 as usize)
+                && !*slot
+            {
+                *slot = true;
+                self.available_pages += 1;
+            }
+        }
+        for snapshot in reusable.snapshots {
+            self.free_snapshots.insert(snapshot);
+            if let Some(range) = self.scheduler.snapshot_pages.get(snapshot.0 as usize) {
+                for page in range.clone() {
+                    self.refs[page as usize] -= 1;
+                    if self.refs[page as usize] == 0
+                        && let Some(slot) = self.backing.get_mut(page as usize)
+                        && !*slot
+                    {
+                        *slot = true;
+                        self.available_pages += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn simulate_quote_after_check(
+        mut self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+        already_checked_immediate: bool,
+    ) -> Option<SnapshotQuote> {
+        #[cfg(test)]
+        STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get() + 1);
+        let scheduler = self.scheduler;
+        let keep_pages = keep_pages.max(scheduler.decode_growth_pages());
+        let mut victims = Vec::new();
+        let mut remaining_budget = protected_token_budget;
+        let mut scratch = scheduler.freeable_prefix_scratch.borrow_mut();
+        let mut prefix_state: Option<bool> = None;
+        let mut check_now = !already_checked_immediate;
+        loop {
+            if check_now
+                && let Some(mut quote) = self.try_select_immediate(
+                    rows,
+                    keep_pages,
+                    rank,
+                    protected_token_budget,
+                    allowed,
+                )
+            {
+                quote.victims = victims;
+                return Some(quote);
+            }
+            check_now = true;
+            let page_pressure =
+                !scheduler.snapshot_pages.is_empty() && self.available_pages < keep_pages;
+            let (id, spent) = if page_pressure {
+                let has_prefix = match prefix_state {
+                    Some(has_prefix) => has_prefix,
+                    None => {
+                        let evictable_count = self
+                            .cache
+                            .evictable_snapshots(Some(rank), true, remaining_budget)
+                            .count();
+                        if evictable_count == 0 {
+                            return None;
+                        }
+                        let total_owned = (scheduler.limits.snapshots as usize)
+                            .saturating_sub(self.free_snapshots.len());
+                        let built = fill_freeable_page_prefix(
+                            &mut scratch,
+                            &scheduler.snapshot_pages,
+                            &self.refs,
+                            total_owned,
+                            evictable_count,
+                            self.cache
+                                .evictable_snapshots(Some(rank), true, remaining_budget),
+                            0,
+                            std::iter::empty(),
+                        );
+                        prefix_state = Some(built);
+                        built
+                    }
+                };
+                let freeable_prefix = has_prefix.then_some(scratch.as_slice());
+                self.cache.eviction_candidate_with_priority(
+                    Some(rank),
+                    true,
+                    remaining_budget,
+                    |node, role_preserving| {
+                        page_pressure_victim_priority(
+                            &scheduler.snapshot_pages,
+                            freeable_prefix,
+                            node,
+                            role_preserving,
+                        )
+                    },
+                )?
+            } else {
+                self.cache
+                    .eviction_candidate_within_budget(Some(rank), true, remaining_budget)?
+            };
+            let (evicted_snapshot, invalidates_prefix) = {
+                let node = self.cache.checkpoint(id).ok()?;
+                let parent_count = node
+                    .parent()
+                    .and_then(|parent| self.cache.checkpoint(parent).ok())
+                    .map_or(0, |parent| parent.child_count());
+                let child_evictable = node
+                    .only_child()
+                    .and_then(|child| self.cache.checkpoint(child).ok())
+                    .is_some_and(|child| child.pin_count() == 0 && child.ready());
+                let invalidates = (node.child_count() == 0 && parent_count == 2)
+                    || (remaining_budget.is_some()
+                        && (spent > 0
+                            || (node.child_count() != 0 && child_evictable)
+                            || (node.child_count() == 0 && parent_count == 1)));
+                (node.snapshot(), invalidates)
+            };
+            if invalidates_prefix {
+                prefix_state = None;
+            }
+            if let Some(budget) = remaining_budget.as_mut() {
+                *budget = budget.saturating_sub(spent);
+            }
+            self.cache.evict_checkpoint(id).ok()?;
+            victims.push(id);
+            let update = self.cache.advance_completed(scheduler.completed).ok()?;
+            if !update.published.is_empty()
+                || update.reusable.snapshots.len() != 1
+                || update.reusable.snapshots[0] != evicted_snapshot
+            {
+                prefix_state = None;
+            }
+            self.release_reusable(update.reusable);
+        }
+    }
 }
 
 // Counts pages visited by select_snapshots; read only by the work-bound test.
@@ -345,7 +644,7 @@ impl RequestScheduler {
         .and_then(|ids| ids.first().copied())
     }
 
-    fn reserve_snapshot_id(&mut self, id: SnapshotId) {
+    pub(super) fn reserve_snapshot_id(&mut self, id: SnapshotId) {
         assert!(self.free_snapshots.remove(&id));
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
             for page in range.clone() {
@@ -400,6 +699,17 @@ impl RequestScheduler {
         self.quote_snapshots_preserving_with_budget(rows, planned_rows, keep_pages, rank, None)
     }
 
+    pub(super) fn snapshot_quote_pool(&self) -> SnapshotQuotePool<'_> {
+        SnapshotQuotePool {
+            scheduler: self,
+            cache: self.cache.clone(),
+            backing: self.free_backing(),
+            available_pages: self.free_pages.len(),
+            free_snapshots: self.free_snapshots.clone(),
+            refs: self.page_snapshot_refs.clone(),
+        }
+    }
+
     pub(super) fn quote_snapshots_preserving_with_budget(
         &self,
         rows: usize,
@@ -451,8 +761,8 @@ impl RequestScheduler {
         #[cfg(test)]
         STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get() + 1);
         let keep_pages = keep_pages.max(self.decode_growth_pages());
-        let mut backing = self.free_backing();
-        let mut available_pages = self.free_pages.len();
+        let backing = self.free_backing();
+        let available_pages = self.free_pages.len();
         // Fast path: check zero-eviction selection against `&self` BEFORE cloning
         // `self.cache`, `self.free_snapshots`, and `self.page_snapshot_refs`.
         let initial_candidates =
@@ -479,149 +789,25 @@ impl RequestScheduler {
                 protected_token_budget,
             });
         }
-        let mut cache = self.cache.clone();
-        let mut free_snapshots = self.free_snapshots.clone();
-        let mut refs = self.page_snapshot_refs.clone();
-        let mut victims = Vec::new();
-        let mut remaining_budget = protected_token_budget;
-        let mut scratch = self.freeable_prefix_scratch.borrow_mut();
-        let mut prefix_state: Option<bool> = None;
-        loop {
-            let page_pressure = !self.snapshot_pages.is_empty() && available_pages < keep_pages;
-            let (id, spent) = if page_pressure {
-                let has_prefix = match prefix_state {
-                    Some(has_prefix) => has_prefix,
-                    None => {
-                        let evictable_count = cache
-                            .evictable_snapshots(Some(rank), true, remaining_budget)
-                            .count();
-                        if evictable_count == 0 {
-                            return None;
-                        }
-                        let total_owned =
-                            (self.limits.snapshots as usize).saturating_sub(free_snapshots.len());
-                        let built = fill_freeable_page_prefix(
-                            &mut scratch,
-                            &self.snapshot_pages,
-                            &refs,
-                            total_owned,
-                            evictable_count,
-                            cache.evictable_snapshots(Some(rank), true, remaining_budget),
-                            0,
-                            std::iter::empty(),
-                        );
-                        prefix_state = Some(built);
-                        built
-                    }
-                };
-                let freeable_prefix = has_prefix.then_some(scratch.as_slice());
-                cache.eviction_candidate_with_priority(
-                    Some(rank),
-                    true,
-                    remaining_budget,
-                    |node, role_preserving| {
-                        page_pressure_victim_priority(
-                            &self.snapshot_pages,
-                            freeable_prefix,
-                            node,
-                            role_preserving,
-                        )
-                    },
-                )?
-            } else {
-                cache.eviction_candidate_within_budget(Some(rank), true, remaining_budget)?
-            };
-            let (evicted_snapshot, invalidates_prefix) = {
-                let node = cache.checkpoint(id).ok()?;
-                let parent_count = node
-                    .parent()
-                    .and_then(|parent| cache.checkpoint(parent).ok())
-                    .map_or(0, |parent| parent.child_count());
-                let child_evictable = node
-                    .only_child()
-                    .and_then(|child| cache.checkpoint(child).ok())
-                    .is_some_and(|child| child.pin_count() == 0 && child.ready());
-                // Retiring an already-evictable victim never changes blocked snapshot refs
-                // unless another checkpoint enters or leaves the evictable set:
-                // - Leaf retirement lowering a parent's child_count from 2 -> 1 can make
-                //   the parent newly evictable.
-                // - Under a protected-token budget, spending budget, turning a 1-child
-                //   parent into a leaf, or compacting into an already-evictable child
-                //   can alter other checkpoints' budget eligibility (compacting above a
-                //   pinned/unready child leaves that child non-evictable).
-                let invalidates = (node.child_count() == 0 && parent_count == 2)
-                    || (remaining_budget.is_some()
-                        && (spent > 0
-                            || (node.child_count() != 0 && child_evictable)
-                            || (node.child_count() == 0 && parent_count == 1)));
-                (node.snapshot(), invalidates)
-            };
-            if invalidates_prefix {
-                prefix_state = None;
-            }
-            if let Some(budget) = remaining_budget.as_mut() {
-                *budget = budget.saturating_sub(spent);
-            }
-            cache.evict_checkpoint(id).ok()?;
-            victims.push(id);
-            let update = cache.advance_completed(self.completed).ok()?;
-            if !update.published.is_empty()
-                || update.reusable.snapshots.len() != 1
-                || update.reusable.snapshots[0] != evicted_snapshot
-            {
-                prefix_state = None;
-            }
-            let reusable = update.reusable;
-            // Eviction only ever returns pages, so the array and free count stay exact
-            // and no per-round rescan of `backing` is needed.
-            for page in reusable.pages {
-                if let Some(slot) = backing.get_mut(page.0 as usize)
-                    && !*slot
-                {
-                    *slot = true;
-                    available_pages += 1;
-                }
-            }
-            for snapshot in reusable.snapshots {
-                free_snapshots.insert(snapshot);
-                if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
-                    for page in range.clone() {
-                        refs[page as usize] -= 1;
-                        if refs[page as usize] == 0
-                            && let Some(slot) = backing.get_mut(page as usize)
-                            && !*slot
-                        {
-                            *slot = true;
-                            available_pages += 1;
-                        }
-                    }
-                }
-            }
-            let candidates =
-                allowed.map(|allowed| free_snapshots.intersection(allowed).copied().collect());
-            let active_candidates = candidates.as_ref().unwrap_or(&free_snapshots);
-            if available_pages >= keep_pages
-                && active_candidates.len() >= rows
-                && let Some(snapshots) = select_snapshots(
-                    &backing,
-                    &refs,
-                    &self.snapshot_pages,
-                    active_candidates,
-                    keep_pages,
-                    rows,
-                )
-            {
-                return Some(SnapshotQuote {
-                    witness: snapshots.clone(),
-                    snapshots,
-                    victims,
-                    planned_rows: rows,
-                    keep_pages,
-                    rank,
-                    protected_token_budget,
-                });
-            }
-        }
+        let pool = SnapshotQuotePool {
+            scheduler: self,
+            cache: self.cache.clone(),
+            backing,
+            available_pages,
+            free_snapshots: self.free_snapshots.clone(),
+            refs: self.page_snapshot_refs.clone(),
+        };
+        // Avoid double-counting `STORAGE_SIMULATIONS` (already incremented above).
+        #[cfg(test)]
+        STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get().saturating_sub(1));
+        pool.simulate_quote_after_check(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            allowed,
+            true,
+        )
     }
 
     /// `backing[page]` is true exactly where the free set holds that id. Filling from the

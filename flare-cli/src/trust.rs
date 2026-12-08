@@ -15,7 +15,14 @@ pub fn load(
     progress: &mut flare_helios::startup::StartupProgress,
     origin: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
-    load_with(root, args, progress, origin, true)
+    load_with(
+        root,
+        args,
+        progress,
+        origin,
+        true,
+        !cfg!(test) && io::stdin().is_terminal() && io::stderr().is_terminal(),
+    )
 }
 pub fn load_metadata(
     root: &Path,
@@ -23,7 +30,14 @@ pub fn load_metadata(
     progress: &mut flare_helios::startup::StartupProgress,
     origin: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
-    load_with(root, args, progress, origin, false)
+    load_with(
+        root,
+        args,
+        progress,
+        origin,
+        false,
+        !cfg!(test) && io::stdin().is_terminal() && io::stderr().is_terminal(),
+    )
 }
 fn load_with(
     root: &Path,
@@ -31,6 +45,7 @@ fn load_with(
     progress: &mut flare_helios::startup::StartupProgress,
     origin: Option<&str>,
     verify_payloads: bool,
+    interactive: bool,
 ) -> Result<(AuthorizedCore, Publisher)> {
     if args.hub.tensor_parallel.len() > 1 {
         return Err(
@@ -96,7 +111,7 @@ fn load_with(
     } else if let Some(owner) = explicit {
         owner
     } else {
-        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        if !interactive {
             return Err("unattended first use requires --dangerously-approve-key FINGERPRINT --dangerously-accept-publisher NAMESPACE".into());
         }
         let namespace = &disclosure.namespace;
@@ -456,5 +471,34 @@ mod tests {
         assert!(acceptance_line(&b"example-publisher"[..]).is_err());
         assert!(acceptance_line([vec![b'x'; 256], vec![b'\n']].concat().as_slice()).is_err());
         assert!(acceptance_line(&b""[..]).is_err());
+    }
+
+    #[test]
+    fn test_load_rejects_unapproved_key_without_prompting_on_tty() {
+        use clap::Parser as _;
+        let temp = tempfile::tempdir().unwrap();
+        let (core, profile_path, _, _) = crate::hub::tests::signed_payload_fixture(temp.path());
+        let trust_store = temp.path().join("trust.toml");
+        let argv = vec![
+            "flare".to_owned(),
+            "run".to_owned(),
+            core.display().to_string(),
+            "--publisher-keys".to_owned(),
+            profile_path.display().to_string(),
+            "--trust-store".to_owned(),
+            trust_store.display().to_string(),
+            "--offline".to_owned(),
+        ];
+        let run = match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+            crate::cli::Command::Run(run) => *run,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        let mut progress = flare_helios::startup::StartupProgress::silent();
+        let err = load(&core, &run, &mut progress, None)
+            .err()
+            .expect("unapproved first use must fail without interactive prompt")
+            .to_string();
+        assert!(err.contains("unattended first use requires"), "{err}");
+        assert!(!trust_store.exists());
     }
 }

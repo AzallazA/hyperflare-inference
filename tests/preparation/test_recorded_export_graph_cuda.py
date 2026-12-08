@@ -28,7 +28,7 @@ def check_export(tmp_path):
     from ignition.preparation.execution import GraphSignature, PreparedExecution, TuningGraph
     from ignition.preparation.module_images import ModuleImages
     from ignition.preparation.core_file import read_sources
-    from ignition.preparation.core_storage import CoreStorage
+    from ignition.preparation.core_storage import CoreStorage, _pool_memory_snapshot
     from ignition.preparation.runtime_core import (
         Allocation, RuntimeCore, capture_graph, instantiate_graph,
     )
@@ -55,10 +55,10 @@ def check_export(tmp_path):
             assert graph._keep_graph
             assert storage.graph_pool.use_count() >= 1
             before = [(segment["address"], segment["total_size"])
-                      for segment in storage.graph_pool.snapshot(include_traces=False)]
+                      for segment in _pool_memory_snapshot(storage.device, storage.graph_pool.id)]
             torch.cuda.empty_cache()
             assert before == [(segment["address"], segment["total_size"])
-                              for segment in storage.graph_pool.snapshot(include_traces=False)]
+                              for segment in _pool_memory_snapshot(storage.device, storage.graph_pool.id)]
             tuner = capture_graph(retain_graphs=True)
             with torch.cuda.graph(tuner, pool=storage.graph_pool.id, stream=stream):
                 selector.fill_(1)
@@ -77,7 +77,7 @@ def check_export(tmp_path):
             allocations = [Allocation(name, tensor.data_ptr(), tensor.nbytes)
                            for name, tensor in buffers.items()]
             allocations.extend(Allocation(f"graph-pool-{index}", segment["address"], segment["total_size"])
-                for index, segment in enumerate(storage.graph_pool.snapshot(include_traces=False)))
+                for index, segment in enumerate(_pool_memory_snapshot(storage.device, storage.graph_pool.id)))
             package = RuntimeCore(allocations=allocations, modules={}, kernels=(),
                 recorder=images.native, owners=(bundle, storage))
             package.write(path, bundle.graphs, execution=manifest, sources=True)

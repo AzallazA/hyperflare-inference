@@ -160,14 +160,15 @@ def test_flat_pool_compaction_beats_greedy_on_long_lived_and_staircase_intervals
     ]
     greedy_total, greedy_assign = memory_planning._pack_flat_pool(blocks, compact=False)
     compact_total, compact_assign = memory_planning._pack_flat_pool(
-        blocks, compact=True, compact_min_bytes=0, compact_budget_s=1.0,
+        blocks, compact=True, compact_min_bytes=0,
     )
     assert len(greedy_assign) == len(blocks)
     assert len(compact_assign) == len(blocks)
+    _assert_zero_aliasing(compact_assign, compact_total)
     assert compact_total < greedy_total, f"expected compaction {compact_total} < greedy {greedy_total}"
     # Verify exact determinism on repeated calls.
     compact_total2, compact_assign2 = memory_planning._pack_flat_pool(
-        blocks, compact=True, compact_min_bytes=0, compact_budget_s=1.0,
+        blocks, compact=True, compact_min_bytes=0,
     )
     assert compact_total2 == compact_total
     assert [off for _, off in compact_assign2] == [off for _, off in compact_assign]
@@ -182,6 +183,15 @@ def test_flat_pool_handles_symbolic_deferred_and_env_toggle(monkeypatch):
     assert memory_planning._pack_flat_pool([_fake_block(1024, 0, 10, earliest=5)]) is None
     assert memory_planning._pack_flat_pool([_fake_block(-256, 0, 10)]) is None
     assert memory_planning._pack_flat_pool([]) == (0, [])
+    # Degenerate point/inverted/non-finite live ranges fall back cleanly without KeyError.
+    assert memory_planning._pack_flat_pool([
+        _fake_block(1024, 5, 5),
+        _fake_block(4096, 0, 10),
+    ]) is None
+    assert memory_planning._pack_flat_pool([_fake_block(1024, 10, 5)]) is None
+    assert memory_planning._pack_flat_pool([
+        _fake_block(1024, float("inf"), float("-inf")),
+    ]) is None
 
     monkeypatch.delenv(memory_planning.FLAT_POOL_COMPACT_SWITCH, raising=False)
     assert memory_planning.flat_pool_compact_enabled() is True
@@ -192,6 +202,71 @@ def test_flat_pool_handles_symbolic_deferred_and_env_toggle(monkeypatch):
     monkeypatch.setenv(memory_planning.FLAT_POOL_COMPACT_SWITCH, "maybe")
     with pytest.raises(ValueError, match=memory_planning.FLAT_POOL_COMPACT_SWITCH):
         memory_planning.flat_pool_compact_enabled()
+
+
+def test_flat_pool_skips_conflict_graph_on_small_and_dense_pools(monkeypatch):
+    def fail_conflict_graph(*args, **kwargs):
+        raise AssertionError("_build_conflict_graph must not run on small or dense pools")
+
+    monkeypatch.setattr(memory_planning, "_build_conflict_graph", fail_conflict_graph)
+    small = [_fake_block(4096, 0, 10), _fake_block(2048, 5, 15), _fake_block(4096, 10, 20)]
+    tot, asgn = memory_planning._pack_flat_pool(small)
+    assert tot == 6144
+    _assert_zero_aliasing(asgn, tot)
+
+    monkeypatch.setattr(memory_planning, "_MAX_CONFLICT_ACTIVE", 4)
+    dense = [_fake_block(1 << 20, 0, 10) for _ in range(6)]
+    tot, asgn = memory_planning._pack_flat_pool(dense, compact=True, compact_min_bytes=0)
+    assert tot == 6 << 20
+    _assert_zero_aliasing(asgn, tot)
+
+
+def test_flat_allocate_groups_packs_combined_pool_by_default(monkeypatch):
+    from torch._inductor import config
+
+    monkeypatch.delenv(memory_planning.FLAT_POOL_SWITCH, raising=False)
+    blocks = [
+        _fake_block(4096, 0, 10),
+        _fake_block(2048, 5, 15),
+        _fake_block(4096, 10, 20),
+    ]
+    for blk in blocks:
+        blk.device = "cuda:0"
+        blk.allocated = False
+        blk.mark_allocated = lambda b=blk: setattr(b, "allocated", True)
+
+    class _Group:
+        def __init__(self, allocation):
+            self.allocation = None
+            self._alloc = allocation
+
+        def make_allocation(self):
+            self.allocation = self._alloc
+
+    class _Pools:
+        def __init__(self):
+            self.device_to_pools = {}
+            self.finalized = False
+
+        def finalize(self):
+            self.finalized = True
+
+    planner = SimpleNamespace(
+        buffer_groups=[_Group(blk) for blk in blocks],
+        pools=_Pools(),
+    )
+    fallback_calls = []
+    monkeypatch.setattr(config, "memory_pool", "combined")
+    memory_planning._flat_allocate_groups(planner, lambda p: fallback_calls.append(p))
+    assert not fallback_calls
+    assert planner.pools.finalized
+    assert all(blk.allocated for blk in blocks)
+    pool = planner.pools.device_to_pools["cuda:0"][0]
+    assert int(pool.root.get_symbolic_size()) == 6144
+
+    monkeypatch.setattr(config, "memory_pool", "intermediates")
+    memory_planning._flat_allocate_groups(planner, lambda p: fallback_calls.append(p))
+    assert fallback_calls == [planner]
 
 
 def test_runtime_patches_identity_reflects_flat_pool_compact_toggle(monkeypatch):
@@ -255,29 +330,26 @@ def test_fc27_1_sub_20_percent_span_wall_stays_floor_pinned_through_stage1_and_s
     nb = [int(b.symbolic_size) for b in blocks]
     beg = [b.live_range.begin for b in blocks]
     end = [b.live_range.end for b in blocks]
-    peak = memory_planning._live_peak_aligned(range(len(blocks)), nb, beg, end, 256)
+    peak, _ = memory_planning._live_peak_and_max_active(range(len(blocks)), nb, beg, end)
 
-    # Build the exact canonical sorted index of b_buf869 inside _pack_flat_pool.
     ordered_blocks = sorted(
         blocks, key=lambda b: (-int(b.symbolic_size), -(b.live_range.end - b.live_range.begin), b.live_range.begin)
     )
     buf869_sorted_idx = next(i for i, b in enumerate(ordered_blocks) if b is b_buf869)
 
-    # Record Stage-1 iterations from starts[0] (init_frac=0.05) while bypassing Stage 2 to verify
-    # Stage 1 never unpins the 8.6%-span buf869 and compacts cleanly down to theoretical peak.
     stage_buf869_offs = []
     orig_pack = memory_planning._greedy_pack_order
 
-    def spy_pack(order, _nb, _nb_al, _adj, _align):
-        tot, offs = orig_pack(order, _nb, _nb_al, _adj, _align)
+    def spy_pack(order, _nb, _nb_al, _adj):
+        tot, offs = orig_pack(order, _nb, _nb_al, _adj)
         stage_buf869_offs.append(offs[buf869_sorted_idx])
         return tot, offs
 
     with monkeypatch.context() as mp:
         mp.setattr(memory_planning, "_greedy_pack_order", spy_pack)
-        mp.setattr(memory_planning, "_balas_taillard_subdag", lambda *a, **k: (None, 1 << 60))
+        mp.setattr(memory_planning, "_balas_taillard_subdag", lambda *a, **k: (None, 1 << 60, 1))
         s1_tot, s1_asgn = memory_planning._pack_flat_pool(
-            blocks, compact=True, compact_min_bytes=0, compact_budget_s=1.5,
+            blocks, compact=True, compact_min_bytes=0,
         )
     _assert_zero_aliasing(s1_asgn, s1_tot)
     s1_offsets = {id(blk): off for blk, off in s1_asgn}
@@ -285,14 +357,12 @@ def test_fc27_1_sub_20_percent_span_wall_stays_floor_pinned_through_stage1_and_s
     assert s1_offsets[id(b_buf869)] == (13 << 20), (
         f"8.6%-span buf869 must stay floor-pinned at 13 MiB, got {s1_offsets[id(b_buf869)] >> 20} MiB"
     )
-    # First 10 calls are Stage 0; every Stage-1 trial from starts[0] (init_frac=0.05) must keep
-    # buf869 strictly floor-pinned at 13 MiB (under the old hardcoded 0.20, iter 0 unpinned it!).
-    assert len(stage_buf869_offs) > 10
-    assert all(off == (13 << 20) for off in stage_buf869_offs[10:20]), (
-        f"Stage 1 unpinned <20%-span buf869: {[o >> 20 for o in stage_buf869_offs[10:20]]}"
+    stage1_offs = stage_buf869_offs[10:]
+    assert len(stage1_offs) >= 1, f"Stage 1 did not execute: total calls={len(stage_buf869_offs)}"
+    assert all(off == (13 << 20) for off in stage1_offs), (
+        f"Stage 1 unpinned <20%-span buf869: {[o >> 20 for o in stage1_offs]}"
     )
 
-    # Verify Stage 2 keeps 8.6%-span floor-pinned buf869 in frozen_set (excluded from BT comp):
     bt_comps = []
     orig_bt = memory_planning._balas_taillard_subdag
 
@@ -300,36 +370,23 @@ def test_fc27_1_sub_20_percent_span_wall_stays_floor_pinned_through_stage1_and_s
         bt_comps.append(list(comp))
         return orig_bt(comp, *args, **kwargs)
 
-    # End-to-end check with full Stage 0 + Stage 1 + Stage 2:
     with monkeypatch.context() as mp:
         mp.setattr(memory_planning, "_balas_taillard_subdag", spy_bt)
         full_tot, full_asgn = memory_planning._pack_flat_pool(
-            blocks, compact=True, compact_min_bytes=0, compact_budget_s=1.5,
+            blocks, compact=True, compact_min_bytes=0,
         )
     _assert_zero_aliasing(full_asgn, full_tot)
     full_offsets = {id(blk): off for blk, off in full_asgn}
     assert full_tot == peak
     assert full_offsets[id(b_buf869)] == (13 << 20)
-    # Also force Stage 2 entry directly (bypassing Stage 1 improvements) to prove frozen_set holds buf869.
-    nb_s = [int(b.symbolic_size) for b in ordered_blocks]
-    beg_s = [b.live_range.begin for b in ordered_blocks]
-    end_s = [b.live_range.end for b in ordered_blocks]
-    adj_s = memory_planning._build_conflict_graph(beg_s, end_s)
+
+    # Exercise Stage 2 directly with deterministic stage1_max_iters=0 (no clock mocking).
     bt_comps.clear()
     with monkeypatch.context() as mp:
         mp.setattr(memory_planning, "_balas_taillard_subdag", spy_bt)
-        # Run with tiny budget_s so Stage 1 exits before solving and Stage 2 enters on Stage 0's frac=0.05 layout
-        # (using deterministic call counter on perf_counter).
-        t_calls = [0]
-        def fake_clock():
-            t_calls[0] += 1
-            # Return 0.0 during Stage 0, jump past Stage 1 promo_budget (0.35s) once Stage 1 starts,
-            # stay below total budget_s=1.0 during Stage 2.
-            return 0.0 if t_calls[0] <= 2 else (0.5 if t_calls[0] <= 20 else 0.55)
-        mp.setattr(memory_planning.time, "perf_counter", fake_clock)
-        g_tot, g_asgn = memory_planning._pack_flat_pool(blocks, compact=False)
+        g_tot, _ = memory_planning._pack_flat_pool(blocks, compact=False)
         s2_tot, s2_asgn = memory_planning._pack_flat_pool(
-            blocks, compact=True, compact_min_bytes=0, compact_budget_s=1.0,
+            blocks, compact=True, compact_min_bytes=0, stage1_max_iters=0,
         )
     _assert_zero_aliasing(s2_asgn, s2_tot)
     assert bt_comps, "Stage 2 Balas-Taillard should have executed"

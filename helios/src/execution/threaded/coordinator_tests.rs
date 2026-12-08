@@ -251,26 +251,73 @@ impl ThreadedRankEngine for FakeRankEngine {
         Ok(Some(fence))
     }
 
-    fn submit_prepared(
+    fn validate_submission_step(
         &mut self,
         graph: usize,
         _uploads: &[Upload<'_>],
         _cleared_pages: &[PageId],
-        grammar: bool,
+        requires_empty_queue: bool,
+        blocks_following: bool,
     ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
+        self.validate_calls += 1;
+        let call_index = self.validate_calls;
+        if let Some(hook) = self.on_validate.as_mut() {
+            return hook(call_index, graph, fence, requires_empty_queue || blocks_following);
+        }
+        let kind = self.manifest.graphs[graph].kind;
+        let blocks_following = blocks_following || !kind.pipelines();
+        let pending_all_non_feedback_prefill = self.in_flight.iter().all(|&(_, g, is_barrier)| {
+            !is_barrier && self.manifest.graphs[g].kind == GraphKind::Prefill
+        });
+        let pending_all_non_feedback_pipelining = self.in_flight.iter().all(|&(_, g, is_barrier)| {
+            !is_barrier && self.manifest.graphs[g].kind.pipelines()
+        });
+        let must_be_empty = super::protocol::step_requires_empty_queue(
+            kind,
+            requires_empty_queue,
+            blocks_following,
+            pending_all_non_feedback_prefill,
+            pending_all_non_feedback_pipelining,
+        );
+        if !self.default_can_submit(must_be_empty) {
+            return Ok(None);
+        }
+        Ok(Some(fence))
+    }
+
+    fn submit_prepared(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
+        grammar: bool,
+    ) -> Result<Option<Fence>> {
+        self.submit_prepared_step(graph, uploads, cleared_pages, grammar, grammar)
+    }
+
+    fn submit_prepared_step(
+        &mut self,
+        graph: usize,
+        _uploads: &[Upload<'_>],
+        _cleared_pages: &[PageId],
+        _requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        let fence = self.next_fence()?;
+        let blocks_following = blocks_following || !self.manifest.graphs[graph].kind.pipelines();
         if let Some(hook) = self.on_submit.as_mut() {
-            let outcome = hook(graph, fence, self.in_flight.len(), grammar)?;
+            let outcome = hook(graph, fence, self.in_flight.len(), blocks_following)?;
             let Some(submitted) = outcome else {
                 return Ok(None);
             };
             self.next_fence += 1;
-            self.in_flight.push_back((submitted, graph, grammar));
+            self.in_flight.push_back((submitted, graph, blocks_following));
             self.trace.submitted.lock().unwrap().push(submitted);
             return Ok(Some(submitted));
         }
         self.next_fence += 1;
-        self.in_flight.push_back((fence, graph, grammar));
+        self.in_flight.push_back((fence, graph, blocks_following));
         self.trace.submitted.lock().unwrap().push(fence);
         Ok(Some(fence))
     }
@@ -1345,4 +1392,101 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
         assert!(local_trace.abandoned.lock().unwrap().is_some());
         assert!(peer2_trace.closed.load(Ordering::Acquire));
     }
+}
+
+#[test]
+fn threaded_coordinator_submit_step_chains_tail_chunks_and_fc26_init_resume() {
+    let mut manifest = test_manifest();
+    let mut prefill = manifest.graphs[0].clone();
+    prefill.name = "prefill".to_string();
+    prefill.kind = GraphKind::Prefill;
+    let mut init = manifest.graphs[0].clone();
+    init.name = "init".to_string();
+    init.kind = GraphKind::Init;
+    let mut resume = manifest.graphs[0].clone();
+    resume.name = "resume".to_string();
+    resume.kind = GraphKind::Resume;
+    manifest.graphs.push(prefill); // index 3 = Prefill, index 2 = TerminalPrefill, index 0 = Decode
+    manifest.graphs.push(init); // index 4 = Init
+    manifest.graphs.push(resume); // index 5 = Resume
+
+    let release = Arc::new(AtomicU64::new(0));
+    let collective = Arc::new(TimedBarrier::new(2));
+    let make_engine = || {
+        let mut engine = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+        let barrier = Arc::clone(&collective);
+        engine.on_submit = Some(Box::new(move |_graph, fence, _pending, _grammar| {
+            barrier.wait(TEST_TIMEOUT);
+            Ok(Some(fence))
+        }));
+        engine
+    };
+
+    let mut coord = spawn_coordinator(make_engine(), vec![make_engine()], TEST_TIMEOUT);
+
+    // Non-feedback Prefill (graph 3) followed by chained TerminalPrefill (graph 2).
+    assert_eq!(coord.submit_step(3, &[], &[], false, false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.outstanding(), 1);
+    assert!(coord.can_submit(false));
+    assert_eq!(
+        coord.submit_step(2, &[], &[], false, true).unwrap(),
+        Some(Fence(2)),
+        "TerminalPrefill must chain behind non-feedback Prefill when requires_empty_queue=false"
+    );
+    assert_eq!(coord.outstanding(), 2);
+    assert!(!coord.can_submit(false));
+
+    // Completing fence 1 leaves TerminalPrefill (fence 2, blocks_following=true) in flight:
+    // nothing may submit until fence 2 finishes.
+    release.store(1, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+    assert!(!coord.can_submit(false));
+    assert_eq!(coord.submit_step(3, &[], &[], false, false).unwrap(), None);
+
+    release.store(2, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(2));
+
+    // Non-feedback Prefill (graph 3) followed by chained sampling Prefill tail (graph 3, blocks_following=true).
+    assert_eq!(coord.submit_step(3, &[], &[], false, false).unwrap(), Some(Fence(3)));
+    assert_eq!(
+        coord.submit_step(3, &[], &[], false, true).unwrap(),
+        Some(Fence(4)),
+        "sampling Prefill tail must chain behind non-feedback Prefill"
+    );
+    release.store(3, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(3));
+    assert!(!coord.can_submit(false));
+    assert_eq!(coord.submit_step(3, &[], &[], false, false).unwrap(), None);
+    release.store(4, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(4));
+
+    // Neither TerminalPrefill (graph 2) nor sampling Prefill (graph 3, blocks_following=true)
+    // may chain behind Decode (graph 0), even when requires_empty_queue=false.
+    assert_eq!(coord.submit_step(0, &[], &[], false, false).unwrap(), Some(Fence(5)));
+    assert_eq!(coord.submit_step(2, &[], &[], false, true).unwrap(), None);
+    assert_eq!(coord.submit_step(3, &[], &[], false, true).unwrap(), None);
+    // Wave 26 FC26-4: Init (graph 4) and Resume (graph 5) MAY chain behind Decode when
+    // requires_empty_queue=false (and still block following submissions until completion).
+    assert_eq!(
+        coord.submit_step(4, &[], &[], false, true).unwrap(),
+        Some(Fence(6)),
+        "FC26-4 Init must chain behind non-feedback Decode when requires_empty_queue=false"
+    );
+    release.store(5, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(5));
+    assert!(!coord.can_submit(false));
+    assert_eq!(coord.submit_step(0, &[], &[], false, false).unwrap(), None);
+    release.store(6, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(6));
+
+    // Resume (graph 5) also chains behind Decode when requires_empty_queue=false, and drains when true.
+    assert_eq!(coord.submit_step(0, &[], &[], false, false).unwrap(), Some(Fence(7)));
+    assert_eq!(coord.submit_step(5, &[], &[], true, true).unwrap(), None);
+    assert_eq!(coord.submit_step(5, &[], &[], false, true).unwrap(), Some(Fence(8)));
+    release.store(7, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(7));
+    release.store(8, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(8));
+
+    assert!(coord.close().drained);
 }

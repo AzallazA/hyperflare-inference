@@ -127,6 +127,16 @@ pub struct TableGeometry {
     pub consumed_address: Option<usize>,
 }
 
+/// Effective physical token row count staged for one graph: `packed_token_capacity` for
+/// packed multi-request prefill and packed speculative graphs (`> 0`), else `token_capacity`.
+pub(crate) const fn effective_token_capacity(graph: &GraphDescriptor) -> usize {
+    if graph.packed_token_capacity > 0 {
+        graph.packed_token_capacity
+    } else {
+        graph.token_capacity
+    }
+}
+
 fn manifest_err(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Manifest, message)
 }
@@ -370,13 +380,14 @@ pub fn validate_manifest_binding(
                 graph.name
             )));
         }
+        let cap = effective_token_capacity(graph);
         match layout {
             GraphLayout::None => {}
             GraphLayout::Full { rows } => {
-                if rows != graph.token_capacity {
+                if rows != cap {
                     return Err(manifest_err(format!(
-                        "graph {} Full host_embed rows ({rows}) differ from token_capacity ({})",
-                        graph.name, graph.token_capacity
+                        "graph {} Full host_embed rows ({rows}) differ from effective token capacity ({cap})",
+                        graph.name
                     )));
                 }
             }
@@ -384,14 +395,14 @@ pub fn validate_manifest_binding(
                 token_capacity,
                 shard_rows,
             } => {
-                if token_capacity != graph.token_capacity
+                if token_capacity != cap
                     || !token_capacity.is_multiple_of(2 * binding.world)
                     || shard_rows != token_capacity / (2 * binding.world)
                     || shard_rows == 0
                 {
                     return Err(manifest_err(format!(
-                        "graph {} ShardedHalfPair host_embed geometry ({token_capacity}, {shard_rows}) does not match token_capacity={} world={}",
-                        graph.name, graph.token_capacity, binding.world
+                        "graph {} ShardedHalfPair host_embed geometry ({token_capacity}, {shard_rows}) does not match effective token capacity={cap} world={}",
+                        graph.name, binding.world
                     )));
                 }
             }
@@ -401,15 +412,15 @@ pub fn validate_manifest_binding(
                 shard_offset,
             } => {
                 let half_tokens = token_capacity / 2;
-                if token_capacity != graph.token_capacity
+                if token_capacity != cap
                     || !token_capacity.is_multiple_of(2)
                     || binding.world <= 1
                     || shard_rows == 0
                     || shard_offset.checked_add(shard_rows).is_none_or(|end| end > half_tokens)
                 {
                     return Err(manifest_err(format!(
-                        "graph {} AsymShardedHalfPair host_embed geometry ({token_capacity}, rows={shard_rows}, off={shard_offset}) does not match token_capacity={} world={}",
-                        graph.name, graph.token_capacity, binding.world
+                        "graph {} AsymShardedHalfPair host_embed geometry ({token_capacity}, rows={shard_rows}, off={shard_offset}) does not match effective token capacity={cap} world={}",
+                        graph.name, binding.world
                     )));
                 }
             }
@@ -427,11 +438,11 @@ pub fn validate_manifest_binding(
         let token_buf = manifest.buffer("token_ids")?;
         if !matches!(token_buf.dtype, Dtype::Int32 | Dtype::Int64)
             || token_buf.shape.len() != 1
-            || token_buf.shape[0] < graph.token_capacity
+            || token_buf.shape[0] < cap
         {
             return Err(manifest_err(format!(
-                "host_embed graph {} requires 1D int32/int64 token_ids covering token_capacity={}",
-                graph.name, graph.token_capacity
+                "host_embed graph {} requires 1D int32/int64 token_ids covering effective token capacity={cap}",
+                graph.name
             )));
         }
     }
@@ -501,7 +512,7 @@ impl InputMirror {
     }
 
     /// Apply this step's uploads into the mirrors and return the active token count `live`
-    /// clamped to `[0, graph.token_capacity]`.
+    /// clamped to `[0, effective_token_capacity(graph)]`.
     fn apply_and_live(&mut self, graph: &GraphDescriptor, uploads: &[Upload<'_>]) -> usize {
         let mut uploaded_token_end = 0usize;
         if let Some(dtype) = self.token_dtype {
@@ -574,6 +585,7 @@ impl InputMirror {
             .iter()
             .any(|b| b.buffer_name == "live_rows");
 
+        let cap = effective_token_capacity(graph);
         if binds_ql && (saw_query_lengths || !self.query_lengths.is_empty()) {
             let rows = if binds_lr && (saw_live_rows || self.live_rows > 0) {
                 self.live_rows.clamp(0, graph.batch_capacity as i64) as usize
@@ -587,9 +599,9 @@ impl InputMirror {
                 .iter()
                 .map(|&v| v.max(0))
                 .fold(0i64, i64::saturating_add);
-            total.clamp(0, graph.token_capacity as i64) as usize
+            total.clamp(0, cap as i64) as usize
         } else {
-            uploaded_token_end.min(graph.token_capacity)
+            uploaded_token_end.min(cap)
         }
     }
 }
@@ -2768,5 +2780,211 @@ mod tests {
         );
         assert_eq!(ready[0].load(Ordering::Acquire), 1);
         assert!(errors[0].lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn packed_prefill_uses_effective_token_capacity_for_layout_validation_and_live_sum() {
+        use crate::execution::{
+            ABI_VERSION, BufferDescriptor, GraphKind, InputBinding, SamplingMode,
+        };
+
+        // Contract 3 packed TerminalPrefill: B=8, W_req=128, P=1024.
+        let packed_graph = GraphDescriptor {
+            name: "terminal-prefill-b8-w128-p1024".into(),
+            kind: GraphKind::TerminalPrefill,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: 8,
+            token_capacity: 128,
+            prefill_capacity: 0,
+            packed_token_capacity: 1024,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![
+                InputBinding {
+                    buffer_name: "token_ids".into(),
+                    host_offset: 0,
+                    nbytes: 1024 * 8,
+                },
+                InputBinding {
+                    buffer_name: "query_lengths".into(),
+                    host_offset: 1024 * 8,
+                    nbytes: 8 * 4,
+                },
+                InputBinding {
+                    buffer_name: "live_rows".into(),
+                    host_offset: 1024 * 8 + 32,
+                    nbytes: 4,
+                },
+            ],
+            tuned_bindings: vec![],
+        };
+        assert_eq!(effective_token_capacity(&packed_graph), 1024);
+
+        let row_bytes = 16usize;
+        // Full layout accepts P=1024 rows (not W_req=128).
+        let full = resolve_graph_layout_with_peers(
+            1024 * row_bytes,
+            row_bytes,
+            1024,
+            effective_token_capacity(&packed_graph),
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(full, GraphLayout::Full { rows: 1024 });
+
+        // Asymmetric TP3 half-pair split for P=1024 (half=512 -> 171 + 171 + 170).
+        let tp3_peers = [171 * 2 * row_bytes, 171 * 2 * row_bytes, 170 * 2 * row_bytes];
+        let asym_r2 = resolve_graph_layout_with_peers(
+            tp3_peers[2],
+            row_bytes,
+            1024,
+            effective_token_capacity(&packed_graph),
+            2,
+            3,
+            Some(&tp3_peers),
+        )
+        .unwrap();
+        assert_eq!(
+            asym_r2,
+            GraphLayout::AsymShardedHalfPair {
+                token_capacity: 1024,
+                shard_rows: 170,
+                shard_offset: 342,
+            }
+        );
+
+        let manifest = ExecutionManifest {
+            abi_version: ABI_VERSION,
+            context: 1,
+            device: 0,
+            max_active: 8,
+            completion_token_capacity: 1,
+            input_frame_bytes: 1024 * 8 + 64,
+            buffers: vec![
+                BufferDescriptor {
+                    name: TABLE_BUFFER.into(),
+                    address: 0x1000,
+                    nbytes: 2048 * row_bytes,
+                    dtype: Dtype::Bfloat16,
+                    shape: vec![2048, row_bytes / 2],
+                    strides: vec![row_bytes / 2, 1],
+                },
+                BufferDescriptor {
+                    name: STAGE_BUFFER.into(),
+                    address: 0x2000_0000,
+                    nbytes: 1024 * row_bytes,
+                    dtype: Dtype::Bfloat16,
+                    shape: vec![1024, row_bytes / 2],
+                    strides: vec![row_bytes / 2, 1],
+                },
+                BufferDescriptor {
+                    name: "token_ids".into(),
+                    address: 0x3000_0000,
+                    nbytes: 1024 * 8,
+                    dtype: Dtype::Int64,
+                    shape: vec![1024],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "query_lengths".into(),
+                    address: 0x3000_4000,
+                    nbytes: 8 * 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![8],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "live_rows".into(),
+                    address: 0x3000_5000,
+                    nbytes: 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+            ],
+            graphs: vec![packed_graph.clone()],
+            tuning_graphs: vec![],
+            persistent_workers: vec![],
+            peer_copy_graphs: vec![],
+            lazy_graphs: vec![],
+            cache: None,
+            collectives: None,
+            engram: None,
+            host_embed: None,
+            offload: None,
+        };
+        let binding = Binding {
+            rank: 0,
+            world: 1,
+            ready_event: 42,
+            layouts: vec![full],
+        };
+        validate_manifest_binding(&manifest, &binding).unwrap();
+
+        // Wrong W_req=128 layout must be rejected for P=1024 packed graph.
+        let bad_binding = Binding {
+            rank: 0,
+            world: 1,
+            ready_event: 42,
+            layouts: vec![GraphLayout::Full { rows: 128 }],
+        };
+        assert!(validate_manifest_binding(&manifest, &bad_binding).is_err());
+
+        // InputMirror::apply_and_live with 8 lanes summing to 800 (> W_req=128) must NOT truncate.
+        let mut mirror = InputMirror::from_manifest(&manifest);
+        let lens: [i32; 8] = [128, 128, 100, 120, 64, 96, 80, 84];
+        let mut ql_bytes = Vec::with_capacity(32);
+        for l in lens {
+            ql_bytes.extend_from_slice(&l.to_le_bytes());
+        }
+        let lr_bytes = 8i32.to_le_bytes();
+        let mut tok_bytes = Vec::with_capacity(800 * 8);
+        for t in 0i64..800 {
+            tok_bytes.extend_from_slice(&(10 + t).to_le_bytes());
+        }
+        let uploads = [
+            Upload {
+                buffer: "token_ids",
+                offset: 0,
+                bytes: &tok_bytes,
+            },
+            Upload {
+                buffer: "query_lengths",
+                offset: 0,
+                bytes: &ql_bytes,
+            },
+            Upload {
+                buffer: "live_rows",
+                offset: 0,
+                bytes: &lr_bytes,
+            },
+        ];
+        let live = mirror.apply_and_live(&packed_graph, &uploads);
+        assert_eq!(live, 800, "packed prefill live token count must not truncate at W_req=128");
+
+        let mut gathered = Vec::new();
+        plan_gather_ids(full, 0, 2048, &mirror.token_ids, live, &mut gathered);
+        assert_eq!(gathered.len(), 1024);
+        assert_eq!(gathered[0], 10);
+        assert_eq!(gathered[128], 138);
+        assert_eq!(gathered[799], 809);
+        assert_eq!(gathered[800], -1);
+
+        // Excess sum (> P=1024) clamps at P=1024 (not W_req=128).
+        let over_lens: [i32; 8] = [200; 8];
+        let mut over_ql = Vec::with_capacity(32);
+        for l in over_lens {
+            over_ql.extend_from_slice(&l.to_le_bytes());
+        }
+        let over_uploads = [Upload {
+            buffer: "query_lengths",
+            offset: 0,
+            bytes: &over_ql,
+        }];
+        assert_eq!(mirror.apply_and_live(&packed_graph, &over_uploads), 1024);
     }
 }

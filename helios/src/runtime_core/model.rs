@@ -517,10 +517,6 @@ impl Staged {
         for core in &mut cores {
             core.validate()?;
             Files::validate(&files, core)?;
-            if let Some(bytes) = options.cuda_stack_limit {
-                core.context.limits =
-                    super::stack_limit::with_stack_limit(&core.context.limits, bytes);
-            }
         }
         validate_persistent_worker_topology(&cores, cluster.as_ref())?;
         let roce = transports
@@ -1010,6 +1006,7 @@ impl NativeModel {
         };
         #[cfg(feature = "server")]
         let frontend_preload;
+        let va_guard = super::va_guard::acquire(&cores);
         unsafe {
             let before_contexts = if matches!(
                 options.memory_limit,
@@ -1162,6 +1159,7 @@ impl NativeModel {
             model.parallel(&cores, &files, |rank, core, _| {
                 rank.allocate(core, &phase)
             })?;
+            drop(va_guard);
             phase.finish(format!(
                 "{:.1} GiB GPU · {:.1} GiB host",
                 gpu_bytes as f64 / (1u64 << 30) as f64,
@@ -1299,6 +1297,8 @@ impl NativeModel {
                     .sum::<u64>();
                 let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
                 let phase = stage_progress.phase("Prepare kernels", Some(kernels + modules));
+                let gpu_codec_cubins = model.gpu_codec_cubins.clone();
+                let explicit_stack_limit = options.cuda_stack_limit;
                 let mut preloaded_slots: Vec<Option<super::PreloadedKernels>> =
                     match preloaded_kernels {
                         Some(items) => items.into_iter().map(Some).collect(),
@@ -1316,17 +1316,22 @@ impl NativeModel {
                         let phase_ref = &phase;
                         let skip_ref = codec_gpu_module.as_deref();
                         let cache = preloaded.take();
+                        let codec_cubins_ref = &gpu_codec_cubins;
                         workers.push(
                             thread::Builder::new()
                                 .name(format!("flare-prepare-kernels-{}", rank.rank))
                                 .spawn_scoped(scope, move || {
-                                    rank.prepare_kernels_with_preloaded(
+                                    let codec_cubin =
+                                        codec_cubins_ref.get(rank.rank).map(|c| c.as_slice());
+                                    rank.prepare_kernels_with_preloaded_and_codec(
                                         files_ref,
                                         core,
                                         phase_ref,
                                         skip_ref,
                                         reserve_codec_partition,
                                         cache,
+                                        codec_cubin,
+                                        explicit_stack_limit,
                                     )
                                 })
                                 .map_err(|e| invalid(format!("start kernel preparation: {e}")))?,
@@ -1339,18 +1344,107 @@ impl NativeModel {
                     }
                     Ok(())
                 })?;
+                let format_max_stack = |bytes: u64, symbol: &str| {
+                    if bytes > super::stack_limit::MIN_AUTO_STACK_LIMIT && !symbol.is_empty() {
+                        format!("max {bytes} B in {symbol}")
+                    } else {
+                        format!("max {bytes} B")
+                    }
+                };
                 match options.cuda_stack_limit {
-                    None => phase.finish(format!("{kernels} kernels")),
                     Some(limit) => {
-                        let mut largest = 0;
+                        let mut largest: Option<(u64, String)> = None;
                         for rank in &model.ranks {
-                            largest = largest.max(rank.check_stack_limit(limit)?);
+                            if let Some((bytes, symbol)) = rank.check_stack_limit(limit)?
+                                && largest.as_ref().is_none_or(|(prev, _)| bytes > *prev)
+                            {
+                                largest = Some((bytes, symbol));
+                            }
                         }
                         let recorded = recorded_stack_limit
                             .map_or("none".to_owned(), |bytes| format!("{bytes} B"));
+                        let (max_bytes, max_symbol) =
+                            largest.unwrap_or_else(|| (0, String::new()));
+                        let auto_target = super::stack_limit::align_auto_stack_limit(max_bytes)
+                            .map(|aligned| {
+                                recorded_stack_limit
+                                    .map_or(aligned, |rec| rec.min(aligned))
+                            })
+                            .map_or("none".to_owned(), |bytes| format!("{bytes} B"));
+                        let max_desc = format_max_stack(max_bytes, &max_symbol);
                         phase.finish(format!(
-                            "{kernels} kernels · CUDA stack limit {limit} B per thread (recorded {recorded}, largest kernel stack {largest} B)"
+                            "{kernels} kernels · stack {limit} B override (auto {auto_target}, {max_desc}, recorded {recorded})"
                         ));
+                    }
+                    None => {
+                        let applied_stack_limits: Vec<_> = model
+                            .ranks
+                            .iter()
+                            .filter_map(|rank| rank.applied_stack_limit.as_ref())
+                            .collect();
+                        if !applied_stack_limits.is_empty() {
+                            let target = applied_stack_limits
+                                .iter()
+                                .map(|s| s.target)
+                                .max()
+                                .unwrap_or(0);
+                            let (largest, largest_sym) = applied_stack_limits
+                                .iter()
+                                .max_by_key(|s| s.max_verified)
+                                .map(|s| (s.max_verified, s.max_symbol.as_str()))
+                                .unwrap_or((0, ""));
+                            let recorded = applied_stack_limits
+                                .iter()
+                                .map(|s| s.recorded)
+                                .max()
+                                .unwrap_or(0);
+                            let max_desc = format_max_stack(largest, largest_sym);
+                            if applied_stack_limits.len() == cores.len() {
+                                phase.finish(format!(
+                                    "{kernels} kernels · stack {target} B ({max_desc}, recorded {recorded} B)"
+                                ));
+                            } else {
+                                phase.finish(format!(
+                                    "{kernels} kernels · stack {target} B ({}/{} ranks, {max_desc}, recorded {recorded} B)",
+                                    applied_stack_limits.len(),
+                                    cores.len(),
+                                ));
+                            }
+                        } else if let Some(recorded) = recorded_stack_limit {
+                            let mut max_verified: Option<(u64, String)> = None;
+                            let mut unbounded_reason: Option<&str> = None;
+                            for rank in &model.ranks {
+                                match &rank.kernel_stack {
+                                    Ok(Some((bytes, sym))) => {
+                                        if max_verified
+                                            .as_ref()
+                                            .is_none_or(|(prev, _)| *bytes > *prev)
+                                        {
+                                            max_verified = Some((*bytes, sym.clone()));
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) if unbounded_reason.is_none() => {
+                                        unbounded_reason = Some(err.as_str());
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            if let Some(reason) = unbounded_reason {
+                                phase.finish(format!(
+                                    "{kernels} kernels · stack {recorded} B (unbounded: {reason})"
+                                ));
+                            } else if let Some((bytes, sym)) = max_verified {
+                                let max_desc = format_max_stack(bytes, &sym);
+                                phase.finish(format!(
+                                    "{kernels} kernels · stack {recorded} B ({max_desc})"
+                                ));
+                            } else {
+                                phase.finish(format!("{kernels} kernels"));
+                            }
+                        } else {
+                            phase.finish(format!("{kernels} kernels"));
+                        }
                     }
                 }
                 let nodes = cores
