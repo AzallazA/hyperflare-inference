@@ -131,6 +131,12 @@ def _track_capture_min_compute_sms():
     return track_capture_min_compute_sms()
 
 
+def _track_capture_cooperative_policies():
+    from ignition.runtime_patches.static_triton import track_capture_cooperative_policies
+
+    return track_capture_cooperative_policies()
+
+
 def _clear_warmup_cublas_workspaces_enabled():
     raw = os.environ.get("FLARE_CLEAR_WARMUP_CUBLAS_WORKSPACES", "1").strip().lower()
     return raw not in ("0", "false", "off", "no")
@@ -485,7 +491,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         with torch.cuda.stream(warm):
                             before_run(name)
                         stream.wait_stream(warm)
-                    with _track_capture_min_compute_sms() as sm_tracker:
+                    with _track_capture_min_compute_sms() as sm_tracker, _track_capture_cooperative_policies() as coop_policies:
                         with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
                             function()
                     min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
@@ -497,6 +503,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         instantiate_graph(graph)
                     if min_compute_sms > 0:
                         graph._flare_min_compute_sms = min_compute_sms
+                    if coop_policies:
+                        graph._flare_cooperative_grid_policies = dict(coop_policies)
                 except Exception as error:
                     error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
                     raise

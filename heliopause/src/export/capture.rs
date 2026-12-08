@@ -1065,6 +1065,34 @@ fn graph_metadata(
     )?))
 }
 
+fn resolve_cooperative_grid_policies(
+    bindings: &[super::CooperativeGridPolicyBinding],
+) -> ExportResult<HashMap<usize, wire::CooperativeGridPolicy>> {
+    let mut policies = HashMap::with_capacity(bindings.len());
+    for binding in bindings {
+        if binding.function == 0 {
+            return Err(invalid(
+                "cooperative_grid_policies requires a nonzero CUDA function handle",
+            ));
+        }
+        let policy = match binding.policy {
+            super::CooperativeGridPolicyInput::ClampLargestAxis => {
+                wire::CooperativeGridPolicy::ClampLargestAxis
+            }
+            super::CooperativeGridPolicyInput::Fixed => wire::CooperativeGridPolicy::Fixed,
+        };
+        if let Some(previous) = policies.insert(binding.function, policy)
+            && previous != policy
+        {
+            return Err(invalid(format!(
+                "conflicting cooperative_grid_policy declarations for function {:#x}",
+                binding.function
+            )));
+        }
+    }
+    Ok(policies)
+}
+
 fn encode_kernel(
     cuda: &Cuda,
     recorded: &RecordedKernel,
@@ -1072,6 +1100,7 @@ fn encode_kernel(
     kernels: &[Kernel],
     layouts: &[Vec<(usize, usize)>],
     indices: &HashMap<usize, usize>,
+    cooperative_policies: &HashMap<usize, wire::CooperativeGridPolicy>,
 ) -> ExportResult<wire::Kernel> {
     let index = *indices
         .get(&recorded.function)
@@ -1137,6 +1166,20 @@ fn encode_kernel(
             }),
         });
     }
+    let is_cooperative = recorded
+        .attributes
+        .iter()
+        .any(|&(id, value)| id == 2 && (value[0] as u32) != 0);
+    let cooperative_grid_policy = match cooperative_policies.get(&recorded.function).copied() {
+        Some(policy) if is_cooperative => policy as i32,
+        Some(_) => {
+            return Err(invalid(format!(
+                "cooperative_grid_policy declared for non-cooperative kernel {:#x}",
+                recorded.function
+            )));
+        }
+        None => wire::CooperativeGridPolicy::Unspecified as i32,
+    };
     Ok(wire::Kernel {
         function: index as u64,
         grid: recorded.grid.to_vec(),
@@ -1144,6 +1187,7 @@ fn encode_kernel(
         shared: recorded.shared,
         arguments,
         attributes,
+        cooperative_grid_policy,
     })
 }
 
@@ -1187,6 +1231,7 @@ fn capture_graph(
     layouts: &[Vec<(usize, usize)>],
     indices: &HashMap<usize, usize>,
     events: &BTreeMap<String, usize>,
+    cooperative_policies: &HashMap<usize, wire::CooperativeGridPolicy>,
 ) -> ExportResult<(Vec<wire::Node>, Vec<wire::Edge>, u64)> {
     for (function, layout) in &recorded.layouts {
         let index = indices
@@ -1198,20 +1243,28 @@ fn capture_graph(
             ));
         }
     }
+    let mut matched_policies = HashSet::with_capacity(cooperative_policies.len());
     let nodes = recorded
         .nodes
         .iter()
         .map(|node| {
             use wire::node::Operation;
             let operation = match node {
-                RecordedNode::Kernel(kernel) => Operation::Kernel(encode_kernel(
-                    cuda,
-                    kernel,
-                    allocations,
-                    kernels,
-                    layouts,
-                    indices,
-                )?),
+                RecordedNode::Kernel(kernel) => {
+                    let encoded = encode_kernel(
+                        cuda,
+                        kernel,
+                        allocations,
+                        kernels,
+                        layouts,
+                        indices,
+                        cooperative_policies,
+                    )?;
+                    if cooperative_policies.contains_key(&kernel.function) {
+                        matched_policies.insert(kernel.function);
+                    }
+                    Operation::Kernel(encoded)
+                }
                 RecordedNode::Copy {
                     source,
                     destination,
@@ -1321,6 +1374,18 @@ fn capture_graph(
             })
         })
         .collect::<ExportResult<Vec<_>>>()?;
+    if matched_policies.len() != cooperative_policies.len() {
+        let mut unmatched: Vec<usize> = cooperative_policies
+            .keys()
+            .copied()
+            .filter(|function| !matched_policies.contains(function))
+            .collect();
+        unmatched.sort_unstable();
+        return Err(invalid(format!(
+            "graph {name}: cooperative_grid_policy handle {:#x} matched no cooperative kernel node",
+            unmatched[0]
+        )));
+    }
     Ok((nodes, recorded.edges.clone(), recorded.flags))
 }
 
@@ -3842,6 +3907,8 @@ pub(crate) fn capture_rank(
     let graph_phase = progress.phase("Serialize CUDA graphs", Some(request.graphs.len() as u64));
     let mut graph_bytes = 0u64;
     for (index, graph) in request.graphs.iter().enumerate() {
+        let cooperative_policies =
+            resolve_cooperative_grid_policies(&graph.cooperative_grid_policies)?;
         let (nodes, edges, flags) = capture_graph(
             &cuda,
             &graph.name,
@@ -3851,6 +3918,7 @@ pub(crate) fn capture_rank(
             &layouts,
             &indices,
             &request.events,
+            &cooperative_policies,
         )?;
         reach.graph(&graph.name, &nodes, &kernels)?;
         let file = format!("graph-{index}.bin");
@@ -5411,6 +5479,7 @@ mod tests {
     fn retained_graph_encodes_owned_arguments_attributes_endpoints_and_edges() {
         let (graph, kernels, layouts) = recorded_kernel_graph();
         let allocations = vec![allocation("buffer", 0x1000, 0x100)];
+        let empty_policies = HashMap::new();
         let (nodes, edges, flags) = capture_graph(
             &metadata_cuda(),
             "serving",
@@ -5420,6 +5489,7 @@ mod tests {
             &layouts,
             &HashMap::from([(0x1234, 0)]),
             &BTreeMap::from([("ready".into(), 0x5555)]),
+            &empty_policies,
         )
         .unwrap();
         assert_eq!(flags, 9);
@@ -5532,6 +5602,7 @@ mod tests {
             &[],
             &HashMap::new(),
             &BTreeMap::new(),
+            &HashMap::new(),
         )
         .unwrap();
         let Some(wire::node::Operation::BatchMemOp(batch)) = &nodes[0].operation else {
@@ -5557,6 +5628,7 @@ mod tests {
         let allocations = vec![allocation("buffer", 0x1000, 0x100)];
         let indices = HashMap::from([(0x1234, 0)]);
         let events = BTreeMap::from([("ready".into(), 0x5555)]);
+        let empty_policies = HashMap::new();
         let encode = |graph: &RecordedGraph,
                       layouts: &[Vec<(usize, usize)>],
                       events: &BTreeMap<String, usize>| {
@@ -5569,6 +5641,7 @@ mod tests {
                 layouts,
                 &indices,
                 events,
+                &empty_policies,
             )
         };
         assert!(
@@ -5621,12 +5694,160 @@ mod tests {
             &kernels,
             &layouts,
             &HashMap::from([(0x1234, 0)]),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(
             encoded.attributes.iter().map(|a| a.id).collect::<Vec<_>>(),
             [1, 2, 4, 5, 8, 9, 10, 14]
         );
+        assert_eq!(
+            encoded.cooperative_grid_policy,
+            wire::CooperativeGridPolicy::Unspecified as i32
+        );
+    }
+
+    #[test]
+    fn encode_kernel_emits_cooperative_grid_policy_and_rejects_invalid_bindings() {
+        let (mut graph, kernels, layouts) = recorded_kernel_graph();
+        let RecordedNode::Kernel(kernel) = &mut graph.nodes[0] else {
+            panic!()
+        };
+        let allocations = [allocation("buffer", 0x1000, 0x100)];
+        let indices = HashMap::from([(0x1234, 0)]);
+
+        // Declaring a policy on a non-cooperative kernel fails closed.
+        kernel.attributes.retain(|&(id, _)| id != 2);
+        let fixed_policies = resolve_cooperative_grid_policies(&[
+            super::super::CooperativeGridPolicyBinding {
+                function: 0x1234,
+                policy: super::super::CooperativeGridPolicyInput::Fixed,
+            },
+        ])
+        .unwrap();
+        let err = encode_kernel(
+            &metadata_cuda(),
+            kernel,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &fixed_policies,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("non-cooperative kernel"));
+
+        // Adding CU_LAUNCH_ATTRIBUTE_COOPERATIVE = 1 emits the declared policy.
+        kernel.attributes.push((2, [1, 0, 0, 0, 0, 0, 0, 0]));
+        let encoded_fixed = encode_kernel(
+            &metadata_cuda(),
+            kernel,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &fixed_policies,
+        )
+        .unwrap();
+        assert_eq!(
+            encoded_fixed.cooperative_grid_policy,
+            wire::CooperativeGridPolicy::Fixed as i32
+        );
+
+        let clamp_policies = resolve_cooperative_grid_policies(&[
+            super::super::CooperativeGridPolicyBinding {
+                function: 0x1234,
+                policy: super::super::CooperativeGridPolicyInput::ClampLargestAxis,
+            },
+        ])
+        .unwrap();
+        let encoded_clamp = encode_kernel(
+            &metadata_cuda(),
+            kernel,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &clamp_policies,
+        )
+        .unwrap();
+        assert_eq!(
+            encoded_clamp.cooperative_grid_policy,
+            wire::CooperativeGridPolicy::ClampLargestAxis as i32
+        );
+
+        // Conflicting policies for the same function fail closed.
+        let conflict = resolve_cooperative_grid_policies(&[
+            super::super::CooperativeGridPolicyBinding {
+                function: 0x1234,
+                policy: super::super::CooperativeGridPolicyInput::Fixed,
+            },
+            super::super::CooperativeGridPolicyBinding {
+                function: 0x1234,
+                policy: super::super::CooperativeGridPolicyInput::ClampLargestAxis,
+            },
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(conflict.contains("conflicting cooperative_grid_policy"));
+
+        // Zero function handle fails closed.
+        assert!(
+            resolve_cooperative_grid_policies(&[super::super::CooperativeGridPolicyBinding {
+                function: 0,
+                policy: super::super::CooperativeGridPolicyInput::Fixed,
+            }])
+            .is_err()
+        );
+
+        // Matched policy succeeds in capture_graph; unmatched handle fails closed.
+        let events = BTreeMap::from([("ready".into(), 0x5555)]);
+        let (nodes, _, _) = capture_graph(
+            &metadata_cuda(),
+            "serving",
+            &graph,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &events,
+            &fixed_policies,
+        )
+        .unwrap();
+        assert!(matches!(
+            nodes[0].operation,
+            Some(wire::node::Operation::Kernel(ref k))
+                if k.cooperative_grid_policy == wire::CooperativeGridPolicy::Fixed as i32
+        ));
+
+        let unmatched_policies = resolve_cooperative_grid_policies(&[
+            super::super::CooperativeGridPolicyBinding {
+                function: 0x1234,
+                policy: super::super::CooperativeGridPolicyInput::Fixed,
+            },
+            super::super::CooperativeGridPolicyBinding {
+                function: 0x9999,
+                policy: super::super::CooperativeGridPolicyInput::Fixed,
+            },
+        ])
+        .unwrap();
+        let unmatched_err = capture_graph(
+            &metadata_cuda(),
+            "serving",
+            &graph,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &events,
+            &unmatched_policies,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(unmatched_err.contains("graph serving"));
+        assert!(unmatched_err.contains("0x9999"));
+        assert!(unmatched_err.contains("matched no cooperative kernel node"));
     }
     #[test]
     fn packed_arguments_honor_abi_offsets_and_parameterless_launches() {
@@ -6434,6 +6655,7 @@ mod tests {
                     shared: 0,
                     arguments: vec![],
                     attributes: vec![],
+                    cooperative_grid_policy: 0,
                 })),
             },
             wire::Node {
@@ -6450,6 +6672,7 @@ mod tests {
                             relocations: vec![],
                         }),
                     }],
+                    cooperative_grid_policy: 0,
                 })),
             },
         ];

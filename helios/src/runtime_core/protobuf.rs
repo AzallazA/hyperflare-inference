@@ -253,19 +253,32 @@ fn blob(value: wire::Blob) -> Result<Blob> {
 pub(super) fn node(value: wire::Node) -> Result<Node> {
     use wire::node::Operation;
     Ok(match required(value.operation, "node operation")? {
-        Operation::Kernel(value) => Node::Kernel {
-            function: size(value.function)?,
-            grid: array(value.grid, "kernel grid")?,
-            block: array(value.block, "kernel block")?,
-            shared: value.shared,
-            arguments: convert(value.arguments, blob)?,
-            attributes: convert(value.attributes, |value| {
-                Ok(Attribute {
-                    id: value.id,
-                    value: blob(required(value.value, "node attribute")?)?,
-                })
-            })?,
-        },
+        Operation::Kernel(value) => {
+            let cooperative_grid_policy = match wire::CooperativeGridPolicy::try_from(
+                value.cooperative_grid_policy,
+            ) {
+                Ok(wire::CooperativeGridPolicy::Unspecified) => CooperativeGridPolicy::Unspecified,
+                Ok(wire::CooperativeGridPolicy::ClampLargestAxis) => {
+                    CooperativeGridPolicy::ClampLargestAxis
+                }
+                Ok(wire::CooperativeGridPolicy::Fixed) => CooperativeGridPolicy::Fixed,
+                Err(_) => return Err(invalid("unsupported cooperative grid policy")),
+            };
+            Node::Kernel {
+                function: size(value.function)?,
+                grid: array(value.grid, "kernel grid")?,
+                block: array(value.block, "kernel block")?,
+                shared: value.shared,
+                arguments: convert(value.arguments, blob)?,
+                attributes: convert(value.attributes, |value| {
+                    Ok(Attribute {
+                        id: value.id,
+                        value: blob(required(value.value, "node attribute")?)?,
+                    })
+                })?,
+                cooperative_grid_policy,
+            }
+        }
         Operation::Memset(value) => Node::Memset {
             destination: reference(required(value.destination, "memset destination")?)?,
             pitch: size(value.pitch)?,
@@ -2032,5 +2045,108 @@ mod payload_tests {
         let core_bounded = payload_rank(&body, [12, 0], &placements).unwrap();
         assert_eq!(core_bounded.graphs[0].min_compute_sms, 64);
         assert_eq!(core_bounded.graphs[0].max_cluster_size, 16);
+    }
+
+    #[test]
+    fn kernel_cooperative_grid_policy_decodes_validates_and_preserves_legacy_default() {
+        use prost::Message;
+
+        let coop_attr = wire::Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
+            value: Some(wire::Blob {
+                data: {
+                    let mut bytes = vec![0u8; 64];
+                    bytes[0..4].copy_from_slice(&1u32.to_ne_bytes());
+                    bytes
+                },
+                relocations: vec![],
+            }),
+        };
+
+        let make_wire_node = |policy: i32, with_coop: bool| wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                grid: vec![64, 2, 1],
+                block: vec![128, 1, 1],
+                shared: 0,
+                arguments: vec![],
+                attributes: if with_coop { vec![coop_attr.clone()] } else { vec![] },
+                cooperative_grid_policy: policy,
+            })),
+        };
+
+        let legacy_bytes = make_wire_node(0, true).encode_to_vec();
+        let decoded_legacy = node(wire::Node::decode(legacy_bytes.as_slice()).unwrap()).unwrap();
+        assert!(matches!(
+            decoded_legacy,
+            Node::Kernel {
+                cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+                ..
+            }
+        ));
+
+        for (wire_val, expected) in [
+            (
+                wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+                CooperativeGridPolicy::ClampLargestAxis,
+            ),
+            (
+                wire::CooperativeGridPolicy::Fixed as i32,
+                CooperativeGridPolicy::Fixed,
+            ),
+        ] {
+            let bytes = make_wire_node(wire_val, true).encode_to_vec();
+            let decoded = node(wire::Node::decode(bytes.as_slice()).unwrap()).unwrap();
+            assert!(matches!(
+                decoded,
+                Node::Kernel {
+                    cooperative_grid_policy,
+                    ..
+                } if cooperative_grid_policy == expected
+            ));
+        }
+
+        let bad_policy = node(make_wire_node(99, true)).unwrap_err().to_string();
+        assert!(bad_policy.contains("unsupported cooperative grid policy"));
+
+        let core = Core {
+            architecture: [12, 0],
+            allocations: vec![],
+            modules: vec![Module {
+                name: "m".into(),
+                file: "m.cubin".into(),
+                globals: vec![],
+            }],
+            functions: vec![Function {
+                id: 0,
+                module: "m".into(),
+                symbol: "k".into(),
+                parameter_sizes: vec![],
+                attributes: vec![],
+            }],
+            events: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            resources: HashMap::new(),
+            context: Context {
+                flags: 0,
+                cache: 0,
+                limits: vec![],
+            },
+            execution: None,
+        };
+        let valid_fixed = node(make_wire_node(wire::CooperativeGridPolicy::Fixed as i32, true)).unwrap();
+        core.validate_node(&valid_fixed).unwrap();
+
+        let invalid_fixed = node(make_wire_node(wire::CooperativeGridPolicy::Fixed as i32, false)).unwrap();
+        let err = core.validate_node(&invalid_fixed).unwrap_err().to_string();
+        assert!(err.contains("cooperative_grid_policy requires a cooperative kernel launch attribute"));
+
+        let invalid_clamp = node(make_wire_node(
+            wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+            false,
+        ))
+        .unwrap();
+        assert!(core.validate_node(&invalid_clamp).is_err());
     }
 }
