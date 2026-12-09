@@ -712,21 +712,30 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             # Pair work + carry per forward when deciding whether priming is needed so we do not
             # sum independent max(work_i) + max(carry_j) across different graphs, and skip extra
             # carry priming when a larger forward already primes a single contiguous segment
-            # covering every staged peak. Once priming is needed, size _work for largest_overall
-            # (never smaller than the first captured graph) and _carry for the max carry across
-            # staged forwards so an asymmetric staged forward never misses the carry segment.
+            # covering every staged peak. When a monolithic graph dominates largest_overall and
+            # staged (work + carry) exceeds it, prime ONE contiguous segment covering
+            # max(largest_overall, peak_combined) instead of separate largest_overall + peak_carry
+            # segments (+430 MiB on DS41 TP3).
             peak_work = max(work for work, _ in staged_peaks)
             peak_carry = max(carry for _, carry in staged_peaks)
+            peak_combined = max((work + carry for work, carry in staged_peaks), default=0)
             needs_prime = any(
                 work >= (32 << 20) and carry > 0 and (work + carry) > largest_overall
                 for work, carry in staged_peaks
             )
-            prime_work = max(peak_work, largest_overall) if needs_prime else 0
-            prime_carry = peak_carry if needs_prime else 0
+            if needs_prime and largest_overall > peak_work:
+                prime_single = max(largest_overall, peak_combined)
+                prime_work = 0
+                prime_carry = 0
+            else:
+                prime_single = 0
+                prime_work = max(peak_work, largest_overall) if needs_prime else 0
+                prime_carry = peak_carry if needs_prime else 0
         else:
+            prime_single = 0
             prime_work = 0
             prime_carry = 0
-        pool_primed = not (prime_work >= (32 << 20) and prime_carry > 0)
+        pool_primed = not (prime_single > 0 or (prime_work >= (32 << 20) and prime_carry > 0))
         retired = False
         with phase(progress, label, total=len(names)) as stage:
             # Guard against cyclic Python references holding a previous graph's Inductor pool0
@@ -769,14 +778,18 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     with _track_capture_min_compute_sms() as sm_tracker, _track_capture_cooperative_policies() as coop_policies:
                         with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
                             if not pool_primed:
-                                # Prime the shared graph pool with separate work, carry, and 32 MiB
-                                # stream-workspace segments so ascending stage pools reuse one work
-                                # segment and neither persistent carry tensors nor cuBLAS workspace
-                                # splits it.
-                                _work = torch.empty((prime_work,), dtype=torch.uint8, device=device)
-                                _carry = torch.empty((prime_carry,), dtype=torch.uint8, device=device)
-                                _aux = torch.empty((32 << 20,), dtype=torch.uint8, device=device)
-                                del _work, _carry, _aux
+                                if prime_single > 0:
+                                    _single = torch.empty((prime_single,), dtype=torch.uint8, device=device)
+                                    del _single
+                                else:
+                                    # Prime the shared graph pool with separate work, carry, and 32 MiB
+                                    # stream-workspace segments so ascending stage pools reuse one work
+                                    # segment and neither persistent carry tensors nor cuBLAS workspace
+                                    # splits it.
+                                    _work = torch.empty((prime_work,), dtype=torch.uint8, device=device)
+                                    _carry = torch.empty((prime_carry,), dtype=torch.uint8, device=device)
+                                    _aux = torch.empty((32 << 20,), dtype=torch.uint8, device=device)
+                                    del _work, _carry, _aux
                                 pool_primed = True
                             function()
                     min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
