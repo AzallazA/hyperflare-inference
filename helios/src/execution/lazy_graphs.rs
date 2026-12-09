@@ -74,6 +74,11 @@ pub const EAGER_TINY_PREFILL_MAX_TOKENS: usize = 64;
 /// tiny tails with 0 MiB KV regression.
 pub const LAZY_EAGER_TERMINAL_PREFILL_ENV: &str = "FLARE_LAZY_EAGER_TERMINAL_PREFILL";
 
+/// Wave 32 W32-4D: Pre-instantiate and pre-upload (`cuGraphUpload`) context-split prefill variant
+/// graphs (e.g. `prefill18432-split-ctx32768`) eagerly at startup (`1` default, `0` defer) to
+/// eliminate the 11.7 ms Chunk 1->2 variant-switch upload stall and 3.1 ms L0 H2D lookahead break.
+pub const PREUPLOAD_PREFILL_GRAPHS_ENV: &str = "FLARE_PREUPLOAD_PREFILL_GRAPHS";
+
 /// Wave 28 PF28-2: Pre-instantiate and upload the next known lazy prefill/tail bucket across all
 /// ranks while a long `Prefill` chunk is executing on the GPU, and avoid draining the 2-frame
 /// prefill pipeline purely for `!costs.is_fresh()` when the tail bucket is already known
@@ -200,6 +205,12 @@ pub(crate) fn parse_lazy_prefill_enabled(value: Option<&str>) -> bool {
 /// Parse `FLARE_LAZY_EAGER_TERMINAL_PREFILL`: defaults ON (`true`).
 #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
 pub(crate) fn parse_lazy_eager_terminal_prefill(value: Option<&str>) -> bool {
+    parse_lazy_prefill_enabled(value)
+}
+
+/// Parse `FLARE_PREUPLOAD_PREFILL_GRAPHS`: defaults ON (`true`).
+#[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+pub(crate) fn parse_preupload_prefill_graphs(value: Option<&str>) -> bool {
     parse_lazy_prefill_enabled(value)
 }
 
@@ -331,6 +342,16 @@ pub(crate) fn lazy_eager_terminal_prefill() -> bool {
     })
 }
 
+/// Whether context-split prefill variant graphs are pre-uploaded eagerly at startup (W32-4D).
+#[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+pub(crate) fn preupload_prefill_graphs_enabled() -> bool {
+    static PREUPLOAD: OnceLock<bool> = OnceLock::new();
+    *PREUPLOAD.get_or_init(|| {
+        let value = std::env::var(PREUPLOAD_PREFILL_GRAPHS_ENV).ok();
+        parse_preupload_prefill_graphs(value.as_deref())
+    })
+}
+
 /// Whether evicted lazy `CUgraphExec`s are retired asynchronously off the critical path.
 pub(crate) fn lazy_async_destroy_enabled() -> bool {
     static ASYNC_DESTROY: OnceLock<bool> = OnceLock::new();
@@ -452,13 +473,32 @@ pub(crate) fn is_lazy_graph_kind(kind: &str) -> bool {
 ///   batch capacity `B`, a ~62.5% acceptance-regime bucket for batches with `>= 5` buckets, and a
 ///   ~75% bucket for wide batches with `>= 11` buckets — 15 of 71 graphs on DS41) while deferring
 ///   the remaining cold/intermediate buckets into the dedicated speculative LRU cache.
-#[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn select_deferred_graphs<'a>(
     graphs: &[LazyGraphSpec<'a>],
     excluded: &HashSet<&str>,
     lazy_enabled: bool,
     eager_terminal_prefill: bool,
     spec_policy: LazySpecPolicy,
+) -> DeferredSelection<'a> {
+    select_deferred_graphs_with_variants(
+        graphs,
+        excluded,
+        lazy_enabled,
+        eager_terminal_prefill,
+        spec_policy,
+        false,
+    )
+}
+
+#[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+pub(crate) fn select_deferred_graphs_with_variants<'a>(
+    graphs: &[LazyGraphSpec<'a>],
+    excluded: &HashSet<&str>,
+    lazy_enabled: bool,
+    eager_terminal_prefill: bool,
+    spec_policy: LazySpecPolicy,
+    preupload_prefill_variants: bool,
 ) -> DeferredSelection<'a> {
     let mut selection = DeferredSelection::default();
     if !lazy_enabled {
@@ -490,6 +530,16 @@ pub(crate) fn select_deferred_graphs<'a>(
     } else {
         None
     };
+    // Wave 32 W32-4D: Also pre-upload solo context-split prefill variant graphs (e.g.
+    // `prefill18432-split-ctx32768`) eagerly at startup when `preupload_prefill_variants` is
+    // enabled (`FLARE_PREUPLOAD_PREFILL_GRAPHS=1`), eliminating the Chunk 1->2 cold upload stall.
+    let is_preuploaded_prefill_variant = |g: &LazyGraphSpec<'a>| {
+        preupload_prefill_variants
+            && eager_terminal_prefill
+            && matches!(g.kind, "prefill" | "terminal_prefill")
+            && g.batch_capacity == 1
+            && crate::model::catalog::context_variant(g.name).is_some()
+    };
     // Wave 31.2 (4B-1) / Wave 31.3 / Wave 31.5: Also keep solo (`batch_capacity == 1`) base
     // non-terminal `prefill` graphs with `token_capacity <= EAGER_TINY_PREFILL_MAX_TOKENS` (64,
     // e.g. `prefill16`, `prefill32`, `prefill64`, excluding `-split-ctx` variants and
@@ -509,6 +559,7 @@ pub(crate) fn select_deferred_graphs<'a>(
         if is_lazy_graph_kind(g.kind)
             && Some(g.name) != pinned_prefill
             && !is_pinned_tiny_prefill(g)
+            && !is_preuploaded_prefill_variant(g)
         {
             selection.prefill.insert(g.name);
         }
@@ -1564,6 +1615,22 @@ mod tests {
         assert!(!sel.prefill.contains("prefill18432"));
         assert!(sel.prefill.contains("prefill18432-split-ctx32768"));
         assert!(sel.prefill.contains("terminal_prefill18432"));
+
+        // Wave 32 W32-4D: FLARE_PREUPLOAD_PREFILL_GRAPHS=1 eagerly pre-uploads prefill context variants.
+        assert!(parse_preupload_prefill_graphs(None));
+        assert!(parse_preupload_prefill_graphs(Some("1")));
+        assert!(!parse_preupload_prefill_graphs(Some("0")));
+        let preuploaded = select_deferred_graphs_with_variants(
+            &specs,
+            &HashSet::new(),
+            true,
+            true,
+            LazySpecPolicy::HotOnly,
+            true,
+        );
+        assert!(!preuploaded.prefill.contains("prefill18432"));
+        assert!(!preuploaded.prefill.contains("prefill18432-split-ctx32768"));
+        assert!(preuploaded.prefill.contains("terminal_prefill18432"));
     }
 
     #[test]

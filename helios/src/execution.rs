@@ -46,7 +46,7 @@ pub use lazy_graphs::{
     LAZY_PREFILL_SLOT_CAP_MIB_ENV, LAZY_PREWARM_PREFILL_ENV, LAZY_SPEC_CACHE_SLOTS_ENV,
     LAZY_SPEC_COLD_PENALTY_US_ENV, LAZY_SPEC_GRAPHS_ENV, LAZY_SPEC_MAX_EAGER_BATCH_ENV,
     LAZY_SPEC_SLOT_CAP_MIB_ENV, LazyGraphTemplate, LazySpecPolicy, MAX_LAZY_PREFILL_CACHE_SLOTS,
-    MIN_LAZY_PREFILL_CACHE_SLOTS,
+    MIN_LAZY_PREFILL_CACHE_SLOTS, PREUPLOAD_PREFILL_GRAPHS_ENV,
 };
 #[cfg_attr(not(feature = "runtime-core"), allow(unused_imports))]
 pub(crate) use lazy_graphs::{
@@ -54,7 +54,8 @@ pub(crate) use lazy_graphs::{
     lazy_eager_terminal_prefill, lazy_graph_reserve_bytes_with_cap, lazy_prefill_cache_slots,
     lazy_prefill_graphs_enabled, lazy_prefill_slot_cap_mib, lazy_prewarm_prefill_enabled,
     lazy_spec_cache_slots_for, lazy_spec_cold_penalty_ns, lazy_spec_policy,
-    lazy_spec_reserve_bytes_with_cap, lazy_spec_slot_cap_mib, select_deferred_graphs,
+    lazy_spec_reserve_bytes_with_cap, lazy_spec_slot_cap_mib, preupload_prefill_graphs_enabled,
+    select_deferred_graphs_with_variants,
 };
 pub use manifest::{
     ABI_VERSION, BufferDescriptor, CollectiveHealth, Dtype, ExecutionManifest,

@@ -1734,12 +1734,13 @@ impl NativeResources {
                                 draft_tokens: g.draft_tokens.unwrap_or(0) as usize,
                             })
                             .collect();
-                        crate::execution::select_deferred_graphs(
+                        crate::execution::select_deferred_graphs_with_variants(
                             &specs,
                             &excluded,
                             true,
                             crate::execution::lazy_eager_terminal_prefill(),
                             crate::execution::lazy_spec_policy(),
+                            crate::execution::preupload_prefill_graphs_enabled(),
                         )
                     })
                     .unwrap_or_default()

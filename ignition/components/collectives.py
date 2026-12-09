@@ -1207,13 +1207,26 @@ class PreparedChunkedAllGather:
                 part.functional(session=session)
         return self
 
-    def __call__(self, source):
+    def __call__(self, source, *, dependencies=(), live_rows=None):
         output = self.output
         if output is None:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-        for (begin, end), part in zip(self.bounds, self.parts, strict=True):
-            part(source[begin:end], output[begin:end])
+        for index, ((begin, end), part) in enumerate(zip(self.bounds, self.parts, strict=True)):
+            part_kw = {}
+            if index == 0 and dependencies:
+                part_kw["dependencies"] = dependencies
+            if getattr(part, "dynamic_live_rows", False):
+                if live_rows is None:
+                    raise ValueError("PreparedChunkedAllReduce prepared with dynamic live_rows requires live_rows")
+                part_rows = end - begin
+                part_live = (
+                    live_rows.clamp(0, part_rows).to(torch.int32)
+                    if begin == 0
+                    else (live_rows - begin).clamp(0, part_rows).to(torch.int32)
+                )
+                part_kw["live_rows"] = part_live
+            part(source[begin:end], output[begin:end], **part_kw)
         return output
 
     def run_eager(self, source):
@@ -1234,7 +1247,8 @@ class PreparedChunkedAllReduce:
     for decode can also reduce prefill activations; the chunks run in order on one stream.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, max_part_rows=0, tail_runtime=None):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, max_part_rows=0, tail_runtime=None,
+                 has_live_rows=False):
         rows = source.shape[0]
         step = rows
         if type(max_part_rows) is not int or max_part_rows < 0:
@@ -1256,7 +1270,8 @@ class PreparedChunkedAllReduce:
                     )
                 else:
                     row_bytes = source[0].numel() * source.element_size()
-                    step = min(rows, runtime.max_bytes // row_bytes)
+                    ar_max_bytes = getattr(runtime, "all_reduce_max_bytes", 0) or runtime.max_bytes
+                    step = min(rows, ar_max_bytes // row_bytes)
                     if max_part_rows:
                         step = min(step, max_part_rows)
                     while step > 1 and not runtime.should_allreduce(source[:step]):
@@ -1278,9 +1293,11 @@ class PreparedChunkedAllReduce:
         self.parts = [
             PreparedAllReduce(source[begin:end], output[begin:end], runtime=part_runtime, session=session,
                               coordinator=coordinator,
-                              name=name if len(part_specs) == 1 else f"{name}.{index}")
+                              name=name if len(part_specs) == 1 else f"{name}.{index}",
+                              has_live_rows=has_live_rows)
             for index, ((begin, end), part_runtime) in enumerate(part_specs)
         ]
+        self.dynamic_live_rows = any(getattr(part, "dynamic_live_rows", False) for part in self.parts)
         self.output = output
 
     @staticmethod
@@ -1302,7 +1319,8 @@ class PreparedChunkedAllReduce:
                     t_step = (t_step + 1) // 2
             return [((s, min(s + t_step, end)), tail_runtime) for s in range(begin, end, t_step)]
 
-        max_bytes = getattr(runtime, "max_bytes", None)
+        ar_max = getattr(runtime, "all_reduce_max_bytes", None)
+        max_bytes = ar_max if (ar_max is not None and ar_max > 0) else getattr(runtime, "max_bytes", None)
         if max_bytes is not None:
             row_bytes = row_elems * source.element_size()
             cap = min(rows, max_bytes // row_bytes)
@@ -1335,13 +1353,26 @@ class PreparedChunkedAllReduce:
                 part.functional(session=session)
         return self
 
-    def __call__(self, source):
+    def __call__(self, source, *, dependencies=(), live_rows=None):
         output = self.output
         if output is None:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-        for (begin, end), part in zip(self.bounds, self.parts, strict=True):
-            part(source[begin:end], output[begin:end])
+        for index, ((begin, end), part) in enumerate(zip(self.bounds, self.parts, strict=True)):
+            part_kw = {}
+            if index == 0 and dependencies:
+                part_kw["dependencies"] = dependencies
+            if getattr(part, "dynamic_live_rows", False):
+                if live_rows is None:
+                    raise ValueError("PreparedChunkedAllReduce prepared with dynamic live_rows requires live_rows")
+                part_rows = end - begin
+                part_live = (
+                    live_rows.clamp(0, part_rows).to(torch.int32)
+                    if begin == 0
+                    else (live_rows - begin).clamp(0, part_rows).to(torch.int32)
+                )
+                part_kw["live_rows"] = part_live
+            part(source[begin:end], output[begin:end], **part_kw)
         return output
 
 
