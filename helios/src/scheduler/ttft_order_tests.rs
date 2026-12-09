@@ -100,11 +100,13 @@ fn ordered(order: TtftOrder, interleave: u32, max_chunk: usize) -> PolicyConfig 
 /// which kept DS41 at 92 rounds / identical first-token rounds and widened GLM host-estimated
 /// speculative rounds (129 rounds). The DS41 digest was updated for #661 (nonterminal `Prefill`
 /// sets `requires_feedback = true` under active age-priced decoders; identical 92 rounds and
-/// identical first-token rounds).
+/// identical first-token rounds). The DS41 digest was updated again for Wave 32.3 4D B2
+/// (pipelined Speculative Discovery/Probes keep `requires_feedback = false`; identical 92 rounds
+/// and identical first-token rounds).
 #[test]
 fn golden_oldest_order_rounds() {
     for (name, trace, digest, first) in [
-        ("ds41", ds41_long_load(ordered(TtftOrder::Oldest, 1, 0)), (92usize, 16125092734590421106u64),
+        ("ds41", ds41_long_load(ordered(TtftOrder::Oldest, 1, 0)), (92usize, 9766544267174274871u64),
             vec![(0, Some(21)), (0, Some(41)), (0, Some(61)), (0, Some(81)), (6, Some(83)), (40, Some(85)), (40, Some(91))]),
         ("glm", glm_long_load(ordered(TtftOrder::Oldest, 2, 2048)), (129, 12774214185769665554),
             vec![(0, Some(48)), (0, Some(93)), (0, Some(121)), (3, Some(80)), (25, Some(128)), (26, Some(107))]),

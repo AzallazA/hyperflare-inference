@@ -537,6 +537,20 @@ pub(crate) mod host_wait {
         unsafe { mwaitx_u64(word.as_ptr() as *const u64, old, mwaitx_cycles(limit_us)) };
         word.load(Ordering::Acquire) != old
     }
+
+    /// Direct AMD `MONITORX`/`MWAITX` wait on an `AtomicU32` with a bounded timer (`limit_us`).
+    /// Used by Engram `wait_host_target_free` to wake in < 1 us on mapped-host release writes.
+    pub(crate) fn wait_u32_mwaitx(word: &AtomicU32, old: u32, limit_us: u64) -> bool {
+        if word.load(Ordering::Acquire) != old {
+            return true;
+        }
+        if !mwaitx_available() {
+            return false;
+        }
+        // SAFETY: `word` is a live, 4-byte aligned AtomicU32 and `mwaitx_available()` was checked.
+        unsafe { mwaitx_u32(word.as_ptr() as *const u32, old, mwaitx_cycles(limit_us)) };
+        word.load(Ordering::Acquire) != old
+    }
 }
 
 /// Longest intentional wait per park on x86_64 for `UMONITOR`/`UMWAIT` (WAITPKG) and the bounded
@@ -1115,12 +1129,30 @@ struct Resources {
     lazy_destroyer: Option<super::DeferredDestroyer<usize>>,
 }
 
+/// Wave 32.3 4D (B4): Cached result of `validate_submission_step` consumed immediately by
+/// `submit_prepared_step` on the same `(fence, graph_index, uploads, cleared_pages)`, eliminating
+/// redundant `validate_uploads()` and `validate_cleared_pages()` passes on Rank 0 and peers.
+struct PreparedValidation {
+    fence: Fence,
+    graph_index: usize,
+    uploads_ptr: usize,
+    uploads_len: usize,
+    cleared_ptr: usize,
+    cleared_len: usize,
+    frame_index: ResolvedUpload,
+    submission_sequence: ResolvedUpload,
+    logprobs: u64,
+    logprob_width: usize,
+    logprob_token_ids: Vec<Vec<u32>>,
+}
+
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
 pub struct GraphExecutor {
     manifest: ExecutionManifest,
     pub(super) copy_logprobs: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
+    prepared_validation: Option<PreparedValidation>,
     startup_next: usize,
     startup_ready: bool,
     next_sequence: u64,
@@ -1340,10 +1372,14 @@ impl GraphExecutor {
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 park_mode,
                 lazy_graphs: super::LazyGraphCache::new(lazy_prefill_slots),
-                lazy_spec_graphs: super::LazyGraphCache::new(lazy_spec_slots),
+                lazy_spec_graphs: super::LazyGraphCache::with_smart_evict(
+                    lazy_spec_slots,
+                    super::lazy_spec_smart_evict_enabled(),
+                ),
                 lazy_destroyer,
             }),
             resolved_uploads: Vec::with_capacity(upload_capacity),
+            prepared_validation: None,
             startup_next: 0,
             startup_ready: false,
             next_sequence: 1,
@@ -1675,8 +1711,19 @@ impl GraphExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.prepared_validation = None;
         let fence = self.next_fence()?;
-        validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
+        let (frame_index, submission_sequence, logprobs, logprob_width, logprob_token_ids) = {
+            let resolved =
+                validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
+            (
+                resolved.frame_index,
+                resolved.submission_sequence,
+                resolved.logprobs,
+                resolved.logprob_width,
+                resolved.logprob_token_ids,
+            )
+        };
         validate_cleared_pages(&self.manifest, cleared_pages)?;
         let (must_be_empty, _) =
             self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
@@ -1696,6 +1743,19 @@ impl GraphExecutor {
                 engram.validate(fence.0, self.manifest.graphs[graph].packed_tokens(), uploads)?;
             }
         }
+        self.prepared_validation = Some(PreparedValidation {
+            fence,
+            graph_index: graph,
+            uploads_ptr: uploads.as_ptr() as usize,
+            uploads_len: uploads.len(),
+            cleared_ptr: cleared_pages.as_ptr() as usize,
+            cleared_len: cleared_pages.len(),
+            frame_index,
+            submission_sequence,
+            logprobs,
+            logprob_width,
+            logprob_token_ids,
+        });
         Ok(Some(fence))
     }
 
@@ -1821,6 +1881,7 @@ impl GraphExecutor {
                 "startup tuning has not completed",
             ));
         }
+        let prepared = self.prepared_validation.take();
         let (must_be_empty, blocks_following) =
             self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
         let resources = self
@@ -1828,13 +1889,35 @@ impl GraphExecutor {
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         let graph = &self.manifest.graphs[graph_index];
-        let mut resolved = validate_uploads(
-            &self.manifest,
-            graph_index,
-            uploads,
-            &mut self.resolved_uploads,
-        )?;
-        validate_cleared_pages(&self.manifest, cleared_pages)?;
+        let mut resolved = if !validate_engram
+            && let Some(p) = prepared
+            && p.fence == Fence(self.next_sequence)
+            && p.graph_index == graph_index
+            && p.uploads_ptr == uploads.as_ptr() as usize
+            && p.uploads_len == uploads.len()
+            && p.cleared_ptr == cleared_pages.as_ptr() as usize
+            && p.cleared_len == cleared_pages.len()
+            && self.resolved_uploads.len() == uploads.len()
+        {
+            ResolvedUploads {
+                uploads,
+                bindings: &self.resolved_uploads,
+                frame_index: p.frame_index,
+                submission_sequence: p.submission_sequence,
+                logprobs: p.logprobs,
+                logprob_width: p.logprob_width,
+                logprob_token_ids: p.logprob_token_ids,
+            }
+        } else {
+            let resolved = validate_uploads(
+                &self.manifest,
+                graph_index,
+                uploads,
+                &mut self.resolved_uploads,
+            )?;
+            validate_cleared_pages(&self.manifest, cleared_pages)?;
+            resolved
+        };
         if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
             || resources
                 .frames
@@ -1918,11 +2001,17 @@ impl GraphExecutor {
                 } else {
                     &mut resources.lazy_graphs
                 };
+                let priority = if graph.kind == GraphKind::Speculative {
+                    super::spec_evict_priority_for_batch(graph.batch_capacity)
+                } else {
+                    0
+                };
                 if let Some(destroyer) = destroyer {
-                    let (handle, evicted) = cache.resolve_deferred(
+                    let (handle, evicted) = cache.resolve_deferred_with_priority(
                         graph_index,
                         fence,
                         completed_fence,
+                        priority,
                         // SAFETY: The template handle is validated by the manifest and owned by
                         // `NativeResources` for the entire lifetime of `GraphExecutor`.
                         || {
@@ -1941,10 +2030,11 @@ impl GraphExecutor {
                     deferred_evict = evicted;
                     handle
                 } else {
-                    cache.resolve(
+                    cache.resolve_with_priority(
                         graph_index,
                         fence,
                         completed_fence,
+                        priority,
                         // SAFETY: The template handle is validated by the manifest and owned by
                         // `NativeResources` for the entire lifetime of `GraphExecutor`.
                         || {
@@ -1986,7 +2076,16 @@ impl GraphExecutor {
             }
             if crate::engram::consumes(graph.kind) {
                 if let Some(engram) = &resources.engram {
-                    engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started)?;
+                    if validate_engram {
+                        engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started)?;
+                    } else {
+                        engram.enqueue_prepared(
+                            fence.0,
+                            graph.packed_tokens(),
+                            uploads,
+                            &frame.started,
+                        )?;
+                    }
                 }
             }
             resources.model.launch(graph_handle)?;

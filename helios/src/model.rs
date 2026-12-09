@@ -23,7 +23,7 @@ use crate::{
 };
 pub use admission::Admission;
 pub use contract::PreparedContract;
-pub use inputs::{InputStep, pack_inputs};
+pub use inputs::{InputStep, pack_inputs, pack_inputs_for_graph};
 pub use packing::Inputs;
 
 pub type CoreParameters = std::collections::BTreeMap<String, f32>;

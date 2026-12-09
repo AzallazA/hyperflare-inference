@@ -1598,6 +1598,26 @@ struct CopyoutResources {
     next: Option<(usize, u32, bool)>,
 }
 
+/// Wave 32.3 4D (B4): Non-control-flow completion metrics deferred past `Worker::submit()` so
+/// counter/histogram/trace updates overlap behind the next GPU frame instead of adding host gap.
+struct DeferredCompleteMetrics {
+    prefill: u64,
+    generated_len: usize,
+    accepted: u64,
+    draft_rounds: u64,
+    verification_drafts: u64,
+    verification_rounds: u64,
+    slot_generated: [u64; crate::execution::REQUEST_LANES],
+    completed_at_ns: u64,
+    timing: crate::execution::ExecutionTiming,
+    fence: crate::cache::Fence,
+    graph_index: usize,
+    measured_step: crate::scheduler::ScheduledStep,
+    selection: crate::scheduler::SubmittedTiming,
+    credit_ns: f64,
+    spec_records: Option<crate::execution::CompletionRecords>,
+}
+
 struct Worker<'a> {
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
@@ -1633,6 +1653,7 @@ struct Worker<'a> {
     /// TP3 fork (perf/engram-readahead): Some only when a disk-backed Engram table reads ahead
     /// (FLARE_ENGRAM_READ_AHEAD=1); None with every table in RAM, so `submit` does nothing more.
     read_ahead: Option<ReadAhead>,
+    deferred_metrics: Option<DeferredCompleteMetrics>,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     graph_cost_cache: Option<cost_cache::Cache>,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -1701,6 +1722,7 @@ impl<'a> Worker<'a> {
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
             row_restore_latency: RowRestoreLatency::default(),
             read_ahead: None,
+            deferred_metrics: None,
             image_preparation: None,
             preparing_image: None,
             image_preparation_cursor: 0,
@@ -1736,7 +1758,7 @@ impl<'a> Worker<'a> {
             if let Some(completion) = executor.poll()? {
                 let kind = executor.manifest().graphs[completion.graph_index].kind;
                 // TP3 fork: an encoder-only twin completes its Prefill step (checked in `complete`).
-                self.complete(kind, completion)?;
+                self.complete_with_defer(kind, completion, true)?;
                 self.zero_reclaimed_kv_pages(executor)?;
                 progress = true;
             }
@@ -1761,6 +1783,7 @@ impl<'a> Worker<'a> {
             if let Some(step) = step {
                 progress |= self.submit(executor, &step)?;
             }
+            self.flush_deferred_metrics();
             if defer_store {
                 progress |= self.service_store()?;
                 self.zero_reclaimed_kv_pages(executor)?;
@@ -2531,11 +2554,61 @@ impl<'a> Worker<'a> {
         Ok(std::ops::ControlFlow::Continue(progress))
     }
 
+    fn flush_deferred_metrics(&mut self) {
+        let Some(m) = self.deferred_metrics.take() else {
+            return;
+        };
+        self.metrics.progress(
+            m.prefill,
+            m.generated_len,
+            m.accepted,
+            m.draft_rounds,
+            m.verification_drafts,
+            m.verification_rounds,
+        );
+        for (slot, count) in m.slot_generated.into_iter().enumerate() {
+            if count > 0 {
+                self.metrics.slot_generated(slot, count);
+            }
+        }
+        self.metrics
+            .replay_completed(m.completed_at_ns, m.timing, m.prefill);
+        self.metrics.scheduler_trace.completed(
+            m.completed_at_ns,
+            m.fence,
+            m.graph_index,
+            &m.measured_step,
+            m.timing,
+            m.selection,
+            m.credit_ns,
+        );
+        if let Some(records) = m.spec_records {
+            self.metrics.speculative_completed(
+                m.measured_step.batch_capacity,
+                m.measured_step.token_capacity,
+                m.measured_step.draft_tokens,
+                m.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0),
+                &records,
+            );
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn complete(
         &mut self,
         kind: GraphKind,
-        mut completion: crate::execution::FrameCompletion,
+        completion: crate::execution::FrameCompletion,
     ) -> Result<()> {
+        self.complete_with_defer(kind, completion, false)
+    }
+
+    fn complete_with_defer(
+        &mut self,
+        kind: GraphKind,
+        mut completion: crate::execution::FrameCompletion,
+        defer_metrics: bool,
+    ) -> Result<()> {
+        self.flush_deferred_metrics();
         let completed_at_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(completed_at_ns)?;
         let measured_step = self.scheduler.submitted_step(completion.fence)?.clone();
@@ -2611,34 +2684,75 @@ impl<'a> Worker<'a> {
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
-        self.metrics
-            .progress(prefill, generated.len(), accepted, draft_rounds,
-                verification_drafts, verification_rounds);
-        for token in &generated {
-            self.metrics.slot_generated(token.request.slot as usize, 1);
-        }
-        self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
         if prefill > 0 && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
         }
-        self.metrics.scheduler_trace.completed(
-            super::observation::monotonic_ns(),
-            completion.fence,
-            completion.graph_index,
-            &measured_step,
-            completion.timing,
-            selection,
-            if matches!(selection.origin, crate::scheduler::TimingOrigin::Acceptance) {
-                self.scheduler.acceptance_credit_ns()
-            } else { self.scheduler.refresh_credit_ns() },
-        );
-        if kind == GraphKind::Speculative {
-            self.metrics.speculative_completed(
-                measured_step.batch_capacity, measured_step.token_capacity,
-                measured_step.draft_tokens,
-                completion.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0),
-                &completion.records,
+        let credit_ns = if matches!(selection.origin, crate::scheduler::TimingOrigin::Acceptance) {
+            self.scheduler.acceptance_credit_ns()
+        } else {
+            self.scheduler.refresh_credit_ns()
+        };
+        let mut deferred_spec_meta: Option<DeferredCompleteMetrics> = None;
+        if defer_metrics {
+            let mut slot_generated = [0u64; crate::execution::REQUEST_LANES];
+            for token in &generated {
+                slot_generated[token.request.slot as usize] += 1;
+            }
+            deferred_spec_meta = Some(DeferredCompleteMetrics {
+                prefill,
+                generated_len: generated.len(),
+                accepted,
+                draft_rounds,
+                verification_drafts,
+                verification_rounds,
+                slot_generated,
+                completed_at_ns,
+                timing: completion.timing,
+                fence: completion.fence,
+                graph_index: completion.graph_index,
+                measured_step: measured_step.clone(),
+                selection,
+                credit_ns,
+                spec_records: None,
+            });
+        } else {
+            self.metrics.progress(
+                prefill,
+                generated.len(),
+                accepted,
+                draft_rounds,
+                verification_drafts,
+                verification_rounds,
             );
+            for token in &generated {
+                self.metrics.slot_generated(token.request.slot as usize, 1);
+            }
+            self.metrics
+                .replay_completed(completed_at_ns, completion.timing, prefill);
+            self.metrics.scheduler_trace.completed(
+                completed_at_ns,
+                completion.fence,
+                completion.graph_index,
+                &measured_step,
+                completion.timing,
+                selection,
+                credit_ns,
+            );
+            if kind == GraphKind::Speculative {
+                self.metrics.speculative_completed(
+                    measured_step.batch_capacity,
+                    measured_step.token_capacity,
+                    measured_step.draft_tokens,
+                    completion
+                        .timing
+                        .gpu_ns
+                        .into_iter()
+                        .flatten()
+                        .max()
+                        .unwrap_or(0),
+                    &completion.records,
+                );
+            }
         }
         if kind == GraphKind::ScoredPrefill {
             let lane = &measured_step.lanes[0];
@@ -2669,6 +2783,12 @@ impl<'a> Worker<'a> {
                     });
                 }
             }
+        }
+        if let Some(mut m) = deferred_spec_meta {
+            if kind == GraphKind::Speculative {
+                m.spec_records = Some(completion.records);
+            }
+            self.deferred_metrics = Some(m);
         }
         let mut burst_counts = [0u32; crate::execution::REQUEST_LANES];
         for token in &generated {
@@ -2844,8 +2964,9 @@ impl<'a> Worker<'a> {
                     }
                 };
                 if request.incoming.publications.get() != before {
-                    self.scheduler
-                        .advance_to(super::observation::monotonic_ns())?;
+                    // Wave 32.3 4D (B4): Reuse `completed_at_ns` already captured at top of
+                    // `complete()` instead of invoking up to 64x `clock_gettime` inside the loop.
+                    self.scheduler.advance_to(completed_at_ns)?;
                     self.scheduler
                         .published_output(token.request, completion.fence)?;
                 }
@@ -3519,7 +3640,17 @@ impl<'a> Worker<'a> {
         Ok((self.scheduler.plan(), false))
     }
 
+    #[cfg(test)]
     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
+        self.reserve_and_pack_for_graph(step, fence, None)
+    }
+
+    fn reserve_and_pack_for_graph(
+        &mut self,
+        step: &ScheduledPlan,
+        fence: crate::cache::Fence,
+        graph_index: Option<usize>,
+    ) -> Result<()> {
         self.scheduler.commit(step, fence)?;
         let inputs = self
             .inputs
@@ -3557,6 +3688,15 @@ impl<'a> Worker<'a> {
             self.preparing_image = None;
             self.scheduler
                 .conditioned_inputs_ready(request.request, false)?;
+        } else if let Some(graph_index) = graph_index {
+            crate::model::pack_inputs_for_graph(
+                inputs,
+                self.config,
+                &self.scheduler,
+                step,
+                &self.admissions,
+                graph_index,
+            )?;
         } else {
             crate::model::pack_inputs(
                 inputs,
@@ -3594,7 +3734,7 @@ impl<'a> Worker<'a> {
         }
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
-        self.reserve_and_pack(step, fence)?;
+        self.reserve_and_pack_for_graph(step, fence, Some(base_graph))?;
         self.zero_reclaimed_kv_pages(executor)?;
         // TP3 fork (DS41 tp3.index_row_split_min_context): a one-lane prefill chunk that starts at
         // or past a context variant's minimum runs that variant (same shape and uploads).

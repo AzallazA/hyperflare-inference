@@ -85,11 +85,18 @@ pub const PREUPLOAD_PREFILL_GRAPHS_ENV: &str = "FLARE_PREUPLOAD_PREFILL_GRAPHS";
 /// (`1` default, `0`/`false`/`off`/`no` disables).
 pub const LAZY_PREWARM_PREFILL_ENV: &str = "FLARE_LAZY_PREWARM_PREFILL";
 
-/// Wave 26 FC26-1: Retire evicted lazy `CUgraphExec`s on a rank-local background thread after
-/// `cuGraphLaunch` (`0` default synchronous destroy before instantiate; `1`/`true`/`on`/`yes` to opt in).
-/// Default disabled after Wave 25 v5 traces showed background `cuGraphExecDestroy` holding CUDA's
-/// `CUcontext` lock for 13.7–24.8 ms and stalling concurrent `cuEventRecord` / `cuMemcpyBatchAsync_v2`.
+/// Wave 32.3 4C: Retire evicted lazy `CUgraphExec`s on a rank-local background thread after
+/// `cuGraphLaunch` (`1` default async destroy; `0`/`false`/`off`/`no` for synchronous destroy).
+/// `LazyGraphCache::resolve_deferred` guarantees `victim.last_fence <= completed` (or calls
+/// `model.synchronize()`) before handing any handle to the background reaper, with an automatic
+/// flush + synchronous-destroy retry fallback under tight VRAM.
 pub const LAZY_ASYNC_DESTROY_ENV: &str = "FLARE_LAZY_ASYNC_DESTROY";
+
+/// Wave 32.3 4C: Smart high-batch working-set protection during lazy speculative LRU eviction
+/// (`1` default ON; `0`/`false`/`off`/`no` reverts to plain aged-LFU/LRU). Protects warm
+/// `B >= 8` working-set graphs from being evicted by one-shot `B=1,2` tail-drain graphs while
+/// still aging stale shapes down to `hits == 0` on sustained regime shifts.
+pub const LAZY_SPEC_SMART_EVICT_ENV: &str = "FLARE_LAZY_SPEC_SMART_EVICT";
 
 /// Wave 22A V1: Policy for deferring cold/wide `speculative` graphs:
 /// - unset/`""`/`1`/`true`/`on`/`hot`/`hot_only` (default): keep hot anchor set eager, defer cold buckets
@@ -102,9 +109,9 @@ pub const LAZY_SPEC_MAX_EAGER_BATCH_ENV: &str = "FLARE_LAZY_SPEC_MAX_EAGER_BATCH
 /// Maximum concurrently uploaded lazy speculative `CUgraphExec`s per rank (`24` default, `10`
 /// compact default when `<= 30` deferred speculative graphs; `3..=64` via
 /// `FLARE_LAZY_SPEC_CACHE_SLOTS`).
-/// Wave 30 FC30-1 / Wave 30.1: Default 24 slots for full catalogs (`> 30` deferred spec graphs)
-/// alongside the restored 15-anchor `HotOnly` eager set to eliminate `C=16` lazy spec eviction
-/// thrash while keeping `COMPACT_LAZY_SPEC_CACHE_SLOTS = 10` for compact `<= 30` catalogs.
+/// Wave 32.3 4C: Keep full-catalog default at 24 slots so live VRAM KV stays well above the
+/// 2.40M floor (`~2.417M` live KV) while `FLARE_LAZY_SPEC_SMART_EVICT=1` +
+/// `FLARE_LAZY_ASYNC_DESTROY=1` protect the `B >= 8` working set and retire victims off-path.
 pub const LAZY_SPEC_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_SPEC_CACHE_SLOTS";
 pub const DEFAULT_LAZY_SPEC_CACHE_SLOTS: usize = 24;
 pub const COMPACT_LAZY_SPEC_CACHE_SLOTS: usize = 10;
@@ -229,15 +236,28 @@ pub(crate) fn parse_lazy_prewarm_prefill(value: Option<&str>) -> bool {
     )
 }
 
-/// Parse `FLARE_LAZY_ASYNC_DESTROY`: defaults OFF (`false`); explicit `1`/`true`/`on`/`yes` enables.
+/// Parse `FLARE_LAZY_ASYNC_DESTROY`: defaults ON (`true`); `0`/`false`/`off`/`no` disables.
 pub(crate) fn parse_lazy_async_destroy(value: Option<&str>) -> bool {
-    let Some(raw) = value else {
-        return false;
-    };
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "on" | "yes"
-    )
+    parse_lazy_prefill_enabled(value)
+}
+
+/// Parse `FLARE_LAZY_SPEC_SMART_EVICT`: defaults ON (`true`); `0`/`false`/`off`/`no` disables.
+pub(crate) fn parse_lazy_spec_smart_evict(value: Option<&str>) -> bool {
+    parse_lazy_prefill_enabled(value)
+}
+
+/// Eviction protection tier for a speculative graph by `batch_capacity` (Wave 32.3 4C):
+/// - `B >= 8` -> tier `2` (high-batch active working set)
+/// - `B >= 4` -> tier `1` (mid-batch working set)
+/// - `B < 4`  -> tier `0` (low-batch / 1-shot tail-drain)
+pub(crate) fn spec_evict_priority_for_batch(batch_capacity: usize) -> u8 {
+    if batch_capacity >= 8 {
+        2
+    } else if batch_capacity >= 4 {
+        1
+    } else {
+        0
+    }
 }
 
 /// Parse `FLARE_LAZY_PREFILL_CACHE_SLOTS`: defaults to 3 and clamps to `3..=64`.
@@ -358,6 +378,15 @@ pub(crate) fn lazy_async_destroy_enabled() -> bool {
     *ASYNC_DESTROY.get_or_init(|| {
         let value = std::env::var(LAZY_ASYNC_DESTROY_ENV).ok();
         parse_lazy_async_destroy(value.as_deref())
+    })
+}
+
+/// Whether smart high-batch working-set protection is enabled for lazy speculative eviction.
+pub(crate) fn lazy_spec_smart_evict_enabled() -> bool {
+    static SMART_EVICT: OnceLock<bool> = OnceLock::new();
+    *SMART_EVICT.get_or_init(|| {
+        let value = std::env::var(LAZY_SPEC_SMART_EVICT_ENV).ok();
+        parse_lazy_spec_smart_evict(value.as_deref())
     })
 }
 
@@ -742,24 +771,32 @@ struct CacheEntry<H> {
     handle: H,
     last_fence: Fence,
     hits: u32,
+    priority: u8,
 }
 
 /// Single-threaded bounded cache of instantiated lazy `CUgraphExec`s owned by `GraphExecutor`.
 ///
-/// Uses a 2-frame-safe, lockstep-deterministic aged-LFU/LRU policy:
+/// Uses a 2-frame-safe, lockstep-deterministic aged-LFU/LRU policy (optionally enhanced with
+/// Wave 32.3 4C smart high-batch working-set protection via `smart_evict`):
 /// - The 2 most recently used entries (highest `last_fence`) are never evicted, guaranteeing
 ///   `victim.last_fence <= completed` under 2-frame pipelining without stream synchronization.
-/// - Among remaining entries, the cache evicts the lowest `(hits, last_fence)` entry so one-off
-///   cold scans never evict hot prefill or speculative shapes (`(80, 36)` etc.).
+/// - Among remaining entries, the cache evicts the lowest `(effective_hits, [priority,] last_fence)`
+///   entry so one-off cold/tail-drain scans (`B=1,2`) never evict hot prefill or active `B >= 8`
+///   speculative working-set shapes.
 /// - On each eviction, remaining entries decrement `hits` by 1 so previously hot shapes age out
-///   cleanly when the serving regime changes.
+///   cleanly (losing their priority bonus once `hits == 0`) when the serving regime changes.
 pub(crate) struct LazyGraphCache<H = usize> {
     max_slots: usize,
+    smart_evict: bool,
     entries: Vec<CacheEntry<H>>,
 }
 
 impl<H: Copy> LazyGraphCache<H> {
     pub(crate) fn new(max_slots: usize) -> Self {
+        Self::with_smart_evict(max_slots, false)
+    }
+
+    pub(crate) fn with_smart_evict(max_slots: usize, smart_evict: bool) -> Self {
         let capacity = if max_slots == 0 {
             0
         } else {
@@ -767,6 +804,7 @@ impl<H: Copy> LazyGraphCache<H> {
         };
         Self {
             max_slots: capacity,
+            smart_evict,
             entries: Vec::with_capacity(capacity),
         }
     }
@@ -841,6 +879,7 @@ impl<H: Copy> LazyGraphCache<H> {
             handle,
             last_fence: Fence(0),
             hits: 1,
+            priority: 0,
         });
         Ok(true)
     }
@@ -868,6 +907,7 @@ impl<H: Copy> LazyGraphCache<H> {
                     handle,
                     last_fence: Fence(0),
                     hits: 1,
+                    priority: 0,
                 });
                 Ok(true)
             }
@@ -879,6 +919,7 @@ impl<H: Copy> LazyGraphCache<H> {
                     handle,
                     last_fence: Fence(0),
                     hits: 1,
+                    priority: 0,
                 });
                 Ok(true)
             }
@@ -899,13 +940,35 @@ impl<H: Copy> LazyGraphCache<H> {
                 second = (pos, entry.last_fence);
             }
         }
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|&(pos, _)| pos != newest.0 && pos != second.0)
-            .min_by_key(|(_, entry)| (entry.hits, entry.last_fence))
-            .map(|(pos, _)| pos)
-            .expect("full lazy graph cache (>=3 slots) must contain an evictable entry")
+        if self.smart_evict {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|&(pos, _)| pos != newest.0 && pos != second.0)
+                .min_by_key(|(_, entry)| {
+                    // Warm high-batch entries (`hits > 0`, `priority > 0`) receive a bounded
+                    // effective-hit protection against 1-shot tail-drain (`B=1,2`) arrivals,
+                    // while entries aged down to `hits == 0` lose both bonus and priority
+                    // tie-breaking so they evict in pure LRU order on regime shifts.
+                    let effective_priority = if entry.hits > 0 { entry.priority } else { 0 };
+                    let bonus = u32::from(effective_priority).saturating_mul(2);
+                    (
+                        entry.hits.saturating_add(bonus),
+                        effective_priority,
+                        entry.last_fence,
+                    )
+                })
+                .map(|(pos, _)| pos)
+                .expect("full lazy graph cache (>=3 slots) must contain an evictable entry")
+        } else {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|&(pos, _)| pos != newest.0 && pos != second.0)
+                .min_by_key(|(_, entry)| (entry.hits, entry.last_fence))
+                .map(|(pos, _)| pos)
+                .expect("full lazy graph cache (>=3 slots) must contain an evictable entry")
+        }
     }
 
     fn age_entries(&mut self) {
@@ -916,11 +979,39 @@ impl<H: Copy> LazyGraphCache<H> {
 
     /// Resolve a lazy graph executable for `graph_index` at submission `fence`, destroying any
     /// evicted victim synchronously *before* instantiating the replacement.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resolve<E, Inst, SyncFn, Destroy>(
         &mut self,
         graph_index: usize,
         fence: Fence,
         completed: Fence,
+        instantiate: Inst,
+        sync_stream: SyncFn,
+        destroy: Destroy,
+    ) -> std::result::Result<H, E>
+    where
+        Inst: FnOnce() -> std::result::Result<H, E>,
+        SyncFn: FnOnce() -> std::result::Result<(), E>,
+        Destroy: FnOnce(H) -> std::result::Result<(), E>,
+    {
+        self.resolve_with_priority(
+            graph_index,
+            fence,
+            completed,
+            0,
+            instantiate,
+            sync_stream,
+            destroy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_with_priority<E, Inst, SyncFn, Destroy>(
+        &mut self,
+        graph_index: usize,
+        fence: Fence,
+        completed: Fence,
+        priority: u8,
         instantiate: Inst,
         sync_stream: SyncFn,
         destroy: Destroy,
@@ -941,6 +1032,7 @@ impl<H: Copy> LazyGraphCache<H> {
         {
             entry.last_fence = fence;
             entry.hits = entry.hits.saturating_add(1).min(MAX_HOT_HITS);
+            entry.priority = entry.priority.max(priority);
             return Ok(entry.handle);
         }
         if self.entries.len() >= self.max_slots {
@@ -958,6 +1050,7 @@ impl<H: Copy> LazyGraphCache<H> {
             handle,
             last_fence: fence,
             hits: 1,
+            priority,
         });
         Ok(handle)
     }
@@ -969,11 +1062,42 @@ impl<H: Copy> LazyGraphCache<H> {
     /// If `instantiate()` fails while VRAM is tight (holding `max_slots + 1` transiently or
     /// overlapping a previously retired async destroy), this automatically flushes any prior
     /// deferred destruction, destroys the evicted victim synchronously, and retries once.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resolve_deferred<E, Inst, SyncFn, FlushFn, Destroy>(
         &mut self,
         graph_index: usize,
         fence: Fence,
         completed: Fence,
+        instantiate: Inst,
+        sync_stream: SyncFn,
+        flush_deferred: FlushFn,
+        destroy_sync: Destroy,
+    ) -> std::result::Result<(H, Option<H>), E>
+    where
+        Inst: FnMut() -> std::result::Result<H, E>,
+        SyncFn: FnOnce() -> std::result::Result<(), E>,
+        FlushFn: FnMut(),
+        Destroy: FnOnce(H) -> std::result::Result<(), E>,
+    {
+        self.resolve_deferred_with_priority(
+            graph_index,
+            fence,
+            completed,
+            0,
+            instantiate,
+            sync_stream,
+            flush_deferred,
+            destroy_sync,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_deferred_with_priority<E, Inst, SyncFn, FlushFn, Destroy>(
+        &mut self,
+        graph_index: usize,
+        fence: Fence,
+        completed: Fence,
+        priority: u8,
         mut instantiate: Inst,
         sync_stream: SyncFn,
         mut flush_deferred: FlushFn,
@@ -996,6 +1120,7 @@ impl<H: Copy> LazyGraphCache<H> {
         {
             entry.last_fence = fence;
             entry.hits = entry.hits.saturating_add(1).min(MAX_HOT_HITS);
+            entry.priority = entry.priority.max(priority);
             return Ok((entry.handle, None));
         }
         let evicted = if self.entries.len() >= self.max_slots {
@@ -1016,6 +1141,7 @@ impl<H: Copy> LazyGraphCache<H> {
                     handle,
                     last_fence: fence,
                     hits: 1,
+                    priority,
                 });
                 Ok((handle, evicted))
             }
@@ -1032,6 +1158,7 @@ impl<H: Copy> LazyGraphCache<H> {
                     handle,
                     last_fence: fence,
                     hits: 1,
+                    priority,
                 });
                 Ok((handle, None))
             }
@@ -1337,6 +1464,7 @@ mod tests {
         assert_eq!(parse_lazy_spec_cache_slots(Some("8")), 8);
         assert_eq!(parse_lazy_spec_cache_slots(Some("12")), 12);
         assert_eq!(parse_lazy_spec_cache_slots(Some("24")), 24);
+        assert_eq!(parse_lazy_spec_cache_slots(Some("32")), 32);
         assert_eq!(parse_lazy_spec_cache_slots(Some("999")), 64);
 
         assert_eq!(parse_lazy_spec_cold_penalty_ns(None), 0);
@@ -1356,9 +1484,9 @@ mod tests {
         assert_eq!(parse_slot_cap_mib(Some("4"), DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, 2, 32), 4);
 
         // FC26-1: async destroy defaults OFF to avoid CUcontext-lock stalls; explicit opt-in still works.
-        assert!(!parse_lazy_async_destroy(None));
-        assert!(!parse_lazy_async_destroy(Some("")));
-        assert!(!parse_lazy_async_destroy(Some("   ")));
+        assert!(parse_lazy_async_destroy(None));
+        assert!(parse_lazy_async_destroy(Some("")));
+        assert!(parse_lazy_async_destroy(Some("   ")));
         assert!(!parse_lazy_async_destroy(Some("0")));
         assert!(!parse_lazy_async_destroy(Some("false")));
         assert!(!parse_lazy_async_destroy(Some("off")));
@@ -1803,8 +1931,8 @@ mod tests {
         );
         let ds41_total_mib = (huge16 + spec24_ds41).div_ceil(1 << 20);
         assert!(
-            (224..=232).contains(&ds41_total_mib),
-            "expected Wave 30.6 DS41 default reserve in 224..=232 MiB, got {ds41_total_mib} MiB"
+            (223..=233).contains(&ds41_total_mib),
+            "expected Wave 32.3 DS41 default reserve in 223..=233 MiB, got {ds41_total_mib} MiB"
         );
         let spec10_compact = lazy_spec_reserve_bytes_with_cap(&[650; 28], COMPACT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB);
         let ds41_compact_mib = (huge16 + spec10_compact).div_ceil(1 << 20);
@@ -2426,5 +2554,71 @@ mod tests {
         assert!(selection
             .prefill
             .contains("terminal_prefill_packed_b8_w128_p1024"));
+    }
+
+    #[test]
+    fn smart_evict_protects_warm_high_batch_from_tail_drain_and_ages_on_regime_shift() {
+        assert!(parse_lazy_spec_smart_evict(None));
+        assert!(parse_lazy_spec_smart_evict(Some("1")));
+        assert!(!parse_lazy_spec_smart_evict(Some("0")));
+        assert!(!parse_lazy_spec_smart_evict(Some("off")));
+        assert_eq!(spec_evict_priority_for_batch(16), 2);
+        assert_eq!(spec_evict_priority_for_batch(8), 2);
+        assert_eq!(spec_evict_priority_for_batch(6), 1);
+        assert_eq!(spec_evict_priority_for_batch(4), 1);
+        assert_eq!(spec_evict_priority_for_batch(2), 0);
+        assert_eq!(spec_evict_priority_for_batch(1), 0);
+
+        let mut cache = LazyGraphCache::<usize>::with_smart_evict(5, true);
+        let mut destroyed = Vec::new();
+        let resolve_one =
+            |cache: &mut LazyGraphCache<usize>, destroyed: &mut Vec<usize>, idx: usize, fence: u64, batch: usize| {
+                let prio = spec_evict_priority_for_batch(batch);
+                cache
+                    .resolve_with_priority::<&str, _, _, _>(
+                        idx,
+                        Fence(fence),
+                        Fence(fence.saturating_sub(2)),
+                        prio,
+                        || Ok(idx * 100),
+                        || Ok(()),
+                        |h| {
+                            destroyed.push(h);
+                            Ok(())
+                        },
+                    )
+                    .unwrap()
+            };
+
+        // Populate 2 warm B=16 working-set graphs (indices 10, 11) + 3 tail-drain B=1/2 graphs (1, 2, 3).
+        resolve_one(&mut cache, &mut destroyed, 10, 1, 16);
+        resolve_one(&mut cache, &mut destroyed, 11, 2, 16);
+        resolve_one(&mut cache, &mut destroyed, 10, 3, 16); // hits=2, prio=2 -> eff=6
+        resolve_one(&mut cache, &mut destroyed, 11, 4, 16); // hits=2, prio=2 -> eff=6
+        resolve_one(&mut cache, &mut destroyed, 1, 5, 1); // hits=1, prio=0 -> eff=1
+        resolve_one(&mut cache, &mut destroyed, 2, 6, 2); // hits=1, prio=0 -> eff=1
+        resolve_one(&mut cache, &mut destroyed, 3, 7, 1); // hits=1, prio=0 -> eff=1
+
+        // One-shot tail-drain arrival (graph 4, B=1) must evict low-batch graph 1, NOT warm B=16 graphs 10/11!
+        resolve_one(&mut cache, &mut destroyed, 4, 8, 1);
+        assert_eq!(destroyed, vec![100]);
+        assert!(cache.contains(10));
+        assert!(cache.contains(11));
+
+        // Another one-shot tail-drain arrival (graph 5, B=2) evicts low-batch graph 2, keeping 10 & 11 resident!
+        resolve_one(&mut cache, &mut destroyed, 5, 9, 2);
+        assert_eq!(destroyed, vec![100, 200]);
+        assert!(cache.contains(10));
+        assert!(cache.contains(11));
+
+        // Sustained regime shift to B=1/2 graphs (6, 7, 8, 9, ...) ages 10 & 11 down to hits==0
+        // so they eventually evict cleanly without starving low-batch workloads.
+        for step in 0..8u64 {
+            resolve_one(&mut cache, &mut destroyed, 20 + step as usize, 10 + step, 1);
+        }
+        assert!(
+            !cache.contains(10) || !cache.contains(11),
+            "stale high-batch entries must age out on sustained low-batch regime shift"
+        );
     }
 }

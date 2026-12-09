@@ -1348,6 +1348,22 @@ fn gather_thread_count(work_items: usize) -> usize {
     default_gather_threads().min(work_items.div_ceil(PARALLEL_GATHER_MIN_ROWS / 2))
 }
 
+/// Per-lane destination slices for coalesced multi-rank Engram gathers (Wave 32.3 4A).
+pub(super) struct LaneOutput<'a> {
+    pub(super) weights: &'a mut [u8],
+    pub(super) scales: &'a mut [u8],
+}
+
+#[inline]
+fn locate_lane_row(offsets: &[usize], flat_row: usize) -> (usize, usize) {
+    for lane in 0..offsets.len() - 1 {
+        if flat_row < offsets[lane + 1] {
+            return (lane, flat_row - offsets[lane]);
+        }
+    }
+    unreachable!("flat_row out of lane offset bounds")
+}
+
 struct CachedReader {
     disk: DiskReader,
     cache: RowCache,
@@ -1568,6 +1584,120 @@ impl CachedReader {
                 output[row * weights..(row + 1) * weights].copy_from_slice(w);
                 output[scale_base + row * scales..scale_base + (row + 1) * scales]
                     .copy_from_slice(s);
+            }
+        }
+        self.pending_commit = Some([weights, scales]);
+        Ok(true)
+    }
+
+    /// Coalesced multi-lane gather (Wave 32.3 4A): merge all collected TP ranks' unique cache
+    /// misses into ONE single `DiskReader::gather` (`io_uring` submission), scatter cache hits
+    /// and misses directly into each lane's `(weights, scales)` output slices, and defer
+    /// [`Self::commit_misses`] until after the caller signals all collected ranks simultaneously.
+    fn gather_batch_into_lanes(
+        &mut self,
+        planes: &[Plane; 2],
+        lane_ids: &[&[i64]],
+        lane_outputs: &mut [LaneOutput<'_>],
+    ) -> Result<bool> {
+        self.clear_pending_commit();
+        if lane_ids.len() != lane_outputs.len() || lane_ids.is_empty() || lane_ids.len() > 16 {
+            return Err("invalid coalesced Engram batch lane count".into());
+        }
+        let [weights, scales] = planes.map(|plane| plane.row_bytes);
+        let mut offsets = [0usize; 17];
+        let mut total_rows = 0usize;
+        for (lane, (ids, out)) in lane_ids.iter().zip(lane_outputs.iter()).enumerate() {
+            let expected_w = ids
+                .len()
+                .checked_mul(weights)
+                .ok_or("Engram host delivery size overflow")?;
+            let expected_s = ids
+                .len()
+                .checked_mul(scales)
+                .ok_or("Engram host delivery size overflow")?;
+            if out.weights.len() != expected_w || out.scales.len() != expected_s {
+                return Err("Engram staging size differs from row count".into());
+            }
+            total_rows = total_rows
+                .checked_add(ids.len())
+                .ok_or("Engram coalesced batch row count overflow")?;
+            offsets[lane + 1] = total_rows;
+        }
+        if total_rows > self.max_rows {
+            return Err("embedding gather exceeds the row cache workspace capacity".into());
+        }
+        let lane_offsets = &offsets[..=lane_ids.len()];
+        self.requests.clear();
+        self.miss_groups.clear();
+        self.hit_groups.clear();
+        for (lane, (ids, out)) in lane_ids.iter().zip(lane_outputs.iter_mut()).enumerate() {
+            let base = lane_offsets[lane];
+            for (row, &id) in ids.iter().enumerate() {
+                if id < 0 {
+                    out.weights[row * weights..(row + 1) * weights].fill(0);
+                    out.scales[row * scales..(row + 1) * scales].fill(0);
+                } else {
+                    self.requests.push((id, base + row));
+                }
+            }
+        }
+        self.requests.sort_unstable_by_key(|&(id, _)| id);
+        let mut begin = 0;
+        let mut hits = 0u64;
+        while begin < self.requests.len() {
+            let id = self.requests[begin].0;
+            let end = begin + self.requests[begin..].partition_point(|&(next, _)| next == id);
+            if let Some(payload) = self.cache.get(id) {
+                hits += 1;
+                self.hit_groups
+                    .push((payload.as_ptr() as usize, begin, end));
+            } else {
+                self.miss_ids.push(id);
+                self.miss_groups.push((begin, end));
+            }
+            begin = end;
+        }
+        for (index, &(source, begin, end)) in self.hit_groups.iter().enumerate() {
+            if let Some(&(next_source, _, _)) = self.hit_groups.get(index + PREFETCH_DISTANCE) {
+                prefetch_read(next_source as *const u8);
+            }
+            // SAFETY: `source` addresses one immutable cached row of `weights + scales` bytes
+            // while no thread mutates `RowCache`.
+            let row_bytes = unsafe { std::slice::from_raw_parts(source as *const u8, weights + scales) };
+            let w = &row_bytes[..weights];
+            let s = &row_bytes[weights..];
+            for &(_, flat_row) in &self.requests[begin..end] {
+                let (lane, row) = locate_lane_row(lane_offsets, flat_row);
+                lane_outputs[lane].weights[row * weights..(row + 1) * weights].copy_from_slice(w);
+                lane_outputs[lane].scales[row * scales..(row + 1) * scales].copy_from_slice(s);
+            }
+        }
+        self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
+        self.disk
+            .stats
+            .misses
+            .fetch_add(self.miss_ids.len() as u64, Ordering::Relaxed);
+        if self.miss_ids.is_empty() {
+            return Ok(false);
+        }
+        let count = self.miss_ids.len();
+        if let Err(error) = self.disk.gather(
+            planes,
+            &self.miss_ids,
+            &mut self.miss_output[..count * (weights + scales)],
+        ) {
+            self.clear_pending_commit();
+            return Err(error);
+        }
+        for (index, &(begin, end)) in self.miss_groups.iter().enumerate() {
+            let w = &self.miss_output[index * weights..(index + 1) * weights];
+            let s = &self.miss_output
+                [count * weights + index * scales..count * weights + (index + 1) * scales];
+            for &(_, flat_row) in &self.requests[begin..end] {
+                let (lane, row) = locate_lane_row(lane_offsets, flat_row);
+                lane_outputs[lane].weights[row * weights..(row + 1) * weights].copy_from_slice(w);
+                lane_outputs[lane].scales[row * scales..(row + 1) * scales].copy_from_slice(s);
             }
         }
         self.pending_commit = Some([weights, scales]);
@@ -2762,6 +2892,10 @@ impl Reader {
             Data::Disk(_) | Data::Ram(_) => usize::MAX,
         }
     }
+    /// Maximum total rows across all lanes in one coalesced multi-rank gather batch.
+    pub(super) fn max_batch_rows(&self) -> usize {
+        self.max_warm_rows()
+    }
     /// Whether rows read ahead can be kept: a disk table with a row cache.
     pub fn caches_rows(&self) -> bool {
         matches!(self.data, Data::Cached(_))
@@ -2897,6 +3031,128 @@ impl Reader {
             Ordering::Relaxed,
         );
         Ok(false)
+    }
+
+    /// Coalesced multi-lane gather (Wave 32.3 4A): merge all collected TP ranks' unique disk
+    /// misses into ONE single `DiskReader::gather` (`io_uring` submission) and scatter directly
+    /// into each rank's `(weights, scales)` output slices.
+    pub(super) fn gather_batch_into_lanes(
+        &mut self,
+        planes: &[Plane; 2],
+        lane_ids: &[&[i64]],
+        lane_outputs: &mut [LaneOutput<'_>],
+        sequence: u64,
+    ) -> Result<bool> {
+        self.clear_pending_commit();
+        if lane_ids.len() != lane_outputs.len() || lane_ids.is_empty() || lane_ids.len() > 16 {
+            return Err("invalid coalesced Engram batch lane count".into());
+        }
+        for ids in lane_ids {
+            validate_row_ids(planes, ids)?;
+        }
+        let begin = Instant::now();
+        let priority = GatherPriority {
+            sequence,
+            layer: self.priority_layer,
+        };
+        let result = match &mut self.data {
+            Data::Cached(reader) => reader.gather_batch_into_lanes(planes, lane_ids, lane_outputs),
+            Data::Disk(disk) => {
+                let [weights, scales] = planes.map(|plane| plane.row_bytes);
+                let mut offsets = [0usize; 17];
+                let mut total_rows = 0usize;
+                for (lane, (ids, out)) in lane_ids.iter().zip(lane_outputs.iter()).enumerate() {
+                    let expected_w = ids
+                        .len()
+                        .checked_mul(weights)
+                        .ok_or("Engram host delivery size overflow")?;
+                    let expected_s = ids
+                        .len()
+                        .checked_mul(scales)
+                        .ok_or("Engram host delivery size overflow")?;
+                    if out.weights.len() != expected_w || out.scales.len() != expected_s {
+                        return Err("Engram staging size differs from row count".into());
+                    }
+                    total_rows = total_rows
+                        .checked_add(ids.len())
+                        .ok_or("Engram coalesced batch row count overflow")?;
+                    offsets[lane + 1] = total_rows;
+                }
+                let lane_offsets = &offsets[..=lane_ids.len()];
+                let mut reqs: Vec<(i64, usize)> = Vec::with_capacity(total_rows);
+                for (lane, (ids, out)) in lane_ids.iter().zip(lane_outputs.iter_mut()).enumerate() {
+                    let base = lane_offsets[lane];
+                    for (row, &id) in ids.iter().enumerate() {
+                        if id < 0 {
+                            out.weights[row * weights..(row + 1) * weights].fill(0);
+                            out.scales[row * scales..(row + 1) * scales].fill(0);
+                        } else {
+                            reqs.push((id, base + row));
+                        }
+                    }
+                }
+                if !reqs.is_empty() {
+                    reqs.sort_unstable_by_key(|&(id, _)| id);
+                    let mut unique_ids = Vec::with_capacity(reqs.len());
+                    let mut groups = Vec::with_capacity(reqs.len());
+                    let mut start = 0;
+                    while start < reqs.len() {
+                        let id = reqs[start].0;
+                        let end = start + reqs[start..].partition_point(|&(next, _)| next == id);
+                        unique_ids.push(id);
+                        groups.push((start, end));
+                        start = end;
+                    }
+                    let count = unique_ids.len();
+                    let mut scratch = vec![0u8; count * (weights + scales)];
+                    disk.gather(planes, &unique_ids, &mut scratch)?;
+                    for (index, &(g_start, g_end)) in groups.iter().enumerate() {
+                        let w = &scratch[index * weights..(index + 1) * weights];
+                        let s = &scratch[count * weights + index * scales
+                            ..count * weights + (index + 1) * scales];
+                        for &(_, flat_row) in &reqs[g_start..g_end] {
+                            let (lane, row) = locate_lane_row(lane_offsets, flat_row);
+                            lane_outputs[lane].weights[row * weights..(row + 1) * weights]
+                                .copy_from_slice(w);
+                            lane_outputs[lane].scales[row * scales..(row + 1) * scales]
+                                .copy_from_slice(s);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            Data::Ram(data) => {
+                let [weights, scales] = planes.map(|plane| plane.row_bytes);
+                for (ids, out) in lane_ids.iter().zip(lane_outputs.iter_mut()) {
+                    if out.weights.len() != ids.len() * weights
+                        || out.scales.len() != ids.len() * scales
+                    {
+                        return Err("Engram staging size differs from row count".into());
+                    }
+                    gather_resident_pair_slices(
+                        &data[0],
+                        weights,
+                        &data[1],
+                        scales,
+                        ids,
+                        out.weights,
+                        out.scales,
+                        self.gather_threads,
+                        priority,
+                        self.preemptible,
+                    );
+                }
+                Ok(false)
+            }
+        };
+        self.stats
+            .gathers
+            .fetch_add(lane_ids.len() as u64, Ordering::Relaxed);
+        self.stats.gather_ns.fetch_add(
+            begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        result
     }
 
     /// Fetch missing advisory row IDs into the host row cache without staging GPU output.

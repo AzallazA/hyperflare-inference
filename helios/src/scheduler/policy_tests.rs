@@ -3204,14 +3204,18 @@ fn terminal_snapshot_drains_queued_decode_before_another_submission() {
     complete_timed(&mut s, &finish, a, 0, true, gpu_time(MS));
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.submissions.len(), 1);
-    assert!(s.plan().is_none(), "terminal cleanup must stop refilling the pipeline");
-    complete_timed(&mut s, &other, b, 0, true, gpu_time(MS));
     let publications = s.stats().snapshot_publications;
+    // Wave 32.3 4D (B3): Slot-disjoint terminal Snapshot chains behind in-flight Decode (`other`),
+    // while keeping `requires_feedback = true` so no following work enters until Snapshot completes.
     let plan = s.plan().unwrap();
     assert_eq!(plan.kind, GraphKind::Snapshot);
     assert_eq!(plan.lanes[0].request, terminal);
+    assert!(s.plan_requires_feedback(&plan));
+    assert!(!s.plan_requires_empty_queue(&plan));
     let c = Fence(b.0 + 1);
     s.commit(&plan, c).unwrap();
+    assert!(s.plan().is_none(), "committed Snapshot must block following submissions until completion");
+    complete_timed(&mut s, &other, b, 0, true, gpu_time(MS));
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.stats().snapshot_publications, publications);
     complete_timed(&mut s, &plan, c, 0, true, gpu_time(MS / 10));
@@ -4128,16 +4132,27 @@ fn funded_acceptance_probe_compares_offered_prefixes_across_equal_width_budgets(
     let fence = Fence(scheduler.submitted.0 + 1);
     scheduler.commit(&ordinary, fence).unwrap();
     scheduler.refresh.acceptance_credit_ns = refresh::CREDIT_CAP_NS;
-    assert!(scheduler.plan().is_none());
+    // Wave 32.3 4D (B2): Speculative AcceptanceStart stays 2-frame pipelined behind `ordinary`
+    // because CUDA event `timing.gpu_ns` isolates GPU duration per frame.
+    let probe = scheduler.plan().unwrap();
+    assert_eq!(probe.origin, PlanOrigin::AcceptanceStart(MS));
+    assert_eq!((probe.token_capacity, probe.packed_token_capacity), (8, 7));
+    assert_eq!(probe.lanes.iter().map(|lane| lane.tokens).sum::<usize>(), 7);
+    let probe_fence = Fence(fence.0 + 1);
+    scheduler.commit(&probe, probe_fence).unwrap();
     let mut records = completion_records(&scheduler, &ordinary, fence, 0);
     for lane in &ordinary.lanes {
         records[lane.request.slot as usize].vector.as_mut().unwrap().offered_drafts = lane.tokens as i64 - 1;
     }
     scheduler.complete(fence, &records, gpu_time(MS)).unwrap();
-    let probe = scheduler.plan().unwrap();
-    assert_eq!(probe.origin, PlanOrigin::AcceptanceStart(MS));
-    assert_eq!((probe.token_capacity, probe.packed_token_capacity), (8, 7));
-    assert_eq!(probe.lanes.iter().map(|lane| lane.tokens).sum::<usize>(), 7);
+    let mut probe_records = completion_records(&scheduler, &probe, probe_fence, 0);
+    for lane in &probe.lanes {
+        probe_records[lane.request.slot as usize].vector.as_mut().unwrap().offered_drafts =
+            lane.tokens as i64 - 1;
+    }
+    scheduler
+        .complete(probe_fence, &probe_records, ExecutionTiming { queued: true, ..gpu_time(MS) })
+        .unwrap();
 }
 
 #[test]
@@ -4155,12 +4170,18 @@ fn funded_refresh_winner_drains_a_busy_generation_queue() {
     let fence = Fence(scheduler.submitted.0 + 1);
     scheduler.commit(&ordinary, fence).unwrap();
     scheduler.refresh.credit_ns = refresh::CREDIT_CAP_NS;
-    assert!(scheduler.plan().is_none());
-    let records = completion_records(&scheduler, &ordinary, fence, 0);
-    scheduler.complete(fence, &records, gpu_time(MS)).unwrap();
+    // Wave 32.3 4D (B2): Speculative RefreshStart stays 2-frame pipelined behind `ordinary`.
     let refresh = scheduler.plan().unwrap();
     assert!(matches!(refresh.origin, PlanOrigin::RefreshStart(_)));
     assert!(refresh.token_capacity > 1);
+    let refresh_fence = Fence(fence.0 + 1);
+    scheduler.commit(&refresh, refresh_fence).unwrap();
+    let records = completion_records(&scheduler, &ordinary, fence, 0);
+    scheduler.complete(fence, &records, gpu_time(MS)).unwrap();
+    let refresh_records = completion_records(&scheduler, &refresh, refresh_fence, 0);
+    scheduler
+        .complete(refresh_fence, &refresh_records, ExecutionTiming { queued: true, ..gpu_time(MS) })
+        .unwrap();
 }
 
 #[test]

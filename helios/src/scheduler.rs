@@ -758,6 +758,7 @@ pub struct RequestScheduler {
     page_holds_row_bytes: Vec<bool>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
+    rounds_scratch: std::cell::RefCell<rounds::RoundsScratch>,
     retired: Vec<RetiredRequest>,
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
@@ -810,6 +811,45 @@ pub struct RequestScheduler {
     cold_spec_streak: Option<(SpecShapeKey, u32)>,
     /// Wave 32.2 (1F): Balance penultimate prefill chunk when `chunk_size < remaining < chunk_size + 4096`.
     prefill_tail_balance: bool,
+}
+
+/// Wave 32.3 4D (B2): Allow `Speculative` `Discovery` / `RefreshStart` / `AcceptanceStart`
+/// steps to stay 2-frame pipelined since `timing.gpu_ns` is already isolated per frame via CUDA
+/// events (`1` default ON; `0`/`false`/`off`/`no` reverts to empty-queue drain).
+pub const SCHEDULER_PIPELINE_SPEC_PROBES_ENV: &str = "FLARE_SCHEDULER_PIPELINE_SPEC_PROBES";
+
+/// Wave 32.3 4D (B3): Extend the slot-disjoint chaining rule (`Init`/`Resume`) to
+/// `GraphKind::Snapshot` (`1` default ON; `0`/`false`/`off`/`no` reverts to empty-queue drain).
+pub const SCHEDULER_CHAIN_SNAPSHOT_ENV: &str = "FLARE_SCHEDULER_CHAIN_SNAPSHOT";
+
+fn parse_scheduler_default_on_flag(value: Option<&str>) -> bool {
+    let Some(raw) = value else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+fn pipeline_spec_probes_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var(SCHEDULER_PIPELINE_SPEC_PROBES_ENV).ok();
+        parse_scheduler_default_on_flag(value.as_deref())
+    })
+}
+
+fn chain_snapshot_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var(SCHEDULER_CHAIN_SNAPSHOT_ENV).ok();
+        parse_scheduler_default_on_flag(value.as_deref())
+    })
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -880,6 +920,7 @@ impl RequestScheduler {
             projection_scratch: std::cell::RefCell::new(
                 cache_memory::ProjectionScratch::default(),
             ),
+            rounds_scratch: std::cell::RefCell::new(rounds::RoundsScratch::default()),
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
@@ -1617,24 +1658,32 @@ impl RequestScheduler {
             kind => kind.blocks_following(),
         };
         let key = cost::Key::from_step(plan);
-        // Wave 26 FC26-4: Already-measured ordinary pipelining steps (`Decode`, `Speculative`,
-        // non-feedback `Prefill`) refresh expired TTL estimates asynchronously from CUDA event
-        // timing (`timing.gpu_ns`, which isolates GPU replay duration even when `timing.queued`
-        // is true) without stalling 2-frame pipelining. Unmeasured steps (`nanos == 0`, cold
-        // `Discovery`) and funded probes (`RefreshStart`/`AcceptanceStart`) remain strictly isolated.
-        let cost_requires_feedback = match plan.origin {
-            PlanOrigin::Ordinary if !kind_requires_feedback => {
-                self.costs.duration_key(key).is_none_or(|ns| ns == 0)
+        // Wave 26 FC26-4 / Wave 32.3 4D (B2): Already-measured ordinary pipelining steps (`Decode`,
+        // `Speculative`, non-feedback `Prefill`) refresh expired TTL estimates asynchronously from
+        // CUDA event timing (`timing.gpu_ns`, which isolates GPU replay duration even when
+        // `timing.queued` is true). When `FLARE_SCHEDULER_PIPELINE_SPEC_PROBES=1` (default ON),
+        // `Speculative` `Discovery`, `RefreshStart`, and `AcceptanceStart` likewise stay 2-frame
+        // pipelined while `refresh.active` continues gating duplicate probes.
+        let pipeline_spec_probe =
+            plan.kind == GraphKind::Speculative && pipeline_spec_probes_enabled();
+        let cost_requires_feedback = if pipeline_spec_probe {
+            false
+        } else {
+            match plan.origin {
+                PlanOrigin::Ordinary if !kind_requires_feedback => {
+                    self.costs.duration_key(key).is_none_or(|ns| ns == 0)
+                }
+                _ => !self.costs.is_fresh_for_step(plan, key),
             }
-            _ => !self.costs.is_fresh_for_step(plan, key),
         };
+        let probe_requires_feedback = plan.origin.is_probe() && !pipeline_spec_probe;
         plan.requires_feedback
             || kind_requires_feedback
             || self.capabilities.completion_inputs.iter().any(|(key, inputs)| *key == geometry && !inputs.is_empty())
             || plan.lanes.iter().any(|lane| self.request(lane.request).is_ok_and(|request|
                 request.grammar_constrained))
             || cost_requires_feedback
-            || plan.origin.is_probe()
+            || probe_requires_feedback
     }
 
     /// Whether `plan` must wait for the in-flight execution queue to drain empty before
@@ -1705,6 +1754,40 @@ impl RequestScheduler {
                     || plan.origin.is_probe()
             }
             GraphKind::Init | GraphKind::Resume => {
+                let in_flight_compatible = self.submissions.values().all(|step| {
+                    !step.requires_feedback
+                        && matches!(
+                            step.kind,
+                            GraphKind::Decode | GraphKind::Speculative | GraphKind::Prefill
+                        )
+                        && !step.lanes.iter().any(|in_flight| {
+                            plan.lanes
+                                .iter()
+                                .any(|lane| lane.request.slot == in_flight.request.slot)
+                        })
+                });
+                !in_flight_compatible
+                    || !plan.checkpoint_plans.is_empty()
+                    || self
+                        .capabilities
+                        .completion_inputs
+                        .iter()
+                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+                    || plan.lanes.iter().any(|lane| {
+                        self.request(lane.request).map_or(true, |request| {
+                            request.grammar_constrained
+                                || request.prompt_logprobs
+                                || request.checkpoint_capture.is_some()
+                        })
+                    })
+                    || !self.costs.is_fresh(cost::Key::from_step(plan))
+                    || plan.origin.is_probe()
+            }
+            // Wave 32.3 4D (B3): A slot-disjoint `Snapshot` (e.g. a finishing request releasing its
+            // slot) reads only its own slot's recurrent/KV state on the same CUDA model stream and
+            // never overlaps any in-flight decode/speculative/prefill lane, so it can chain behind
+            // an in-flight frame while keeping `requires_feedback = true` for following work.
+            GraphKind::Snapshot if chain_snapshot_enabled() => {
                 let in_flight_compatible = self.submissions.values().all(|step| {
                     !step.requires_feedback
                         && matches!(
@@ -3546,7 +3629,10 @@ impl RequestScheduler {
                 );
             }
         }
-        self.refresh.validate_completion(step.origin, timing)?;
+        let allow_queued_spec_probe =
+            step.step.kind == GraphKind::Speculative && pipeline_spec_probes_enabled();
+        self.refresh
+            .validate_completion_for(step.origin, timing, allow_queued_spec_probe)?;
         let submission = self.submissions.remove(&fence).unwrap();
         self.refresh.complete(submission.origin, timing);
         self.costs.observe(&submission.step, timing);
@@ -4504,5 +4590,218 @@ mod tail_balance_tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].2, 18_432);
         assert_eq!(chunks[1].2, 2_048);
+    }
+
+    #[test]
+    fn wave323_pipelined_spec_probes_and_snapshot_chaining_and_flags() {
+        assert!(parse_scheduler_default_on_flag(None));
+        assert!(parse_scheduler_default_on_flag(Some("")));
+        assert!(parse_scheduler_default_on_flag(Some("1")));
+        assert!(!parse_scheduler_default_on_flag(Some("0")));
+        assert!(!parse_scheduler_default_on_flag(Some("false")));
+        assert!(!parse_scheduler_default_on_flag(Some("off")));
+
+        // Verify RefreshState::validate_completion_for accepts queued GPU timing for pipelined
+        // Speculative probes while still rejecting queued wall-only timing.
+        let refresh = refresh::RefreshState::default();
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(6_000_000);
+        let queued_gpu = ExecutionTiming {
+            gpu_ns,
+            wall_ns: 12_000_000,
+            queued: true,
+            ..Default::default()
+        };
+        let queued_wall_only = ExecutionTiming {
+            wall_ns: 12_000_000,
+            queued: true,
+            ..Default::default()
+        };
+        assert!(refresh
+            .validate_completion_for(PlanOrigin::RefreshStart(cost::Key {
+                drafts: 5,
+                kind: GraphKind::Speculative,
+                batch: 16,
+                tokens: 6,
+                prefill: 0,
+                packed: 64,
+            }), queued_gpu, true)
+            .is_ok());
+        assert!(refresh
+            .validate_completion_for(PlanOrigin::AcceptanceStart(5_000_000), queued_gpu, true)
+            .is_ok());
+        assert!(refresh
+            .validate_completion_for(PlanOrigin::AcceptanceStart(5_000_000), queued_wall_only, true)
+            .is_err());
+        assert!(refresh
+            .validate_completion_for(PlanOrigin::AcceptanceStart(5_000_000), queued_gpu, false)
+            .is_err());
+
+        // Verify slot-disjoint Snapshot chains behind an in-flight Decode frame when
+        // FLARE_SCHEDULER_CHAIN_SNAPSHOT is enabled, while slot-overlapping Snapshot still blocks.
+        let mut sched = make_ds41_scheduler(&[64, 128], &[], 128, 2048);
+        let req_a = sched
+            .admit(RequestSpec {
+                prompt: vec![1; 64],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                tools: false,
+                reasoning_prompt: false,
+            })
+            .unwrap();
+        let req_b = sched
+            .admit(RequestSpec {
+                prompt: vec![2; 64],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                tools: false,
+                reasoning_prompt: false,
+            })
+            .unwrap();
+        // Advance both to Decode.
+        let mut seq = 1u64;
+        for h in [req_a, req_b] {
+            for _ in 0..4 {
+                if sched.request(h).unwrap().phase == RequestPhase::Decode {
+                    break;
+                }
+                let p = sched.plan().unwrap();
+                let f = Fence(seq);
+                seq += 1;
+                sched.commit(&p, f).unwrap();
+                let mut recs = vec![CompletionRecord::default(); 64];
+                for lane in &p.lanes {
+                    let live = sched.request(lane.request).unwrap();
+                    let state_transfer = matches!(
+                        p.kind,
+                        GraphKind::Init | GraphKind::Snapshot | GraphKind::Restore
+                    );
+                    let next_consumed = if state_transfer {
+                        live.consumed_tokens
+                    } else {
+                        live.consumed_tokens + lane.tokens as u64
+                    };
+                    let next_gen = if p.kind == GraphKind::Prefill && next_consumed >= live.prompt_tokens as u64 {
+                        1
+                    } else {
+                        live.generated_tokens
+                    };
+                    recs[lane.request.slot as usize] = CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: f.0 as i64,
+                        status: 1,
+                        consumed_tokens: next_consumed as i64,
+                        generated_tokens: next_gen as i64,
+                        token_id: if state_transfer { -1 } else { 42 },
+                        error_code: 0,
+                        vector: None,
+                        ..CompletionRecord::default()
+                    };
+                }
+                sched.complete(f, &recs, ExecutionTiming { gpu_ns, wall_ns: 1_000_000, ..Default::default() }).unwrap();
+            }
+        }
+        // Commit a Decode frame on req_a so req_a is in-flight.
+        let dec_a = ScheduledPlan {
+            owner: Arc::clone(&sched.plan_owner),
+            step: ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::Decode,
+                batch_capacity: 1,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                mixed: None,
+                lanes: vec![ScheduledLane {
+                    request: req_a,
+                    start_position: sched.request(req_a).unwrap().consumed_tokens,
+                    tokens: 1,
+                }],
+                requires_feedback: false,
+            },
+            epochs: vec![sched.request(req_a).unwrap().epoch],
+            checkpoint_plans: Vec::new(),
+            estimated_duration_ns: 1_000_000,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            selected_cost: SelectedCost::default(),
+            cold_seed_prefill: false,
+            cold_spec_demand: None,
+        };
+        let f_dec = Fence(seq);
+        sched.commit(&dec_a, f_dec).unwrap();
+
+        // Slot-disjoint Snapshot on req_b: requires_feedback == true, requires_empty_queue == false!
+        let snap_b = ScheduledPlan {
+            owner: Arc::clone(&sched.plan_owner),
+            step: ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::Snapshot,
+                batch_capacity: 1,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                mixed: None,
+                lanes: vec![ScheduledLane {
+                    request: req_b,
+                    start_position: sched.request(req_b).unwrap().consumed_tokens,
+                    tokens: 0,
+                }],
+                requires_feedback: true,
+            },
+            epochs: vec![sched.request(req_b).unwrap().epoch],
+            checkpoint_plans: Vec::new(),
+            estimated_duration_ns: 500_000,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            selected_cost: SelectedCost::default(),
+            cold_seed_prefill: false,
+            cold_spec_demand: None,
+        };
+        assert!(sched.plan_requires_feedback(&snap_b));
+        assert!(
+            !sched.plan_requires_empty_queue(&snap_b),
+            "slot-disjoint Snapshot must chain behind in-flight Decode"
+        );
+
+        // Slot-overlapping Snapshot on req_a: MUST require empty queue!
+        let snap_a = ScheduledPlan {
+            owner: Arc::clone(&sched.plan_owner),
+            step: ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::Snapshot,
+                batch_capacity: 1,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                mixed: None,
+                lanes: vec![ScheduledLane {
+                    request: req_a,
+                    start_position: sched.request(req_a).unwrap().consumed_tokens,
+                    tokens: 0,
+                }],
+                requires_feedback: true,
+            },
+            epochs: vec![sched.request(req_a).unwrap().epoch],
+            checkpoint_plans: Vec::new(),
+            estimated_duration_ns: 500_000,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            selected_cost: SelectedCost::default(),
+            cold_seed_prefill: false,
+            cold_spec_demand: None,
+        };
+        assert!(
+            sched.plan_requires_empty_queue(&snap_a),
+            "slot-overlapping Snapshot must still require empty queue"
+        );
     }
 }
