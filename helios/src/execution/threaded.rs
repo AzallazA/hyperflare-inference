@@ -884,6 +884,10 @@ struct WatchdogState {
     stopped: CacheAligned<AtomicBool>,
     wake_lock: Mutex<()>,
     wake: Condvar,
+    /// Wave 35.1.1 hardening: first fatal rank error (rank, phase, graph, fence,
+    /// last_completed_fence, and CUDA/driver error) recorded BEFORE `mark_peer_exited()`
+    /// so `flare-watchdog` aborts never mask the originating failure.
+    first_error: Mutex<Option<String>>,
 }
 
 impl WatchdogState {
@@ -895,7 +899,22 @@ impl WatchdogState {
             stopped: CacheAligned(AtomicBool::new(false)),
             wake_lock: Mutex::new(()),
             wake: Condvar::new(),
+            first_error: Mutex::new(None),
         }
+    }
+
+    fn record_first_error(&self, summary: String) {
+        let mut slot = self.first_error.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(summary);
+        }
+    }
+
+    fn first_error(&self) -> Option<String> {
+        self.first_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn wake(&self) {
@@ -923,6 +942,31 @@ impl WatchdogState {
         self.stopped.0.store(true, Ordering::Release);
         self.wake();
     }
+}
+
+fn log_rank_fatal(
+    watchdog: &WatchdogState,
+    rank: usize,
+    phase: &str,
+    graph: Option<(usize, &str)>,
+    fence: Option<Fence>,
+    last_completed: Fence,
+    error: &Error,
+) {
+    let graph_desc = match graph {
+        Some((idx, name)) => format!("{name}[{idx}]"),
+        None => String::from("<none>"),
+    };
+    let fence_desc = match fence {
+        Some(f) => f.0.to_string(),
+        None => String::from("<none>"),
+    };
+    let summary = format!(
+        "rank={rank} phase={phase} graph={graph_desc} fence={fence_desc} last_completed={} error={error}",
+        last_completed.0
+    );
+    watchdog.record_first_error(summary.clone());
+    eprintln!("flare: fatal rank error ({summary})");
 }
 
 struct WatchdogCallGuard {
@@ -1260,6 +1304,9 @@ trait ThreadedRankEngine {
     fn evict_idle_prefill(&mut self) -> Result<bool> {
         Ok(false)
     }
+    fn completed_fence(&self) -> Fence {
+        Fence(0)
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -1367,6 +1414,9 @@ impl ThreadedRankEngine for GraphExecutor {
     }
     fn evict_idle_prefill(&mut self) -> Result<bool> {
         GraphExecutor::evict_idle_prefill(self)
+    }
+    fn completed_fence(&self) -> Fence {
+        GraphExecutor::completed_fence(self)
     }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
@@ -1553,6 +1603,7 @@ impl ThreadedExecutor {
         }
         result.started = true;
         let ring_for_log = result.ring.clone();
+        let watchdog_for_log = result.watchdog_state.clone();
         result.watchdog = Some(RankWedgeWatchdog::spawn(
             result.ring.clone(),
             result.watchdog_state.clone(),
@@ -1560,8 +1611,11 @@ impl ThreadedExecutor {
             WATCHDOG_GRACE,
             WATCHDOG_POLL,
             move |reason| {
+                let first_error = watchdog_for_log
+                    .first_error()
+                    .unwrap_or_else(|| String::from("<none>"));
                 eprintln!(
-                    "tensor-parallel rank coordinator wedged ({reason:?}, peer_exited={}, drain_requested={}); terminating the CUDA process",
+                    "tensor-parallel rank coordinator wedged ({reason:?}, peer_exited={}, drain_requested={}, first_rank_error={first_error}); terminating the CUDA process",
                     ring_for_log.peer_exited(),
                     ring_for_log.drain_requested(),
                 );
@@ -1841,6 +1895,22 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             }
             Ok(None) => Ok(None),
             Err(error) => {
+                let graph_name = self
+                    .local
+                    .manifest()
+                    .graphs
+                    .get(graph)
+                    .map(|g| g.name.as_str())
+                    .unwrap_or("<unknown>");
+                log_rank_fatal(
+                    &self.watchdog_state,
+                    0,
+                    "submit_step",
+                    Some((graph, graph_name)),
+                    Some(fence),
+                    self.local.completed_fence(),
+                    &error,
+                );
                 self.poison = Some(error.clone());
                 Err(error)
             }
@@ -2304,6 +2374,8 @@ fn run_peer_thread<E: ThreadedRankEngine>(
     watchdog: Arc<WatchdogState>,
     timeout: Duration,
 ) -> Shutdown {
+    let rank_id = peer_index + 1;
+    let wd_for_loop = watchdog.clone();
     let _exit_guard = PeerExitGuard {
         ring: ring.clone(),
         watchdog,
@@ -2311,6 +2383,7 @@ fn run_peer_thread<E: ThreadedRankEngine>(
     let mut executor = match init() {
         Ok(executor) => executor,
         Err(error) => {
+            log_rank_fatal(&wd_for_loop, rank_id, "init", None, None, Fence(0), &error);
             let _ = replies.send(Err(error.clone()));
             return Shutdown {
                 drained: true,
@@ -2319,12 +2392,29 @@ fn run_peer_thread<E: ThreadedRankEngine>(
         }
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rank_loop(peer_index, &mut executor, commands, &replies, &ring, timeout)
+        rank_loop(
+            peer_index,
+            &mut executor,
+            commands,
+            &replies,
+            &ring,
+            &wd_for_loop,
+            timeout,
+        )
     }))
     .unwrap_or_else(|_| Err(invalid("rank execution thread panicked")));
     match result {
         Ok(()) => executor.close(),
         Err(error) => {
+            log_rank_fatal(
+                &wd_for_loop,
+                rank_id,
+                "rank_loop_exit",
+                None,
+                None,
+                executor.completed_fence(),
+                &error,
+            );
             let _ = replies.send(Err(error.clone()));
             ring.mark_peer_exited();
             executor.abandon(error)
@@ -2432,8 +2522,10 @@ fn rank_loop<E: ThreadedRankEngine>(
     commands: mpsc::Receiver<Command>,
     replies: &mpsc::Sender<Result<Reply>>,
     ring: &DispatchRing,
+    watchdog: &WatchdogState,
     timeout: Duration,
 ) -> Result<()> {
+    let rank_id = peer_index + 1;
     let send = |reply| {
         replies
             .send(Ok(reply))
@@ -2468,6 +2560,28 @@ fn rank_loop<E: ThreadedRankEngine>(
                     executor.prewarm_lazy_graph(graph, safe_completed)
                 };
                 if let Err(error) = outcome {
+                    let ginfo = if graph == PREWARM_IDLE_EVICT_SENTINEL {
+                        None
+                    } else {
+                        Some((
+                            graph,
+                            executor
+                                .manifest()
+                                .graphs
+                                .get(graph)
+                                .map(|g| g.name.as_str())
+                                .unwrap_or("<unknown>"),
+                        ))
+                    };
+                    log_rank_fatal(
+                        watchdog,
+                        rank_id,
+                        "prewarm",
+                        ginfo,
+                        None,
+                        executor.completed_fence(),
+                        &error,
+                    );
                     let _ = replies.send(Err(error.clone()));
                     ring.mark_peer_exited();
                     let _ = drain_outstanding_frames(
@@ -2511,6 +2625,21 @@ fn rank_loop<E: ThreadedRankEngine>(
                     Err(error) => Some(error),
                 };
                 if let Some(error) = validation_error {
+                    let gname = executor
+                        .manifest()
+                        .graphs
+                        .get(graph)
+                        .map(|g| g.name.as_str())
+                        .unwrap_or("<unknown>");
+                    log_rank_fatal(
+                        watchdog,
+                        rank_id,
+                        "validate_step",
+                        Some((graph, gname)),
+                        Some(fence),
+                        executor.completed_fence(),
+                        &error,
+                    );
                     // Signal failure immediately so rank zero aborts this step without
                     // launching a stranded collective, then drain any prior in-flight frame.
                     let _ = replies.send(Err(error.clone()));
@@ -2535,7 +2664,7 @@ fn rank_loop<E: ThreadedRankEngine>(
                         // which happens strictly after this block drops `&StepSlot`.
                         let submitted = {
                             let slot = unsafe { ring.slot(next_epoch) };
-                            slot.with_uploads(|uploads| {
+                            match slot.with_uploads(|uploads| {
                                 executor.submit_prepared_step(
                                     graph,
                                     uploads,
@@ -2543,7 +2672,27 @@ fn rank_loop<E: ThreadedRankEngine>(
                                     requires_empty_queue,
                                     blocks_following,
                                 )
-                            })?
+                            }) {
+                                Ok(v) => v,
+                                Err(error) => {
+                                    let gname = executor
+                                        .manifest()
+                                        .graphs
+                                        .get(graph)
+                                        .map(|g| g.name.as_str())
+                                        .unwrap_or("<unknown>");
+                                    log_rank_fatal(
+                                        watchdog,
+                                        rank_id,
+                                        "submit_prepared_step",
+                                        Some((graph, gname)),
+                                        Some(fence),
+                                        executor.completed_fence(),
+                                        &error,
+                                    );
+                                    return Err(error);
+                                }
+                            }
                         };
                         if submitted != Some(fence) {
                             return Err(invalid("rank submission fence differs"));
@@ -2565,12 +2714,37 @@ fn rank_loop<E: ThreadedRankEngine>(
             }
             None => {}
         }
-        if let Some(completion) = executor.poll()? {
-            started.pop_front();
-            send(Reply::Complete(completion))?;
+        match executor.poll() {
+            Ok(Some(completion)) => {
+                started.pop_front();
+                send(Reply::Complete(completion))?;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log_rank_fatal(
+                    watchdog,
+                    rank_id,
+                    "poll",
+                    None,
+                    None,
+                    executor.completed_fence(),
+                    &error,
+                );
+                return Err(error);
+            }
         }
         if started.front().is_some_and(|time| time.elapsed() > timeout) {
-            return Err(invalid("rank graph completion deadline expired"));
+            let error = invalid("rank graph completion deadline expired");
+            log_rank_fatal(
+                watchdog,
+                rank_id,
+                "completion_deadline",
+                None,
+                None,
+                executor.completed_fence(),
+                &error,
+            );
+            return Err(error);
         }
         if executor.outstanding() != 0
             && !ring.has_step(next_epoch)
@@ -5314,6 +5488,34 @@ mod tests {
             },
         );
         assert!(!valid_host_embed_partitions(&r0, &[r1_uniform, r2]));
+    }
+
+    #[test]
+    fn wave35_1_1_watchdog_records_and_preserves_first_rank_fatal_error() {
+        let wd = WatchdogState::new();
+        assert!(wd.first_error().is_none());
+
+        let first_err = invalid("cuGraphInstantiateWithFlags: CUDA_ERROR_OUT_OF_MEMORY (2)");
+        log_rank_fatal(
+            &wd,
+            1,
+            "validate_step",
+            Some((42, "packed-speculative6x6-drafts5-tokens15")),
+            Some(Fence(242079)),
+            Fence(242078),
+            &first_err,
+        );
+        // Subsequent cascading errors from other ranks / teardown must NOT overwrite the root cause.
+        let second_err = invalid("rank thread disconnected");
+        log_rank_fatal(&wd, 0, "submit_step", None, Some(Fence(242079)), Fence(242078), &second_err);
+
+        let recorded = wd.first_error().expect("first rank error must be recorded");
+        assert!(recorded.contains("rank=1"));
+        assert!(recorded.contains("phase=validate_step"));
+        assert!(recorded.contains("packed-speculative6x6-drafts5-tokens15[42]"));
+        assert!(recorded.contains("fence=242079"));
+        assert!(recorded.contains("last_completed=242078"));
+        assert!(recorded.contains("CUDA_ERROR_OUT_OF_MEMORY"));
     }
 }
 

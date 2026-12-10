@@ -85,11 +85,11 @@ pub const PREUPLOAD_PREFILL_GRAPHS_ENV: &str = "FLARE_PREUPLOAD_PREFILL_GRAPHS";
 /// (`1` default, `0`/`false`/`off`/`no` disables).
 pub const LAZY_PREWARM_PREFILL_ENV: &str = "FLARE_LAZY_PREWARM_PREFILL";
 
-/// Wave 32.3 4C: Retire evicted lazy `CUgraphExec`s on a rank-local background thread after
-/// `cuGraphLaunch` (`1` default async destroy; `0`/`false`/`off`/`no` for synchronous destroy).
-/// `LazyGraphCache::resolve_deferred` guarantees `victim.last_fence <= completed` (or calls
-/// `model.synchronize()`) before handing any handle to the background reaper, with an automatic
-/// flush + synchronous-destroy retry fallback under tight VRAM.
+/// Wave 32.3.1 hotfix: Retire evicted lazy `CUgraphExec`s on a rank-local background thread
+/// after `cuGraphLaunch` (`0` default synchronous destroy before instantiate; explicit
+/// `1`/`true`/`on`/`yes` opts in). Defaulting OFF eliminates background `CUcontext` lock
+/// contention with live launches/instantiations and bounds live lazy graphs strictly to
+/// `<= max_slots` (never transiently holding `max_slots + 2` under tight VRAM).
 pub const LAZY_ASYNC_DESTROY_ENV: &str = "FLARE_LAZY_ASYNC_DESTROY";
 
 /// Wave 32.3 4C: Smart high-batch working-set protection during lazy speculative LRU eviction
@@ -236,9 +236,15 @@ pub(crate) fn parse_lazy_prewarm_prefill(value: Option<&str>) -> bool {
     )
 }
 
-/// Parse `FLARE_LAZY_ASYNC_DESTROY`: defaults ON (`true`); `0`/`false`/`off`/`no` disables.
+/// Parse `FLARE_LAZY_ASYNC_DESTROY`: defaults OFF (`false`); explicit `1`/`true`/`on`/`yes` opts in.
 pub(crate) fn parse_lazy_async_destroy(value: Option<&str>) -> bool {
-    parse_lazy_prefill_enabled(value)
+    let Some(raw) = value else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    )
 }
 
 /// Parse `FLARE_LAZY_SPEC_SMART_EVICT`: defaults ON (`true`); `0`/`false`/`off`/`no` disables.
@@ -977,6 +983,53 @@ impl<H: Copy> LazyGraphCache<H> {
         }
     }
 
+    /// Pre-commit lazy graph preparation (Wave 32.3.1 hotfix): ensure `graph_index` is
+    /// instantiated and cached *before* `ring.commit(epoch)` so any `cuGraphInstantiate` /
+    /// `cuGraphUpload` failure (e.g. tight-VRAM OOM on one rank) aborts cleanly across all ranks
+    /// instead of stranding peers inside a committed TP collective.
+    pub(crate) fn prepare_for_launch<E, Inst, SyncFn, FlushFn, Destroy>(
+        &mut self,
+        graph_index: usize,
+        completed: Fence,
+        mut instantiate: Inst,
+        sync_stream: SyncFn,
+        mut flush_deferred: FlushFn,
+        destroy: Destroy,
+    ) -> std::result::Result<bool, E>
+    where
+        Inst: FnMut() -> std::result::Result<H, E>,
+        SyncFn: FnOnce() -> std::result::Result<(), E>,
+        FlushFn: FnMut(),
+        Destroy: FnOnce(H) -> std::result::Result<(), E>,
+    {
+        assert!(
+            self.max_slots >= MIN_LAZY_PREFILL_CACHE_SLOTS,
+            "lazy graph prepare_for_launch called on inactive cache"
+        );
+        if self.contains(graph_index) {
+            return Ok(false);
+        }
+        flush_deferred();
+        if self.entries.len() >= self.max_slots {
+            let victim_pos = self.select_victim_pos();
+            if self.entries[victim_pos].last_fence > completed {
+                sync_stream()?;
+            }
+            let victim = self.entries.swap_remove(victim_pos);
+            self.age_entries();
+            destroy(victim.handle)?;
+        }
+        let handle = instantiate()?;
+        self.entries.push(CacheEntry {
+            graph_index,
+            handle,
+            last_fence: completed,
+            hits: 0,
+            priority: 0,
+        });
+        Ok(true)
+    }
+
     /// Resolve a lazy graph executable for `graph_index` at submission `fence`, destroying any
     /// evicted victim synchronously *before* instantiating the replacement.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1483,10 +1536,11 @@ mod tests {
         assert_eq!(parse_slot_cap_mib(Some("1"), DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, 2, 32), 2);
         assert_eq!(parse_slot_cap_mib(Some("4"), DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, 2, 32), 4);
 
-        // FC26-1: async destroy defaults OFF to avoid CUcontext-lock stalls; explicit opt-in still works.
-        assert!(parse_lazy_async_destroy(None));
-        assert!(parse_lazy_async_destroy(Some("")));
-        assert!(parse_lazy_async_destroy(Some("   ")));
+        // Wave 32.3.1 hotfix: async destroy defaults OFF to avoid CUcontext-lock stalls &
+        // transient max_slots+2 VRAM spikes; explicit opt-in still works.
+        assert!(!parse_lazy_async_destroy(None));
+        assert!(!parse_lazy_async_destroy(Some("")));
+        assert!(!parse_lazy_async_destroy(Some("   ")));
         assert!(!parse_lazy_async_destroy(Some("0")));
         assert!(!parse_lazy_async_destroy(Some("false")));
         assert!(!parse_lazy_async_destroy(Some("off")));
@@ -2620,5 +2674,129 @@ mod tests {
             !cache.contains(10) || !cache.contains(11),
             "stale high-batch entries must age out on sustained low-batch regime shift"
         );
+    }
+
+    #[test]
+    fn wave32_3_1_prepare_for_launch_pre_commit_hit_evict_cancel_and_oom_safe() {
+        let mut cache = LazyGraphCache::<usize>::with_smart_evict(3, true);
+        let mut destroyed = Vec::new();
+        let mut flushed = 0usize;
+
+        for (idx, fence, h) in [(10usize, 1u64, 100usize), (11, 2, 110), (12, 3, 120)] {
+            cache
+                .resolve_with_priority::<&str, _, _, _>(
+                    idx,
+                    Fence(fence),
+                    Fence(1),
+                    1,
+                    || Ok(h),
+                    || Ok(()),
+                    |d| {
+                        destroyed.push(d);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+
+        let mut inst_calls = 0usize;
+        assert!(!cache
+            .prepare_for_launch::<&str, _, _, _, _>(
+                11,
+                Fence(1),
+                || {
+                    inst_calls += 1;
+                    Ok(999)
+                },
+                || Ok(()),
+                || flushed += 1,
+                |d| {
+                    destroyed.push(d);
+                    Ok(())
+                },
+            )
+            .unwrap());
+        assert_eq!(inst_calls, 0);
+        assert_eq!(flushed, 0);
+
+        let mut synced = false;
+        assert!(cache
+            .prepare_for_launch::<&str, _, _, _, _>(
+                13,
+                Fence(1),
+                || Ok(130),
+                || {
+                    synced = true;
+                    Ok(())
+                },
+                || flushed += 1,
+                |d| {
+                    destroyed.push(d);
+                    Ok(())
+                },
+            )
+            .unwrap());
+        assert!(!synced);
+        assert_eq!(flushed, 1);
+        assert_eq!(destroyed, vec![100]);
+
+        // Cancel-safe: cancelled graph 13 (last_fence=1, hits=0) never displaces in-flight 11 & 12.
+        assert!(cache
+            .prepare_for_launch::<&str, _, _, _, _>(
+                14,
+                Fence(1),
+                || Ok(140),
+                || {
+                    synced = true;
+                    Ok(())
+                },
+                || flushed += 1,
+                |d| {
+                    destroyed.push(d);
+                    Ok(())
+                },
+            )
+            .unwrap());
+        assert!(!synced);
+        assert_eq!(destroyed, vec![100, 130]);
+
+        let mut post_commit_inst = false;
+        let handle = cache
+            .resolve_with_priority::<&str, _, _, _>(
+                14,
+                Fence(4),
+                Fence(2),
+                2,
+                || {
+                    post_commit_inst = true;
+                    Ok(999)
+                },
+                || {
+                    synced = true;
+                    Ok(())
+                },
+                |d| {
+                    destroyed.push(d);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(handle, 140);
+        assert!(!post_commit_inst);
+        assert!(!synced);
+
+        let err = cache.prepare_for_launch::<&str, _, _, _, _>(
+            15,
+            Fence(2),
+            || Err("CUDA_ERROR_OUT_OF_MEMORY"),
+            || Ok(()),
+            || flushed += 1,
+            |d| {
+                destroyed.push(d);
+                Ok(())
+            },
+        );
+        assert_eq!(err, Err("CUDA_ERROR_OUT_OF_MEMORY"));
+        assert!(!cache.contains(15));
     }
 }

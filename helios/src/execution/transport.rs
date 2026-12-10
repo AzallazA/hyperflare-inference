@@ -1144,6 +1144,7 @@ struct PreparedValidation {
     logprobs: u64,
     logprob_width: usize,
     logprob_token_ids: Vec<Vec<u32>>,
+    cold_graph_build: bool,
 }
 
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
@@ -1743,6 +1744,10 @@ impl GraphExecutor {
                 engram.validate(fence.0, self.manifest.graphs[graph].packed_tokens(), uploads)?;
             }
         }
+        // Wave 35.1.1 hardening: resolve and instantiate any deferred lazy graph BEFORE
+        // `ring.commit(epoch)` so a tight-VRAM `cuGraphInstantiate`/`cuGraphUpload` failure on
+        // any single rank cleanly aborts before peers launch a stranded TP collective.
+        let cold_graph_build = self.prepare_lazy_graph(graph)?;
         self.prepared_validation = Some(PreparedValidation {
             fence,
             graph_index: graph,
@@ -1755,8 +1760,50 @@ impl GraphExecutor {
             logprobs,
             logprob_width,
             logprob_token_ids,
+            cold_graph_build,
         });
         Ok(Some(fence))
+    }
+
+    fn prepare_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        let Some(template) = self
+            .manifest
+            .lazy_graphs
+            .get(graph_index)
+            .copied()
+            .flatten()
+        else {
+            return Ok(false);
+        };
+        let kind = self.manifest.graphs[graph_index].kind;
+        let completed_fence = self.completed;
+        let resources = self
+            .resources
+            .as_mut()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let model = &resources.model;
+        let destroyer = resources.lazy_destroyer.as_ref();
+        let cache = if kind == GraphKind::Speculative {
+            &mut resources.lazy_spec_graphs
+        } else {
+            &mut resources.lazy_graphs
+        };
+        cache.prepare_for_launch(
+            graph_index,
+            completed_fence,
+            // SAFETY: The template handle is validated by the manifest and owned by
+            // `NativeResources` for the entire lifetime of `GraphExecutor`.
+            || unsafe { model.instantiate_and_upload_graph(template.template, template.flags) },
+            || model.synchronize(),
+            || {
+                if let Some(d) = destroyer {
+                    d.flush();
+                }
+            },
+            // SAFETY: `LazyGraphCache::prepare_for_launch` guarantees the evicted executable's
+            // last fence is `<= completed_fence` (or synchronized `model` above).
+            |exec| unsafe { model.destroy_graph_exec(exec) },
+        )
     }
 
     /// Retain allocations after a peer failure that may strand a GPU collective.
@@ -1889,6 +1936,7 @@ impl GraphExecutor {
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         let graph = &self.manifest.graphs[graph_index];
+        let mut prepared_cold_build = false;
         let mut resolved = if !validate_engram
             && let Some(p) = prepared
             && p.fence == Fence(self.next_sequence)
@@ -1899,6 +1947,7 @@ impl GraphExecutor {
             && p.cleared_len == cleared_pages.len()
             && self.resolved_uploads.len() == uploads.len()
         {
+            prepared_cold_build = p.cold_graph_build;
             ResolvedUploads {
                 uploads,
                 bindings: &self.resolved_uploads,
@@ -1988,7 +2037,7 @@ impl GraphExecutor {
             .flatten();
         let completed_fence = self.completed;
         let mut deferred_evict: Option<usize> = None;
-        let mut cold_graph_build = false;
+        let mut cold_graph_build = prepared_cold_build;
         let mut operation = || -> Result<()> {
             // Resolve any deferred prefill/vision/speculative executable before recording
             // `started` so one-time cold upload stays outside GPU graph duration timing and any
