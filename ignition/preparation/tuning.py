@@ -702,6 +702,9 @@ class RecordedPreparationSession(PreparationSession):
             raise RuntimeError("preparation freeze requires completed tuning and binding finalization")
         return super().freeze()
 
+    def clear_tuning_owners(self):
+        self._clear_tuning_owners()
+
     def _clear_tuning_owners(self):
         self._benchmark_resources.clear()
         self._finalizers.clear()
