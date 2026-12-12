@@ -1,0 +1,421 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU unit tests for always-on warmup-pool / cuBLAS workspace pruning and aux-seed hooks."""
+
+from __future__ import annotations
+
+import ctypes as C
+from contextlib import contextmanager
+from enum import IntEnum
+import struct
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from ignition.preparation import capture, memory_inventory, provenance, runtime_core, tensor_metadata
+from ignition.preparation.runtime_core import (
+    RecordedExportGraph,
+    _unreferenced_cublas_workspace_ranges,
+    _warmup_pool_inactive_ranges,
+)
+from ignition.preparation.tuning import RecordedPreparationSession
+
+
+class _FakeCUresult(IntEnum):
+    CUDA_SUCCESS = 0
+    CUDA_ERROR_INVALID_VALUE = 1
+
+
+class _FakeCUgraphNodeType(IntEnum):
+    CU_GRAPH_NODE_TYPE_KERNEL = 0
+    CU_GRAPH_NODE_TYPE_MEMCPY = 1
+    CU_GRAPH_NODE_TYPE_MEMSET = 2
+    CU_GRAPH_NODE_TYPE_HOST = 3
+    CU_GRAPH_NODE_TYPE_GRAPH = 4
+    CU_GRAPH_NODE_TYPE_EMPTY = 5
+    CU_GRAPH_NODE_TYPE_WAIT_EVENT = 6
+    CU_GRAPH_NODE_TYPE_EVENT_RECORD = 7
+    CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL = 8
+    CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT = 9
+    CU_GRAPH_NODE_TYPE_MEM_ALLOC = 10
+    CU_GRAPH_NODE_TYPE_MEM_FREE = 11
+    CU_GRAPH_NODE_TYPE_BATCH_MEM_OP = 12
+    CU_GRAPH_NODE_TYPE_CONDITIONAL = 13
+
+
+def _install_fake_cuda_driver(
+    monkeypatch,
+    *,
+    graph_nodes: dict[int, list[int]],
+    node_types: dict[int, int],
+    kernel_params: dict[int, object] | None = None,
+    func_param_sizes: dict[int, tuple[int, ...]] | None = None,
+    memset_params: dict[int, object] | None = None,
+    memcpy_params: dict[int, object] | None = None,
+    child_graphs: dict[int, int] | None = None,
+):
+    kernel_params = kernel_params or {}
+    func_param_sizes = func_param_sizes or {}
+    memset_params = memset_params or {}
+    memcpy_params = memcpy_params or {}
+    child_graphs = child_graphs or {}
+
+    def cuGraphGetNodes(graph, count):
+        nodes = graph_nodes[int(graph)]
+        if count == 0:
+            return _FakeCUresult.CUDA_SUCCESS, None, len(nodes)
+        return _FakeCUresult.CUDA_SUCCESS, nodes[:count], min(count, len(nodes))
+
+    def cuGraphNodeGetType(node):
+        return _FakeCUresult.CUDA_SUCCESS, node_types[node]
+
+    def cuGraphKernelNodeGetParams(node):
+        return _FakeCUresult.CUDA_SUCCESS, kernel_params[node]
+
+    def cuFuncGetParamInfo(func, idx):
+        sizes = func_param_sizes[int(func)]
+        if idx >= len(sizes):
+            return _FakeCUresult.CUDA_ERROR_INVALID_VALUE, 0, 0
+        return _FakeCUresult.CUDA_SUCCESS, idx * 8, sizes[idx]
+
+    def cuGraphMemsetNodeGetParams(node):
+        return _FakeCUresult.CUDA_SUCCESS, memset_params[node]
+
+    def cuGraphMemcpyNodeGetParams(node):
+        return _FakeCUresult.CUDA_SUCCESS, memcpy_params[node]
+
+    def cuGraphChildGraphNodeGetGraph(node):
+        return _FakeCUresult.CUDA_SUCCESS, child_graphs[node]
+
+    fake_driver = SimpleNamespace(
+        CUresult=_FakeCUresult,
+        CUgraphNodeType=_FakeCUgraphNodeType,
+        CUgraph=int,
+        cuGraphGetNodes=cuGraphGetNodes,
+        cuGraphNodeGetType=cuGraphNodeGetType,
+        cuGraphKernelNodeGetParams=cuGraphKernelNodeGetParams,
+        cuFuncGetParamInfo=cuFuncGetParamInfo,
+        cuGraphMemsetNodeGetParams=cuGraphMemsetNodeGetParams,
+        cuGraphMemcpyNodeGetParams=cuGraphMemcpyNodeGetParams,
+        cuGraphChildGraphNodeGetGraph=cuGraphChildGraphNodeGetGraph,
+    )
+    fake_bindings = SimpleNamespace(driver=fake_driver)
+    fake_cuda = SimpleNamespace(bindings=fake_bindings)
+    monkeypatch.setitem(sys.modules, "cuda", fake_cuda)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", fake_bindings)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.driver", fake_driver)
+
+
+def test_warmup_pool_inactive_ranges_filters_device_pool_and_size():
+    warmup_pool = SimpleNamespace(id=(0, 77))
+    snapshot = [
+        {"device": 0, "segment_pool_id": (0, 77), "address": 0x100000, "total_size": 0x200000},
+        {"device": 0, "segment_pool_id": (0, 77), "address": 0x400000, "total_size": 0},
+        {"device": 1, "segment_pool_id": (0, 77), "address": 0x500000, "total_size": 0x200000},
+        {"device": 0, "segment_pool_id": (0, 88), "address": 0x900000, "total_size": 0x200000},
+        {"device": 0, "segment_pool_id": (0, 77), "address": 0xD00000, "total_size": 0x100000},
+    ]
+    assert _warmup_pool_inactive_ranges(snapshot, warmup_pool, 0) == [
+        (0x100000, 0x300000),
+        (0xD00000, 0xE00000),
+    ]
+    assert _warmup_pool_inactive_ranges(snapshot, None, 0) == []
+    assert _warmup_pool_inactive_ranges(snapshot, SimpleNamespace(), 0) == []
+
+
+def test_unreferenced_cublas_workspace_ranges_handles_batch_mem_op_and_non_memory_nodes(monkeypatch):
+    ws_pool = SimpleNamespace(id=(0, 55))
+    # 4 active blocks in ws_pool on device 0:
+    # - 0x10000000: referenced via kernelParams
+    # - 0x20000000: referenced via kernel extra buffer
+    # - 0x30000000: referenced via child graph memset
+    # - 0x40000000: unreferenced -> MUST be pruned even with BatchMemOp/event/empty/host nodes present
+    snapshot = [
+        {
+            "device": 0,
+            "segment_pool_id": (0, 55),
+            "blocks": [
+                {"state": "active_allocated", "address": 0x10000000, "size": 0x2000000, "requested_size": 0x800000},
+                {"state": "active_allocated", "address": 0x20000000, "size": 0x2000000, "requested_size": 0x800000},
+                {"state": "active_allocated", "address": 0x30000000, "size": 0x2000000, "requested_size": 0x800000},
+                {"state": "active_allocated", "address": 0x40000000, "size": 0x2000000, "requested_size": 0x800000},
+                {"state": "inactive", "address": 0x50000000, "size": 0x2000000, "requested_size": 0x800000},
+            ],
+        },
+        {
+            "device": 1,
+            "segment_pool_id": (0, 55),
+            "blocks": [
+                {"state": "active_allocated", "address": 0x60000000, "size": 0x2000000, "requested_size": 0x800000},
+            ],
+        },
+    ]
+
+    # Kernel 1: kernelParams referencing 0x10000000 + 0x100 (inside requested_size)
+    kp_arg0 = C.c_uint64(0x10000100)
+    kp_arg1 = C.c_uint32(42)
+    kp_array = (C.c_void_p * 2)(C.addressof(kp_arg0), C.addressof(kp_arg1))
+
+    # Kernel 2: extra buffer referencing 0x20000000
+    extra_buf = C.create_string_buffer(struct.pack("<QQ", 0x99999999, 0x20000000), 16)
+    extra_sz = C.c_size_t(16)
+    extra_arr = (C.c_void_p * 5)(
+        1, C.addressof(extra_buf),
+        2, C.addressof(extra_sz),
+        0,
+    )
+
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={
+            100: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            200: [20, 21],
+        },
+        node_types={
+            1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL,
+            2: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL,
+            3: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_BATCH_MEM_OP,
+            4: 12,  # raw integer BatchMemOp value
+            5: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_EVENT_RECORD,
+            6: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_WAIT_EVENT,
+            7: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY,
+            8: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_HOST,
+            9: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL,
+            10: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT,
+            11: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH,
+            20: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET,
+            21: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY,
+        },
+        kernel_params={
+            1: SimpleNamespace(func=1001, kernelParams=C.addressof(kp_array), extra=0),
+            2: SimpleNamespace(func=1002, kernelParams=0, extra=C.addressof(extra_arr)),
+        },
+        func_param_sizes={1001: (8, 4)},
+        child_graphs={11: 200},
+        memset_params={20: SimpleNamespace(dst=0x30000000)},
+        memcpy_params={21: SimpleNamespace(srcDevice=0x77770000, dstDevice=0x88880000)},
+    )
+
+    graph = SimpleNamespace(raw_cuda_graph=lambda: 100)
+    pruned = _unreferenced_cublas_workspace_ranges({"prefill": graph}, snapshot, ws_pool, 0)
+    assert pruned == [(0x40000000, 0x42000000)]
+
+
+def test_unreferenced_cublas_workspace_ranges_conservatively_bails_on_conditional_or_invalid(monkeypatch):
+    ws_pool = SimpleNamespace(id=(0, 55))
+    snapshot = [
+        {
+            "device": 0,
+            "segment_pool_id": (0, 55),
+            "blocks": [
+                {"state": "active_allocated", "address": 0x40000000, "size": 0x2000000, "requested_size": 0x800000},
+            ],
+        }
+    ]
+
+    # Conditional node forces conservative empty result.
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={100: [1]},
+        node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_CONDITIONAL},
+    )
+    assert _unreferenced_cublas_workspace_ranges(
+        {"g": SimpleNamespace(raw_cuda_graph=lambda: 100)}, snapshot, ws_pool, 0
+    ) == []
+
+    # Unrecognized node type forces conservative empty result.
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={100: [1]},
+        node_types={1: 99},
+    )
+    assert _unreferenced_cublas_workspace_ranges(
+        {"g": SimpleNamespace(raw_cuda_graph=lambda: 100)}, snapshot, ws_pool, 0
+    ) == []
+
+    # RecordedExportGraph or released template (handle=0) forces conservative empty result.
+    recorded = object.__new__(RecordedExportGraph)
+    assert _unreferenced_cublas_workspace_ranges({"g": recorded}, snapshot, ws_pool, 0) == []
+    assert _unreferenced_cublas_workspace_ranges(
+        {"g": SimpleNamespace(raw_cuda_graph=lambda: 0)}, snapshot, ws_pool, 0
+    ) == []
+
+
+def test_export_model_always_prunes_warmup_pool_and_unreferenced_cublas_ws(monkeypatch):
+    graph_pool = SimpleNamespace(id=(0, 2))
+    ws_pool = SimpleNamespace(id=(0, 3))
+    warmup_pool = SimpleNamespace(id=(0, 4))
+
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={500: [1, 2]},
+        node_types={
+            1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_BATCH_MEM_OP,
+            2: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY,
+        },
+    )
+
+    def fake_snapshot(*args, **kwargs):
+        assert args == ()
+        return [
+            {"device": 0, "segment_pool_id": graph_pool.id, "address": 0x100000, "total_size": 0x20000},
+            {
+                "device": 0,
+                "segment_pool_id": ws_pool.id,
+                "address": 0x200000,
+                "total_size": 0x2000000,
+                "blocks": [
+                    {"state": "active_allocated", "address": 0x200000, "size": 0x2000000, "requested_size": 0x800000},
+                ],
+            },
+            {"device": 0, "segment_pool_id": warmup_pool.id, "address": 0x5000000, "total_size": 0x2000000},
+        ]
+
+    captured_requests = []
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", fake_snapshot)
+    monkeypatch.setitem(
+        sys.modules,
+        "flare_heliopause",
+        SimpleNamespace(
+            current_context=lambda: (123, 0),
+            export_synchronize=lambda ctx, owners: None,
+        ),
+    )
+    monkeypatch.setattr(provenance, "flush_finalizers", lambda: None)
+    monkeypatch.setattr(tensor_metadata, "live_metadata", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(memory_inventory, "collect_inventory", lambda *a, **kw: None)
+    monkeypatch.setattr(runtime_core, "_graphs", lambda graphs, recorder=None: [])
+    monkeypatch.setattr(
+        runtime_core.RuntimeCore,
+        "_capture",
+        lambda self, request, owners, native: (
+            captured_requests.append(request),
+            setattr(self, "external", ()),
+        ),
+    )
+
+    export_storage = SimpleNamespace(
+        error=None,
+        device=0,
+        rank=0,
+        world=1,
+        local_ranks=[0],
+        granularity=2 << 20,
+        integrated=False,
+        EXTERNAL_FLOOR=0,
+        graph_pool=graph_pool,
+        _cublas_workspace_pool=ws_pool,
+        _warmup_pool=warmup_pool,
+        dynamic_regions=(),
+        unused_ranges=lambda: [(0x9000000, 0x9100000)],
+        transports=(),
+        mappings={},
+        peer_storage=None,
+        host_regions=(),
+        numeric_storage={},
+    )
+    prepared = SimpleNamespace(
+        _consumed=False,
+        export_zero_ranges=(),
+        buffers={},
+        server_config={},
+        graphs={"prefill": SimpleNamespace(raw_cuda_graph=lambda: 500)},
+        export_events={},
+        export_manifest=lambda: {},
+        core_data=None,
+        async_transfers=(),
+        strided_initializers=(),
+    )
+    images = SimpleNamespace(allocations={}, native=None)
+
+    runtime_core.export_model(prepared, images, export_storage, "/tmp/unused", options={}, bundle_only=True)
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert (0x9000000, 0x9100000) in req["inactive"]
+    assert (0x5000000, 0x7000000) in req["inactive"]
+    assert (0x200000, 0x2200000) in req["inactive"]
+    assert (0x5000000, 0x2000000) in req["zero_ranges"]
+    assert (0x200000, 0x2000000) in req["zero_ranges"]
+
+
+def test_set_skip_arena_aux_cublas_seed_skips_arena_aux_only(monkeypatch):
+    session = object.__new__(RecordedPreparationSession)
+    synced: list[int] = []
+
+    class _FakeStream:
+        def __init__(self, handle: int):
+            self.cuda_stream = handle
+
+        def synchronize(self):
+            synced.append(self.cuda_stream)
+
+    s_arena = _FakeStream(101)
+    s_extra = _FakeStream(202)
+    session._scratch_arena = SimpleNamespace(_auxiliary_stream=s_arena)
+    session._extra_auxiliary_streams = []
+    session._skip_arena_aux_cublas_seed = False
+    session.add_auxiliary_streams((s_extra,))
+
+    for bad in (1, 0, "true", None):
+        with pytest.raises(TypeError, match="bool"):
+            session.set_skip_arena_aux_cublas_seed(bad)  # type: ignore[arg-type]
+
+    assert capture._explicit_side_stream_handles(session) == (101, 202)
+    session.set_skip_arena_aux_cublas_seed(True)
+    assert session._skip_arena_aux_cublas_seed is True
+    assert capture._explicit_side_stream_handles(session) == (202,)
+
+    stream_entries: list[int] = []
+
+    @contextmanager
+    def _noop_ctx(*args, **kwargs):
+        yield
+
+    @contextmanager
+    def _fake_stream_ctx(s):
+        stream_entries.append(s.cuda_stream)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", _noop_ctx)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", _noop_ctx)
+    monkeypatch.setattr(torch, "empty", lambda shape, dtype=None, device=None: torch.zeros((4, 4) if len(shape) == 2 else (4,), dtype=torch.float32))
+    monkeypatch.setattr(torch, "empty_like", lambda t: torch.zeros_like(t))
+    monkeypatch.setattr(torch, "mm", lambda a, b, out=None: out)
+    monkeypatch.setattr(torch, "addmm", lambda bias, a, b, out=None: out)
+    monkeypatch.setattr(torch, "bmm", lambda a, b, out=None: out)
+    monkeypatch.setattr(torch.Tensor, "view", lambda self, *s: self)
+
+    capture._seed_auxiliary_workspaces(session, "cpu", warmup_storage=SimpleNamespace(graph_pool=object()))
+    assert stream_entries == [202]
+    assert synced == [202]
+
+    # Resetting skip=False restores seeding of the arena auxiliary stream.
+    session.set_skip_arena_aux_cublas_seed(False)
+    assert capture._explicit_side_stream_handles(session) == (101, 202)
+
+
+def test_has_live_captured_workspaces_tracks_trial_graph_pools(monkeypatch):
+    monkeypatch.setattr(capture, "_captured_cublas_pools", {})
+    graph_pool = SimpleNamespace(id=(0, 10))
+    trial_pool_id = (0, 99)
+    storage = SimpleNamespace(
+        graph_pool=graph_pool,
+        _cublas_workspace_pool=None,
+        _trial_graph_pools={trial_pool_id},
+    )
+
+    live_snapshot = [{"device": 0, "segment_pool_id": trial_pool_id, "address": 0x1000, "total_size": 0x2000}]
+    assert capture._has_live_captured_workspaces("cuda:0", graph_pool, storage, snapshot=live_snapshot) is True
+
+    empty_snapshot = [{"device": 0, "segment_pool_id": (0, 777), "address": 0x3000, "total_size": 0x2000}]
+    assert capture._has_live_captured_workspaces("cuda:0", graph_pool, storage, snapshot=empty_snapshot) is False
+
+    # Missing snapshot conservatively returns True.
+    monkeypatch.setattr(capture, "_cuda_memory_snapshot", lambda dev: None)
+    assert capture._has_live_captured_workspaces("cuda:0", graph_pool, storage, snapshot=None) is True

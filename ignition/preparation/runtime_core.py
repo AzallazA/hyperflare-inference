@@ -458,6 +458,235 @@ def _publisher_metadata(publisher):
     return None if publisher is None else publisher.native_request
 
 
+def _warmup_pool_inactive_ranges(snapshot, warmup_pool, device) -> list[tuple[int, int]]:
+    """Return ``(start, end)`` ranges for every segment in ``storage._warmup_pool`` on ``device``.
+
+    Warmup workspaces are seeded solely on the dedicated warmup stream and are never bound by any
+    captured serving graph, yet their ``active_allocated`` block remains inside ``storage.mappings``
+    unless explicitly marked inactive before Heliopause's conservative reachability scan.
+    """
+    if warmup_pool is None:
+        return []
+    pool_id = getattr(warmup_pool, "id", None)
+    if pool_id is None:
+        return []
+    target_id = tuple(pool_id)
+    return [
+        (int(segment["address"]), int(segment["address"]) + int(segment["total_size"]))
+        for segment in snapshot
+        if segment.get("device") == device
+        and tuple(segment.get("segment_pool_id", ())) == target_id
+        and int(segment.get("total_size", 0)) > 0
+    ]
+
+
+def _unreferenced_cublas_workspace_ranges(graphs, snapshot, ws_pool, device) -> list[tuple[int, int]]:
+    """Return ``(start, end)`` ranges for active ``_cublas_workspace_pool`` blocks not referenced by any graph.
+
+    Inspects 8-byte-aligned pointer words across every captured kernel/memset/memcpy node (recursing
+    into child graphs) so genuinely bound cuBLAS workspaces stay retained while dead pre-seeded
+    workspaces cannot be falsely retained by an unaligned 8-byte reachability coincidence.
+    Non-workspace synchronization nodes (including ``CU_GRAPH_NODE_TYPE_BATCH_MEM_OP``, events,
+    empty, host, and external semaphore nodes) are skipped cleanly without aborting inspection.
+    Conservatively returns ``[]`` if any graph lacks a live CUDA template or inspection fails.
+    """
+    if ws_pool is None or not graphs:
+        return []
+    pool_id = getattr(ws_pool, "id", None)
+    if pool_id is None:
+        return []
+    target_id = tuple(pool_id)
+    blocks: list[tuple[int, int, int]] = []
+    for segment in snapshot:
+        if segment.get("device") != device or tuple(segment.get("segment_pool_id", ())) != target_id:
+            continue
+        for block in segment.get("blocks", ()):
+            if block.get("state") != "active_allocated":
+                continue
+            addr = int(block.get("address", 0))
+            size = int(block.get("size", 0))
+            req = int(block.get("requested_size", size))
+            if addr > 0 and size > 0 and req > 0:
+                blocks.append((addr, addr + size, addr + req))
+    if not blocks:
+        return []
+    raw_graphs: list[int] = []
+    for graph in graphs.values():
+        if isinstance(graph, RecordedExportGraph):
+            return []
+        raw_fn = getattr(graph, "raw_cuda_graph", None)
+        if not callable(raw_fn):
+            return []
+        try:
+            handle = int(raw_fn())
+        except Exception:
+            return []
+        if not handle:
+            return []
+        raw_graphs.append(handle)
+
+    import struct
+
+    try:
+        from cuda.bindings import driver as cuda
+    except Exception:
+        return []
+
+    ws_min = min(addr for addr, _, _ in blocks)
+    ws_max = max(req_end for _, _, req_end in blocks)
+    referenced: set[int] = set()
+
+    def _mark_addr(val: int) -> None:
+        if ws_min <= val < ws_max:
+            for addr, _, req_end in blocks:
+                if addr <= val < req_end:
+                    referenced.add(addr)
+                    return
+
+    def _scan_aligned_u64(raw: bytes) -> None:
+        n = len(raw) - (len(raw) % 8)
+        if n <= 0:
+            return
+        for (val,) in struct.iter_unpack("<Q", raw[:n]):
+            if ws_min <= val < ws_max:
+                _mark_addr(val)
+
+    param_sizes_cache: dict[int, tuple[int, ...]] = {}
+    ok = cuda.CUresult.CUDA_SUCCESS
+    invalid_val = cuda.CUresult.CUDA_ERROR_INVALID_VALUE
+    nt_kernel = int(cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL)
+    nt_memcpy = int(cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY)
+    nt_memset = int(cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET)
+    nt_graph = int(cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH)
+    nt_batch_mem_op = int(getattr(cuda.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_BATCH_MEM_OP", 12))
+    nt_passthrough = frozenset({
+        int(getattr(cuda.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_HOST", 3)),
+        int(getattr(cuda.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_EMPTY", 5)),
+        int(getattr(cuda.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_WAIT_EVENT", 6)),
+        int(getattr(cuda.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_EVENT_WAIT", 6)),
+        int(getattr(cuda.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_EVENT_RECORD", 7)),
+        int(getattr(cuda.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL", 8)),
+        int(getattr(cuda.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT", 9)),
+        nt_batch_mem_op,
+    })
+
+    def _func_param_sizes(func_handle) -> tuple[int, ...] | None:
+        key = int(func_handle)
+        cached = param_sizes_cache.get(key)
+        if cached is not None:
+            return cached
+        sizes: list[int] = []
+        idx = 0
+        while True:
+            st, _off, sz = cuda.cuFuncGetParamInfo(func_handle, idx)
+            if st == invalid_val:
+                break
+            if st != ok:
+                return None
+            sizes.append(int(sz))
+            idx += 1
+        result = tuple(sizes)
+        param_sizes_cache[key] = result
+        return result
+
+    def _walk_graph(graph_handle: int) -> bool:
+        cu_graph = cuda.CUgraph(graph_handle)
+        st, _nodes, count = cuda.cuGraphGetNodes(cu_graph, 0)
+        if st != ok:
+            return False
+        if not count:
+            return True
+        st, nodes, actual = cuda.cuGraphGetNodes(cu_graph, int(count))
+        if st != ok:
+            return False
+        for node in nodes[:int(actual)]:
+            if len(referenced) == len(blocks):
+                return True
+            st, ntype = cuda.cuGraphNodeGetType(node)
+            if st != ok:
+                return False
+            ntype_val = int(ntype)
+            if ntype_val == nt_kernel:
+                st, params = cuda.cuGraphKernelNodeGetParams(node)
+                if st != ok:
+                    return False
+                func = params.func
+                if not int(func):
+                    kern = getattr(params, "kern", None)
+                    if kern is None or not int(kern):
+                        return False
+                    st, func = cuda.cuKernelGetFunction(kern)
+                    if st != ok or not int(func):
+                        return False
+                kp_ptr = int(params.kernelParams) if params.kernelParams else 0
+                extra_ptr = int(params.extra) if params.extra else 0
+                if kp_ptr:
+                    sizes = _func_param_sizes(func)
+                    if sizes is None:
+                        return False
+                    ptrs = C.cast(C.c_void_p(kp_ptr), C.POINTER(C.c_void_p))
+                    for i, sz in enumerate(sizes):
+                        if sz < 8:
+                            continue
+                        p_val = ptrs[i]
+                        if p_val:
+                            _scan_aligned_u64(C.string_at(p_val, sz))
+                elif extra_ptr:
+                    # Parse CU_LAUNCH_PARAM_BUFFER_POINTER (1) / CU_LAUNCH_PARAM_BUFFER_SIZE (2).
+                    extra_arr = C.cast(C.c_void_p(extra_ptr), C.POINTER(C.c_void_p))
+                    buf_ptr, buf_size, i = 0, 0, 0
+                    while i < 64:
+                        tag = extra_arr[i] or 0
+                        if tag == 0:
+                            break
+                        if tag == 1:
+                            buf_ptr = extra_arr[i + 1] or 0
+                            i += 2
+                        elif tag == 2:
+                            sz_ptr = extra_arr[i + 1] or 0
+                            if sz_ptr:
+                                buf_size = C.cast(C.c_void_p(sz_ptr), C.POINTER(C.c_size_t))[0]
+                            i += 2
+                        else:
+                            return False
+                    if buf_ptr and buf_size >= 8:
+                        _scan_aligned_u64(C.string_at(buf_ptr, buf_size))
+                else:
+                    return False
+            elif ntype_val == nt_memset:
+                st, mparams = cuda.cuGraphMemsetNodeGetParams(node)
+                if st != ok:
+                    return False
+                _mark_addr(int(mparams.dst))
+            elif ntype_val == nt_memcpy:
+                st, cparams = cuda.cuGraphMemcpyNodeGetParams(node)
+                if st != ok:
+                    return False
+                _mark_addr(int(cparams.srcDevice))
+                _mark_addr(int(cparams.dstDevice))
+            elif ntype_val == nt_graph:
+                st, child = cuda.cuGraphChildGraphNodeGetGraph(node)
+                if st != ok or not int(child):
+                    return False
+                if not _walk_graph(int(child)):
+                    return False
+            elif ntype_val in nt_passthrough:
+                continue
+            else:
+                return False
+        return True
+
+    try:
+        for gh in raw_graphs:
+            if not _walk_graph(gh):
+                return []
+            if len(referenced) == len(blocks):
+                return []
+    except Exception:
+        return []
+    return [(addr, end) for addr, end, _ in blocks if addr not in referenced]
+
+
 def export_model(prepared, images, storage, path, *, options, progress=None, publisher=None, bundle_only=False,
                  sources=False):
     """Hand captured handles and preparation metadata to the native exporter."""
@@ -484,13 +713,34 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     # underflow when pool_id[1] > 256) and mark live cuBLAS workspace scratch initialize="zero".
     import torch
 
+    snapshot = torch.cuda.memory_snapshot(include_traces=False)
     zero_ranges.extend(
         (segment["address"], segment["total_size"])
-        for segment in torch.cuda.memory_snapshot(include_traces=False)
+        for segment in snapshot
         if segment.get("device") == storage.device
         and tuple(segment.get("segment_pool_id", ())) in zero_pool_ids
     )
     inactive = storage.unused_ranges()
+    warmup_pool = getattr(storage, "_warmup_pool", None)
+    warmup_inactive = _warmup_pool_inactive_ranges(snapshot, warmup_pool, storage.device)
+    if warmup_inactive:
+        import sys
+        print(
+            f"rank {storage.rank}: warmup pool excluded from export reachability: "
+            + ", ".join(f"{(end - start) / (1 << 20):.0f} MiB at {start:#x}" for start, end in warmup_inactive),
+            file=sys.stderr,
+            flush=True,
+        )
+    unused_ws = _unreferenced_cublas_workspace_ranges(prepared.graphs, snapshot, ws_pool, storage.device)
+    if unused_ws:
+        import sys
+        print(
+            f"rank {storage.rank}: unreferenced cuBLAS workspaces excluded from export reachability: "
+            + ", ".join(f"{(end - start) / (1 << 20):.0f} MiB at {start:#x}" for start, end in unused_ws),
+            file=sys.stderr,
+            flush=True,
+        )
+    inactive = [*inactive, *warmup_inactive, *unused_ws]
     zero_ranges.extend((start, end - start) for start, end in inactive)
     transports = [runtime.native_description() for runtime in storage.transports]
     for runtime in storage.transports:
