@@ -1682,6 +1682,32 @@ fn storage_ranges(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
     Ok(merge_ranges(intervals))
 }
 
+/// Split merged `[start, end)` ranges at explicit allocation boundaries so a single
+/// `cuMemsetD8_v2` never spans two adjacent CUDA allocations (for example, consecutive
+/// `cuMemHostRegister_v2` mapped-host regions, where CUDA rejects cross-registration memsets
+/// with `CUDA_ERROR_INVALID_VALUE`).
+fn split_ranges_at_boundaries(ranges: &[(u64, u64)], boundaries: &[u64]) -> Vec<(u64, u64)> {
+    if boundaries.is_empty() {
+        return ranges.to_vec();
+    }
+    let mut split = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        let mut cursor = start;
+        let idx = boundaries.partition_point(|&b| b <= cursor);
+        for &boundary in &boundaries[idx..] {
+            if boundary >= end {
+                break;
+            }
+            split.push((cursor, boundary));
+            cursor = boundary;
+        }
+        if cursor < end {
+            split.push((cursor, end));
+        }
+    }
+    split
+}
+
 fn strided_initializer_destination_ranges(
     strided_initializers: &[super::StridedInitializerInput],
 ) -> ExportResult<Vec<(u64, u64)>> {
@@ -3754,7 +3780,14 @@ pub(crate) fn capture_rank(
         })
         .collect();
     let zero = storage_ranges(&clear_ranges)?;
-    for &(start, end) in &zero {
+    let mut boundaries: Vec<u64> = allocations
+        .iter()
+        .flat_map(|a| [a.address, a.address.saturating_add(a.nbytes)])
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let memset_ranges = split_ranges_at_boundaries(&zero, &boundaries);
+    for &(start, end) in &memset_ranges {
         cu!(
             &cuda,
             "cuMemsetD8_v2",
@@ -7535,5 +7568,38 @@ mod tests {
             assert_eq!(batch.ops[6].flags, 0);
         }
         Ok(())
+    }
+
+    #[test]
+    fn split_ranges_at_boundaries_separates_adjacent_allocations() {
+        let merged = storage_ranges(&[
+            (0x5000_0000_0000, 0x1000),
+            (0x5000_0000_1000, 0x2000),
+            (0x5000_0000_4000, 0x1000),
+        ])
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                (0x5000_0000_0000, 0x5000_0000_3000),
+                (0x5000_0000_4000, 0x5000_0000_5000),
+            ]
+        );
+        let boundaries = vec![
+            0x5000_0000_0000,
+            0x5000_0000_1000,
+            0x5000_0000_3000,
+            0x5000_0000_4000,
+            0x5000_0000_5000,
+        ];
+        let split = split_ranges_at_boundaries(&merged, &boundaries);
+        assert_eq!(
+            split,
+            vec![
+                (0x5000_0000_0000, 0x5000_0000_1000),
+                (0x5000_0000_1000, 0x5000_0000_3000),
+                (0x5000_0000_4000, 0x5000_0000_5000),
+            ]
+        );
     }
 }
