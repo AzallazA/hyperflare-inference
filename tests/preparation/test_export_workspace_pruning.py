@@ -245,7 +245,7 @@ def test_unreferenced_cublas_workspace_ranges_conservatively_bails_on_conditiona
     ) == []
 
 
-def test_export_model_always_prunes_warmup_pool_and_unreferenced_cublas_ws(monkeypatch):
+def test_export_model_always_prunes_warmup_pool_and_unreferenced_cublas_ws(monkeypatch, tmp_path):
     graph_pool = SimpleNamespace(id=(0, 2))
     ws_pool = SimpleNamespace(id=(0, 3))
     warmup_pool = SimpleNamespace(id=(0, 4))
@@ -332,7 +332,7 @@ def test_export_model_always_prunes_warmup_pool_and_unreferenced_cublas_ws(monke
     )
     images = SimpleNamespace(allocations={}, native=None)
 
-    runtime_core.export_model(prepared, images, export_storage, "/tmp/unused", options={}, bundle_only=True)
+    runtime_core.export_model(prepared, images, export_storage, str(tmp_path / "unused"), options={}, bundle_only=True)
     assert len(captured_requests) == 1
     req = captured_requests[0]
     assert (0x9000000, 0x9100000) in req["inactive"]
@@ -419,3 +419,16 @@ def test_has_live_captured_workspaces_tracks_trial_graph_pools(monkeypatch):
     # Missing snapshot conservatively returns True.
     monkeypatch.setattr(capture, "_cuda_memory_snapshot", lambda dev: None)
     assert capture._has_live_captured_workspaces("cuda:0", graph_pool, storage, snapshot=None) is True
+
+
+def test_clear_tuning_owners_releases_benchmark_resources_and_finalizers():
+    session = object.__new__(RecordedPreparationSession)
+    session._benchmark_resources = [object(), object()]
+    session._finalizers = [object()]
+    session._recorded_requests = {"k": "v"}
+
+    session.clear_tuning_owners()
+
+    assert session._benchmark_resources == []
+    assert session._finalizers == []
+    assert session._recorded_requests == {}
