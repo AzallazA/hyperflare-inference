@@ -291,9 +291,9 @@ pub(crate) struct Resident {
     storage: ResidentMapping,
     #[cfg(windows)]
     storage: Aligned,
-    /// The sealed memfd backing this shareable resident plane.
+    /// The sealed memfd backing a shareable resident plane (`None` for process-private tables).
     #[cfg(unix)]
-    file: File,
+    file: Option<File>,
     skip: usize,
     nbytes: usize,
 }
@@ -398,6 +398,63 @@ impl ResidentMapping {
         }
         Ok(mapping)
     }
+
+    /// Process-private anonymous memory of `nbytes` backed by 4 KiB pages (`MADV_NOHUGEPAGE`).
+    /// Avoids memfd shmem page-fault lock contention across parallel NVMe reader threads during
+    /// boot and prevents fragmented THP promotions from increasing gather dTLB misses.
+    fn anonymous(nbytes: usize) -> Result<Self> {
+        let nbytes = nbytes.next_multiple_of(crate::os::page_size());
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                nbytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(format!(
+                "map private embedding table: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+        let mapping = Self {
+            address: address as usize,
+            nbytes,
+        };
+        #[cfg(target_os = "linux")]
+        if unsafe { libc::madvise(address, nbytes, libc::MADV_NOHUGEPAGE) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EPERM)) {
+                return Err(format!(
+                    "disable huge pages for private embedding table: {error}"
+                )
+                .into());
+            }
+        }
+        Ok(mapping)
+    }
+
+    fn make_read_only(&self) -> Result<()> {
+        if unsafe {
+            libc::mprotect(
+                self.address as *mut libc::c_void,
+                self.nbytes,
+                libc::PROT_READ,
+            )
+        } != 0
+        {
+            return Err(format!(
+                "make resident embedding table read-only: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -495,7 +552,8 @@ impl Resident {
                 )
             }
         };
-        Self::initialize(plane, thp, fill)
+        let _ = thp;
+        Self::initialize_private(plane, fill)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -826,21 +884,11 @@ impl Resident {
         fill(address, extent, required)?;
         #[cfg(target_os = "linux")]
         {
-            // Keep the populated mapping and make it read-only before sealing.
-            // Remapping a sealed file would discard every populated page table,
-            // requiring a second full populate pass over the resident tables.
-            if unsafe { libc::mprotect(address as *mut libc::c_void, extent, libc::PROT_READ) } != 0
-            {
-                return Err(format!(
-                    "make resident embedding table read-only: {}",
-                    std::io::Error::last_os_error()
-                )
-                .into());
-            }
+            storage.make_read_only()?;
             seal_resident_seals(&backing, RESIDENT_FUTURE_SEALS)?;
             Ok(Self {
                 storage,
-                file: backing,
+                file: Some(backing),
                 skip,
                 nbytes: plane.nbytes,
             })
@@ -850,6 +898,45 @@ impl Resident {
             drop(storage);
             seal_resident(&backing)?;
             Self::from_shared(backing, plane)
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                storage,
+                skip,
+                nbytes: plane.nbytes,
+            })
+        }
+    }
+
+    /// Initialize a process-private resident plane backed by anonymous `MADV_NOHUGEPAGE` memory.
+    fn initialize_private(
+        plane: &Plane,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<Self> {
+        let skip = plane.resident_skip();
+        let required = skip
+            .checked_add(plane.nbytes)
+            .ok_or("resident Engram plane exceeds host range")?;
+        let extent = plane.resident_bytes()?;
+        #[cfg(unix)]
+        let storage = ResidentMapping::anonymous(extent)?;
+        #[cfg(unix)]
+        let address = storage.address;
+        #[cfg(windows)]
+        let storage = Aligned::new(extent)?;
+        #[cfg(windows)]
+        let address = storage.0;
+        fill(address, extent, required)?;
+        #[cfg(unix)]
+        {
+            storage.make_read_only()?;
+            Ok(Self {
+                storage,
+                file: None,
+                skip,
+                nbytes: plane.nbytes,
+            })
         }
         #[cfg(windows)]
         {
@@ -879,15 +966,16 @@ impl Resident {
         }
         Ok(Self {
             storage: ResidentMapping::new(&file, extent, false, ThpAdvice::Default)?,
-            file,
+            file: Some(file),
             skip,
             nbytes: plane.nbytes,
         })
     }
 
+    /// The shareable memfd of this plane, or `None` for a process-private plane.
     #[cfg(unix)]
-    pub(super) fn descriptor(&self) -> i32 {
-        self.file.as_raw_fd()
+    pub(super) fn descriptor(&self) -> Option<i32> {
+        self.file.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -3610,7 +3698,13 @@ mod tests {
         let shared = (
             Arc::new(
                 Resident::from_shared(
-                    original.0.file.try_clone().unwrap(),
+                    original
+                        .0
+                        .file
+                        .as_ref()
+                        .unwrap()
+                        .try_clone()
+                        .unwrap(),
                     &planes.weights,
                 )
                 .unwrap(),
@@ -3622,6 +3716,8 @@ mod tests {
                         .as_ref()
                         .unwrap()
                         .file
+                        .as_ref()
+                        .unwrap()
                         .try_clone()
                         .unwrap(),
                     planes.scales.as_ref().unwrap(),
@@ -3673,9 +3769,9 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let plane = Plane::single(0, 97, 8192, 128);
         let original = Resident::load(&open_file(&path).unwrap(), &plane).unwrap();
-        let original_file = &original.file;
+        let original_file = original.file.as_ref().expect("memfd-backed plane");
         let peer = Resident::from_shared(original_file.try_clone().unwrap(), &plane).unwrap();
-        let peer_file = &peer.file;
+        let peer_file = peer.file.as_ref().expect("shared memfd-backed plane");
         use std::os::unix::fs::MetadataExt;
         assert_eq!(
             original_file.metadata().unwrap().ino(),
@@ -3686,7 +3782,7 @@ mod tests {
         assert_eq!(
             unsafe {
                 libc::pwrite(
-                    original.descriptor(),
+                    original.descriptor().expect("memfd descriptor"),
                     (&value as *const u8).cast(),
                     1,
                     97,
@@ -4350,7 +4446,7 @@ mod tests {
         let file = unsealed_resident_file();
         let plane = Plane::single(0, 0, BLOCK, 64);
         let resident = Resident::load(&file, &plane).unwrap();
-        let fd = resident.file.as_raw_fd();
+        let fd = resident.file.as_ref().unwrap().as_raw_fd();
         let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
         assert_eq!(seals & RESIDENT_FUTURE_SEALS, RESIDENT_FUTURE_SEALS);
 
@@ -4648,6 +4744,49 @@ mod tests {
             crate::os::unpin_current_thread();
         });
         handle.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_anonymous_resident_plane_matches_memfd_bytes_without_descriptor() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-private-anon-{}.bin",
+            std::process::id()
+        ));
+        let bytes: Vec<u8> = (0..16_384)
+            .map(|i| ((i * 29 + i / 13) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = Arc::new(open_file(&path).unwrap());
+        let plane = Plane::single(0, 113, 8192, 128);
+        let shared = Resident::load(&file, &plane).unwrap();
+        assert!(shared.descriptor().is_some());
+        let private = Resident::load_plane_cancel(
+            std::slice::from_ref(&file),
+            &plane,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            private.descriptor().is_none(),
+            "local non-IPC resident table must use process-private anonymous mapping"
+        );
+        assert_eq!(private.bytes(), shared.bytes());
+        assert_eq!(private.bytes(), &bytes[113..113 + 8192]);
+        #[cfg(target_os = "linux")]
+        {
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let prefix = format!("{:x}-", private.storage.address);
+            let line = maps.lines().find(|line| line.starts_with(&prefix)).unwrap();
+            let permissions = line.split_whitespace().nth(1).unwrap();
+            assert_eq!(permissions, "r--p", "{line}");
+        }
         let _ = std::fs::remove_file(&path);
     }
 }
