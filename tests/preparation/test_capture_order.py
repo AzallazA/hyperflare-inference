@@ -382,6 +382,12 @@ def test_capture_pool_prime_plan_includes_aux_slack_and_prefers_smaller_unified_
     # When a single staged graph drives both peak_work and peak_carry and split_size <= unified_size,
     # primes separate (prime_work, prime_carry) segments.
     assert _capture_pool_prime_plan([(500 * mib, 200 * mib)], 500 * mib) == (0, 500 * mib, 200 * mib)
+    # Small-work staged forwards (work < 32 MiB) never trigger priming and must not distort
+    # peak_carry or peak_combined for eligible staged forwards.
+    assert _capture_pool_prime_plan([(16 * mib, 900 * mib)], 500 * mib) == (0, 0, 0)
+    assert _capture_pool_prime_plan(
+        [(500 * mib, 200 * mib), (16 * mib, 900 * mib)], 500 * mib
+    ) == (0, 500 * mib, 200 * mib)
 
 
 def test_capture_collectives_enters_unique_collectives_in_order():

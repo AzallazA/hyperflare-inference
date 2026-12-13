@@ -976,32 +976,42 @@ def _capture_order(names, compiled, coordinator):
 def _capture_pool_prime_plan(staged_peaks, largest_overall):
     """Compute shared graph-pool priming sizes ``(prime_single, prime_work, prime_carry)``.
 
-    Pairs work + carry per forward when deciding whether priming is needed so independent
-    ``max(work_i) + max(carry_j)`` across different graphs are not summed, and skips extra
-    carry priming when a larger forward already covers every staged peak. Includes the 32 MiB
-    stream-local workspace slack so shrinking monolithic ``largest_overall`` below a staged
-    forward's ``work + carry + aux`` cannot undershoot and trigger a new-segment spill. When
-    one unified segment covering ``max(largest_overall, peak_combined)`` is smaller than
-    separate ``max(peak_work, largest_overall) + peak_carry`` segments, primes one contiguous
-    segment instead of splitting.
+    Restricts aggregation to staged forwards eligible for priming (``work >= 32 MiB`` and
+    ``carry > 0``) so small-work staged forwards that never trigger priming cannot inflate
+    ``peak_carry`` or ``peak_combined``. Pairs work + carry per forward when deciding whether
+    priming is needed so independent ``max(work_i) + max(carry_j)`` across different graphs are
+    not summed, and skips extra carry priming when a larger forward already covers every eligible
+    staged peak. Includes the 32 MiB stream-local workspace slack so shrinking monolithic
+    ``largest_overall`` below a staged forward's ``work + carry + aux`` cannot undershoot and
+    trigger a new-segment spill. When one unified segment covering
+    ``max(largest_overall, peak_combined)`` is smaller than separate
+    ``max(peak_work, largest_overall) + peak_carry`` segments, primes one contiguous segment
+    instead of splitting.
     """
-    if not staged_peaks:
-        return 0, 0, 0
-    peak_work = max(work for work, _ in staged_peaks)
-    peak_carry = max(carry for _, carry in staged_peaks)
     aux_slack = 32 << 20
-    peak_combined = max((work + carry + aux_slack for work, carry in staged_peaks), default=0)
-    needs_prime = any(
-        work >= (32 << 20) and carry > 0 and (work + carry + aux_slack) > largest_overall
+    eligible = [
+        (work, carry)
         for work, carry in staged_peaks
-    )
+        if work >= aux_slack and carry > 0
+    ]
+    if not eligible:
+        return 0, 0, 0
+    peak_work = max(work for work, _ in eligible)
+    peak_carry = max(carry for _, carry in eligible)
+    peak_combined = max(work + carry + aux_slack for work, carry in eligible)
+    if peak_combined <= largest_overall:
+        return 0, 0, 0
     unified_size = max(largest_overall, peak_combined)
+    # Intentionally omit the separate 32 MiB ``_aux`` prime segment from ``split_size``:
+    # when one staged graph drives both ``peak_work`` and ``peak_carry`` (and
+    # ``largest_overall <= peak_work``), ``unified_size == split_size + aux_slack``, so this
+    # 32 MiB bias favors keeping work, carry, and aux in separate segments to avoid carry
+    # fragmentation inside a single work segment; unified wins only when cross-graph savings
+    # strictly exceed 32 MiB (or when ``largest_overall > peak_work``).
     split_size = max(peak_work, largest_overall) + peak_carry
-    if needs_prime and (largest_overall > peak_work or unified_size < split_size):
+    if largest_overall > peak_work or unified_size < split_size:
         return unified_size, 0, 0
-    if needs_prime:
-        return 0, max(peak_work, largest_overall), peak_carry
-    return 0, 0, 0
+    return 0, max(peak_work, largest_overall), peak_carry
 
 
 @_defer_full_collection()
