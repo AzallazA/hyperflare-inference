@@ -65,6 +65,7 @@ impl Fixture {
                                 id: node.id,
                                 parent: node.parent,
                                 prefix: node.prefix,
+                                block0: node.block0,
                                 bucket: node.bucket,
                                 tail_pages: node.tail_pages.clone(),
                                 snapshot: node.snapshot,

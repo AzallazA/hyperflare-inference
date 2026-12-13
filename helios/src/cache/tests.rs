@@ -2091,3 +2091,25 @@ fn preserved_boundary_anchor_blocks_cost_zero_compaction_while_normal_anchor_com
         "compacting a preserved boundary Anchor must advance inflation_l"
     );
 }
+
+#[test]
+fn cold_block0_prefix_lookup_skips_materializing_full_chain() {
+    let mut cache = cache();
+    let cached = history(6, 0);
+    let _cp = created(&mut cache, &cached, &proposal(None, 256, &[0, 1, 2, 3], 0, 0));
+
+    let cold = history(6, 999);
+    assert!(!cold.is_materialized());
+    let lookup = cache.lookup(&cold).unwrap();
+    assert!(lookup.checkpoint.is_none());
+    assert!(
+        !cold.is_materialized(),
+        "cold prefix miss on block 0 must not materialize blocks 1..N/64"
+    );
+
+    let warm = history(6, 0);
+    assert!(!warm.is_materialized());
+    let hit = cache.lookup(&warm).unwrap();
+    assert_eq!(hit.consumed_tokens, 256);
+    assert!(warm.is_materialized());
+}

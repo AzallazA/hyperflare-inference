@@ -85,6 +85,7 @@ pub struct Checkpoint {
     id: CheckpointId,
     parent: Option<CheckpointId>,
     prefix: PrefixKey,
+    block0: Option<PrefixKey>,
     bucket: [u8; 16],
     tail_pages: Vec<PageId>,
     snapshot: SnapshotId,
@@ -635,10 +636,14 @@ impl PrefixCheckpointCache {
             .ok_or("checkpoint ID counter exhausted")?;
         let id = CheckpointId::new(self.next_id);
         let ready = proposal.ready_after <= self.completed;
+        let block0 = (proposal.consumed_tokens >= HASH_BLOCK_TOKENS as u64)
+            .then(|| history.block0_key())
+            .flatten();
         let node = Checkpoint {
             id,
             parent: proposal.parent,
             prefix,
+            block0,
             bucket,
             tail_pages: proposal.tail_pages.clone(),
             snapshot: proposal.snapshot.id,
@@ -682,11 +687,20 @@ impl PrefixCheckpointCache {
 
     pub fn lookup(&self, history: &PrefixHistory) -> Result<Lookup> {
         self.history_matches(history)?;
+        if self.nodes.is_empty() {
+            return Ok(Lookup::default());
+        }
+        // Probe block 0 (first 64 tokens) first so cold prefix misses against non-matching
+        // cached prompts never trigger full `1..N/64` Blake2b hashing.
+        let history_block0 = history.block0_key();
         let selected = self
             .nodes
             .values()
             .filter(|node| {
-                node.ready && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
+                node.ready
+                    && (node.prefix.consumed_tokens < HASH_BLOCK_TOKENS as u64
+                        || node.block0 == history_block0)
+                    && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
             })
             .max_by_key(|node| node.prefix.consumed_tokens)
             .map(|node| node.id);
