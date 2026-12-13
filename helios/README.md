@@ -191,8 +191,15 @@ an added-vocabulary-free tokenizer so user text cannot forge control tokens
 inside `RenderedPrompt::ordinary`.
 
 `Frontend::encode`, `decode`, and `incremental_decoder` wrap Hugging Face's
-Rust `tokenizers` crate (preserving incomplete UTF-8 across chunks). Verify CPU
-parity and template throughput with:
+Rust `tokenizers` crate (preserving incomplete UTF-8 across chunks). For
+structurally verified DeepSeek-V4.1 ByteLevel BPE tokenizers, encoding uses a
+bit-exact native fast path (`Ds41FastTokenizer`) with automatic fallback to
+`tokenizers` whenever the structural fingerprint does not match. Long prompts
+are chunked across a persistent `EncodeWorkerPool` (default up to 24 threads,
+clamped to 48) and non-`encode_spans` repeated segments >= 4 KiB use a
+per-`Frontend` bounded `SegmentEncodeCache` (up to 64 entries and 32 MiB total,
+with a two-hit filter for segments > 256 KiB). Verify CPU parity and template
+throughput with:
 
 ```sh
 cargo run --manifest-path helios/Cargo.toml --features frontend,test-tools --bin test_frontend -- \

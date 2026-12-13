@@ -44,6 +44,12 @@ availability notice accompanies binary distributions containing that dependency.
 PyTorch-derived image resizing code is compiled into the native runtime; its
 full license and copyrights are included in `licenses/PyTorch.txt` in binary
 archives and in `helios/licenses/PyTorch.txt` in the source tree.
+Oniguruma-derived Unicode character-class tables in
+`helios/src/frontend/ds41_unicode.rs` (extracted from `onig_sys 69.9.3`) are
+compiled into the native runtime under the BSD-2-Clause license; Oniguruma's
+copyright notice and license text are retained in
+`helios/src/frontend/ds41_unicode.rs` and `helios/licenses/Oniguruma.txt`
+(as well as `third_party/rust/onig_sys-69.9.3/oniguruma/COPYING`).
 
 Linux builds with the `roce` feature (including Linux aarch64) compile the
 native Rust RoCE proxy in `helios/src/execution/roce_proxy/`, which uses ABI

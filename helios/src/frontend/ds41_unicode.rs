@@ -1,14 +1,43 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Copyright (c) 2002-2021 K.Kosako <kkosako0@gmail.com>
+ * SPDX-License-Identifier: Apache-2.0 AND BSD-2-Clause
+ *
+ * The Unicode character-class range table below is derived from Oniguruma
+ * (onig_sys 69.9.3: CR_N, CR_L, CR_M, CR_P, CR_S, CR_Space), which is
+ * distributed under the BSD-2-Clause license:
+ *
+ *   Copyright (c) 2002-2021  K.Kosako  <kkosako0@gmail.com>
+ *   All rights reserved.
+ *
+ *   Redistribution and use in source and binary forms, with or without
+ *   modification, are permitted provided that the following conditions
+ *   are met:
+ *   1. Redistributions of source code must retain the above copyright
+ *      notice, this list of conditions and the following disclaimer.
+ *   2. Redistributions in binary form must reproduce the above copyright
+ *      notice, this list of conditions and the following disclaimer in the
+ *      documentation and/or other materials provided with the distribution.
+ *
+ *   THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ *   ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ *   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ *   ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ *   FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ *   DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ *   OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ *   HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ *   LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ *   OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ *   SUCH DAMAGE.
  */
 
 //! Exact Oniguruma 69.9.3 Unicode character classes for the DS4.1 fast pre-tokenizer.
 //!
 //! Extracted directly from `onig_sys 69.9.3` (`CR_N`, `CR_L`, `CR_M`, `CR_P`, `CR_S`,
 //! `CR_Space`) so non-ASCII classification matches `tokenizers` + `onig` bit-for-bit across
-//! all 1,112,064 Unicode scalar values.
+//! all 1,112,064 Unicode scalar values. See `helios/licenses/Oniguruma.txt`.
 
 pub(super) const CLS_OTHER: u8 = 0;
 pub(super) const CLS_NUM: u8 = 1;

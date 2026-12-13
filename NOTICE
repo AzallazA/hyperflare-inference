@@ -81,3 +81,13 @@ libjpeg-turbo
 This software is based in part on the work of the Independent JPEG
 Group.
 The libjpeg-turbo license texts are linked from third_party/rust/README.md.
+
+Oniguruma
+---------
+Copyright (c) 2002-2021 K.Kosako <kkosako0@gmail.com>
+helios/src/frontend/ds41_unicode.rs embeds Unicode character-class range
+tables derived from Oniguruma (via onig_sys 69.9.3: CR_N, CR_L, CR_M, CR_P,
+CR_S, CR_Space) under the BSD-2-Clause license.
+The upstream copyright notice and BSD-2-Clause license text are retained in
+helios/src/frontend/ds41_unicode.rs and helios/licenses/Oniguruma.txt in
+the source tree.

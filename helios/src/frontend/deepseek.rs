@@ -662,11 +662,41 @@ pub(super) fn render_with_prefix(
             &checkpoint_hints,
         )
     {
-        let estimated_tokens = rendered.prompt.len() / 3 + 16;
-        let mut token_ids = Vec::with_capacity(estimated_tokens);
-        let mut start = 0;
-        let mut image_count = 0;
+        let mut special_ids = Vec::with_capacity(rendered.special_ranges.len());
+        let mut ordinary_spans = Vec::new();
+        let mut start = 0usize;
+        let mut image_count = 0usize;
         let text_len = rendered.prompt.len();
+        let added = frontend.tokenizer.get_added_vocabulary().get_vocab();
+        for range in &rendered.special_ranges {
+            if start < range.start {
+                ordinary_spans.push((&rendered.prompt[start..range.start], false));
+            }
+            let special = &rendered.prompt[range.clone()];
+            let id = if special == IMAGE_SPECIAL_TOKEN {
+                image_count += 1;
+                frontend.image_placeholder_token_id.ok_or_else(|| {
+                    invalid("image inputs require a prepared image placeholder token ID")
+                })?
+            } else {
+                added
+                    .get(special)
+                    .copied()
+                    .ok_or_else(|| invalid(format!("missing DeepSeek special token: {special}")))?
+            };
+            special_ids.push(id);
+            start = range.end;
+        }
+        if start < text_len {
+            ordinary_spans.push((&rendered.prompt[start..text_len], false));
+        }
+        if image_count != image_sources.len() {
+            return Err(invalid(
+                "image placeholder count does not match image sources",
+            ));
+        }
+        let encoded = frontend.encode_spans_ids_only(&ordinary_spans)?;
+        let mut token_ids = Vec::with_capacity(special_ids.len() + encoded.total_tokens());
         let mb_bytes = &rendered.message_boundaries;
         let mut mb_cursor = 0usize;
         while mb_cursor < mb_bytes.len() && mb_bytes[mb_cursor].min(text_len) == 0 {
@@ -684,33 +714,32 @@ pub(super) fn render_with_prefix(
                 *mb_cursor += 1;
             }
         };
-        for range in &rendered.special_ranges {
-            frontend.push_ordinary_ids_only(&rendered.prompt, start..range.start, &mut token_ids)?;
-            push_at(range.start, &mut mb_cursor, token_ids.len(), &mut message_boundaries);
-            let special = &rendered.prompt[range.clone()];
-            let id = if special == IMAGE_SPECIAL_TOKEN {
-                image_count += 1;
-                frontend.image_placeholder_token_id.ok_or_else(|| {
-                    invalid("image inputs require a prepared image placeholder token ID")
-                })?
-            } else {
-                frontend
-                    .tokenizer
-                    .get_added_vocabulary()
-                    .get_vocab()
-                    .get(special)
-                    .copied()
-                    .ok_or_else(|| invalid(format!("missing DeepSeek special token: {special}")))?
-            };
+        let mut span_idx = 0usize;
+        let mut pos = 0usize;
+        for (range, id) in rendered.special_ranges.iter().zip(special_ids) {
+            if pos < range.start {
+                let (part_ids, _) = encoded.get(span_idx);
+                token_ids.extend_from_slice(part_ids);
+                span_idx += 1;
+            }
+            push_at(
+                range.start,
+                &mut mb_cursor,
+                token_ids.len(),
+                &mut message_boundaries,
+            );
             token_ids.push(id);
-            push_at(range.end, &mut mb_cursor, token_ids.len(), &mut message_boundaries);
-            start = range.end;
+            push_at(
+                range.end,
+                &mut mb_cursor,
+                token_ids.len(),
+                &mut message_boundaries,
+            );
+            pos = range.end;
         }
-        frontend.push_ordinary_ids_only(&rendered.prompt, start..text_len, &mut token_ids)?;
-        if image_count != image_sources.len() {
-            return Err(invalid(
-                "image placeholder count does not match image sources",
-            ));
+        if pos < text_len {
+            let (part_ids, _) = encoded.get(span_idx);
+            token_ids.extend_from_slice(part_ids);
         }
         while message_boundaries
             .last()

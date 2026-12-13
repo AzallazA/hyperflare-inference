@@ -89,46 +89,43 @@ fn decode_json_body<'a>(
             format!("invalid compressed request: {e}"),
         )
     };
-    let decoded: std::borrow::Cow<'a, [u8]> = match encoding {
-        "" | "identity" => {
-            if bytes.len() > limit {
+    let decoded: std::borrow::Cow<'a, [u8]> = if matches!(encoding, "" | "identity") {
+        if bytes.len() > limit {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "decoded request exceeds body limit".into(),
+            ));
+        }
+        std::borrow::Cow::Borrowed(bytes)
+    } else {
+        let reader: Box<dyn Read + '_> = match encoding {
+            "gzip" => Box::new(flate2::read::MultiGzDecoder::new(bytes)),
+            "deflate" => Box::new(flate2::read::ZlibDecoder::new(bytes)),
+            "br" => Box::new(brotli::Decompressor::new(bytes, 4096)),
+            "zstd" => {
+                let mut reader = zstd::stream::read::Decoder::new(bytes).map_err(invalid)?;
+                reader.window_log_max(25).map_err(invalid)?;
+                Box::new(reader)
+            }
+            _ => {
                 return Err((
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "decoded request exceeds body limit".into(),
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "unsupported Content-Encoding".into(),
                 ));
             }
-            std::borrow::Cow::Borrowed(bytes)
+        };
+        let mut buf = Vec::with_capacity(bytes.len().min(limit));
+        reader
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(invalid)?;
+        if buf.len() > limit {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "decoded request exceeds body limit".into(),
+            ));
         }
-        _ => {
-            let reader: Box<dyn Read + '_> = match encoding {
-                "gzip" => Box::new(flate2::read::MultiGzDecoder::new(bytes)),
-                "deflate" => Box::new(flate2::read::ZlibDecoder::new(bytes)),
-                "br" => Box::new(brotli::Decompressor::new(bytes, 4096)),
-                "zstd" => {
-                    let mut reader = zstd::stream::read::Decoder::new(bytes).map_err(invalid)?;
-                    reader.window_log_max(25).map_err(invalid)?;
-                    Box::new(reader)
-                }
-                _ => {
-                    return Err((
-                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                        "unsupported Content-Encoding".into(),
-                    ));
-                }
-            };
-            let mut buf = Vec::with_capacity(bytes.len().min(limit));
-            reader
-                .take((limit as u64).saturating_add(1))
-                .read_to_end(&mut buf)
-                .map_err(invalid)?;
-            if buf.len() > limit {
-                return Err((
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "decoded request exceeds body limit".into(),
-                ));
-            }
-            std::borrow::Cow::Owned(buf)
-        }
+        std::borrow::Cow::Owned(buf)
     };
     let body = serde_json::from_slice(&decoded).map_err(|e| {
         (
@@ -1398,6 +1395,65 @@ mod tests {
             PreparationError::PreviousResponseNotFound(id) => {
                 panic!("unexpected previous_response_not_found: {id}");
             }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_identity_decode_json_body_zero_copy() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn median_ms(iters: usize, mut f: impl FnMut()) -> f64 {
+            f();
+            let mut samples = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                f();
+                samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        }
+
+        eprintln!("=== HTTP Identity Body Decode Benchmark (main 2-copy Vec+Read vs PR zero-copy Cow) ===");
+        let limit = 32 * 1024 * 1024usize;
+        for (label, target_bytes) in [
+            ("64 KiB", 64 * 1024usize),
+            ("512 KiB", 512 * 1024usize),
+            ("2 MiB", 2 * 1024 * 1024usize),
+            ("16 MiB", 16 * 1024 * 1024usize),
+        ] {
+            let content = "a".repeat(target_bytes.saturating_sub(64));
+            let payload_str = format!(r#"{{"model":"deepseek","prompt":"{content}"}}"#);
+            let bytes = axum::body::Bytes::from(payload_str);
+            let iters = if target_bytes >= 16 * 1024 * 1024 { 9 } else { 21 };
+
+            let main_copy_ms = median_ms(iters, || {
+                let v1 = bytes.to_vec();
+                let reader: Box<dyn Read + '_> = Box::new(v1.as_slice());
+                let mut v2 = Vec::with_capacity(v1.len().min(limit));
+                reader.take((limit as u64) + 1).read_to_end(&mut v2).unwrap();
+                black_box(v2.len());
+            });
+            let main_e2e_ms = median_ms(iters, || {
+                let v1 = bytes.to_vec();
+                let reader: Box<dyn Read + '_> = Box::new(v1.as_slice());
+                let mut v2 = Vec::with_capacity(v1.len().min(limit));
+                reader.take((limit as u64) + 1).read_to_end(&mut v2).unwrap();
+                let val: Value = serde_json::from_slice(&v2).unwrap();
+                black_box(val);
+            });
+            let pr_e2e_ms = median_ms(iters, || {
+                let (val, cow) = decode_json_body(&bytes, "", limit).unwrap();
+                debug_assert!(matches!(cow, std::borrow::Cow::Borrowed(_)));
+                black_box(val);
+            });
+            eprintln!(
+                "  HTTP {label:7}: main_2copy_only={main_copy_ms:7.3}ms | e2e_json main={main_e2e_ms:7.3}ms vs PR={pr_e2e_ms:7.3}ms ({:.2}x, -{:.1}%)",
+                main_e2e_ms / pr_e2e_ms,
+                (1.0 - pr_e2e_ms / main_e2e_ms) * 100.0,
+            );
         }
     }
 }

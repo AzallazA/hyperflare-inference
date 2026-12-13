@@ -341,6 +341,7 @@ const SEGMENT_ENCODE_CACHE_MIN_BYTES: usize = 4 * 1024;
 const SEGMENT_ENCODE_CACHE_TWO_HIT_MIN_BYTES: usize = 256 * 1024;
 const SEGMENT_ENCODE_CACHE_RECENT_MISSES_CAPACITY: usize = 256;
 const SEGMENT_ENCODE_CACHE_CAPACITY: usize = 64;
+const SEGMENT_ENCODE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const DIRTY_WINDOW_MIN_REGION_BYTES: usize = PARALLEL_ENCODE_MIN_CHUNK_BYTES;
 const DIRTY_WINDOW_MIN_EDGE_KEEP_BYTES: usize = PARALLEL_ENCODE_MIN_CHUNK_BYTES;
 const DIRTY_WINDOW_MIN_INTERIOR_KEEP_BYTES: usize = PARALLEL_ENCODE_TARGET_CHUNK_BYTES;
@@ -550,16 +551,30 @@ struct EncodePoolQueue {
 /// up to `max_workers` and joining cleanly on `Drop`.
 struct EncodeWorkerPool {
     max_workers: usize,
+    active_demand: std::sync::atomic::AtomicUsize,
     shared: std::sync::Arc<(std::sync::Mutex<EncodePoolQueue>, std::sync::Condvar)>,
     workers: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
     #[cfg(test)]
     fail_spawns: std::sync::atomic::AtomicBool,
 }
 
+struct ActiveDemandGuard<'a> {
+    counter: &'a std::sync::atomic::AtomicUsize,
+    amount: usize,
+}
+
+impl Drop for ActiveDemandGuard<'_> {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(self.amount, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 impl EncodeWorkerPool {
     fn new(max_workers: usize) -> Self {
         Self {
             max_workers,
+            active_demand: std::sync::atomic::AtomicUsize::new(0),
             shared: std::sync::Arc::new((
                 std::sync::Mutex::new(EncodePoolQueue {
                     tasks: std::collections::VecDeque::new(),
@@ -571,6 +586,20 @@ impl EncodeWorkerPool {
             #[cfg(test)]
             fail_spawns: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn reserve_demand(&self, helpers: usize) -> (ActiveDemandGuard<'_>, usize) {
+        let total = self
+            .active_demand
+            .fetch_add(helpers, std::sync::atomic::Ordering::AcqRel)
+            + helpers;
+        (
+            ActiveDemandGuard {
+                counter: &self.active_demand,
+                amount: helpers,
+            },
+            total,
+        )
     }
 
     fn ensure_workers(&self, desired: usize) -> usize {
@@ -643,8 +672,7 @@ impl EncodeWorkerPool {
         need_offsets: bool,
         #[cfg(test)] budget: &EncodeThreadBudget,
     ) -> Vec<ChunkEncodeResult> {
-        if ranges.len() <= 1 || self.max_workers == 0 || self.ensure_workers(ranges.len() - 1) == 0
-        {
+        if ranges.len() <= 1 || self.max_workers == 0 {
             return ranges
                 .iter()
                 .cloned()
@@ -658,8 +686,22 @@ impl EncodeWorkerPool {
                 .collect();
         }
         let helper_count = ranges.len() - 1;
-        let mut outputs: Vec<Option<ChunkEncodeResult>> =
-            (0..ranges.len()).map(|_| None).collect();
+        let (_demand_guard, total_demand) = self.reserve_demand(helper_count);
+        if self.ensure_workers(total_demand) == 0 {
+            return ranges
+                .iter()
+                .cloned()
+                .map(|r| {
+                    if let Some(fast) = ds41_fast {
+                        Ok(encode_chunk_slice_ds41(fast, text, r, allow_added, need_offsets))
+                    } else {
+                        encode_chunk_slice(tokenizer, text, r, need_offsets)
+                    }
+                })
+                .collect();
+        }
+        let outputs: Vec<std::cell::UnsafeCell<Option<ChunkEncodeResult>>> =
+            (0..ranges.len()).map(|_| std::cell::UnsafeCell::new(None)).collect();
         let latch = std::sync::Arc::new(EncodeBatchLatch::new(helper_count));
         let guard = EncodeBatchLatchGuard { latch: &latch };
         let fast_ptr = ds41_fast.map(|f| f as *const ds41_fast::Ds41FastTokenizer);
@@ -674,9 +716,10 @@ impl EncodeWorkerPool {
                     text_len: text.len(),
                     range: range.clone(),
                     need_offsets,
-                    // SAFETY: `i < outputs.len()`, each task gets a unique slot, and `outputs` is
-                    // never resized or moved before `guard` drops and waits for completion.
-                    out: unsafe { outputs.as_mut_ptr().add(i) },
+                    // SAFETY: `outputs` is only shared-borrowed via `UnsafeCell::get()` while
+                    // tasks are queued and executing, each task receives a disjoint slot `i`, and
+                    // `guard` waits for every worker to complete before `outputs` is consumed.
+                    out: outputs[i].get(),
                     latch: latch.clone(),
                     #[cfg(test)]
                     budget: budget as *const EncodeThreadBudget,
@@ -700,11 +743,14 @@ impl EncodeWorkerPool {
             encode_chunk_slice(tokenizer, text, ranges[0].clone(), need_offsets)
         };
         drop(guard);
-        outputs[0] = Some(first_result);
-        outputs
-            .into_iter()
-            .map(|slot| slot.expect("every dispatched chunk produced a result"))
-            .collect()
+        let mut results = Vec::with_capacity(outputs.len());
+        let mut iter = outputs.into_iter();
+        let _ = iter.next();
+        results.push(first_result);
+        for slot in iter {
+            results.push(slot.into_inner().expect("every dispatched chunk produced a result"));
+        }
+        results
     }
 
     /// Verifies all candidate split boundaries in a single parallel batch across the persistent
@@ -717,17 +763,22 @@ impl EncodeWorkerPool {
         straddle_half: usize,
         #[cfg(test)] budget: &EncodeThreadBudget,
     ) -> Vec<Option<usize>> {
-        if candidates.len() <= 1
-            || self.max_workers == 0
-            || self.ensure_workers(candidates.len() - 1) == 0
-        {
+        if candidates.len() <= 1 || self.max_workers == 0 {
             return candidates
                 .iter()
                 .map(|&cut| verify_split_boundary_window(tokenizer, text, cut, straddle_half))
                 .collect();
         }
         let helper_count = candidates.len() - 1;
-        let mut outputs: Vec<Option<usize>> = vec![None; candidates.len()];
+        let (_demand_guard, total_demand) = self.reserve_demand(helper_count);
+        if self.ensure_workers(total_demand) == 0 {
+            return candidates
+                .iter()
+                .map(|&cut| verify_split_boundary_window(tokenizer, text, cut, straddle_half))
+                .collect();
+        }
+        let outputs: Vec<std::cell::UnsafeCell<Option<usize>>> =
+            (0..candidates.len()).map(|_| std::cell::UnsafeCell::new(None)).collect();
         let latch = std::sync::Arc::new(EncodeBatchLatch::new(helper_count));
         let guard = EncodeBatchLatchGuard { latch: &latch };
         {
@@ -741,9 +792,10 @@ impl EncodeWorkerPool {
                         text_len: text.len(),
                         cut,
                         straddle_half,
-                        // SAFETY: `i < outputs.len()`, each task gets a unique slot, and `outputs`
-                        // is never resized or moved before `guard` drops and waits for completion.
-                        out: unsafe { outputs.as_mut_ptr().add(i) },
+                        // SAFETY: `outputs` is only shared-borrowed via `UnsafeCell::get()` while
+                        // tasks are queued and executing, each task receives a disjoint slot `i`,
+                        // and `guard` waits for every worker to complete before consumption.
+                        out: outputs[i].get(),
                         latch: latch.clone(),
                         #[cfg(test)]
                         budget: budget as *const EncodeThreadBudget,
@@ -758,8 +810,14 @@ impl EncodeWorkerPool {
         let first_result =
             verify_split_boundary_window(tokenizer, text, candidates[0], straddle_half);
         drop(guard);
-        outputs[0] = first_result;
-        outputs
+        let mut results = Vec::with_capacity(outputs.len());
+        let mut iter = outputs.into_iter();
+        let _ = iter.next();
+        results.push(first_result);
+        for slot in iter {
+            results.push(slot.into_inner());
+        }
+        results
     }
 
     #[cfg(test)]
@@ -934,7 +992,6 @@ impl EncodeThreadBudget {
         AtomicCountGuard::new(&self.dedup_waiters)
     }
 
-    #[cfg(test)]
     fn acquire(&self, desired_threads: usize) -> EncodeThreadPermit<'_> {
         self.acquire_with_hint(desired_threads, false)
     }
@@ -1876,6 +1933,16 @@ impl CachedSegment {
     fn matches_text(&self, text: &str) -> bool {
         self.text.as_ref() == text
     }
+
+    #[inline]
+    fn estimated_bytes(&self) -> usize {
+        self.text.len()
+            + self.ids.len() * std::mem::size_of::<u32>()
+            + self
+                .offsets
+                .as_ref()
+                .map_or(0, |o| o.len() * std::mem::size_of::<(usize, usize)>())
+    }
 }
 
 enum EncodedSegment {
@@ -1939,6 +2006,8 @@ struct SegmentCacheState {
     /// repeated prompts on second hit.
     recent_misses: std::collections::VecDeque<SegmentCacheKey>,
     capacity: usize,
+    total_bytes: usize,
+    max_bytes: usize,
     #[cfg(test)]
     hits: usize,
     #[cfg(test)]
@@ -1949,7 +2018,8 @@ struct SegmentCacheState {
 
 impl SegmentCacheState {
     fn insert_mru(&mut self, key: SegmentCacheKey, value: std::sync::Arc<CachedSegment>) {
-        if self.capacity == 0 {
+        let entry_bytes = value.estimated_bytes();
+        if self.capacity == 0 || self.max_bytes == 0 || entry_bytes > self.max_bytes {
             return;
         }
         if let Some(pos) = self
@@ -1957,10 +2027,17 @@ impl SegmentCacheState {
             .iter()
             .position(|(k, existing)| *k == key && existing.text == value.text)
         {
-            self.entries.remove(pos);
-        } else if self.entries.len() >= self.capacity {
-            self.entries.remove(0);
+            let (_, removed) = self.entries.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.estimated_bytes());
         }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.capacity
+                || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes)
+        {
+            let (_, evicted) = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.estimated_bytes());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.push((key, value));
     }
 }
@@ -2000,6 +2077,10 @@ impl Drop for InFlightGuard<'_> {
 
 impl SegmentEncodeCache {
     fn new(capacity: usize) -> Self {
+        Self::with_limits(capacity, SEGMENT_ENCODE_CACHE_MAX_BYTES)
+    }
+
+    fn with_limits(capacity: usize, max_bytes: usize) -> Self {
         Self {
             state: std::sync::Mutex::new(SegmentCacheState {
                 entries: Vec::with_capacity(capacity.min(SEGMENT_ENCODE_CACHE_CAPACITY)),
@@ -2008,6 +2089,8 @@ impl SegmentEncodeCache {
                     SEGMENT_ENCODE_CACHE_RECENT_MISSES_CAPACITY,
                 ),
                 capacity,
+                total_bytes: 0,
+                max_bytes,
                 #[cfg(test)]
                 hits: 0,
                 #[cfg(test)]
@@ -2071,7 +2154,6 @@ impl SegmentEncodeCache {
         need_offsets: bool,
         budget: &EncodeThreadBudget,
     ) -> Result<EncodedSegment> {
-        let _entering = budget.enter_encode();
         let allow_added = !ordinary;
         if text.len() < SEGMENT_ENCODE_CACHE_MIN_BYTES {
             let (ids, offsets) = encode_with_budget_fast(
@@ -2087,7 +2169,7 @@ impl SegmentEncodeCache {
             return Ok(EncodedSegment::Owned(ids, offsets));
         }
         let key = SegmentCacheKey::new(text, ordinary, add_special_tokens);
-        let (follower, admit_large) = {
+        let (follower, admit_large, max_bytes) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = state
                 .entries
@@ -2113,13 +2195,15 @@ impl SegmentEncodeCache {
                 {
                     state.dedup_waits += 1;
                 }
-                (Some(flight), true)
+                (Some(flight), true, state.max_bytes)
             } else {
                 #[cfg(test)]
                 {
                     state.misses += 1;
                 }
-                let admit = if text.len() > SEGMENT_ENCODE_CACHE_TWO_HIT_MIN_BYTES {
+                let admit = if text.len() > state.max_bytes {
+                    false
+                } else if text.len() > SEGMENT_ENCODE_CACHE_TWO_HIT_MIN_BYTES {
                     if let Some(pos) = state.recent_misses.iter().position(|k| *k == key) {
                         state.recent_misses.remove(pos);
                         true
@@ -2136,9 +2220,10 @@ impl SegmentEncodeCache {
                 };
                 let flight = std::sync::Arc::new(InFlightSegment::new());
                 state.in_flight.insert(key, (flight.clone(), 0));
-                (None, admit)
+                (None, admit, state.max_bytes)
             }
         };
+        let _entering = budget.enter_encode();
         if let Some(flight) = follower {
             let _waiter = budget.enter_dedup_wait();
             let guard = flight.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2205,7 +2290,15 @@ impl SegmentEncodeCache {
                 false
             }
         };
-        if !admit_large && !had_followers {
+        let estimated_bytes = text.len()
+            + ids.len() * std::mem::size_of::<u32>()
+            + if need_offsets {
+                offsets.len() * std::mem::size_of::<(usize, usize)>()
+            } else {
+                0
+            };
+        let fits_budget = estimated_bytes <= max_bytes;
+        if (!admit_large || !fits_budget) && !had_followers {
             {
                 let mut slot = flight.state.lock().unwrap_or_else(|e| e.into_inner());
                 *slot = Some(None);
@@ -2219,7 +2312,7 @@ impl SegmentEncodeCache {
             ids.into_boxed_slice(),
             need_offsets.then(|| offsets.into_boxed_slice()),
         ));
-        {
+        if admit_large && fits_budget {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.insert_mru(key, cached.clone());
         }
@@ -2236,6 +2329,14 @@ impl SegmentEncodeCache {
     fn stats(&self) -> (usize, usize, usize, usize) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (state.hits, state.misses, state.dedup_waits, state.entries.len())
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_bytes
     }
 }
 
@@ -3829,6 +3930,21 @@ impl Frontend {
     /// deduplicating identical spans within the call and partitioning work by byte weight
     /// across `encode_threads` without retaining cross-request cache state.
     pub(super) fn encode_spans(&self, spans: &[(&str, bool)]) -> Result<EncodedSpans> {
+        self.encode_spans_with_mode(spans, true)
+    }
+
+    /// Zero-offset variant of [`Self::encode_spans`] for renderers whose message boundaries
+    /// already align with special-token endpoints (skips allocating per-token byte offsets while
+    /// preserving intra-prompt span deduplication and LPT multi-span parallelism).
+    pub(super) fn encode_spans_ids_only(&self, spans: &[(&str, bool)]) -> Result<EncodedSpans> {
+        self.encode_spans_with_mode(spans, false)
+    }
+
+    fn encode_spans_with_mode(
+        &self,
+        spans: &[(&str, bool)],
+        need_offsets: bool,
+    ) -> Result<EncodedSpans> {
         if spans.is_empty() {
             return Ok(EncodedSpans {
                 unique: Vec::new(),
@@ -3877,15 +3993,20 @@ impl Frontend {
                     allow_special,
                     text,
                     false,
-                    true,
+                    need_offsets,
                     &self.encode_threads,
                     false,
                 )
             } else if let Some(fast) = self.ds41_fast.as_ref() {
-                Ok(fast.encode(text, allow_special, true))
+                Ok(fast.encode(text, allow_special, need_offsets))
             } else {
                 let enc = tok.encode(text, false).map_err(map_tokenizer_error)?;
-                Ok((enc.get_ids().to_vec(), enc.get_offsets().to_vec()))
+                let offsets = if need_offsets {
+                    enc.get_offsets().to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok((enc.get_ids().to_vec(), offsets))
             }
         };
         let total_bytes: usize = to_encode.iter().map(|&(_, _, len)| len).sum();
@@ -3993,30 +4114,6 @@ impl Frontend {
                 .iter()
                 .map(|&(a, b)| (range.start + a, range.start + b)),
         );
-        Ok(())
-    }
-
-    /// Zero-offset ordinary segment encoder for the DeepSeek fast path (skips allocating/copying
-    /// `offsets: Vec<(usize, usize)>` when every message boundary aligns with a `special_ranges`
-    /// endpoint and `checkpoint_hints` is empty).
-    fn push_ordinary_ids_only(
-        &self,
-        text: &str,
-        range: std::ops::Range<usize>,
-        ids: &mut Vec<u32>,
-    ) -> Result<()> {
-        if range.is_empty() {
-            return Ok(());
-        }
-        let encoded = self.segment_cache.encode_ids_only_with_fast(
-            &self.ordinary_tokenizer,
-            self.ds41_fast.as_ref(),
-            &text[range],
-            true,
-            false,
-            &self.encode_threads,
-        )?;
-        ids.extend_from_slice(encoded.ids());
         Ok(())
     }
 
@@ -4911,7 +5008,7 @@ mod tests {
         let frontend = frontend.with_max_encode_threads(4);
         assert_eq!(frontend.max_encode_threads(), 4);
         let frontend = frontend.with_max_encode_threads(64);
-        assert_eq!(frontend.max_encode_threads(), PARALLEL_ENCODE_MAX_THREADS);
+        assert_eq!(frontend.max_encode_threads(), 48);
     }
 
     #[test]
@@ -5602,5 +5699,82 @@ mod tests {
         assert_eq!(budget.pool.spawned_workers(), 0);
         assert_eq!(ids.as_slice(), expected.get_ids());
         assert_eq!(offsets.as_slice(), expected.get_offsets());
+    }
+
+    #[test]
+    fn segment_encode_cache_enforces_byte_budget_and_skips_oversized_entries() {
+        let tokenizer = byte_level_bpe_tokenizer(&[]);
+        let budget = EncodeThreadBudget::new(2);
+        // Tight 64 KiB byte budget: each ~4.5 KiB unmerged segment is ~22.5 KiB (text + u32 IDs),
+        // so at most 2 entries fit and inserting 8 distinct segments must continuously evict LRU.
+        let max_bytes = 64 * 1024;
+        let cache = SegmentEncodeCache::with_limits(SEGMENT_ENCODE_CACHE_CAPACITY, max_bytes);
+
+        for i in 0..8usize {
+            let text = format!("segment_{i:02} {}", "alpha beta gamma delta epsilon.\n".repeat(140));
+            assert!(text.len() >= SEGMENT_ENCODE_CACHE_MIN_BYTES);
+            let encoded = cache
+                .encode_ids_only_with_fast(&tokenizer, None, &text, true, false, &budget)
+                .unwrap();
+            assert!(!encoded.ids().is_empty());
+            assert!(
+                cache.total_bytes() <= max_bytes,
+                "iteration {i}: cache bytes {} exceeded budget {max_bytes}",
+                cache.total_bytes()
+            );
+        }
+        assert!(cache.total_bytes() > 0);
+        assert!(cache.total_bytes() <= max_bytes);
+        assert!(cache.stats().3 <= 2, "byte budget must cap retained entries below entry capacity");
+
+        // Oversized single segment exceeding `max_bytes` must never be admitted or evict budget.
+        let oversized = "oversized payload line 0123456789.\n".repeat(600);
+        let before_bytes = cache.total_bytes();
+        let before_entries = cache.stats().3;
+        let res = cache
+            .encode_ids_only_with_fast(&tokenizer, None, &oversized, true, false, &budget)
+            .unwrap();
+        assert!(res.cached_arc().is_none(), "oversized segment must not be cached");
+        assert_eq!(cache.total_bytes(), before_bytes);
+        assert_eq!(cache.stats().3, before_entries);
+    }
+
+    #[test]
+    fn encode_worker_pool_scales_workers_for_concurrent_callers() {
+        let tokenizer = byte_level_bpe_tokenizer(&[]);
+        let text = "alpha beta gamma delta epsilon 12345.\n".repeat(3000);
+        let ranges = vec![0..text.len() / 3, text.len() / 3..(2 * text.len()) / 3, (2 * text.len()) / 3..text.len()];
+        // Each caller needs 2 helpers; 2 concurrent callers together demand 4 helpers on a 4-worker pool.
+        let budget = EncodeThreadBudget::new(5);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                handles.push(scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..4 {
+                        let parts = budget.pool.run_chunks_with_fast(
+                            &tokenizer,
+                            None,
+                            false,
+                            &text,
+                            &ranges,
+                            false,
+                            &budget,
+                        );
+                        assert_eq!(parts.len(), ranges.len());
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert!(
+            budget.pool.spawned_workers() > 2,
+            "concurrent callers requesting 2 helpers each must scale pool beyond 2 workers, got {}",
+            budget.pool.spawned_workers()
+        );
+        assert!(budget.pool.spawned_workers() <= 4);
     }
 }

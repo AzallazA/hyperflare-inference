@@ -505,6 +505,10 @@ impl Ds41FastTokenizer {
                 .get("byte_fallback")
                 .and_then(Json::as_bool)
                 .unwrap_or(false)
+            || !matches!(
+                model.get("ignore_merges"),
+                None | Some(Json::Null) | Some(Json::Bool(false))
+            )
         {
             return None;
         }
@@ -571,7 +575,16 @@ impl Ds41FastTokenizer {
                 if content.is_empty() {
                     return None;
                 }
-                let normalized = t.get("normalized").and_then(Json::as_bool).unwrap_or(false);
+                let special = match t.get("special") {
+                    None | Some(Json::Null) => false,
+                    Some(Json::Bool(b)) => *b,
+                    Some(_) => return None,
+                };
+                let normalized = match t.get("normalized") {
+                    None | Some(Json::Null) => !special,
+                    Some(Json::Bool(b)) => *b,
+                    Some(_) => return None,
+                };
                 if normalized {
                     norm_pairs.push((content, id));
                 } else {
@@ -1914,7 +1927,7 @@ mod tests {
     #[test]
     fn ds41_fast_fingerprint_rejects_non_ds41_tokenizers() {
         let (tok, _, _, bytes) = build_synthetic_ds41();
-        let mut root: Json = serde_json::from_slice(&bytes).unwrap();
+        let root: Json = serde_json::from_slice(&bytes).unwrap();
 
         // Mutation 1: non-empty normalizer must fall back to None.
         let mut bad_norm = root.clone();
@@ -1950,11 +1963,33 @@ mod tests {
         );
 
         // Mutation 5: byte_fallback=true must fall back to None.
-        root["model"]["byte_fallback"] = Json::Bool(true);
+        let mut bad_bf = root.clone();
+        bad_bf["model"]["byte_fallback"] = Json::Bool(true);
         assert!(
-            Ds41FastTokenizer::try_from_json_bytes(&serde_json::to_vec(&root).unwrap(), &tok)
+            Ds41FastTokenizer::try_from_json_bytes(&serde_json::to_vec(&bad_bf).unwrap(), &tok)
                 .is_none()
         );
+
+        // Mutation 6: ignore_merges=true must fall back to None.
+        let mut bad_im = root.clone();
+        bad_im["model"]["ignore_merges"] = Json::Bool(true);
+        assert!(
+            Ds41FastTokenizer::try_from_json_bytes(&serde_json::to_vec(&bad_im).unwrap(), &tok)
+                .is_none()
+        );
+
+        // Mutation 7: omitted `normalized` on an added token defaults to `!special` (matching `tokenizers`).
+        let mut omitted_norm = root.clone();
+        let added = omitted_norm["added_tokens"].as_array_mut().unwrap();
+        for item in added.iter_mut() {
+            item.as_object_mut().unwrap().remove("normalized");
+        }
+        let omitted_bytes = serde_json::to_vec(&omitted_norm).unwrap();
+        let omitted_fast = Ds41FastTokenizer::try_from_json_bytes(&omitted_bytes, &tok)
+            .expect("omitted normalized must still parse using !special default");
+        // Special tokens (`special: true`) -> `non_normalized_added`; non-special (`special: false`, e.g. `｜DSML｜`) -> `normalized_added`.
+        assert!(omitted_fast.non_normalized_added.is_some());
+        assert!(omitted_fast.normalized_added.is_some());
     }
 
     #[test]
@@ -2243,18 +2278,34 @@ mod tests {
         assert_eq!(cache.stats(), (1, 2, 0, 1));
     }
 
-    /// Release-mode CPU encode latency benchmark comparing reference `tokenizers` vs native
-    /// `Ds41FastTokenizer` across 8K, 32K, 128K, 256K, and 512K prompts.
+    /// Release-mode CPU A/B microbenchmark comparing `main` baselines vs `#1061` across
+    /// (1) tokenization on 8K–512K prompts (using `FLARE_DEEPSEEK_TEST_SNAPSHOT/tokenizer.json`
+    /// when set, else the synthetic DS4.1 tokenizer), (2) lazy vs eager `PrefixHistory` hashing,
+    /// and (3) zero-copy vs copying HTTP identity JSON body decoding.
     #[test]
     #[ignore]
     fn bench_ds41_fast_vs_reference_8k_to_512k() {
         use std::hint::black_box;
         use std::time::Instant;
 
-        let (tok, ord, fast, _) = build_synthetic_ds41();
+        let (tok, ord, fast, vocab_label) =
+            if let Some(dir) = std::env::var_os("FLARE_DEEPSEEK_TEST_SNAPSHOT") {
+                let tok_path = std::path::PathBuf::from(dir).join("tokenizer.json");
+                let bytes = std::fs::read(&tok_path).unwrap();
+                let tok = Tokenizer::from_bytes(&bytes).unwrap();
+                let mut ord_json: Json = serde_json::from_slice(&bytes).unwrap();
+                ord_json["added_tokens"] = Json::Array(Vec::new());
+                let ord_bytes = serde_json::to_vec(&ord_json).unwrap();
+                let ord = Tokenizer::from_bytes(&ord_bytes).unwrap();
+                let fast = Ds41FastTokenizer::try_from_json_bytes(&bytes, &tok)
+                    .expect("real DeepSeek-V4.1 tokenizer.json must match Ds41FastTokenizer fingerprint");
+                (tok, ord, fast, "real DeepSeek-V4.1 vocab")
+            } else {
+                let (tok, ord, fast, _) = build_synthetic_ds41();
+                (tok, ord, fast, "synthetic DS4.1 vocab")
+            };
         let _ = tok;
 
-        // Realistic llm_decode_bench-style prose/code/numbers padding text (~5.2 bytes/token)
         let block = concat!(
             "In distributed inference systems, prefill latency scales with prompt length, ",
             "KV cache page alignment, and tokenizer throughput across worker threads.\n",
@@ -2287,84 +2338,69 @@ mod tests {
             samples[samples.len() / 2]
         }
 
-        eprintln!("=== DS4.1 CPU Tokenizer Benchmark (ordinary ids-only hot path) ===");
+        eprintln!("=== DS4.1 CPU Tokenizer Benchmark ({vocab_label}, ids-only + full bit-exact parity) ===");
+        let b16 = EncodeThreadBudget::new(16);
+        let _ = b16.pool.ensure_workers(15);
+        let b24 = EncodeThreadBudget::new(24);
+        let _ = b24.pool.ensure_workers(23);
+        let b1 = EncodeThreadBudget::new(1);
+
         for (label, target_toks) in [
             ("8K", 8_192usize),
             ("32K", 32_768usize),
             ("128K", 131_072usize),
-            ("256K", 262_144usize),
             ("512K", 524_288usize),
         ] {
             let prompt = make_prompt(target_toks);
-            let ref_ids = ord.encode(prompt.as_str(), false).unwrap().get_ids().to_vec();
-            let actual_toks = ref_ids.len();
+            let expected = ord.encode(prompt.as_str(), false).unwrap();
+            let actual_toks = expected.get_ids().len();
             let mb = prompt.len() as f64 / (1024.0 * 1024.0);
 
-            // Verify 100% bit-exact parity at this prompt length first!
-            let b24 = EncodeThreadBudget::new(24);
-            let _ = b24.pool.ensure_workers(23);
-            let (fast_ids, _) = encode_with_budget_fast(
+            // Verify 100% bit-exact ID AND offset parity on the real vocabulary!
+            let (fast_ids, fast_offs) = encode_with_budget_fast(
                 &ord,
                 Some(&fast),
                 false,
                 &prompt,
                 false,
-                false,
+                true,
                 &b24,
                 false,
             )
             .unwrap();
-            assert_eq!(fast_ids, ref_ids, "{label} bit-exact parity failed!");
+            assert_eq!(fast_ids.as_slice(), expected.get_ids(), "{label} IDs parity failed!");
+            assert_eq!(fast_offs.as_slice(), expected.get_offsets(), "{label} offsets parity failed!");
 
-            // Reference `tokenizers` crate at T=24 (and T=32 old default)
-            let b32 = EncodeThreadBudget::new(32);
-            let _ = b32.pool.ensure_workers(31);
-            let iters = if target_toks >= 262_144 { 5 } else { 9 };
-            let ref_t32_ms = median_ms(iters, || {
-                let r = encode_with_budget_impl(&ord, &prompt, false, false, &b32, false).unwrap();
+            let iters = if target_toks >= 524_288 { 5 } else { 9 };
+            // main baseline: HF tokenizers with main's PARALLEL_ENCODE_MAX_THREADS=16 (and T=1)
+            let ref_t1_ms = median_ms(3, || {
+                let enc = ord.encode(prompt.as_str(), false).unwrap();
+                black_box(enc.get_ids().len());
+            });
+            let ref_t16_ms = median_ms(iters, || {
+                let r = encode_with_budget_impl(&ord, &prompt, false, false, &b16, false).unwrap();
                 black_box(r.0.len());
             });
-            let ref_t24_ms = median_ms(iters, || {
-                let r = encode_with_budget_impl(&ord, &prompt, false, false, &b24, false).unwrap();
+            let fast_t1_ms = median_ms(iters, || {
+                let r = encode_with_budget_fast(&ord, Some(&fast), false, &prompt, false, false, &b1, false).unwrap();
                 black_box(r.0.len());
             });
-
-            // Fast path across T=1, 16, 20, 24
-            let mut fast_results = Vec::new();
-            for threads in [1usize, 16, 20, 24] {
-                let budget = EncodeThreadBudget::new(threads);
-                let _ = budget.pool.ensure_workers(threads.saturating_sub(1));
-                let ms = median_ms(iters, || {
-                    let r = encode_with_budget_fast(
-                        &ord,
-                        Some(&fast),
-                        false,
-                        &prompt,
-                        false,
-                        false,
-                        &budget,
-                        false,
-                    )
-                    .unwrap();
-                    black_box(r.0.len());
-                });
-                fast_results.push((threads, ms));
-            }
-            let fast_t1 = fast_results[0].1;
-            let fast_t16 = fast_results[1].1;
-            let fast_t20 = fast_results[2].1;
-            let fast_t24 = fast_results[3].1;
-            let best_fast = fast_t16.min(fast_t20).min(fast_t24);
+            let fast_t16_ms = median_ms(iters, || {
+                let r = encode_with_budget_fast(&ord, Some(&fast), false, &prompt, false, false, &b16, false).unwrap();
+                black_box(r.0.len());
+            });
+            let fast_t24_ms = median_ms(iters, || {
+                let r = encode_with_budget_fast(&ord, Some(&fast), false, &prompt, false, false, &b24, false).unwrap();
+                black_box(r.0.len());
+            });
             eprintln!(
-                "  {label:4} ({actual_toks:6} tok, {mb:5.2} MiB): ref[T=32]={ref_t32_ms:6.2}ms ref[T=24]={ref_t24_ms:6.2}ms | fast[T=1]={fast_t1:6.2}ms [T=16]={fast_t16:5.2}ms [T=20]={fast_t20:5.2}ms [T=24]={fast_t24:5.2}ms | speedup={:.1}x (T=1: {:.0} MB/s)",
-                ref_t32_ms / best_fast,
-                mb / (fast_t1 / 1000.0),
+                "  {label:4} ({actual_toks:6} tok, {mb:5.2} MiB): main_HF[T=1]={ref_t1_ms:7.2}ms [T=16]={ref_t16_ms:6.2}ms | fast[T=1]={fast_t1_ms:6.2}ms [T=16]={fast_t16_ms:5.2}ms [T=24]={fast_t24_ms:5.2}ms | speedup(T16)={:.1}x speedup(T24)={:.1}x",
+                ref_t16_ms / fast_t16_ms,
+                ref_t16_ms / fast_t24_ms,
             );
         }
 
-        // Also benchmark high-entropy cold unique text (~6.5 B/tok, 832 KiB @ 128K, 3.33 MiB @ 512K)
-        // matching real `llm_decode_bench` long-prompt sizes with heavy piece-cache misses!
-        eprintln!("=== High-Entropy Unique Text Benchmark (heavy piece-cache miss stress) ===");
+        eprintln!("=== High-Entropy Unique Text Benchmark ({vocab_label}, piece-cache miss stress) ===");
         let vocab_words: Vec<String> = (0..12_000usize)
             .map(|i| {
                 const PREFIXES: &[&str] = &[
@@ -2404,71 +2440,75 @@ mod tests {
             s
         };
         for (label, bytes_target) in [
-            ("8K-HE", 52 * 1024usize),
-            ("32K-HE", 208 * 1024usize),
-            ("128K-HE", 832 * 1024usize),
-            ("256K-HE", 1664 * 1024usize),
-            ("512K-HE", 3328 * 1024usize),
+            ("8K-HE", 44 * 1024usize),
+            ("32K-HE", 176 * 1024usize),
+            ("128K-HE", 704 * 1024usize),
+            ("512K-HE", 2816 * 1024usize),
         ] {
             let prompt = make_high_entropy(bytes_target);
-            let ref_ids = ord.encode(prompt.as_str(), false).unwrap().get_ids().to_vec();
-            let actual_toks = ref_ids.len();
+            let expected = ord.encode(prompt.as_str(), false).unwrap();
+            let actual_toks = expected.get_ids().len();
             let mb = prompt.len() as f64 / (1024.0 * 1024.0);
-            let b24 = EncodeThreadBudget::new(24);
-            let _ = b24.pool.ensure_workers(23);
-            let (fast_ids, _) = encode_with_budget_fast(
+            let (fast_ids, fast_offs) = encode_with_budget_fast(
                 &ord,
                 Some(&fast),
                 false,
                 &prompt,
                 false,
-                false,
+                true,
                 &b24,
                 false,
             )
             .unwrap();
-            assert_eq!(fast_ids, ref_ids, "{label} bit-exact parity failed!");
+            assert_eq!(fast_ids.as_slice(), expected.get_ids(), "{label} IDs parity failed!");
+            assert_eq!(fast_offs.as_slice(), expected.get_offsets(), "{label} offsets parity failed!");
 
-            let b32 = EncodeThreadBudget::new(32);
-            let _ = b32.pool.ensure_workers(31);
-            let iters = if bytes_target >= 1664 * 1024 { 5 } else { 7 };
-            let ref_t32_ms = median_ms(iters, || {
-                let r = encode_with_budget_impl(&ord, &prompt, false, false, &b32, false).unwrap();
+            let iters = if bytes_target >= 2000 * 1024 { 5 } else { 7 };
+            let ref_t16_ms = median_ms(iters, || {
+                let r = encode_with_budget_impl(&ord, &prompt, false, false, &b16, false).unwrap();
                 black_box(r.0.len());
             });
-            let ref_t24_ms = median_ms(iters, || {
-                let r = encode_with_budget_impl(&ord, &prompt, false, false, &b24, false).unwrap();
+            let fast_t1_ms = median_ms(iters, || {
+                let r = encode_with_budget_fast(&ord, Some(&fast), false, &prompt, false, false, &b1, false).unwrap();
                 black_box(r.0.len());
             });
-            let mut fast_results = Vec::new();
-            for threads in [1usize, 16, 20, 24] {
-                let budget = EncodeThreadBudget::new(threads);
-                let _ = budget.pool.ensure_workers(threads.saturating_sub(1));
-                let ms = median_ms(iters, || {
-                    let r = encode_with_budget_fast(
-                        &ord,
-                        Some(&fast),
-                        false,
-                        &prompt,
-                        false,
-                        false,
-                        &budget,
-                        false,
-                    )
-                    .unwrap();
-                    black_box(r.0.len());
-                });
-                fast_results.push((threads, ms));
-            }
-            let fast_t1 = fast_results[0].1;
-            let fast_t16 = fast_results[1].1;
-            let fast_t20 = fast_results[2].1;
-            let fast_t24 = fast_results[3].1;
-            let best_fast = fast_t16.min(fast_t20).min(fast_t24);
+            let fast_t16_ms = median_ms(iters, || {
+                let r = encode_with_budget_fast(&ord, Some(&fast), false, &prompt, false, false, &b16, false).unwrap();
+                black_box(r.0.len());
+            });
+            let fast_t24_ms = median_ms(iters, || {
+                let r = encode_with_budget_fast(&ord, Some(&fast), false, &prompt, false, false, &b24, false).unwrap();
+                black_box(r.0.len());
+            });
             eprintln!(
-                "  {label:7} ({actual_toks:6} tok, {mb:5.2} MiB): ref[T=32]={ref_t32_ms:6.2}ms ref[T=24]={ref_t24_ms:6.2}ms | fast[T=1]={fast_t1:6.2}ms [T=16]={fast_t16:5.2}ms [T=20]={fast_t20:5.2}ms [T=24]={fast_t24:5.2}ms | speedup={:.1}x (T=1: {:.0} MB/s)",
-                ref_t32_ms / best_fast,
-                mb / (fast_t1 / 1000.0),
+                "  {label:7} ({actual_toks:6} tok, {mb:5.2} MiB): main_HF[T=16]={ref_t16_ms:6.2}ms | fast[T=1]={fast_t1_ms:6.2}ms [T=16]={fast_t16_ms:5.2}ms [T=24]={fast_t24_ms:5.2}ms | speedup(T16)={:.1}x speedup(T24)={:.1}x",
+                ref_t16_ms / fast_t16_ms,
+                ref_t16_ms / fast_t24_ms,
+            );
+        }
+
+        eprintln!("=== PrefixHistory Cold-Miss Hash Benchmark (main eager vs PR lazy block0) ===");
+        let identity = [0x42u8; 32];
+        for ntoks in [8_192usize, 32_768, 131_072, 524_288] {
+            let tokens: Vec<u32> = (0..ntoks).map(|i| ((i * 2654435761) & 0x1ffff) as u32).collect();
+            let eager_ms = median_ms(11, || {
+                let mut h = crate::cache::PrefixHistory::new(identity);
+                h.append(&tokens, &[]).unwrap();
+                // main materialized all N/64 blocks upfront during append/lookup:
+                let key = h.key_at(ntoks as u64);
+                black_box(key);
+            });
+            let lazy_ms = median_ms(11, || {
+                let mut h = crate::cache::PrefixHistory::new(identity);
+                h.append(&tokens, &[]).unwrap();
+                // PR cold-miss lookup only evaluates block0_key():
+                let b0 = h.block0_key();
+                debug_assert!(!h.is_materialized());
+                black_box(b0);
+            });
+            eprintln!(
+                "  PrefixHistory ({ntoks:6} tok): main_eager={eager_ms:7.3}ms | PR_lazy_block0={lazy_ms:7.3}ms | speedup={:.1}x",
+                eager_ms / lazy_ms,
             );
         }
     }
