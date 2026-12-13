@@ -325,7 +325,7 @@ async fn handle_text_frame(
         state.clone(),
         Protocol::Responses,
         http::StartMode::WebSocket,
-        raw_bytes.to_vec(),
+        axum::body::Bytes::copy_from_slice(raw_bytes),
         "identity".into(),
         ingress,
         local_cache.clone(),

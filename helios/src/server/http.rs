@@ -78,45 +78,58 @@ fn rejection_details(state: &HttpState, failure: Error) -> (StatusCode, String) 
     };
     (status(&failure), message)
 }
-fn decode_json_body(
-    bytes: &[u8],
+fn decode_json_body<'a>(
+    bytes: &'a [u8],
     encoding: &str,
     limit: usize,
-) -> std::result::Result<(Value, Vec<u8>), (StatusCode, String)> {
+) -> std::result::Result<(Value, std::borrow::Cow<'a, [u8]>), (StatusCode, String)> {
     let invalid = |e: std::io::Error| {
         (
             StatusCode::BAD_REQUEST,
             format!("invalid compressed request: {e}"),
         )
     };
-    let reader: Box<dyn Read + '_> = match encoding {
-        "" | "identity" => Box::new(bytes),
-        "gzip" => Box::new(flate2::read::MultiGzDecoder::new(bytes)),
-        "deflate" => Box::new(flate2::read::ZlibDecoder::new(bytes)),
-        "br" => Box::new(brotli::Decompressor::new(bytes, 4096)),
-        "zstd" => {
-            let mut reader = zstd::stream::read::Decoder::new(bytes).map_err(invalid)?;
-            reader.window_log_max(25).map_err(invalid)?;
-            Box::new(reader)
+    let decoded: std::borrow::Cow<'a, [u8]> = match encoding {
+        "" | "identity" => {
+            if bytes.len() > limit {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "decoded request exceeds body limit".into(),
+                ));
+            }
+            std::borrow::Cow::Borrowed(bytes)
         }
         _ => {
-            return Err((
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "unsupported Content-Encoding".into(),
-            ));
+            let reader: Box<dyn Read + '_> = match encoding {
+                "gzip" => Box::new(flate2::read::MultiGzDecoder::new(bytes)),
+                "deflate" => Box::new(flate2::read::ZlibDecoder::new(bytes)),
+                "br" => Box::new(brotli::Decompressor::new(bytes, 4096)),
+                "zstd" => {
+                    let mut reader = zstd::stream::read::Decoder::new(bytes).map_err(invalid)?;
+                    reader.window_log_max(25).map_err(invalid)?;
+                    Box::new(reader)
+                }
+                _ => {
+                    return Err((
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "unsupported Content-Encoding".into(),
+                    ));
+                }
+            };
+            let mut buf = Vec::with_capacity(bytes.len().min(limit));
+            reader
+                .take((limit as u64).saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(invalid)?;
+            if buf.len() > limit {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "decoded request exceeds body limit".into(),
+                ));
+            }
+            std::borrow::Cow::Owned(buf)
         }
     };
-    let mut decoded = Vec::new();
-    reader
-        .take(limit as u64 + 1)
-        .read_to_end(&mut decoded)
-        .map_err(invalid)?;
-    if decoded.len() > limit {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "decoded request exceeds body limit".into(),
-        ));
-    }
     let body = serde_json::from_slice(&decoded).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -276,11 +289,22 @@ fn finalize_cached_response(
     )))
 }
 
+pub(super) fn body_read_status(error: &axum::Error) -> StatusCode {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err.to_string() == "length limit exceeded" || format!("{err:?}") == "LengthLimitError" {
+            return StatusCode::PAYLOAD_TOO_LARGE;
+        }
+        current = err.source();
+    }
+    StatusCode::BAD_REQUEST
+}
+
 pub(super) async fn start_generation(
     state: Arc<HttpState>,
     protocol: Protocol,
     mode: StartMode,
-    bytes: Vec<u8>,
+    bytes: axum::body::Bytes,
     encoding: String,
     ingress: Arc<OwnedSemaphorePermit>,
     ws_local_cache: Option<Arc<CachedResponse>>,
@@ -961,8 +985,8 @@ pub(super) async fn generate(
     )
     .await
     {
-        Ok(Ok(bytes)) => bytes.to_vec(),
-        Ok(Err(e)) => return error(protocol, StatusCode::PAYLOAD_TOO_LARGE, e),
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => return error(protocol, body_read_status(&e), e),
         Err(_) => {
             return error(
                 protocol,
@@ -1109,6 +1133,23 @@ mod tests {
             decode_body(b"{", "identity", 100).unwrap_err().0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn identity_decode_json_body_is_zero_copy_and_preserves_limits() {
+        let body = br#"{"input":"zero-copy-payload"}"#;
+        for encoding in ["", "identity"] {
+            let (parsed, decoded) = decode_json_body(body, encoding, body.len()).unwrap();
+            assert_eq!(parsed, json!({"input":"zero-copy-payload"}));
+            assert!(matches!(decoded, std::borrow::Cow::Borrowed(_)));
+            assert_eq!(decoded.as_ptr(), body.as_ptr());
+            assert_eq!(
+                decode_json_body(body, encoding, body.len() - 1)
+                    .unwrap_err()
+                    .0,
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+        }
     }
 
     #[tokio::test]

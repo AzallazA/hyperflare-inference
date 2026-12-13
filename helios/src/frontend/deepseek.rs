@@ -415,6 +415,46 @@ fn official(
     })
 }
 
+/// Returns true when every message boundary in `rendered` can be resolved directly from
+/// `special_ranges` token positions without allocating `offsets` or `suffix_start`.
+fn can_use_zero_offset_fast_path(
+    text_len: usize,
+    special_ranges: &[std::ops::Range<usize>],
+    message_boundaries: &[usize],
+    checkpoint_hints: &[usize],
+) -> bool {
+    if !checkpoint_hints.is_empty() {
+        return false;
+    }
+    if message_boundaries.windows(2).any(|w| w[0] > w[1]) {
+        return false;
+    }
+    let mut prev_end = 0usize;
+    for r in special_ranges {
+        if r.start >= r.end || r.start < prev_end || r.end > text_len {
+            return false;
+        }
+        prev_end = r.end;
+    }
+    let mut ri = 0usize;
+    for &raw_byte in message_boundaries {
+        let byte = raw_byte.min(text_len);
+        if byte == 0 || byte == text_len {
+            continue;
+        }
+        while ri < special_ranges.len() && special_ranges[ri].end < byte {
+            ri += 1;
+        }
+        let aligned = special_ranges
+            .get(ri)
+            .is_some_and(|r| r.start == byte || r.end == byte);
+        if !aligned {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn render(
     frontend: &Frontend,
     messages: &[Json],
@@ -613,6 +653,83 @@ pub(super) fn render_with_prefix(
                 ));
             }
         }
+    }
+    if !build_prefix
+        && can_use_zero_offset_fast_path(
+            rendered.prompt.len(),
+            &rendered.special_ranges,
+            &rendered.message_boundaries,
+            &checkpoint_hints,
+        )
+    {
+        let estimated_tokens = rendered.prompt.len() / 3 + 16;
+        let mut token_ids = Vec::with_capacity(estimated_tokens);
+        let mut start = 0;
+        let mut image_count = 0;
+        let text_len = rendered.prompt.len();
+        let mb_bytes = &rendered.message_boundaries;
+        let mut mb_cursor = 0usize;
+        while mb_cursor < mb_bytes.len() && mb_bytes[mb_cursor].min(text_len) == 0 {
+            mb_cursor += 1;
+        }
+        let mut message_boundaries = Vec::with_capacity(mb_bytes.len());
+        let push_at = |byte: usize,
+                       mb_cursor: &mut usize,
+                       token_count: usize,
+                       out: &mut Vec<usize>| {
+            while *mb_cursor < mb_bytes.len() && mb_bytes[*mb_cursor].min(text_len) == byte {
+                if token_count > 0 && out.last() != Some(&token_count) {
+                    out.push(token_count);
+                }
+                *mb_cursor += 1;
+            }
+        };
+        for range in &rendered.special_ranges {
+            frontend.push_ordinary_ids_only(&rendered.prompt, start..range.start, &mut token_ids)?;
+            push_at(range.start, &mut mb_cursor, token_ids.len(), &mut message_boundaries);
+            let special = &rendered.prompt[range.clone()];
+            let id = if special == IMAGE_SPECIAL_TOKEN {
+                image_count += 1;
+                frontend.image_placeholder_token_id.ok_or_else(|| {
+                    invalid("image inputs require a prepared image placeholder token ID")
+                })?
+            } else {
+                frontend
+                    .tokenizer
+                    .get_added_vocabulary()
+                    .get_vocab()
+                    .get(special)
+                    .copied()
+                    .ok_or_else(|| invalid(format!("missing DeepSeek special token: {special}")))?
+            };
+            token_ids.push(id);
+            push_at(range.end, &mut mb_cursor, token_ids.len(), &mut message_boundaries);
+            start = range.end;
+        }
+        frontend.push_ordinary_ids_only(&rendered.prompt, start..text_len, &mut token_ids)?;
+        if image_count != image_sources.len() {
+            return Err(invalid(
+                "image placeholder count does not match image sources",
+            ));
+        }
+        while message_boundaries
+            .last()
+            .is_some_and(|&tok| tok >= token_ids.len())
+        {
+            message_boundaries.pop();
+        }
+        return Ok((
+            RenderedPrompt {
+                text: rendered.prompt,
+                token_ids,
+                image_sources,
+                image_checkpoint_hints: Vec::new(),
+                ordinary: Vec::new(),
+                message_boundaries,
+            },
+            None,
+            0,
+        ));
     }
     let mut special_cuts = if build_prefix {
         Vec::with_capacity(rendered.special_ranges.len())

@@ -8,6 +8,8 @@
 
 mod deepseek;
 mod boundaries;
+mod ds41_fast;
+mod ds41_unicode;
 mod prefix;
 pub use prefix::RenderedPrefix;
 pub(crate) mod tml;
@@ -331,9 +333,14 @@ const PARALLEL_ENCODE_MIN_BYTES: usize = 32 * 1024;
 const PARALLEL_ENCODE_TARGET_CHUNK_BYTES: usize = 16 * 1024;
 const PARALLEL_ENCODE_MIN_CHUNK_BYTES: usize = 4 * 1024;
 const PARALLEL_ENCODE_SEARCH_WINDOW_BYTES: usize = 8 * 1024;
-const PARALLEL_ENCODE_MAX_THREADS: usize = 16;
+const PARALLEL_ENCODE_DEFAULT_MAX_THREADS: usize = 24;
+const PARALLEL_ENCODE_MAX_THREADS: usize = 48;
 const PARALLEL_ENCODE_MIN_STRADDLE_BYTES: usize = 256;
 const PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES: usize = 4 * 1024;
+const SEGMENT_ENCODE_CACHE_MIN_BYTES: usize = 4 * 1024;
+const SEGMENT_ENCODE_CACHE_TWO_HIT_MIN_BYTES: usize = 256 * 1024;
+const SEGMENT_ENCODE_CACHE_RECENT_MISSES_CAPACITY: usize = 256;
+const SEGMENT_ENCODE_CACHE_CAPACITY: usize = 64;
 const DIRTY_WINDOW_MIN_REGION_BYTES: usize = PARALLEL_ENCODE_MIN_CHUNK_BYTES;
 const DIRTY_WINDOW_MIN_EDGE_KEEP_BYTES: usize = PARALLEL_ENCODE_MIN_CHUNK_BYTES;
 const DIRTY_WINDOW_MIN_INTERIOR_KEEP_BYTES: usize = PARALLEL_ENCODE_TARGET_CHUNK_BYTES;
@@ -343,7 +350,480 @@ const DIRTY_WINDOW_MAX_VERIFY_ATTEMPTS: usize = 4;
 fn default_parallel_encode_threads() -> usize {
     std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
-        .min(PARALLEL_ENCODE_MAX_THREADS)
+        .min(PARALLEL_ENCODE_DEFAULT_MAX_THREADS)
+}
+
+type ChunkEncodeResult = Result<(Vec<u32>, Vec<(usize, usize)>)>;
+
+/// Lock-free atomic completion latch for `EncodeWorkerPool`. Workers decrement `remaining`
+/// via `fetch_sub(1, AcqRel)` and only touch `wait_lock`/`done` when the last worker finishes.
+struct EncodeBatchLatch {
+    remaining: std::sync::atomic::AtomicUsize,
+    wait_lock: std::sync::Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+impl EncodeBatchLatch {
+    fn new(count: usize) -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicUsize::new(count),
+            wait_lock: std::sync::Mutex::new(()),
+            done: std::sync::Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn arrive(&self) {
+        if self
+            .remaining
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            let _guard = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.notify_all();
+        }
+    }
+
+    #[inline]
+    fn wait(&self) {
+        for _ in 0..128 {
+            if self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        let guard = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .done
+            .wait_while(guard, |_| {
+                self.remaining.load(std::sync::atomic::Ordering::Acquire) > 0
+            })
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+struct EncodeBatchLatchGuard<'a> {
+    latch: &'a std::sync::Arc<EncodeBatchLatch>,
+}
+
+impl Drop for EncodeBatchLatchGuard<'_> {
+    fn drop(&mut self) {
+        self.latch.wait();
+    }
+}
+
+struct EncodeChunkTask {
+    tokenizer: *const Tokenizer,
+    ds41_fast: Option<*const ds41_fast::Ds41FastTokenizer>,
+    allow_added: bool,
+    text_ptr: *const u8,
+    text_len: usize,
+    range: std::ops::Range<usize>,
+    need_offsets: bool,
+    out: *mut Option<ChunkEncodeResult>,
+    latch: std::sync::Arc<EncodeBatchLatch>,
+    #[cfg(test)]
+    budget: *const EncodeThreadBudget,
+}
+
+// SAFETY: Every raw pointer in `EncodeChunkTask` borrows caller-owned data (`Tokenizer: Sync`,
+// `Ds41FastTokenizer: Sync`, `&str: Sync`, and disjoint `Option<ChunkEncodeResult>` slots in a
+// caller-owned `Vec`), and `EncodeBatchLatchGuard` synchronously blocks until `latch.remaining == 0`
+// on both normal return and unwind before any borrowed data can be dropped or reallocated.
+unsafe impl Send for EncodeChunkTask {}
+
+impl EncodeChunkTask {
+    fn execute(self) {
+        let Self {
+            tokenizer,
+            ds41_fast,
+            allow_added,
+            text_ptr,
+            text_len,
+            range,
+            need_offsets,
+            out,
+            latch,
+            #[cfg(test)]
+            budget,
+        } = self;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            let _helper = unsafe { (&*budget).enter_helper() };
+            let text = unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(text_ptr, text_len))
+            };
+            if let Some(fast_ptr) = ds41_fast {
+                let fast = unsafe { &*fast_ptr };
+                Ok(encode_chunk_slice_ds41(fast, text, range, allow_added, need_offsets))
+            } else {
+                let tokenizer = unsafe { &*tokenizer };
+                encode_chunk_slice(tokenizer, text, range, need_offsets)
+            }
+        }));
+        let result = match outcome {
+            Ok(res) => res,
+            Err(_) => Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
+                "tokenizer worker thread panicked",
+            )))),
+        };
+        // SAFETY: Each task owns a unique output slot in the caller's `outputs` buffer, which
+        // outlives this write because `EncodeBatchLatchGuard` waits for `remaining == 0`.
+        unsafe {
+            *out = Some(result);
+        }
+        latch.arrive();
+    }
+}
+
+struct VerifyBoundaryTask {
+    tokenizer: *const Tokenizer,
+    text_ptr: *const u8,
+    text_len: usize,
+    cut: usize,
+    straddle_half: usize,
+    out: *mut Option<usize>,
+    latch: std::sync::Arc<EncodeBatchLatch>,
+    #[cfg(test)]
+    budget: *const EncodeThreadBudget,
+}
+
+// SAFETY: Every raw pointer in `VerifyBoundaryTask` borrows caller-owned data (`Tokenizer: Sync`,
+// `&str: Sync`, and disjoint `Option<usize>` slots in a caller-owned `Vec`), and
+// `EncodeBatchLatchGuard` synchronously blocks until `latch.remaining == 0` on both normal return
+// and unwind before any borrowed data can be dropped or reallocated.
+unsafe impl Send for VerifyBoundaryTask {}
+
+impl VerifyBoundaryTask {
+    fn execute(self) {
+        let Self {
+            tokenizer,
+            text_ptr,
+            text_len,
+            cut,
+            straddle_half,
+            out,
+            latch,
+            #[cfg(test)]
+            budget,
+        } = self;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            let _helper = unsafe { (&*budget).enter_helper() };
+            let tokenizer = unsafe { &*tokenizer };
+            let text = unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(text_ptr, text_len))
+            };
+            verify_split_boundary_window(tokenizer, text, cut, straddle_half)
+        }));
+        let verified = outcome.unwrap_or(None);
+        // SAFETY: Each task owns a unique output slot in the caller's `outputs` buffer, which
+        // outlives this write because `EncodeBatchLatchGuard` waits for `remaining == 0`.
+        unsafe {
+            *out = verified;
+        }
+        latch.arrive();
+    }
+}
+
+enum EncodePoolTask {
+    Chunk(EncodeChunkTask),
+    Verify(VerifyBoundaryTask),
+}
+
+impl EncodePoolTask {
+    fn execute(self) {
+        match self {
+            Self::Chunk(task) => task.execute(),
+            Self::Verify(task) => task.execute(),
+        }
+    }
+}
+
+struct EncodePoolQueue {
+    tasks: std::collections::VecDeque<EncodePoolTask>,
+    shutdown: bool,
+}
+
+/// Lightweight persistent tokenization worker pool owned by `Frontend` (via `EncodeThreadBudget`),
+/// eliminating per-request OS thread creation/teardown while spawning workers lazily on demand
+/// up to `max_workers` and joining cleanly on `Drop`.
+struct EncodeWorkerPool {
+    max_workers: usize,
+    shared: std::sync::Arc<(std::sync::Mutex<EncodePoolQueue>, std::sync::Condvar)>,
+    workers: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    #[cfg(test)]
+    fail_spawns: std::sync::atomic::AtomicBool,
+}
+
+impl EncodeWorkerPool {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            max_workers,
+            shared: std::sync::Arc::new((
+                std::sync::Mutex::new(EncodePoolQueue {
+                    tasks: std::collections::VecDeque::new(),
+                    shutdown: false,
+                }),
+                std::sync::Condvar::new(),
+            )),
+            workers: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            fail_spawns: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn ensure_workers(&self, desired: usize) -> usize {
+        let target = desired.min(self.max_workers);
+        if target == 0 {
+            return 0;
+        }
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        while workers.len() < target {
+            #[cfg(test)]
+            if self.fail_spawns.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let idx = workers.len();
+            let shared = self.shared.clone();
+            match std::thread::Builder::new()
+                .name(format!("flare-tok-{idx}"))
+                .spawn(move || loop {
+                    let task = {
+                        let guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = shared
+                            .1
+                            .wait_while(guard, |q| !q.shutdown && q.tasks.is_empty())
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(task) = guard.tasks.pop_front() {
+                            task
+                        } else if guard.shutdown {
+                            return;
+                        } else {
+                            continue;
+                        }
+                    };
+                    task.execute();
+                }) {
+                Ok(handle) => workers.push(handle),
+                Err(_) => break,
+            }
+        }
+        workers.len()
+    }
+
+    fn run_chunks(
+        &self,
+        tokenizer: &Tokenizer,
+        text: &str,
+        ranges: &[std::ops::Range<usize>],
+        need_offsets: bool,
+        #[cfg(test)] budget: &EncodeThreadBudget,
+    ) -> Vec<ChunkEncodeResult> {
+        self.run_chunks_with_fast(
+            tokenizer,
+            None,
+            false,
+            text,
+            ranges,
+            need_offsets,
+            #[cfg(test)]
+            budget,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_chunks_with_fast(
+        &self,
+        tokenizer: &Tokenizer,
+        ds41_fast: Option<&ds41_fast::Ds41FastTokenizer>,
+        allow_added: bool,
+        text: &str,
+        ranges: &[std::ops::Range<usize>],
+        need_offsets: bool,
+        #[cfg(test)] budget: &EncodeThreadBudget,
+    ) -> Vec<ChunkEncodeResult> {
+        if ranges.len() <= 1 || self.max_workers == 0 || self.ensure_workers(ranges.len() - 1) == 0
+        {
+            return ranges
+                .iter()
+                .cloned()
+                .map(|r| {
+                    if let Some(fast) = ds41_fast {
+                        Ok(encode_chunk_slice_ds41(fast, text, r, allow_added, need_offsets))
+                    } else {
+                        encode_chunk_slice(tokenizer, text, r, need_offsets)
+                    }
+                })
+                .collect();
+        }
+        let helper_count = ranges.len() - 1;
+        let mut outputs: Vec<Option<ChunkEncodeResult>> =
+            (0..ranges.len()).map(|_| None).collect();
+        let latch = std::sync::Arc::new(EncodeBatchLatch::new(helper_count));
+        let guard = EncodeBatchLatchGuard { latch: &latch };
+        let fast_ptr = ds41_fast.map(|f| f as *const ds41_fast::Ds41FastTokenizer);
+        {
+            let mut queue = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, range) in ranges.iter().enumerate().skip(1) {
+                queue.tasks.push_back(EncodePoolTask::Chunk(EncodeChunkTask {
+                    tokenizer: tokenizer as *const Tokenizer,
+                    ds41_fast: fast_ptr,
+                    allow_added,
+                    text_ptr: text.as_ptr(),
+                    text_len: text.len(),
+                    range: range.clone(),
+                    need_offsets,
+                    // SAFETY: `i < outputs.len()`, each task gets a unique slot, and `outputs` is
+                    // never resized or moved before `guard` drops and waits for completion.
+                    out: unsafe { outputs.as_mut_ptr().add(i) },
+                    latch: latch.clone(),
+                    #[cfg(test)]
+                    budget: budget as *const EncodeThreadBudget,
+                }));
+            }
+            if helper_count == 1 {
+                self.shared.1.notify_one();
+            } else {
+                self.shared.1.notify_all();
+            }
+        }
+        let first_result = if let Some(fast) = ds41_fast {
+            Ok(encode_chunk_slice_ds41(
+                fast,
+                text,
+                ranges[0].clone(),
+                allow_added,
+                need_offsets,
+            ))
+        } else {
+            encode_chunk_slice(tokenizer, text, ranges[0].clone(), need_offsets)
+        };
+        drop(guard);
+        outputs[0] = Some(first_result);
+        outputs
+            .into_iter()
+            .map(|slot| slot.expect("every dispatched chunk produced a result"))
+            .collect()
+    }
+
+    /// Verifies all candidate split boundaries in a single parallel batch across the persistent
+    /// worker pool instead of running up to `N-1` sequential verification triplets.
+    fn run_verify_boundaries(
+        &self,
+        tokenizer: &Tokenizer,
+        text: &str,
+        candidates: &[usize],
+        straddle_half: usize,
+        #[cfg(test)] budget: &EncodeThreadBudget,
+    ) -> Vec<Option<usize>> {
+        if candidates.len() <= 1
+            || self.max_workers == 0
+            || self.ensure_workers(candidates.len() - 1) == 0
+        {
+            return candidates
+                .iter()
+                .map(|&cut| verify_split_boundary_window(tokenizer, text, cut, straddle_half))
+                .collect();
+        }
+        let helper_count = candidates.len() - 1;
+        let mut outputs: Vec<Option<usize>> = vec![None; candidates.len()];
+        let latch = std::sync::Arc::new(EncodeBatchLatch::new(helper_count));
+        let guard = EncodeBatchLatchGuard { latch: &latch };
+        {
+            let mut queue = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, &cut) in candidates.iter().enumerate().skip(1) {
+                queue
+                    .tasks
+                    .push_back(EncodePoolTask::Verify(VerifyBoundaryTask {
+                        tokenizer: tokenizer as *const Tokenizer,
+                        text_ptr: text.as_ptr(),
+                        text_len: text.len(),
+                        cut,
+                        straddle_half,
+                        // SAFETY: `i < outputs.len()`, each task gets a unique slot, and `outputs`
+                        // is never resized or moved before `guard` drops and waits for completion.
+                        out: unsafe { outputs.as_mut_ptr().add(i) },
+                        latch: latch.clone(),
+                        #[cfg(test)]
+                        budget: budget as *const EncodeThreadBudget,
+                    }));
+            }
+            if helper_count == 1 {
+                self.shared.1.notify_one();
+            } else {
+                self.shared.1.notify_all();
+            }
+        }
+        let first_result =
+            verify_split_boundary_window(tokenizer, text, candidates[0], straddle_half);
+        drop(guard);
+        outputs[0] = first_result;
+        outputs
+    }
+
+    #[cfg(test)]
+    fn spawned_workers(&self) -> usize {
+        self.workers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+impl Drop for EncodeWorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut queue = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            queue.shutdown = true;
+            self.shared.1.notify_all();
+        }
+        let handles = std::mem::take(self.workers.get_mut().unwrap_or_else(|e| e.into_inner()));
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn encode_chunk_slice_ds41(
+    fast: &ds41_fast::Ds41FastTokenizer,
+    text: &str,
+    range: std::ops::Range<usize>,
+    allow_added: bool,
+    need_offsets: bool,
+) -> (Vec<u32>, Vec<(usize, usize)>) {
+    let start = range.start;
+    let mut ids = Vec::new();
+    let mut offsets = Vec::new();
+    fast.encode_into(
+        &text[range],
+        start,
+        allow_added,
+        need_offsets,
+        &mut ids,
+        &mut offsets,
+    );
+    (ids, offsets)
+}
+
+fn encode_chunk_slice(
+    tokenizer: &Tokenizer,
+    text: &str,
+    range: std::ops::Range<usize>,
+    need_offsets: bool,
+) -> ChunkEncodeResult {
+    let start = range.start;
+    let encoding = tokenizer
+        .encode(&text[range], false)
+        .map_err(map_tokenizer_error)?;
+    let ids = encoding.get_ids().to_vec();
+    let offsets = if need_offsets {
+        encoding
+            .get_offsets()
+            .iter()
+            .map(|&(a, b)| (start + a, start + b))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok((ids, offsets))
 }
 
 /// Shared non-blocking thread budget bounding concurrent parallel tokenization
@@ -353,10 +833,29 @@ fn default_parallel_encode_threads() -> usize {
 struct EncodeThreadBudget {
     max_threads: usize,
     active_threads: std::sync::atomic::AtomicUsize,
+    active_callers: std::sync::atomic::AtomicUsize,
+    entering_encodes: std::sync::atomic::AtomicUsize,
+    dedup_waiters: std::sync::atomic::AtomicUsize,
+    pool: EncodeWorkerPool,
     #[cfg(test)]
     active_helpers: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     peak_helpers: std::sync::atomic::AtomicUsize,
+}
+
+struct AtomicCountGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> AtomicCountGuard<'a> {
+    fn new(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for AtomicCountGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 struct EncodeThreadPermit<'a> {
@@ -388,6 +887,9 @@ impl Drop for EncodeThreadPermit<'_> {
                 .active_threads
                 .fetch_sub(self.held, std::sync::atomic::Ordering::AcqRel);
         }
+        self.budget
+            .active_callers
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -405,9 +907,14 @@ impl Drop for ActiveHelperGuard<'_> {
 
 impl EncodeThreadBudget {
     fn new(max_threads: usize) -> Self {
+        let max_threads = max_threads.clamp(1, PARALLEL_ENCODE_MAX_THREADS);
         Self {
-            max_threads: max_threads.clamp(1, PARALLEL_ENCODE_MAX_THREADS),
+            max_threads,
             active_threads: std::sync::atomic::AtomicUsize::new(0),
+            active_callers: std::sync::atomic::AtomicUsize::new(0),
+            entering_encodes: std::sync::atomic::AtomicUsize::new(0),
+            dedup_waiters: std::sync::atomic::AtomicUsize::new(0),
+            pool: EncodeWorkerPool::new(max_threads.saturating_sub(1)),
             #[cfg(test)]
             active_helpers: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -419,15 +926,49 @@ impl EncodeThreadBudget {
         self.max_threads
     }
 
+    fn enter_encode(&self) -> AtomicCountGuard<'_> {
+        AtomicCountGuard::new(&self.entering_encodes)
+    }
+
+    fn enter_dedup_wait(&self) -> AtomicCountGuard<'_> {
+        AtomicCountGuard::new(&self.dedup_waiters)
+    }
+
+    #[cfg(test)]
     fn acquire(&self, desired_threads: usize) -> EncodeThreadPermit<'_> {
+        self.acquire_with_hint(desired_threads, false)
+    }
+
+    fn acquire_with_hint(
+        &self,
+        desired_threads: usize,
+        single_flight_leader: bool,
+    ) -> EncodeThreadPermit<'_> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         let desired = desired_threads.clamp(1, self.max_threads);
+        let callers = self.active_callers.fetch_add(1, AcqRel) + 1;
+        let entering = self.entering_encodes.load(Acquire);
+        let waiters = self.dedup_waiters.load(Acquire);
+        let effective_preparing = entering.saturating_sub(waiters).max(callers);
+        let unacquired_peers = effective_preparing.saturating_sub(callers);
         let mut current = self.active_threads.load(Acquire);
         loop {
+            let free = self.max_threads.saturating_sub(current);
+            let fair_cap = if unacquired_peers == 0 {
+                desired
+            } else {
+                let share = (free / (1 + unacquired_peers)).max(1);
+                let floor = if single_flight_leader && current == 0 {
+                    (self.max_threads / 4).max(1)
+                } else {
+                    1
+                };
+                share.max(floor).min(desired)
+            };
             let helpers = self
                 .max_threads
                 .saturating_sub(current.saturating_add(1))
-                .min(desired - 1);
+                .min(fair_cap - 1);
             let claim = 1 + helpers;
             match self.active_threads.compare_exchange_weak(
                 current,
@@ -545,6 +1086,76 @@ fn tokenizer_is_parallel_eligible(tokenizer: &Tokenizer, add_special_tokens: boo
 /// with `lstrip`/`rstrip`, whitespace-spanning pre-tokenizers, or long (`>256` B)
 /// pre-tokens from interacting across `cut` outside the verified slice. Cuts
 /// whose whitespace or non-whitespace extension exceeds that bound are rejected.
+/// Returns `Some(win_start)` when valid so callers can enforce non-overlapping
+/// windows against `prev_cut`.
+fn verify_split_boundary_window(
+    tokenizer: &Tokenizer,
+    text: &str,
+    cut: usize,
+    straddle_half: usize,
+) -> Option<usize> {
+    if cut == 0 || cut >= text.len() || !text.is_char_boundary(cut) {
+        return None;
+    }
+    let mut left_ws_start = cut;
+    for ch in text[..cut].chars().rev() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        left_ws_start -= ch.len_utf8();
+        if cut - left_ws_start > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+            return None;
+        }
+    }
+    let mut right_ws_end = cut;
+    for ch in text[cut..].chars() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        right_ws_end += ch.len_utf8();
+        if right_ws_end - cut > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+            return None;
+        }
+    }
+    let raw_start = floor_char_boundary(text, left_ws_start.saturating_sub(straddle_half));
+    let raw_end = ceil_char_boundary(
+        text,
+        right_ws_end.saturating_add(straddle_half).min(text.len()),
+    );
+    let (win_start, win_end) = expand_verify_window_edges(text, raw_start, raw_end, 0, text.len())?;
+    if win_start >= cut || win_end <= cut {
+        return None;
+    }
+    let (Ok(full), Ok(left), Ok(right)) = (
+        tokenizer.encode(&text[win_start..win_end], false),
+        tokenizer.encode(&text[win_start..cut], false),
+        tokenizer.encode(&text[cut..win_end], false),
+    ) else {
+        return None;
+    };
+    let (l_ids, r_ids, f_ids) = (left.get_ids(), right.get_ids(), full.get_ids());
+    if l_ids.len() < 2 || r_ids.len() < 2 || l_ids.len() + r_ids.len() != f_ids.len() {
+        return None;
+    }
+    if !l_ids.iter().chain(r_ids.iter()).eq(f_ids.iter()) {
+        return None;
+    }
+    let rel_cut = cut - win_start;
+    let offsets_match = left
+        .get_offsets()
+        .iter()
+        .copied()
+        .chain(
+            right
+                .get_offsets()
+                .iter()
+                .map(|&(start, end)| (rel_cut + start, rel_cut + end)),
+        )
+        .eq(full.get_offsets().iter().copied());
+    offsets_match.then_some(win_start)
+}
+
+#[cfg(test)]
 fn verify_split_boundary(
     tokenizer: &Tokenizer,
     text: &str,
@@ -918,11 +1529,23 @@ fn find_gap_cut(
 /// (8 KiB) after its target and kept at least `PARALLEL_ENCODE_MIN_CHUNK_BYTES`
 /// (4 KiB) from the previous cut and from the end of `text`, so interior chunks
 /// can be as small as ~8 KiB and every chunk is at least 4 KiB.
+#[cfg(test)]
 fn find_parallel_chunks_with_threads(
     tokenizer: &Tokenizer,
     text: &str,
     add_special_tokens: bool,
     max_threads: usize,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    find_parallel_chunks_with_pool(tokenizer, text, add_special_tokens, max_threads, None, None)
+}
+
+fn find_parallel_chunks_with_pool(
+    tokenizer: &Tokenizer,
+    text: &str,
+    add_special_tokens: bool,
+    max_threads: usize,
+    pool: Option<&EncodeWorkerPool>,
+    #[cfg(test)] budget: Option<&EncodeThreadBudget>,
 ) -> Option<Vec<std::ops::Range<usize>>> {
     if text.len() < PARALLEL_ENCODE_MIN_BYTES
         || !tokenizer_is_parallel_eligible(tokenizer, add_special_tokens)
@@ -937,11 +1560,11 @@ fn find_parallel_chunks_with_threads(
     }
     let straddle_half = tokenizer_straddle_half(tokenizer);
     let bytes = text.as_bytes();
-    let mut cuts = Vec::with_capacity(threads - 1);
-    let mut prev_cut = 0usize;
+    let mut candidates = Vec::with_capacity(threads - 1);
+    let mut prev_candidate = 0usize;
     for i in 1..threads {
         let target = (text.len() * i) / threads;
-        let lo = target.max(prev_cut + PARALLEL_ENCODE_MIN_CHUNK_BYTES);
+        let lo = target.max(prev_candidate + PARALLEL_ENCODE_MIN_CHUNK_BYTES);
         let hi = (target + PARALLEL_ENCODE_SEARCH_WINDOW_BYTES)
             .min(text.len().saturating_sub(PARALLEL_ENCODE_MIN_CHUNK_BYTES));
         if lo >= hi {
@@ -971,9 +1594,195 @@ fn find_parallel_chunks_with_threads(
                 }
             }
         }
-        if let Some(cut) = candidate
-            && verify_split_boundary(tokenizer, text, cut, prev_cut, straddle_half)
-        {
+        if let Some(cut) = candidate {
+            candidates.push(cut);
+            prev_candidate = cut;
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let verified = match pool {
+        Some(pool) => {
+            #[cfg(test)]
+            let budget = budget.expect("test caller passing pool must supply budget");
+            pool.run_verify_boundaries(
+                tokenizer,
+                text,
+                &candidates,
+                straddle_half,
+                #[cfg(test)]
+                budget,
+            )
+        }
+        None => candidates
+            .iter()
+            .map(|&cut| verify_split_boundary_window(tokenizer, text, cut, straddle_half))
+            .collect(),
+    };
+    let mut cuts = Vec::with_capacity(candidates.len());
+    let mut prev_cut = 0usize;
+    for (cut, win_start) in candidates.into_iter().zip(verified) {
+        let Some(win_start) = win_start else {
+            continue;
+        };
+        if prev_cut > 0 && win_start < prev_cut {
+            continue;
+        }
+        cuts.push(cut);
+        prev_cut = cut;
+    }
+    if cuts.is_empty() {
+        return None;
+    }
+    let mut ranges = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0;
+    for cut in cuts {
+        ranges.push(start..cut);
+        start = cut;
+    }
+    ranges.push(start..text.len());
+    Some(ranges)
+}
+
+/// Fast DS4.1 straddle verifier used only as a fallback when no provably-safe `\n` or
+/// `[A-Za-z] ` boundary exists inside the chunk search window.
+fn verify_split_boundary_ds41(
+    fast: &ds41_fast::Ds41FastTokenizer,
+    text: &str,
+    cut: usize,
+    allow_added: bool,
+    straddle_half: usize,
+) -> Option<usize> {
+    if cut == 0 || cut >= text.len() || !text.is_char_boundary(cut) {
+        return None;
+    }
+    let mut left_ws_start = cut;
+    for ch in text[..cut].chars().rev() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        left_ws_start -= ch.len_utf8();
+        if cut - left_ws_start > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+            return None;
+        }
+    }
+    let mut right_ws_end = cut;
+    for ch in text[cut..].chars() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        right_ws_end += ch.len_utf8();
+        if right_ws_end - cut > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+            return None;
+        }
+    }
+    let win_start = floor_char_boundary(text, left_ws_start.saturating_sub(straddle_half));
+    let win_end = ceil_char_boundary(
+        text,
+        right_ws_end.saturating_add(straddle_half).min(text.len()),
+    );
+    if win_start >= cut || win_end <= cut {
+        return None;
+    }
+    let (f_ids, f_offs) = fast.encode(&text[win_start..win_end], allow_added, true);
+    let (l_ids, l_offs) = fast.encode(&text[win_start..cut], allow_added, true);
+    let (r_ids, r_offs) = fast.encode(&text[cut..win_end], allow_added, true);
+    if l_ids.len() < 2 || r_ids.len() < 2 || l_ids.len() + r_ids.len() != f_ids.len() {
+        return None;
+    }
+    if !l_ids.iter().chain(r_ids.iter()).eq(f_ids.iter()) {
+        return None;
+    }
+    let rel_cut = cut - win_start;
+    let offsets_match = l_offs
+        .iter()
+        .copied()
+        .chain(r_offs.iter().map(|&(s, e)| (rel_cut + s, rel_cut + e)))
+        .eq(f_offs.iter().copied());
+    offsets_match.then_some(left_ws_start)
+}
+
+/// Selects provably zero-straddle split ranges for `Ds41FastTokenizer` without running the
+/// 3x `tokenizers.encode` boundary verification pass per cut.
+fn find_parallel_chunks_ds41(
+    fast: &ds41_fast::Ds41FastTokenizer,
+    text: &str,
+    allow_added: bool,
+    max_threads: usize,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    if text.len() < PARALLEL_ENCODE_MIN_BYTES {
+        return None;
+    }
+    let threads = max_threads
+        .min(PARALLEL_ENCODE_MAX_THREADS)
+        .min(text.len() / PARALLEL_ENCODE_TARGET_CHUNK_BYTES);
+    if threads < 2 {
+        return None;
+    }
+    let straddle_half = if allow_added {
+        fast.max_added_len()
+            .saturating_add(16)
+            .max(PARALLEL_ENCODE_MIN_STRADDLE_BYTES)
+    } else {
+        PARALLEL_ENCODE_MIN_STRADDLE_BYTES
+    };
+    let bytes = text.as_bytes();
+    let mut cuts = Vec::with_capacity(threads - 1);
+    let mut prev_cut = 0usize;
+    for i in 1..threads {
+        let target = (text.len() * i) / threads;
+        let lo = target.max(prev_cut + PARALLEL_ENCODE_MIN_CHUNK_BYTES);
+        let hi = (target + PARALLEL_ENCODE_SEARCH_WINDOW_BYTES)
+            .min(text.len().saturating_sub(PARALLEL_ENCODE_MIN_CHUNK_BYTES));
+        if lo >= hi {
+            continue;
+        }
+        // 1. Prefer provably-safe cut right after `\n` followed by non-whitespace.
+        let mut chosen = None;
+        for pos in lo..hi {
+            if bytes[pos - 1] == b'\n'
+                && !bytes[pos].is_ascii_whitespace()
+                && fast.is_provably_safe_cut(text, pos, allow_added)
+            {
+                chosen = Some(pos);
+                break;
+            }
+        }
+        // 2. Single-line fallback: provably-safe cut between `[A-Za-z]` and `' '`.
+        if chosen.is_none() {
+            for pos in lo..hi {
+                if bytes[pos] == b' '
+                    && bytes[pos - 1].is_ascii_alphabetic()
+                    && fast.is_provably_safe_cut(text, pos, allow_added)
+                {
+                    chosen = Some(pos);
+                    break;
+                }
+            }
+        }
+        // 3. Rare fallback (e.g. giant CJK or hex blob): fast DS4.1 straddle-window verification.
+        if chosen.is_none() {
+            for pos in lo..hi {
+                if bytes[pos] == b' '
+                    && text.is_char_boundary(pos)
+                    && !text[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace)
+                {
+                    if let Some(left_ws_start) =
+                        verify_split_boundary_ds41(fast, text, pos, allow_added, straddle_half)
+                        && (prev_cut == 0
+                            || left_ws_start.saturating_sub(straddle_half) >= prev_cut)
+                    {
+                        chosen = Some(pos);
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(cut) = chosen {
             cuts.push(cut);
             prev_cut = cut;
         }
@@ -982,7 +1791,7 @@ fn find_parallel_chunks_with_threads(
         return None;
     }
     let mut ranges = Vec::with_capacity(cuts.len() + 1);
-    let mut start = 0;
+    let mut start = 0usize;
     for cut in cuts {
         ranges.push(start..cut);
         start = cut;
@@ -1012,13 +1821,509 @@ fn map_tokenizer_error(error: tokenizers::Error) -> Error {
     )))
 }
 
+fn segment_cache_seeds() -> (u64, u64) {
+    static SEEDS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *SEEDS.get_or_init(|| {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher as _;
+        let s0 = RandomState::new().hash_one(0x9E37_79B9_7F4A_7C15u64);
+        let mut s1 = RandomState::new().hash_one(0xBF58_476D_1CE4_E5B9u64);
+        if s1 == s0 {
+            s1 ^= 0x94D0_49BB_1331_11EBu64;
+        }
+        (s0, s1)
+    })
+}
+
+/// 128-bit per-process keyed `XxHash3_64` digest paired with exact-text verification on cache hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SegmentCacheKey {
+    hash_lo: u64,
+    hash_hi: u64,
+    len: usize,
+    ordinary: bool,
+    add_special_tokens: bool,
+}
+
+impl SegmentCacheKey {
+    fn new(text: &str, ordinary: bool, add_special_tokens: bool) -> Self {
+        let (seed_lo, seed_hi) = segment_cache_seeds();
+        let bytes = text.as_bytes();
+        Self {
+            hash_lo: twox_hash::XxHash3_64::oneshot_with_seed(seed_lo, bytes),
+            hash_hi: twox_hash::XxHash3_64::oneshot_with_seed(seed_hi, bytes),
+            len: bytes.len(),
+            ordinary,
+            add_special_tokens,
+        }
+    }
+}
+
+/// Cached encoded prompt segment holding exact source text (for collision-free verification on
+/// `XxHash3` hits), token IDs, and optional byte offsets.
+struct CachedSegment {
+    text: Box<str>,
+    ids: Box<[u32]>,
+    offsets: Option<Box<[(usize, usize)]>>,
+}
+
+impl CachedSegment {
+    fn new(text: Box<str>, ids: Box<[u32]>, offsets: Option<Box<[(usize, usize)]>>) -> Self {
+        Self { text, ids, offsets }
+    }
+
+    #[inline]
+    fn matches_text(&self, text: &str) -> bool {
+        self.text.as_ref() == text
+    }
+}
+
+enum EncodedSegment {
+    Owned(Vec<u32>, Vec<(usize, usize)>),
+    Cached(std::sync::Arc<CachedSegment>),
+}
+
+impl EncodedSegment {
+    fn ids(&self) -> &[u32] {
+        match self {
+            Self::Owned(ids, _) => ids,
+            Self::Cached(cached) => &cached.ids,
+        }
+    }
+
+    fn offsets(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Owned(_, offsets) => offsets,
+            Self::Cached(cached) => cached
+                .offsets
+                .as_deref()
+                .expect("offsets requested on cached segment without offsets"),
+        }
+    }
+
+    #[cfg(test)]
+    fn cached_arc(&self) -> Option<std::sync::Arc<CachedSegment>> {
+        match self {
+            Self::Owned(_, _) => None,
+            Self::Cached(cached) => Some(cached.clone()),
+        }
+    }
+
+    fn into_ids(self) -> Vec<u32> {
+        match self {
+            Self::Owned(ids, _) => ids,
+            Self::Cached(cached) => cached.ids.to_vec(),
+        }
+    }
+}
+
+struct InFlightSegment {
+    state: std::sync::Mutex<Option<Option<std::sync::Arc<CachedSegment>>>>,
+    ready: std::sync::Condvar,
+}
+
+impl InFlightSegment {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(None),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+}
+
+struct SegmentCacheState {
+    entries: Vec<(SegmentCacheKey, std::sync::Arc<CachedSegment>)>,
+    in_flight: std::collections::HashMap<SegmentCacheKey, (std::sync::Arc<InFlightSegment>, usize)>,
+    /// Bounded recent-miss filter for large (`> 256 KiB`) segments so unique cold prompts avoid
+    /// copying source text on first miss while still deduplicating concurrent bursts and admitting
+    /// repeated prompts on second hit.
+    recent_misses: std::collections::VecDeque<SegmentCacheKey>,
+    capacity: usize,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+    #[cfg(test)]
+    dedup_waits: usize,
+}
+
+impl SegmentCacheState {
+    fn insert_mru(&mut self, key: SegmentCacheKey, value: std::sync::Arc<CachedSegment>) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(k, existing)| *k == key && existing.text == value.text)
+        {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.capacity {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, value));
+    }
+}
+
+/// Per-`Frontend` content-addressed LRU cache + single-flight deduplicator for encoded prompt
+/// segments `>= 4096` bytes.
+struct SegmentEncodeCache {
+    state: std::sync::Mutex<SegmentCacheState>,
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a SegmentEncodeCache,
+    key: SegmentCacheKey,
+    flight: std::sync::Arc<InFlightSegment>,
+    finished: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            {
+                let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state
+                    .in_flight
+                    .get(&self.key)
+                    .is_some_and(|(existing, _)| std::sync::Arc::ptr_eq(existing, &self.flight))
+                {
+                    state.in_flight.remove(&self.key);
+                }
+            }
+            let mut slot = self.flight.state.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(None);
+            self.flight.ready.notify_all();
+        }
+    }
+}
+
+impl SegmentEncodeCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(SegmentCacheState {
+                entries: Vec::with_capacity(capacity.min(SEGMENT_ENCODE_CACHE_CAPACITY)),
+                in_flight: std::collections::HashMap::new(),
+                recent_misses: std::collections::VecDeque::with_capacity(
+                    SEGMENT_ENCODE_CACHE_RECENT_MISSES_CAPACITY,
+                ),
+                capacity,
+                #[cfg(test)]
+                hits: 0,
+                #[cfg(test)]
+                misses: 0,
+                #[cfg(test)]
+                dedup_waits: 0,
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_with_fast(
+        &self,
+        tokenizer: &Tokenizer,
+        ds41_fast: Option<&ds41_fast::Ds41FastTokenizer>,
+        text: &str,
+        ordinary: bool,
+        add_special_tokens: bool,
+        budget: &EncodeThreadBudget,
+    ) -> Result<EncodedSegment> {
+        self.encode_mode(
+            tokenizer,
+            ds41_fast,
+            text,
+            ordinary,
+            add_special_tokens,
+            true,
+            budget,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_ids_only_with_fast(
+        &self,
+        tokenizer: &Tokenizer,
+        ds41_fast: Option<&ds41_fast::Ds41FastTokenizer>,
+        text: &str,
+        ordinary: bool,
+        add_special_tokens: bool,
+        budget: &EncodeThreadBudget,
+    ) -> Result<EncodedSegment> {
+        self.encode_mode(
+            tokenizer,
+            ds41_fast,
+            text,
+            ordinary,
+            add_special_tokens,
+            false,
+            budget,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_mode(
+        &self,
+        tokenizer: &Tokenizer,
+        ds41_fast: Option<&ds41_fast::Ds41FastTokenizer>,
+        text: &str,
+        ordinary: bool,
+        add_special_tokens: bool,
+        need_offsets: bool,
+        budget: &EncodeThreadBudget,
+    ) -> Result<EncodedSegment> {
+        let _entering = budget.enter_encode();
+        let allow_added = !ordinary;
+        if text.len() < SEGMENT_ENCODE_CACHE_MIN_BYTES {
+            let (ids, offsets) = encode_with_budget_fast(
+                tokenizer,
+                ds41_fast,
+                allow_added,
+                text,
+                add_special_tokens,
+                need_offsets,
+                budget,
+                false,
+            )?;
+            return Ok(EncodedSegment::Owned(ids, offsets));
+        }
+        let key = SegmentCacheKey::new(text, ordinary, add_special_tokens);
+        let (follower, admit_large) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = state
+                .entries
+                .iter()
+                .position(|(k, seg)| *k == key && seg.matches_text(text))
+            {
+                let has_required_offsets = !need_offsets || state.entries[pos].1.offsets.is_some();
+                if has_required_offsets {
+                    let entry = state.entries.remove(pos);
+                    let cached = entry.1.clone();
+                    state.entries.push(entry);
+                    #[cfg(test)]
+                    {
+                        state.hits += 1;
+                    }
+                    return Ok(EncodedSegment::Cached(cached));
+                }
+            }
+            if let Some((flight, followers)) = state.in_flight.get_mut(&key) {
+                *followers += 1;
+                let flight = flight.clone();
+                #[cfg(test)]
+                {
+                    state.dedup_waits += 1;
+                }
+                (Some(flight), true)
+            } else {
+                #[cfg(test)]
+                {
+                    state.misses += 1;
+                }
+                let admit = if text.len() > SEGMENT_ENCODE_CACHE_TWO_HIT_MIN_BYTES {
+                    if let Some(pos) = state.recent_misses.iter().position(|k| *k == key) {
+                        state.recent_misses.remove(pos);
+                        true
+                    } else {
+                        if state.recent_misses.len() >= SEGMENT_ENCODE_CACHE_RECENT_MISSES_CAPACITY
+                        {
+                            state.recent_misses.pop_front();
+                        }
+                        state.recent_misses.push_back(key);
+                        false
+                    }
+                } else {
+                    true
+                };
+                let flight = std::sync::Arc::new(InFlightSegment::new());
+                state.in_flight.insert(key, (flight.clone(), 0));
+                (None, admit)
+            }
+        };
+        if let Some(flight) = follower {
+            let _waiter = budget.enter_dedup_wait();
+            let guard = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = flight
+                .ready
+                .wait_while(guard, |result| result.is_none())
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(Some(cached)) = guard.as_ref()
+                && cached.matches_text(text)
+                && (!need_offsets || cached.offsets.is_some())
+            {
+                return Ok(EncodedSegment::Cached(cached.clone()));
+            }
+            drop(guard);
+            drop(_waiter);
+            let (ids, offsets) = encode_with_budget_fast(
+                tokenizer,
+                ds41_fast,
+                allow_added,
+                text,
+                add_special_tokens,
+                need_offsets,
+                budget,
+                false,
+            )?;
+            return Ok(EncodedSegment::Owned(ids, offsets));
+        }
+        let flight = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .in_flight
+                .get(&key)
+                .map(|(flight, _)| flight.clone())
+                .expect("leader registered in-flight segment")
+        };
+        let mut guard = InFlightGuard {
+            cache: self,
+            key,
+            flight: flight.clone(),
+            finished: false,
+        };
+        let (ids, offsets) = encode_with_budget_fast(
+            tokenizer,
+            ds41_fast,
+            allow_added,
+            text,
+            add_special_tokens,
+            need_offsets,
+            budget,
+            true,
+        )?;
+        let had_followers = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .in_flight
+                .get(&key)
+                .is_some_and(|(existing, _)| std::sync::Arc::ptr_eq(existing, &flight))
+            {
+                state
+                    .in_flight
+                    .remove(&key)
+                    .is_some_and(|(_, followers)| followers > 0)
+            } else {
+                false
+            }
+        };
+        if !admit_large && !had_followers {
+            {
+                let mut slot = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(None);
+                flight.ready.notify_all();
+            }
+            guard.finished = true;
+            return Ok(EncodedSegment::Owned(ids, offsets));
+        }
+        let cached = std::sync::Arc::new(CachedSegment::new(
+            Box::<str>::from(text),
+            ids.into_boxed_slice(),
+            need_offsets.then(|| offsets.into_boxed_slice()),
+        ));
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.insert_mru(key, cached.clone());
+        }
+        {
+            let mut slot = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(Some(cached.clone()));
+            flight.ready.notify_all();
+        }
+        guard.finished = true;
+        Ok(EncodedSegment::Cached(cached))
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (usize, usize, usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.hits, state.misses, state.dedup_waits, state.entries.len())
+    }
+}
+
+#[cfg(test)]
 fn encode_with_budget(
     tokenizer: &Tokenizer,
     text: &str,
     add_special_tokens: bool,
     budget: &EncodeThreadBudget,
 ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+    encode_with_budget_impl(tokenizer, text, add_special_tokens, true, budget, false)
+}
+
+#[cfg(test)]
+fn encode_with_budget_impl(
+    tokenizer: &Tokenizer,
+    text: &str,
+    add_special_tokens: bool,
+    need_offsets: bool,
+    budget: &EncodeThreadBudget,
+    single_flight_leader: bool,
+) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+    encode_with_budget_fast(
+        tokenizer,
+        None,
+        false,
+        text,
+        add_special_tokens,
+        need_offsets,
+        budget,
+        single_flight_leader,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_with_budget_fast(
+    tokenizer: &Tokenizer,
+    ds41_fast: Option<&ds41_fast::Ds41FastTokenizer>,
+    allow_added: bool,
+    text: &str,
+    add_special_tokens: bool,
+    need_offsets: bool,
+    budget: &EncodeThreadBudget,
+    single_flight_leader: bool,
+) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
     let desired = text.len() / PARALLEL_ENCODE_TARGET_CHUNK_BYTES;
+    if let Some(fast) = ds41_fast {
+        if text.len() < PARALLEL_ENCODE_MIN_BYTES || desired < 2 || budget.max_threads() < 2 {
+            return Ok(fast.encode(text, allow_added, need_offsets));
+        }
+        let mut permit = budget.acquire_with_hint(desired, single_flight_leader);
+        let Some(ranges) = find_parallel_chunks_ds41(fast, text, allow_added, permit.threads())
+        else {
+            permit.shrink_to(1);
+            return Ok(fast.encode(text, allow_added, need_offsets));
+        };
+        permit.shrink_to(ranges.len());
+        let parts = budget.pool.run_chunks_with_fast(
+            tokenizer,
+            Some(fast),
+            allow_added,
+            text,
+            &ranges,
+            need_offsets,
+            #[cfg(test)]
+            budget,
+        );
+        let mut total = 0usize;
+        let mut decoded = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (ids, offsets) = part?;
+            total += ids.len();
+            decoded.push((ids, offsets));
+        }
+        let mut ids = Vec::with_capacity(total);
+        let mut offsets = if need_offsets {
+            Vec::with_capacity(total)
+        } else {
+            Vec::new()
+        };
+        for (part_ids, part_offsets) in decoded {
+            ids.extend_from_slice(&part_ids);
+            if need_offsets {
+                offsets.extend_from_slice(&part_offsets);
+            }
+        }
+        return Ok((ids, offsets));
+    }
     if text.len() < PARALLEL_ENCODE_MIN_BYTES
         || desired < 2
         || budget.max_threads() < 2
@@ -1027,48 +2332,43 @@ fn encode_with_budget(
         let encoding = tokenizer
             .encode(text, add_special_tokens)
             .map_err(map_tokenizer_error)?;
-        return Ok((encoding.get_ids().to_vec(), encoding.get_offsets().to_vec()));
+        let offsets = if need_offsets {
+            encoding.get_offsets().to_vec()
+        } else {
+            Vec::new()
+        };
+        return Ok((encoding.get_ids().to_vec(), offsets));
     }
-    let mut permit = budget.acquire(desired);
-    let Some(ranges) =
-        find_parallel_chunks_with_threads(tokenizer, text, add_special_tokens, permit.threads())
-    else {
+    let mut permit = budget.acquire_with_hint(desired, single_flight_leader);
+    let Some(ranges) = find_parallel_chunks_with_pool(
+        tokenizer,
+        text,
+        add_special_tokens,
+        permit.threads(),
+        Some(&budget.pool),
+        #[cfg(test)]
+        Some(budget),
+    ) else {
         permit.shrink_to(1);
         let encoding = tokenizer
             .encode(text, add_special_tokens)
             .map_err(map_tokenizer_error)?;
-        return Ok((encoding.get_ids().to_vec(), encoding.get_offsets().to_vec()));
+        let offsets = if need_offsets {
+            encoding.get_offsets().to_vec()
+        } else {
+            Vec::new()
+        };
+        return Ok((encoding.get_ids().to_vec(), offsets));
     };
     permit.shrink_to(ranges.len());
-    let encode_chunk = |range: std::ops::Range<usize>| -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
-        let start = range.start;
-        let encoding = tokenizer
-            .encode(&text[range], false)
-            .map_err(map_tokenizer_error)?;
-        let ids = encoding.get_ids().to_vec();
-        let offsets = encoding
-            .get_offsets()
-            .iter()
-            .map(|&(a, b)| (start + a, start + b))
-            .collect();
-        Ok((ids, offsets))
-    };
-    let parts = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(ranges.len() - 1);
-        for range in ranges[1..].iter().cloned() {
-            handles.push(scope.spawn(move || {
-                #[cfg(test)]
-                let _helper = budget.enter_helper();
-                encode_chunk(range)
-            }));
-        }
-        let mut results = Vec::with_capacity(ranges.len());
-        results.push(encode_chunk(ranges[0].clone()));
-        for handle in handles {
-            results.push(handle.join().unwrap());
-        }
-        results
-    });
+    let parts = budget.pool.run_chunks(
+        tokenizer,
+        text,
+        &ranges,
+        need_offsets,
+        #[cfg(test)]
+        budget,
+    );
     let mut total = 0usize;
     let mut decoded = Vec::with_capacity(parts.len());
     for part in parts {
@@ -1077,10 +2377,16 @@ fn encode_with_budget(
         decoded.push((ids, offsets));
     }
     let mut ids = Vec::with_capacity(total);
-    let mut offsets = Vec::with_capacity(total);
+    let mut offsets = if need_offsets {
+        Vec::with_capacity(total)
+    } else {
+        Vec::new()
+    };
     for (part_ids, part_offsets) in decoded {
         ids.extend_from_slice(&part_ids);
-        offsets.extend_from_slice(&part_offsets);
+        if need_offsets {
+            offsets.extend_from_slice(&part_offsets);
+        }
     }
     Ok((ids, offsets))
 }
@@ -1094,6 +2400,9 @@ pub struct Frontend {
     straddle_half: usize,
     /// The tokenizer without its added vocabulary, for text that must not spell controls.
     ordinary_tokenizer: Tokenizer,
+    /// Native Rust DS4.1 fast tokenizer when the loaded `tokenizer.json` strictly matches the
+    /// verified DS4.1 ByteLevel BPE + 3-regex pre-tokenizer specification; `None` otherwise.
+    ds41_fast: Option<ds41_fast::Ds41FastTokenizer>,
     /// The added tokens that request text may not spell: the special tokens, the ones the chat
     /// template or the image settings name, and the ones the prepared syntax names (see
     /// `with_controls`). Other added tokens, such as `/nothink`, are lexical: request text that
@@ -1110,6 +2419,7 @@ pub struct Frontend {
     inline_system_messages: std::sync::OnceLock<bool>,
     defaults: Map<String, Json>,
     encode_threads: EncodeThreadBudget,
+    segment_cache: SegmentEncodeCache,
 }
 
 pub(super) struct EncodedSpans {
@@ -1373,7 +2683,8 @@ impl Frontend {
         image_placeholder_token_id: Option<u32>,
         require_boundary_marks: bool,
     ) -> Result<Self> {
-        let mut tokenizer = Tokenizer::from_bytes(assets.tokenizer.read()?).map_err(|error| {
+        let tokenizer_bytes = assets.tokenizer.read()?;
+        let mut tokenizer = Tokenizer::from_bytes(&tokenizer_bytes).map_err(|error| {
             Error::frontend(FrontendError::Tokenizer(Failure::boxed(
                 format!("invalid tokenizer: {error}"),
                 error,
@@ -1387,6 +2698,8 @@ impl Frontend {
         })?;
         tokenizer.with_padding(None);
         boundaries::preserve_offsets(&mut tokenizer);
+        let ds41_fast =
+            ds41_fast::Ds41FastTokenizer::try_from_json_bytes(&tokenizer_bytes, &tokenizer);
         if prompt_encoder != PromptEncoder::Jinja
             && image_placeholder_token_id.is_some_and(|id| tokenizer.id_to_token(id).is_none())
         {
@@ -1480,6 +2793,7 @@ impl Frontend {
             tokenizer,
             straddle_half,
             ordinary_tokenizer,
+            ds41_fast,
             controls,
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
@@ -1487,6 +2801,7 @@ impl Frontend {
             template_source,
             defaults,
             encode_threads: EncodeThreadBudget::new(default_parallel_encode_threads()),
+            segment_cache: SegmentEncodeCache::new(SEGMENT_ENCODE_CACHE_CAPACITY),
         };
         match prompt_encoder {
             PromptEncoder::Jinja | PromptEncoder::RawText => {}
@@ -1497,12 +2812,32 @@ impl Frontend {
     }
 
     pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
-        Ok(encode_with_budget(&self.tokenizer, text, add_special_tokens, &self.encode_threads)?.0)
+        Ok(self
+            .segment_cache
+            .encode_ids_only_with_fast(
+                &self.tokenizer,
+                self.ds41_fast.as_ref(),
+                text,
+                false,
+                add_special_tokens,
+                &self.encode_threads,
+            )?
+            .into_ids())
     }
 
     /// Encodes `text` without the added vocabulary, so a spelled control stays ordinary text.
     pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
-        Ok(encode_with_budget(&self.ordinary_tokenizer, text, false, &self.encode_threads)?.0)
+        Ok(self
+            .segment_cache
+            .encode_ids_only_with_fast(
+                &self.ordinary_tokenizer,
+                self.ds41_fast.as_ref(),
+                text,
+                true,
+                false,
+                &self.encode_threads,
+            )?
+            .into_ids())
     }
 
     /// Encodes raw prompt text with `add_special_tokens = false` and no chat template rendering.
@@ -1883,16 +3218,24 @@ impl Frontend {
                 } else {
                     &self.ordinary_tokenizer
                 };
-                let (seg_ids, seg_offsets) =
-                    encode_with_budget(tokenizer, seg_text, false, &self.encode_threads)?;
+                let encoded = self.segment_cache.encode_with_fast(
+                    tokenizer,
+                    self.ds41_fast.as_ref(),
+                    seg_text,
+                    !allow_special,
+                    false,
+                    &self.encode_threads,
+                )?;
+                let seg_ids = encoded.ids();
+                let seg_offsets = encoded.offsets();
                 let first = token_ids.len();
                 token_ids.reserve(seg_ids.len().saturating_add(64));
                 offsets.reserve(seg_offsets.len().saturating_add(64));
                 self.push_segment(
                     seg_text,
                     &ordinary,
-                    &seg_ids,
-                    &seg_offsets,
+                    seg_ids,
+                    seg_offsets,
                     image_sources.len(),
                     &mut token_ids,
                     &mut offsets,
@@ -1995,8 +3338,16 @@ impl Frontend {
             }
             let suffix = &text[cut.byte_end..];
             let suffix_ordinary = prefix::shift_ordinary_suffix(ordinary, cut.byte_end);
-            let (seg_ids, seg_offsets) =
-                encode_with_budget(&self.tokenizer, suffix, false, &self.encode_threads)?;
+            let encoded = self.segment_cache.encode_with_fast(
+                &self.tokenizer,
+                self.ds41_fast.as_ref(),
+                suffix,
+                false,
+                false,
+                &self.encode_threads,
+            )?;
+            let seg_ids = encoded.ids();
+            let seg_offsets = encoded.offsets();
             let mut suffix_ids = Vec::with_capacity(seg_ids.len().saturating_add(64));
             let mut suffix_offsets = Vec::with_capacity(seg_offsets.len().saturating_add(64));
             let mut suffix_cuts = Vec::new();
@@ -2004,8 +3355,8 @@ impl Frontend {
             let first_region_dirty = self.push_segment(
                 suffix,
                 &suffix_ordinary,
-                &seg_ids,
-                &seg_offsets,
+                seg_ids,
+                seg_offsets,
                 images,
                 &mut suffix_ids,
                 &mut suffix_offsets,
@@ -2520,7 +3871,18 @@ impl Frontend {
                 &self.ordinary_tokenizer
             };
             if parallel_single {
-                encode_with_budget(tok, text, false, &self.encode_threads)
+                encode_with_budget_fast(
+                    tok,
+                    self.ds41_fast.as_ref(),
+                    allow_special,
+                    text,
+                    false,
+                    true,
+                    &self.encode_threads,
+                    false,
+                )
+            } else if let Some(fast) = self.ds41_fast.as_ref() {
+                Ok(fast.encode(text, allow_special, true))
             } else {
                 let enc = tok.encode(text, false).map_err(map_tokenizer_error)?;
                 Ok((enc.get_ids().to_vec(), enc.get_offsets().to_vec()))
@@ -2537,7 +3899,10 @@ impl Frontend {
             } else {
                 &self.ordinary_tokenizer
             };
-            if max_threads >= 2 && len > large_cut && tokenizer_is_parallel_eligible(tok, false) {
+            if max_threads >= 2
+                && len > large_cut
+                && (self.ds41_fast.is_some() || tokenizer_is_parallel_eligible(tok, false))
+            {
                 unique[slot] = encode_one(span_idx, true)?;
             } else {
                 small_bytes += len;
@@ -2610,18 +3975,48 @@ impl Frontend {
         ids: &mut Vec<u32>,
         offsets: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
-        let (part_ids, part_offsets) = encode_with_budget(
+        if range.is_empty() {
+            return Ok(());
+        }
+        let encoded = self.segment_cache.encode_with_fast(
             &self.ordinary_tokenizer,
+            self.ds41_fast.as_ref(),
             &text[range.clone()],
+            true,
             false,
             &self.encode_threads,
         )?;
-        ids.extend_from_slice(&part_ids);
+        ids.extend_from_slice(encoded.ids());
         offsets.extend(
-            part_offsets
-                .into_iter()
-                .map(|(a, b)| (range.start + a, range.start + b)),
+            encoded
+                .offsets()
+                .iter()
+                .map(|&(a, b)| (range.start + a, range.start + b)),
         );
+        Ok(())
+    }
+
+    /// Zero-offset ordinary segment encoder for the DeepSeek fast path (skips allocating/copying
+    /// `offsets: Vec<(usize, usize)>` when every message boundary aligns with a `special_ranges`
+    /// endpoint and `checkpoint_hints` is empty).
+    fn push_ordinary_ids_only(
+        &self,
+        text: &str,
+        range: std::ops::Range<usize>,
+        ids: &mut Vec<u32>,
+    ) -> Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let encoded = self.segment_cache.encode_ids_only_with_fast(
+            &self.ordinary_tokenizer,
+            self.ds41_fast.as_ref(),
+            &text[range],
+            true,
+            false,
+            &self.encode_threads,
+        )?;
+        ids.extend_from_slice(encoded.ids());
         Ok(())
     }
 
@@ -2772,6 +4167,7 @@ mod tests {
             prompt_encoder: PromptEncoder::Jinja,
             image_placeholder_token_id: None,
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+            ds41_fast: None,
             controls: Default::default(),
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
@@ -2785,6 +4181,7 @@ mod tests {
             inline_system_messages: Default::default(),
             defaults: Map::new(),
             encode_threads: EncodeThreadBudget::new(1),
+            segment_cache: SegmentEncodeCache::new(SEGMENT_ENCODE_CACHE_CAPACITY),
         }
     }
 
@@ -2876,6 +4273,7 @@ mod tests {
                 prompt_encoder: PromptEncoder::Jinja,
                 image_placeholder_token_id: None,
                 ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+                ds41_fast: None,
                 controls: Default::default(),
                 spelled_image_placeholder: None,
                 template_encoding: TemplateEncoding::Text,
@@ -2889,6 +4287,7 @@ mod tests {
                 inline_system_messages: Default::default(),
                 defaults: Map::new(),
                 encode_threads: EncodeThreadBudget::new(1),
+                segment_cache: SegmentEncodeCache::new(SEGMENT_ENCODE_CACHE_CAPACITY),
             };
             for (candidates, expected) in [
                 (&["low"][..], expected[0]),
@@ -2942,6 +4341,7 @@ mod tests {
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+            ds41_fast: None,
             controls: Default::default(),
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
@@ -2951,6 +4351,7 @@ mod tests {
             template_source: source.to_owned(),
             defaults: Map::new(),
             encode_threads: EncodeThreadBudget::new(1),
+            segment_cache: SegmentEncodeCache::new(SEGMENT_ENCODE_CACHE_CAPACITY),
         };
         let error = frontend
             .render_chat(
@@ -4184,5 +5585,22 @@ mod tests {
         assert_eq!(seg_p1.message_boundaries, seg_s1.message_boundaries);
         assert_eq!(seg_p2.token_ids, seg_s2.token_ids);
         assert_eq!(seg_p2.message_boundaries, seg_s2.message_boundaries);
+    }
+
+    #[test]
+    fn encode_worker_pool_falls_back_inline_when_spawn_fails() {
+        let tokenizer = byte_level_bpe_tokenizer(&[]);
+        let text = "alpha beta gamma delta epsilon\n".repeat(2500);
+        let expected = tokenizer.encode(text.as_str(), false).unwrap();
+
+        let budget = EncodeThreadBudget::new(4);
+        budget
+            .pool
+            .fail_spawns
+            .store(true, std::sync::atomic::Ordering::Release);
+        let (ids, offsets) = encode_with_budget(&tokenizer, &text, false, &budget).unwrap();
+        assert_eq!(budget.pool.spawned_workers(), 0);
+        assert_eq!(ids.as_slice(), expected.get_ids());
+        assert_eq!(offsets.as_slice(), expected.get_offsets());
     }
 }
