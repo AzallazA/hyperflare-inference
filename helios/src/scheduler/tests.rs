@@ -4987,7 +4987,7 @@ fn reset_prefix_cache_reclaims_tiered_device_and_host_pages_consistently() {
 }
 
 #[test]
-fn errored_init_is_never_resurrected_when_pipelined_chunk0_completes() {
+fn pipelined_errored_prefill_drains_without_resurrection() {
     let make_scheduler = || {
         let mut s = RequestScheduler::new(
             [9; 32],
@@ -5085,9 +5085,10 @@ fn errored_init_is_never_resurrected_when_pipelined_chunk0_completes() {
         s.assert_idle().unwrap();
     }
 
-    // Case 2: Already-errored Init (`error_code == Some(7)`, `phase == Finishing`) with an
-    // in-flight pipelined Chunk 0 Prefill draining with non-error status (1 or 2) must stay
-    // in Finishing, preserve error_code/deferred_prefill, and emit no tokens.
+    // Case 2: Request already in error state (`error_code == Some(7)`, `phase == Finishing`,
+    // `deferred_prefill == true`) while an in-flight Prefill drains with non-error status
+    // (1 or 2) must stay in Finishing, preserve error_code/deferred_prefill, and emit no tokens.
+    // (Simulates an already-latched error directly rather than assuming `Init` pipelines on `main`.)
     for (chunk0_status, chunk0_generated, chunk0_token) in [(1, 0, -1), (2, 1, 99)] {
         let mut s = make_scheduler();
         let h = s.admit(spec(2560, 8)).unwrap();

@@ -161,14 +161,36 @@ fn gcd_usize(mut a: usize, mut b: usize) -> usize {
     a
 }
 
+/// Whether a `TerminalPrefill` step of `work` tokens is padding-dominated by a smaller
+/// registered full-suffix `Prefill` shape that already covers at least `work` tokens.
+pub(super) fn terminal_prefill_dominated_by_smaller_prefill(
+    cur_deferred: bool,
+    terminal_only: bool,
+    work: usize,
+    max_non_terminal_work: usize,
+) -> bool {
+    !cur_deferred && !terminal_only && work > 0 && work <= max_non_terminal_work
+}
+
 #[derive(Clone, Copy)]
 struct PrefillCoverShape {
     capacity: usize,
     units: usize,
     in_terminal: bool,
-    prefill_registered: bool,
-    prefill: Option<cost::PrefillPredictor>,
+    /// `None` if unregistered, `Some(None)` if registered but unmeasured,
+    /// `Some(Some(pred))` if registered and measured with positive fill.
+    prefill: Option<Option<cost::PrefillPredictor>>,
     terminal: Option<cost::PrefillPredictor>,
+}
+
+impl PrefillCoverShape {
+    fn prefill_registered(&self) -> bool {
+        self.prefill.is_some()
+    }
+
+    fn prefill_predictor(&self) -> Option<cost::PrefillPredictor> {
+        self.prefill.flatten()
+    }
 }
 
 pub(super) struct PrefillCoverCatalog {
@@ -190,8 +212,7 @@ impl PrefillCoverCatalog {
             Item = (
                 usize,
                 bool,
-                bool,
-                Option<cost::PrefillPredictor>,
+                Option<Option<cost::PrefillPredictor>>,
                 Option<cost::PrefillPredictor>,
             ),
         >,
@@ -208,7 +229,7 @@ impl PrefillCoverCatalog {
         let mut largest_measured_cap = 0usize;
         let mut all_constant = true;
         let mut all_fill_constant = true;
-        for (capacity, in_terminal, prefill_registered, prefill, terminal) in entries {
+        for (capacity, in_terminal, prefill, terminal) in entries {
             if capacity == 0 || !capacity.is_multiple_of(PREFILL_COVER_UNIT) {
                 return None;
             }
@@ -222,13 +243,13 @@ impl PrefillCoverCatalog {
                 has_terminal_catalog = true;
                 max_terminal_capacity = max_terminal_capacity.max(capacity);
             }
-            let prefill = prefill.filter(|p| p.has_positive_fill());
+            let prefill = prefill.map(|opt| opt.filter(|p| p.has_positive_fill()));
             let terminal = if in_terminal {
                 terminal.filter(|p| p.has_positive_fill())
             } else {
                 None
             };
-            for p in prefill.into_iter().chain(terminal) {
+            for p in prefill.flatten().into_iter().chain(terminal) {
                 largest_measured_cap = largest_measured_cap.max(capacity);
                 if p.full_chunk_affine().exact_constant_ns.is_none() {
                     all_constant = false;
@@ -241,11 +262,11 @@ impl PrefillCoverCatalog {
                 capacity,
                 units: 0,
                 in_terminal,
-                prefill_registered,
                 prefill,
                 terminal,
             });
         }
+        debug_assert!(shapes.windows(2).all(|w| w[0].capacity < w[1].capacity));
         if largest_measured_cap == 0 || unit == 0 {
             return None;
         }
@@ -297,13 +318,11 @@ impl PrefillCoverCatalog {
             catalog.iter().map(|&capacity| {
                 let in_terminal = has_terminal_catalog
                     && scheduler.terminal_prefill_catalog.binary_search(&capacity).is_ok();
-                let prefill_entry = scheduler.costs.prefill_entry(kind, capacity);
-                let prefill_registered = prefill_entry.is_some();
-                let prefill = prefill_entry.flatten();
+                let prefill = scheduler.costs.prefill_entry(kind, capacity);
                 let terminal = in_terminal
                     .then(|| scheduler.costs.prefill_predictor(GraphKind::TerminalPrefill, capacity))
                     .flatten();
-                (capacity, in_terminal, prefill_registered, prefill, terminal)
+                (capacity, in_terminal, prefill, terminal)
             }),
             terminal_window,
         )
@@ -318,8 +337,7 @@ impl PrefillCoverCatalog {
                 (
                     entry.capacity,
                     entry.has_terminal,
-                    entry.non_terminal.is_some(),
-                    entry.non_terminal,
+                    entry.non_terminal.map(Some),
                     entry.terminal,
                 )
             }),
@@ -400,7 +418,7 @@ impl PrefillCoverCatalog {
                                 .is_some_and(|s| s.in_terminal)
                     };
                 let mut best = u64::MAX;
-                let mut covered_by_smaller_prefill = false;
+                let mut max_non_terminal_work = 0usize;
                 for shape in &self.shapes {
                     let w = pos_rem.min(shape.capacity);
                     let next_pos = pos + w;
@@ -410,25 +428,26 @@ impl PrefillCoverCatalog {
                         idx + shape.units
                     };
                     let (pred, next_def_idx) = if !self.has_terminal_catalog {
-                        (shape.prefill, 0)
+                        (shape.prefill_predictor(), 0)
                     } else if !shape.in_terminal {
                         if cur_deferred || terminal_only {
                             continue;
                         }
-                        if w == pos_rem && shape.prefill_registered {
-                            covered_by_smaller_prefill = true;
+                        if shape.prefill_registered() {
+                            max_non_terminal_work = max_non_terminal_work.max(w);
                         }
-                        (shape.prefill, 0)
+                        (shape.prefill_predictor(), 0)
                     } else {
                         let needs_terminal = next_pos >= end
                             || (self.terminal_window > 0
                                 && end - next_pos <= self.terminal_window);
                         if needs_terminal {
-                            if !cur_deferred
-                                && !terminal_only
-                                && w == pos_rem
-                                && covered_by_smaller_prefill
-                            {
+                            if terminal_prefill_dominated_by_smaller_prefill(
+                                cur_deferred,
+                                terminal_only,
+                                w,
+                                max_non_terminal_work,
+                            ) {
                                 continue;
                             }
                             (shape.terminal, 0)
@@ -436,7 +455,7 @@ impl PrefillCoverCatalog {
                             if terminal_only {
                                 continue;
                             }
-                            (shape.prefill, 1)
+                            (shape.prefill_predictor(), 1)
                         }
                     };
                     let Some(pred) = pred else {
@@ -494,7 +513,7 @@ impl PrefillCoverCatalog {
             for shape in &self.shapes {
                 if shape.units <= u {
                     let prev_u = u - shape.units;
-                    let Some(pred) = shape.prefill else {
+                    let Some(pred) = shape.prefill_predictor() else {
                         continue;
                     };
                     let (prev, next_def) = if !self.has_terminal_catalog || !shape.in_terminal {
@@ -536,7 +555,7 @@ impl PrefillCoverCatalog {
             let last_u = (rem - 1) / self.unit;
             let mut best = u64::MAX;
             for shape in &self.shapes {
-                let Some(pred) = shape.prefill else {
+                let Some(pred) = shape.prefill_predictor() else {
                     continue;
                 };
                 let min_pos = end.saturating_sub(shape.capacity);
@@ -626,7 +645,7 @@ impl PrefillCoverCatalog {
                 let dest_u = prev_u + shape.units;
                 let pos = start + prev_u * self.unit;
                 if dest_u < window_start_u {
-                    let Some(pred) = shape.prefill else {
+                    let Some(pred) = shape.prefill_predictor() else {
                         continue;
                     };
                     let ns = pred.predict(shape.capacity, pos as u64);
@@ -644,7 +663,7 @@ impl PrefillCoverCatalog {
                     let pred = if shape.in_terminal {
                         shape.terminal
                     } else {
-                        shape.prefill
+                        shape.prefill_predictor()
                     };
                     let Some(pred) = pred else {
                         continue;
@@ -717,7 +736,7 @@ impl PrefillCoverCatalog {
                 if self.has_terminal_catalog && cur_deferred && !shape.in_terminal {
                     continue;
                 }
-                let Some(pred) = shape.prefill else {
+                let Some(pred) = shape.prefill_predictor() else {
                     continue;
                 };
                 let ns = pred.predict(shape.capacity, pos as u64);
@@ -759,7 +778,7 @@ impl PrefillCoverCatalog {
                     {
                         continue;
                     }
-                    let Some(pred) = shape.prefill else {
+                    let Some(pred) = shape.prefill_predictor() else {
                         continue;
                     };
                     let other = pred.full_chunk_affine();

@@ -1454,6 +1454,83 @@ def main():
                      "queued lane lost slot ownership before completion"),
                 ],
             )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::pipelined_errored_prefill_drains_without_resurrection",
+                [
+                    ("pipelined errored completion resurrection bypass",
+                     "                        let errored = record.status == 3 || request.error_code.is_some();",
+                     "                        let errored = record.status == 3;",
+                     "must not resurrect errored request"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/rounds.rs",
+                "scheduler::policy_tests::pipelined_decode_and_speculative_error_drains_cleanly_without_forecast_pollution",
+                [
+                    ("draining errored speculative forecast pollution bypass",
+                     "            if !matches!(record.status, 1 | 2)\n"
+                     "                || vector.emitted_count == 0\n"
+                     "                || !self.request(lane.request).is_ok_and(|r| r.error_code.is_none())\n"
+                     "            {\n"
+                     "                continue;\n"
+                     "            }",
+                     "            if !matches!(record.status, 1 | 2)\n"
+                     "                || vector.emitted_count == 0\n"
+                     "                || self.request(lane.request).is_err()\n"
+                     "            {\n"
+                     "                continue;\n"
+                     "            }",
+                     "draining errored speculative lane must not pollute forecast population"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::policy_tests::full_suffix_prefill_dominates_larger_terminal_prefill_on_2k_tail",
+                [
+                    ("padded terminal prefill domination bypass",
+                     "        self.prefill_catalog\n"
+                     "            .iter()\n"
+                     "            .copied()\n"
+                     "            .take_while(|&cap| cap < capacity)\n"
+                     "            .any(|cap| {\n"
+                     "                cap >= work\n"
+                     "                    && !self.is_non_terminal_prefill(GraphKind::Prefill, cap)\n"
+                     "                    && self.prefill_work_from(request, start, cap, cut) == work\n"
+                     "                    && self.costs.prefill_entry(GraphKind::Prefill, cap).is_some()\n"
+                     "            })",
+                     "        false",
+                     "service_rates must ignore padding-dominated TerminalPrefill(6144)"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/policy.rs",
+                "scheduler::checkpoints::tests::interval_pricer_fallback_skips_padded_terminal_prefill_when_smaller_prefill_has_better_rate",
+                [
+                    ("interval pricer fallback terminal domination bypass",
+                     "pub(super) fn terminal_prefill_dominated_by_smaller_prefill(\n"
+                     "    cur_deferred: bool,\n"
+                     "    terminal_only: bool,\n"
+                     "    work: usize,\n"
+                     "    max_non_terminal_work: usize,\n"
+                     ") -> bool {\n"
+                     "    !cur_deferred && !terminal_only && work > 0 && work <= max_non_terminal_work\n"
+                     "}",
+                     "pub(super) fn terminal_prefill_dominated_by_smaller_prefill(\n"
+                     "    _cur_deferred: bool,\n"
+                     "    _terminal_only: bool,\n"
+                     "    _work: usize,\n"
+                     "    _max_non_terminal_work: usize,\n"
+                     ") -> bool {\n"
+                     "    false\n"
+                     "}",
+                     "fallback pricer must skip padding-dominated TerminalPrefill(512)"),
+                ],
+            )
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 

@@ -218,10 +218,12 @@ and adaptive GPU ragged checks cohort prefixes under three orderings (total
 value, pending-token delivery value, value per target row) priced with their
 causal allocation. `prune_padding` discards physically dominated shapes for the
 same kind, cohort, prefill row, and logical prefixes (plus `D` for speculative
-and prompt work for mixed), as well as strictly wider padded GPU-allocated
-ragged speculative batches when a surviving (non-dominated, ascending-batch)
-strictly tighter witness covers the active cohort (including strict superset
-cohorts) with identical `(W, D)` and `packed_token_capacity >=
+and prompt work for mixed), cross-kind `TERMINAL_PREFILL` shapes when a smaller
+full-suffix `PREFILL` shape (absent from `TERMINAL_PREFILL`) performs the same
+logical work on a non-`deferred_prefill` cohort, as well as strictly wider
+padded GPU-allocated ragged speculative batches when a surviving (non-dominated,
+ascending-batch) strictly tighter witness covers the active cohort (including
+strict superset cohorts) with identical `(W, D)` and `packed_token_capacity >=
 min(lane_ceilings_sum, larger.packed_token_capacity)`, keeping dominated
 candidates only in the tail for timing refresh.
 
@@ -242,10 +244,14 @@ capacity absent from `TERMINAL_PREFILL`. On terminal-catalog capacities,
 boundaries, and penultimate chunks leaving `<=` tail-protection window; earlier
 chunks run `PREFILL` and set `deferred_prefill` until a `TERMINAL_PREFILL`
 completes (excluding `MIXED` and non-terminal-catalog capacities and suppressing
-checkpoints/early retirement). Under active age-priced streams, prompts fitting
-the largest terminal capacity still allow non-terminal `PREFILL` chunks leaving
-more than the tail-protection window; cut budgeting uses separate non-terminal
-and terminal durations (with sibling fallback).
+checkpoints/early retirement). When `!deferred_prefill` and terminal completion
+is not required, any padded `TERMINAL_PREFILL` capacity whose work is
+identically covered by a smaller registered full-suffix `PREFILL` capacity
+(absent from `TERMINAL_PREFILL`) is excluded across candidate generation,
+service rates, cover DP, and interval pricing. Under active age-priced streams,
+prompts fitting the largest terminal capacity still allow non-terminal `PREFILL`
+chunks leaving more than the tail-protection window; cut budgeting uses separate
+non-terminal and terminal durations (with sibling fallback).
 
 Measured solo prefill candidates (`batch == 1`, no atomic prefill spans) that
 do not finish the current segment (up to the next checkpoint cut, conditioned

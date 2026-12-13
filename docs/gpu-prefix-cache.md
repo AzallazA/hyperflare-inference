@@ -44,21 +44,28 @@ checkpoint.
 The scheduler selects the last eligible complete-message boundary as the
 candidate conversation anchor, or the prompt end when none exists. Zero snapshot
 capacity suppresses all checkpoint cuts. When
-`scheduler_checkpoint_extra_work_fraction > 0` (default `0.05`) and the prompt
-opens a reasoning block (`output.content.start == OutputStart::Reasoning`), an
-interior message boundary before the prompt end is kept as the conversation
-anchor without charging its split so stripped reasoning tags do not break
-multi-turn prefix reuse. Otherwise an interior message boundary is kept only
-when splitting prefill adds predicted work within
-`scheduler_checkpoint_extra_work_fraction` times estimated uncached prefill work
-(exact zero split cost when the fraction is `0`), falling back to the prompt end
-when it does not; retaining a budgeted interior anchor charges its split
-overhead against that allowance while its single anchor snapshot copy remains
-uncharged. Earlier complete-message boundaries compete in reverse message order,
-followed by a distinct prompt end (omitted from checkpoint selection and
-zero-decode terminal capture when an interior anchor is preserved for an
-open-reasoning prompt), with no capture-count cap or fixed
-per-request snapshot share.
+`scheduler_checkpoint_extra_work_fraction > 0` (default `0.05`),
+`max_new_tokens > 1`, and the prompt opens a reasoning block
+(`output.content.start == OutputStart::Reasoning`), an interior message boundary
+before the prompt end is kept as the conversation anchor without charging its
+split so stripped reasoning tags do not break multi-turn prefix reuse.
+Single-token open-reasoning requests (`max_new_tokens <= 1`, which cannot
+produce a multi-token reply worth resuming on a future turn) do not receive
+unconditional interior-anchor preservation: when the interior boundary is not
+already the reused prefix and trails the prompt end by at most 16 tokens
+(covering typical 3–8 token generation-prompt suffixes), the scheduler skips the
+interior split and places the anchor at the prompt end with zero split cost;
+wider trailing suffixes fall through to ordinary budgeted anchor selection.
+Otherwise an interior message boundary is kept only when splitting prefill adds
+predicted work within `scheduler_checkpoint_extra_work_fraction` times estimated
+uncached prefill work (exact zero split cost when the fraction is `0`), falling
+back to the prompt end when it does not; retaining a budgeted interior anchor
+charges its split overhead against that allowance while its single anchor
+snapshot copy remains uncharged. Earlier complete-message boundaries compete in
+reverse message order, followed by a distinct prompt end (omitted from
+checkpoint selection and zero-decode terminal capture when an interior anchor is
+preserved for a multi-token open-reasoning prompt), with no capture-count cap or
+fixed per-request snapshot share.
 
 Extra captures share that request-local work allowance, charging the extra
 predicted prefill time from splitting their enclosing interval plus

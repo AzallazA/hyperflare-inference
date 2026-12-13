@@ -608,6 +608,7 @@ impl<'a> IntervalPrefillPricer<'a> {
             };
             let mut best: Option<(usize, u64, bool)> = None;
             let mut max_work = 0usize;
+            let mut max_non_terminal_work = 0usize;
             for entry in self.catalog {
                 if self.has_terminal_catalog && cur_deferred && !entry.has_terminal {
                     continue;
@@ -633,10 +634,16 @@ impl<'a> IntervalPrefillPricer<'a> {
                 }
                 let adds_work = work > max_work;
                 max_work = max_work.max(work);
+                if !cur_deferred && !entry.has_terminal && entry.non_terminal.is_some() {
+                    max_non_terminal_work = max_non_terminal_work.max(work);
+                }
                 if is_terminal
-                    && !terminal_only
-                    && !adds_work
-                    && best.is_some_and(|(w, _, _)| w == work)
+                    && policy::terminal_prefill_dominated_by_smaller_prefill(
+                        cur_deferred,
+                        terminal_only,
+                        work,
+                        max_non_terminal_work,
+                    )
                 {
                     continue;
                 }
@@ -1009,7 +1016,10 @@ impl RequestScheduler {
     }
 
     /// Maximum trailing generation-prompt token count absorbed on single-token (`max_new_tokens <= 1`)
-    /// reasoning requests that never produce a multi-token reply worth resuming on a future turn.
+    /// open-reasoning requests that never produce a multi-token reply worth resuming on a future turn.
+    /// Open-reasoning chat-template generation prompt suffixes (role header + reasoning opening tag)
+    /// are typically 3–8 tokens; 16 provides comfortable headroom across tokenizers without absorbing
+    /// substantial trailing turns that should still go through budgeted anchor selection.
     const SINGLE_TOKEN_TAIL_MERGE_MAX_TOKENS: usize = 16;
 
     pub(super) fn should_preserve_message_anchor(request: &LiveRequest) -> bool {
@@ -7392,5 +7402,68 @@ mod tests {
         let (sel_wide, _, _) = scheduler.checkpoint_selection(req_wide);
         assert_eq!(sel_wide.cuts[0].endpoint, 1024);
         scheduler.cancel(h_wide).unwrap();
+    }
+
+    #[test]
+    fn interval_pricer_fallback_skips_padded_terminal_prefill_when_smaller_prefill_has_better_rate() {
+        const MS: u64 = 1_000_000;
+        // Exact counterexample: Prefill [64, 128, 256, 512], TerminalPrefill [512].
+        // Prefill(64)=5ms (12.8 tok/ms), Prefill(128)=None (forces fallback path, cover_ready=false),
+        // Prefill(256)=30ms (8.53 tok/ms), TerminalPrefill(512)=15ms (17.07 tok/ms on 256 tokens).
+        // On [0, 256), Prefill(64) leaves best.w = 64 < 256, yet Prefill(256) covers the full
+        // 256-token interval, so TerminalPrefill(512) is padding-dominated and must be skipped
+        // (returning None when the remaining 128 tokens hit unmeasured Prefill(128), NOT 15ms).
+        let unmeasured_128 = vec![
+            PrefillCatalogCost {
+                capacity: 64,
+                has_terminal: false,
+                non_terminal: Some(cost::PrefillPredictor::constant(64, 5 * MS)),
+                terminal: None,
+            },
+            PrefillCatalogCost {
+                capacity: 128,
+                has_terminal: false,
+                non_terminal: None,
+                terminal: None,
+            },
+            PrefillCatalogCost {
+                capacity: 256,
+                has_terminal: false,
+                non_terminal: Some(cost::PrefillPredictor::constant(256, 30 * MS)),
+                terminal: None,
+            },
+            PrefillCatalogCost {
+                capacity: 512,
+                has_terminal: true,
+                non_terminal: Some(cost::PrefillPredictor::constant(512, 40 * MS)),
+                terminal: Some(cost::PrefillPredictor::constant(512, 15 * MS)),
+            },
+        ];
+        let mut pricer_unmeasured = IntervalPrefillPricer::new(&[], &[], &unmeasured_128, 256);
+        let unmeasured_ns = pricer_unmeasured.interval_prefill_ns(0, 256);
+        assert_eq!(
+            unmeasured_ns,
+            None,
+            "fallback pricer must skip padding-dominated TerminalPrefill(512) (15ms) and not price [0, 256) with it"
+        );
+
+        // Same rates with Prefill(128) measured (20ms) and a disjoint prefill_span forcing the
+        // fallback pricer (cover_catalog = None): must price 4x Prefill(64) = 20ms, matching DP.
+        let mut measured_all = unmeasured_128;
+        measured_all[1].non_terminal = Some(cost::PrefillPredictor::constant(128, 20 * MS));
+        let spans = [300..364];
+        let mut pricer_measured = IntervalPrefillPricer::new(&[], &spans, &measured_all, 256);
+        assert_eq!(
+            pricer_measured.interval_prefill_ns(0, 256),
+            Some(20 * MS),
+            "fallback pricer with prefill_spans must skip padding-dominated TerminalPrefill(512) (15ms) and price 4x Prefill(64) (20ms)"
+        );
+        let cover = policy::PrefillCoverCatalog::from_catalog_costs(&measured_all, 256).unwrap();
+        let dp = cover.solve_dp(0, 256, 0.0);
+        assert_eq!(
+            dp[0][0],
+            20 * MS,
+            "fallback pricer and PrefillCoverCatalog::solve_dp must agree on 20ms"
+        );
     }
 }

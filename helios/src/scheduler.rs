@@ -1170,48 +1170,6 @@ impl RequestScheduler {
         }
     }
 
-    /// Whether a solo `TerminalPrefill` step at `capacity` is strictly padding-dominated
-    /// for `(request, start, work, cut)` by a smaller registered full-suffix `Prefill`
-    /// graph that performs the exact same `work`.
-    pub(super) fn terminal_prefill_dominated_by_prefill_from(
-        &self,
-        request: &LiveRequest,
-        start: usize,
-        capacity: usize,
-        work: usize,
-        cut: Option<usize>,
-    ) -> bool {
-        if request.prompt_logprobs || request.deferred_prefill || work == 0 {
-            return false;
-        }
-        self.prefill_catalog
-            .iter()
-            .copied()
-            .take_while(|&cap| cap < capacity)
-            .any(|cap| {
-                cap >= work
-                    && !self.is_non_terminal_prefill(GraphKind::Prefill, cap)
-                    && self.prefill_work_from(request, start, cap, cut) == work
-                    && self.costs.prefill_entry(GraphKind::Prefill, cap).is_some()
-            })
-    }
-
-    pub(super) fn terminal_prefill_dominated_by_prefill(
-        &self,
-        request: &LiveRequest,
-        capacity: usize,
-        work: usize,
-        cut: Option<usize>,
-    ) -> bool {
-        self.terminal_prefill_dominated_by_prefill_from(
-            request,
-            Self::prefill_cursor(request),
-            capacity,
-            work,
-            cut,
-        )
-    }
-
     pub(super) fn prefill_requires_terminal_completion(
         &self,
         request: &LiveRequest,
@@ -1291,6 +1249,48 @@ impl RequestScheduler {
             }
         }
         true
+    }
+
+    /// Whether a solo `TerminalPrefill` step at `capacity` is strictly padding-dominated
+    /// for `(request, start, work, cut)` by a smaller registered full-suffix `Prefill`
+    /// graph that performs the exact same `work`.
+    pub(super) fn terminal_prefill_dominated_by_prefill_from(
+        &self,
+        request: &LiveRequest,
+        start: usize,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+    ) -> bool {
+        if request.prompt_logprobs || request.deferred_prefill || work == 0 {
+            return false;
+        }
+        self.prefill_catalog
+            .iter()
+            .copied()
+            .take_while(|&cap| cap < capacity)
+            .any(|cap| {
+                cap >= work
+                    && !self.is_non_terminal_prefill(GraphKind::Prefill, cap)
+                    && self.prefill_work_from(request, start, cap, cut) == work
+                    && self.costs.prefill_entry(GraphKind::Prefill, cap).is_some()
+            })
+    }
+
+    pub(super) fn terminal_prefill_dominated_by_prefill(
+        &self,
+        request: &LiveRequest,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+    ) -> bool {
+        self.terminal_prefill_dominated_by_prefill_from(
+            request,
+            Self::prefill_cursor(request),
+            capacity,
+            work,
+            cut,
+        )
     }
 
     pub(super) fn has_active_age_priced_stream(&self) -> bool {
@@ -3942,10 +3942,12 @@ impl RequestScheduler {
                 1
             };
             if let Some(vector) = record.vector.as_ref() {
-                if vector.emitted_count != emitted
-                    || (matches!(kind, GraphKind::Speculative)
-                        && (vector.verification_width != width
-                            || record.consumed_tokens - request.consumed_tokens as i64 != emitted))
+                if (matches!(kind, GraphKind::Speculative) && vector.verification_width != width)
+                    || (request.error_code.is_none()
+                        && (vector.emitted_count != emitted
+                            || (matches!(kind, GraphKind::Speculative)
+                                && record.consumed_tokens - request.consumed_tokens as i64
+                                    != emitted)))
                 {
                     return Err("token vector does not match committed request progress".into());
                 }
@@ -3958,17 +3960,22 @@ impl RequestScheduler {
                 || record.consumed_tokens < request.consumed_tokens as i64
                 || record.consumed_tokens as u64 > lane.start_position + lane.tokens as u64
                 || record.generated_tokens < request.generated_tokens as i64
-                || record.generated_tokens > request.generated_tokens as i64 + width
-                || (kind == GraphKind::Decode && record.status != 3
-                    && record.consumed_tokens - request.consumed_tokens as i64 != emitted)
-                || (matches!(kind, GraphKind::Decode | GraphKind::Speculative)
-                    && (record.consumed_tokens - request.consumed_tokens as i64 > lane.tokens as i64
-                        || record.generated_tokens - request.generated_tokens as i64 > lane.tokens as i64))
+                || (request.error_code.is_none()
+                    && (record.generated_tokens > request.generated_tokens as i64 + width
+                        || (kind == GraphKind::Decode
+                            && record.status != 3
+                            && record.consumed_tokens - request.consumed_tokens as i64 != emitted)
+                        || (matches!(kind, GraphKind::Decode | GraphKind::Speculative)
+                            && (record.consumed_tokens - request.consumed_tokens as i64
+                                > lane.tokens as i64
+                                || record.generated_tokens - request.generated_tokens as i64
+                                    > lane.tokens as i64))))
                 || record.generated_tokens > request.max_new_tokens as i64
                 || (record.status == 1
                     && !matches!(kind, GraphKind::Speculative)
                     && record.consumed_tokens as u64 != lane.start_position + lane.tokens as u64)
                 || (record.status == 1
+                    && request.error_code.is_none()
                     && matches!(
                         kind,
                         GraphKind::Decode

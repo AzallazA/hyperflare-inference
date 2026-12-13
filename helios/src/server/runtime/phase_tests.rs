@@ -10387,12 +10387,14 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
     };
 
     // 1. OutputStart::Reasoning sets preserve_message_anchor = true and carries it through readmission.
+    // Use max_tokens = 2 so multi-token open-reasoning anchor preservation applies (max_new_tokens <= 1
+    // intentionally skips interior anchor splits for short generation-prompt suffixes).
     let reasoning_fixture = Fixture::reasoning();
     let reasoning_body = json!({
         "model": "qwen-worker-phases",
         "messages": [{"role": "user", "content": "a"}],
         "add_generation_prompt": true,
-        "max_tokens": 1
+        "max_tokens": 2
     });
     let prepared_reasoning = prepare(&reasoning_fixture, Protocol::Chat, reasoning_body.clone());
     assert_eq!(
