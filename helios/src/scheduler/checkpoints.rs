@@ -633,6 +633,13 @@ impl<'a> IntervalPrefillPricer<'a> {
                 }
                 let adds_work = work > max_work;
                 max_work = max_work.max(work);
+                if is_terminal
+                    && !terminal_only
+                    && !adds_work
+                    && best.is_some_and(|(w, _, _)| w == work)
+                {
+                    continue;
+                }
                 let predictor = if is_terminal {
                     entry.terminal
                 } else {
@@ -1001,8 +1008,26 @@ impl RequestScheduler {
             .anchor_split_ns(start, end, anchor)
     }
 
+    /// Maximum trailing generation-prompt token count absorbed on single-token (`max_new_tokens <= 1`)
+    /// reasoning requests that never produce a multi-token reply worth resuming on a future turn.
+    const SINGLE_TOKEN_TAIL_MERGE_MAX_TOKENS: usize = 16;
+
+    pub(super) fn should_preserve_message_anchor(request: &LiveRequest) -> bool {
+        request.preserve_message_anchor && request.max_new_tokens > 1
+    }
+
+    fn skip_single_token_interior_anchor_split(request: &LiveRequest, raw_anchor: usize) -> bool {
+        request.preserve_message_anchor
+            && request.max_new_tokens <= 1
+            && raw_anchor < request.prompt_tokens
+            && request.prompt_tokens.saturating_sub(raw_anchor)
+                <= Self::SINGLE_TOKEN_TAIL_MERGE_MAX_TOKENS
+            && request.prefix_tokens != raw_anchor as u64
+    }
+
     fn budget_interior_anchor(&self, request: &LiveRequest) -> bool {
-        self.policy.checkpoint_extra_work_fraction == 0.0 || !request.preserve_message_anchor
+        self.policy.checkpoint_extra_work_fraction == 0.0
+            || !Self::should_preserve_message_anchor(request)
     }
 
     pub(super) fn request_anchor_endpoint(&self, request: &LiveRequest) -> Option<usize> {
@@ -1010,6 +1035,9 @@ impl RequestScheduler {
             return None;
         }
         let raw_anchor = request.checkpoint_anchor();
+        if Self::skip_single_token_interior_anchor_split(request, raw_anchor) {
+            return Some(request.prompt_tokens);
+        }
         if raw_anchor >= request.prompt_tokens
             || request.prefix_tokens == raw_anchor as u64
             || !self.budget_interior_anchor(request)
@@ -1149,7 +1177,11 @@ impl RequestScheduler {
         // retain best-effort interior anchors under nonzero fractions and fall
         // back to the zero-split prompt end under zero fraction.
         let (anchor, anchor_split_ns) = if raw_anchor < request.prompt_tokens {
-            if !self.budget_interior_anchor(request) {
+            if Self::skip_single_token_interior_anchor_split(request, raw_anchor) {
+                accounting.budgeted_anchor =
+                    Some((raw_anchor, request.prompt_tokens, request.prompt_tokens));
+                (request.prompt_tokens, 0)
+            } else if !self.budget_interior_anchor(request) {
                 accounting.budgeted_anchor = None;
                 (raw_anchor, 0)
             } else if raw_anchor > start {
@@ -7301,5 +7333,64 @@ mod tests {
         }
         assert!(pricer4.rem_tail_entries.is_empty());
         assert!(pricer4.suffix_entries.is_empty());
+    }
+
+    #[test]
+    fn single_token_reasoning_request_skips_interior_anchor_split() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 5);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.05,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Single-token reasoning request (`max_new_tokens == 1`) with 4 trailing open-reasoning
+        // tokens (<= 16) skips the interior anchor split and moves the anchor to `prompt_tokens`.
+        let mut single = super::super::tests::spec(1024, 1);
+        single.message_boundaries = vec![1020];
+        single.preserve_message_anchor = true;
+        let h_single = scheduler.admit(single).unwrap();
+        let req_single = scheduler.request(h_single).unwrap();
+        assert_eq!(scheduler.request_anchor_endpoint(req_single), Some(1024));
+        let (sel_single, _, _) = scheduler.checkpoint_selection(req_single);
+        assert_eq!(sel_single.cuts.len(), 1);
+        assert_eq!(sel_single.cuts[0].endpoint, 1024);
+        assert_eq!(sel_single.cuts[0].role, RetentionRole::Anchor);
+        assert_eq!(sel_single.cuts[0].split_ns, 0);
+        assert_eq!(sel_single.budgeted_anchor, Some((1020, 1024, 1024)));
+        scheduler.cancel(h_single).unwrap();
+
+        // Control: multi-token reasoning request (`max_new_tokens == 2`) retains the interior anchor.
+        let mut multi = super::super::tests::spec(1024, 2);
+        multi.message_boundaries = vec![1020];
+        multi.preserve_message_anchor = true;
+        let h_multi = scheduler.admit(multi).unwrap();
+        let req_multi = scheduler.request(h_multi).unwrap();
+        assert_eq!(scheduler.request_anchor_endpoint(req_multi), Some(1020));
+        let (sel_multi, _, _) = scheduler.checkpoint_selection(req_multi);
+        assert_eq!(sel_multi.cuts.len(), 1);
+        assert_eq!(sel_multi.cuts[0].endpoint, 1020);
+        assert_eq!(sel_multi.cuts[0].role, RetentionRole::Anchor);
+        assert_eq!(sel_multi.budgeted_anchor, None);
+        scheduler.cancel(h_multi).unwrap();
+
+        // Control: single-token request with a >16-token suffix falls back to budgeted anchor
+        // handling (not unconditionally preserved): here split_ns > 5% allowance, so it also
+        // avoids the costly split and moves to `prompt_tokens`.
+        let mut wide = super::super::tests::spec(1024, 1);
+        wide.message_boundaries = vec![896];
+        wide.preserve_message_anchor = true;
+        let h_wide = scheduler.admit(wide).unwrap();
+        let req_wide = scheduler.request(h_wide).unwrap();
+        assert_eq!(scheduler.request_anchor_endpoint(req_wide), Some(1024));
+        let (sel_wide, _, _) = scheduler.checkpoint_selection(req_wide);
+        assert_eq!(sel_wide.cuts[0].endpoint, 1024);
+        scheduler.cancel(h_wide).unwrap();
     }
 }

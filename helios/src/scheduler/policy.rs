@@ -166,6 +166,7 @@ struct PrefillCoverShape {
     capacity: usize,
     units: usize,
     in_terminal: bool,
+    prefill_registered: bool,
     prefill: Option<cost::PrefillPredictor>,
     terminal: Option<cost::PrefillPredictor>,
 }
@@ -189,6 +190,7 @@ impl PrefillCoverCatalog {
             Item = (
                 usize,
                 bool,
+                bool,
                 Option<cost::PrefillPredictor>,
                 Option<cost::PrefillPredictor>,
             ),
@@ -206,7 +208,7 @@ impl PrefillCoverCatalog {
         let mut largest_measured_cap = 0usize;
         let mut all_constant = true;
         let mut all_fill_constant = true;
-        for (capacity, in_terminal, prefill, terminal) in entries {
+        for (capacity, in_terminal, prefill_registered, prefill, terminal) in entries {
             if capacity == 0 || !capacity.is_multiple_of(PREFILL_COVER_UNIT) {
                 return None;
             }
@@ -239,6 +241,7 @@ impl PrefillCoverCatalog {
                 capacity,
                 units: 0,
                 in_terminal,
+                prefill_registered,
                 prefill,
                 terminal,
             });
@@ -294,11 +297,13 @@ impl PrefillCoverCatalog {
             catalog.iter().map(|&capacity| {
                 let in_terminal = has_terminal_catalog
                     && scheduler.terminal_prefill_catalog.binary_search(&capacity).is_ok();
-                let prefill = scheduler.costs.prefill_predictor(kind, capacity);
+                let prefill_entry = scheduler.costs.prefill_entry(kind, capacity);
+                let prefill_registered = prefill_entry.is_some();
+                let prefill = prefill_entry.flatten();
                 let terminal = in_terminal
                     .then(|| scheduler.costs.prefill_predictor(GraphKind::TerminalPrefill, capacity))
                     .flatten();
-                (capacity, in_terminal, prefill, terminal)
+                (capacity, in_terminal, prefill_registered, prefill, terminal)
             }),
             terminal_window,
         )
@@ -313,6 +318,7 @@ impl PrefillCoverCatalog {
                 (
                     entry.capacity,
                     entry.has_terminal,
+                    entry.non_terminal.is_some(),
                     entry.non_terminal,
                     entry.terminal,
                 )
@@ -394,6 +400,7 @@ impl PrefillCoverCatalog {
                                 .is_some_and(|s| s.in_terminal)
                     };
                 let mut best = u64::MAX;
+                let mut covered_by_smaller_prefill = false;
                 for shape in &self.shapes {
                     let w = pos_rem.min(shape.capacity);
                     let next_pos = pos + w;
@@ -408,12 +415,22 @@ impl PrefillCoverCatalog {
                         if cur_deferred || terminal_only {
                             continue;
                         }
+                        if w == pos_rem && shape.prefill_registered {
+                            covered_by_smaller_prefill = true;
+                        }
                         (shape.prefill, 0)
                     } else {
                         let needs_terminal = next_pos >= end
                             || (self.terminal_window > 0
                                 && end - next_pos <= self.terminal_window);
                         if needs_terminal {
+                            if !cur_deferred
+                                && !terminal_only
+                                && w == pos_rem
+                                && covered_by_smaller_prefill
+                            {
+                                continue;
+                            }
                             (shape.terminal, 0)
                         } else {
                             if terminal_only {
@@ -986,6 +1003,26 @@ impl RequestScheduler {
                 candidate.capacity, candidate.packed_token_capacity))
     }
 
+    fn prefill_dominates_terminal(&self, smaller: &Candidate, larger: &Candidate) -> bool {
+        if smaller.kind != GraphKind::Prefill || larger.kind != GraphKind::TerminalPrefill {
+            return false;
+        }
+        if self.is_non_terminal_prefill_step(
+            smaller.kind,
+            smaller.batch,
+            smaller.capacity,
+            smaller.packed_token_capacity,
+        ) {
+            return false;
+        }
+        bits(smaller.mask).all(|slot| {
+            self.slots[slot]
+                .request
+                .as_ref()
+                .is_some_and(|r| !r.deferred_prefill)
+        })
+    }
+
     fn dominates_padding_with(&self, smaller: &Candidate, larger: &Candidate,
         short: impl FnOnce() -> [usize; REQUEST_LANES], long: impl FnOnce() -> [usize; REQUEST_LANES]) -> bool {
         let rows = |candidate: &Candidate| {
@@ -1001,7 +1038,9 @@ impl RequestScheduler {
             candidate.prefill_capacity, rows(candidate), candidate.draft_tokens];
         let left = physical(smaller);
         let right = physical(larger);
-        if smaller.kind != larger.kind || smaller.mask != larger.mask
+        let kind_compatible =
+            smaller.kind == larger.kind || self.prefill_dominates_terminal(smaller, larger);
+        if !kind_compatible || smaller.mask != larger.mask
             || smaller.prefill_slot != larger.prefill_slot
             || left == right {
             return false;
@@ -1069,7 +1108,11 @@ impl RequestScheduler {
             let candidates = &*candidates;
             let group = |index: &usize| {
                 let candidate = &candidates[*index];
-                (candidate.kind as u8, candidate.mask, candidate.prefill_slot)
+                let family = match candidate.kind {
+                    GraphKind::TerminalPrefill => GraphKind::Prefill as u8,
+                    kind => kind as u8,
+                };
+                (family, candidate.mask, candidate.prefill_slot)
             };
             let mut order: Vec<_> = (0..candidates.len()).collect();
             order.sort_unstable_by_key(group);
@@ -1834,7 +1877,11 @@ impl RequestScheduler {
                     continue;
                 }
                 let kind = self.resolve_prefill_kind(r, capacity, work, cut);
-                if terminal_only && kind == GraphKind::Prefill {
+                if (terminal_only && kind == GraphKind::Prefill)
+                    || (kind == GraphKind::TerminalPrefill
+                        && !terminal_only
+                        && self.terminal_prefill_dominated_by_prefill(r, capacity, work, cut))
+                {
                     continue;
                 }
                 if let Some(ns) = self.costs.prefill_duration(kind, capacity, work, r.scheduled_consumed) {
@@ -2073,8 +2120,13 @@ impl RequestScheduler {
                     let (cut, terminal_only) = self.prefill_slot_state(&mut prefill_plans[slot], request, age_price);
                     if following == GraphKind::Prefill && terminal_only { continue; }
                     let work = self.prefill_work_through(request, width, cut);
-                    if work == 0 || (matches!(following, GraphKind::Prefill | GraphKind::TerminalPrefill)
-                        && self.resolve_prefill_kind(request, width, work, cut) != following)
+                    if work == 0
+                        || (matches!(following, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                            && self.resolve_prefill_kind(request, width, work, cut) != following)
+                        || (following == GraphKind::TerminalPrefill
+                            && !terminal_only
+                            && self
+                                .terminal_prefill_dominated_by_prefill(request, width, work, cut))
                     {
                         continue;
                     }
@@ -2761,7 +2813,14 @@ impl RequestScheduler {
             let (cut, terminal_only) = self.prefill_slot_state(&mut prefill_plans[slot], r, age_price);
             if kind == GraphKind::Prefill && terminal_only { continue; }
             let work = self.prefill_work_through(r, capacity, cut);
-            if work == 0 || self.resolve_prefill_kind(r, capacity, work, cut) != kind { continue; }
+            if work == 0
+                || self.resolve_prefill_kind(r, capacity, work, cut) != kind
+                || (kind == GraphKind::TerminalPrefill
+                    && !terminal_only
+                    && self.terminal_prefill_dominated_by_prefill(r, capacity, work, cut))
+            {
+                continue;
+            }
             let Some((slot_ns, cold_seed)) = self.prefill_candidate_ns(
                 &mut prefill_plans[slot], r, kind, capacity, work, age_price, predictor, discovery, &mut last_interp,
             ) else {

@@ -348,7 +348,13 @@ impl RequestScheduler {
                 }
                 let first_output = request.prefill_emits_token(start + work);
                 let kind = self.resolve_prefill_kind_from(request, start, capacity, work, cut);
-                if terminal_only && kind == GraphKind::Prefill {
+                if (terminal_only && kind == GraphKind::Prefill)
+                    || (kind == GraphKind::TerminalPrefill
+                        && !terminal_only
+                        && self.terminal_prefill_dominated_by_prefill_from(
+                            request, start, capacity, work, cut,
+                        ))
+                {
                     continue;
                 }
                 if let Some(ns) = self

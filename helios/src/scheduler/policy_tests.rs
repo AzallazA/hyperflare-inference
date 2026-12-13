@@ -13543,3 +13543,175 @@ fn bulk_slot_cover_affine_stride_handles_segments_past_2048_chunks() {
     assert!(rest_ns < best_ns && rest_ns > 0);
     assert!(matches!(cache.slots[0], Some(super::policy::SlotCover::Bulk { .. })));
 }
+
+#[test]
+fn full_suffix_prefill_dominates_larger_terminal_prefill_on_2k_tail() {
+    const PREFILL_CAPS: [usize; 10] = [128, 256, 512, 768, 1536, 2048, 3072, 4608, 6144, 18_432];
+    const TERMINAL_CAPS: [usize; 2] = [6144, 18_432];
+    let make_scheduler = |prefill_2048_ns: u64, mid_prefill_ns: Option<u64>, terminal_6144_ns: u64| {
+        let mut s = prefill_catalog_engine(
+            SchedulerLimits {
+                max_active: 2,
+                request_slots: 2,
+                max_sequence_tokens: 131_104,
+                prefill_chunk_size: 18_432,
+                pages: 8192,
+                snapshots: 32,
+            },
+            &PREFILL_CAPS,
+            &TERMINAL_CAPS,
+            true,
+            move |cap| match cap {
+                128 => 25 * MS,
+                256 => 30 * MS,
+                512 => 35 * MS,
+                768 => 40 * MS,
+                1536 => 50 * MS,
+                2048 => prefill_2048_ns,
+                3072 | 4608 => mid_prefill_ns.unwrap_or((cap as u64 / 64 + 30) * MS),
+                18_432 => 200 * MS,
+                _ => (cap as u64 / 64 + 30) * MS,
+            },
+            move |cap| match cap {
+                6144 => terminal_6144_ns,
+                _ => 220 * MS,
+            },
+        );
+        set_cost(&mut s, GraphKind::Init, 1, 1, MS);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+        set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS);
+        s
+    };
+
+    // Case 1: 2048-token remaining suffix where TerminalPrefill(6144) has a cheaper cached
+    // estimate (45 ms) than full-suffix Prefill(2048) (60 ms). Full-suffix Prefill(2048)
+    // must dominate TerminalPrefill(6144) instead of over-padding 3x.
+    let mut s = make_scheduler(60 * MS, None, 45 * MS);
+    let h = add(&mut s, 1, 131_072, 16);
+    initialize(&mut s, h);
+    {
+        let req = s.request_mut(h).unwrap();
+        req.consumed_tokens = 129_024;
+        req.scheduled_consumed = 129_024;
+    }
+    let plan = s.plan().unwrap();
+    assert_eq!(
+        (plan.kind, plan.token_capacity, plan.lanes[0].tokens),
+        (GraphKind::Prefill, 2048, 2048),
+        "smaller full-suffix Prefill(2048) must dominate padded TerminalPrefill(6144) on 2048-token tail"
+    );
+    let (token_rate, _) = s.service_rates(s.request(h).unwrap());
+    let expected_rate = 2049.0 / 60.0;
+    assert!(
+        (token_rate.unwrap() - expected_rate).abs() < 1e-6,
+        "service_rates must ignore padding-dominated TerminalPrefill(6144): got {token_rate:?}, expected {expected_rate}"
+    );
+    // Cheapest-cover DP must also price the 2048-token suffix with Prefill(2048) (60 ms),
+    // not padding-dominated TerminalPrefill(6144) (45 ms).
+    let cover = super::policy::PrefillCoverCatalog::build(&s, false).unwrap();
+    let dp = cover.solve_dp(129_024, 131_072, 0.0);
+    assert_eq!(
+        dp[0][0],
+        60 * MS,
+        "cheapest-cover DP must not price a 2048-token tail using padded TerminalPrefill(6144)"
+    );
+
+    // Case 2: Unmeasured Prefill(2048..=4608) vs measured TerminalPrefill(6144) must still
+    // select Prefill(2048) for discovery rather than falling back to padded TerminalPrefill(6144).
+    let mut s_unmeasured = make_scheduler(0, Some(0), 45 * MS);
+    let h2 = add(&mut s_unmeasured, 2, 2048, 16);
+    initialize(&mut s_unmeasured, h2);
+    let tail = s_unmeasured.plan().unwrap();
+    assert_eq!(
+        (tail.kind, tail.token_capacity, tail.lanes[0].tokens),
+        (GraphKind::Prefill, 2048, 2048),
+        "unmeasured Prefill(2048) must not be displaced by measured padded TerminalPrefill(6144)"
+    );
+
+    // Case 3: Deferred tail (`deferred_prefill == true`) still requires TerminalPrefill(6144).
+    let mut s_deferred = make_scheduler(60 * MS, None, 45 * MS);
+    let h3 = add(&mut s_deferred, 3, 20_480, 16);
+    initialize(&mut s_deferred, h3);
+    {
+        let req = s_deferred.request_mut(h3).unwrap();
+        req.consumed_tokens = 18_432;
+        req.scheduled_consumed = 18_432;
+        req.deferred_prefill = true;
+    }
+    let deferred_tail = s_deferred.plan().unwrap();
+    assert_eq!(
+        (
+            deferred_tail.kind,
+            deferred_tail.token_capacity,
+            deferred_tail.lanes[0].tokens
+        ),
+        (GraphKind::TerminalPrefill, 6144, 2048),
+        "deferred_prefill tail must still use TerminalPrefill(6144)"
+    );
+
+    // Case 4: Tail larger than largest full-suffix Prefill (4608) still uses TerminalPrefill(6144).
+    let mut s_large = make_scheduler(60 * MS, None, 45 * MS);
+    let h4 = add(&mut s_large, 4, 23_432, 16);
+    initialize(&mut s_large, h4);
+    {
+        let req = s_large.request_mut(h4).unwrap();
+        req.consumed_tokens = 18_432;
+        req.scheduled_consumed = 18_432;
+    }
+    let large_tail = s_large.plan().unwrap();
+    assert_eq!(
+        (
+            large_tail.kind,
+            large_tail.token_capacity,
+            large_tail.lanes[0].tokens
+        ),
+        (GraphKind::TerminalPrefill, 6144, 5000),
+        "5000-token tail exceeding largest full-suffix Prefill(4608) must use TerminalPrefill(6144)"
+    );
+}
+
+#[test]
+fn dominates_padding_cross_kind_prefill_and_terminal_prefill() {
+    let mut s = engine_with_terminal_prefill(&[512]);
+    let h = add(&mut s, 1, 1024, 16);
+    let mask = 1u64 << h.slot;
+    let make_cand = |kind, capacity, work| Candidate {
+        host_lengths: None,
+        draft_tokens: 0,
+        kind,
+        mask,
+        batch: 1,
+        capacity,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        prefill_slot: None,
+        work,
+        duration_ns: 10 * MS,
+        rate: ValueRate::new(10 * MS, work as f64, 0.0),
+        feedback: true,
+        cold_seed_prefill: false,
+    };
+
+    // Without deferred_prefill, full-suffix Prefill(256) dominates TerminalPrefill(512) for work=200.
+    assert!(s.dominates_padding(
+        make_cand(GraphKind::Prefill, 256, 200),
+        make_cand(GraphKind::TerminalPrefill, 512, 200),
+    ));
+
+    // With deferred_prefill, full-suffix Prefill(256) cannot clear deferred_prefill and must not dominate.
+    s.request_mut(h).unwrap().deferred_prefill = true;
+    assert!(!s.dominates_padding(
+        make_cand(GraphKind::Prefill, 256, 200),
+        make_cand(GraphKind::TerminalPrefill, 512, 200),
+    ));
+
+    // prune_padding places full-suffix Prefill and TerminalPrefill in the same family.
+    s.request_mut(h).unwrap().deferred_prefill = false;
+    let mut cands = vec![
+        make_cand(GraphKind::TerminalPrefill, 512, 200),
+        make_cand(GraphKind::Prefill, 256, 200),
+    ];
+    let kept = s.prune_padding(&mut cands);
+    assert_eq!(kept, 1);
+    assert_eq!((cands[0].kind, cands[0].capacity), (GraphKind::Prefill, 256));
+}

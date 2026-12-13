@@ -1170,6 +1170,48 @@ impl RequestScheduler {
         }
     }
 
+    /// Whether a solo `TerminalPrefill` step at `capacity` is strictly padding-dominated
+    /// for `(request, start, work, cut)` by a smaller registered full-suffix `Prefill`
+    /// graph that performs the exact same `work`.
+    pub(super) fn terminal_prefill_dominated_by_prefill_from(
+        &self,
+        request: &LiveRequest,
+        start: usize,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+    ) -> bool {
+        if request.prompt_logprobs || request.deferred_prefill || work == 0 {
+            return false;
+        }
+        self.prefill_catalog
+            .iter()
+            .copied()
+            .take_while(|&cap| cap < capacity)
+            .any(|cap| {
+                cap >= work
+                    && !self.is_non_terminal_prefill(GraphKind::Prefill, cap)
+                    && self.prefill_work_from(request, start, cap, cut) == work
+                    && self.costs.prefill_entry(GraphKind::Prefill, cap).is_some()
+            })
+    }
+
+    pub(super) fn terminal_prefill_dominated_by_prefill(
+        &self,
+        request: &LiveRequest,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+    ) -> bool {
+        self.terminal_prefill_dominated_by_prefill_from(
+            request,
+            Self::prefill_cursor(request),
+            capacity,
+            work,
+            cut,
+        )
+    }
+
     pub(super) fn prefill_requires_terminal_completion(
         &self,
         request: &LiveRequest,
@@ -3935,6 +3977,7 @@ impl RequestScheduler {
                     )
                     && record.generated_tokens == request.generated_tokens as i64)
                 || (record.status == 1
+                    && request.error_code.is_none()
                     && matches!(
                         request.phase,
                         RequestPhase::Finishing | RequestPhase::Snapshot
@@ -3989,8 +4032,10 @@ impl RequestScheduler {
                 let was_terminal_cleanup =
                     kind == GraphKind::Snapshot && policy::terminal_cleanup(request);
                 request.pending -= 1;
-                if record.status == 3 {
-                    request.error_code = Some(record.error_code);
+                if record.status == 3 || request.error_code.is_some() {
+                    if record.status == 3 {
+                        request.error_code.get_or_insert(record.error_code);
+                    }
                     request.terminal_snapshot_ready = false;
                     request.phase = RequestPhase::Finishing;
                     if self.snapshot_discovery == Some(lane.request) {
@@ -4027,17 +4072,21 @@ impl RequestScheduler {
             let (finished, prefill, output, preserve_first_output_wait) =
                 match self.request(lane.request) {
                     Ok(request) => {
-                        let finished = record.status == 3
+                        let errored = record.status == 3 || request.error_code.is_some();
+                        let finished = errored
                             || ((record.status >= 2
                                 || record.generated_tokens == request.max_new_tokens as i64)
                                 && record.consumed_tokens >= request.prompt_tokens as i64);
-                        let prefill = if kind.is_prefill() {
+                        let prefill = if !errored && kind.is_prefill() {
                             record.consumed_tokens as u64 - request.consumed_tokens
                         } else {
                             0
                         };
-                        let output =
-                            (record.generated_tokens - request.generated_tokens as i64) as u32;
+                        let output = if !errored {
+                            (record.generated_tokens - request.generated_tokens as i64) as u32
+                        } else {
+                            0
+                        };
                         let preserve = self.preserves_first_output_wait(
                             kind, request, record, finished, prefill, output,
                         );
@@ -4047,9 +4096,10 @@ impl RequestScheduler {
                 };
             let request = self.request_mut(lane.request).unwrap();
             request.pending -= 1;
-            if matches!(kind, GraphKind::Speculative)
-                && record.status != 3
-            {
+            if record.status == 3 {
+                request.error_code.get_or_insert(record.error_code);
+            }
+            if matches!(kind, GraphKind::Speculative) && request.error_code.is_none() {
                 let vector = record.vector.as_ref().unwrap();
                 let offered = vector.offered_drafts as usize;
                 let survival = survival.map(|rows| rows[lane.request.slot as usize].as_slice());
@@ -4082,32 +4132,33 @@ impl RequestScheduler {
                     }
                 }
             }
-            if record.status == 3 {
-                request.error_code = Some(record.error_code);
-            }
-            if record.status != 3 {
+            if request.error_code.is_none() {
                 request
                     .accounting
                     .credit(prefill, output, now_ns, preserve_first_output_wait);
                 useful_tokens[lane.request.slot as usize] = prefill + u64::from(output);
-            }
-            if kind == GraphKind::TerminalPrefill && record.status != 3 {
-                request.deferred_prefill = false;
-            }
-            request.consumed_tokens = record.consumed_tokens as u64;
-            if record.generated_tokens > request.generated_tokens as i64 {
-                request.accounting.pending_publication_fence = Some(fence);
-                let count = (record.generated_tokens - request.generated_tokens as i64) as usize;
-                for index in 0..count {
-                    let token = record.vector.as_ref().map_or(record.token_id, |v| v.tokens[index]) as u32;
-                    request.history.append(&[token], &[])?;
-                    request.tokens.push(token);
-                    request.generated_tokens += 1;
-                    generated.push(GeneratedToken {
-                        request: lane.request,
-                        token,
-                        finished: finished && index + 1 == count,
-                    });
+                if kind == GraphKind::TerminalPrefill {
+                    request.deferred_prefill = false;
+                }
+                request.consumed_tokens = record.consumed_tokens as u64;
+                if record.generated_tokens > request.generated_tokens as i64 {
+                    request.accounting.pending_publication_fence = Some(fence);
+                    let count = (record.generated_tokens - request.generated_tokens as i64) as usize;
+                    for index in 0..count {
+                        let token = record
+                            .vector
+                            .as_ref()
+                            .map_or(record.token_id, |v| v.tokens[index])
+                            as u32;
+                        request.history.append(&[token], &[])?;
+                        request.tokens.push(token);
+                        request.generated_tokens += 1;
+                        generated.push(GeneratedToken {
+                            request: lane.request,
+                            token,
+                            finished: finished && index + 1 == count,
+                        });
+                    }
                 }
             }
             request.phase = if finished {
