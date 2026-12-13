@@ -15,7 +15,11 @@ import pytest
 import torch
 
 from ignition.preparation import aot, compile_pool, inductor_tuning
-from ignition.preparation.capture import _capture_order
+from ignition.preparation.capture import (
+    _capture_collectives,
+    _capture_order,
+    _capture_pool_prime_plan,
+)
 
 
 def test_capture_orders_largest_request_before_largest_total_and_preserves_ties():
@@ -357,3 +361,68 @@ def test_prepare_ranks_propagates_allocation_size_failure_without_hanging(tmp_pa
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=10)
+
+
+def test_capture_pool_prime_plan_includes_aux_slack_and_prefers_smaller_unified_segment():
+    mib = 1 << 20
+    # Empty staged peaks -> no priming.
+    assert _capture_pool_prime_plan([], 900 * mib) == (0, 0, 0)
+    # Monolithic graph already covers staged work + carry + 32 MiB aux slack -> no priming.
+    assert _capture_pool_prime_plan([(400 * mib, 300 * mib)], 800 * mib) == (0, 0, 0)
+    # When work + carry <= largest_overall but work + carry + 32 MiB slack > largest_overall,
+    # primes one unified segment covering peak_combined to prevent a late segment spill.
+    assert _capture_pool_prime_plan([(500 * mib, 390 * mib)], 900 * mib) == (922 * mib, 0, 0)
+    # When largest work and largest carry belong to different staged graphs, unified segment
+    # (max(work_i + carry_i + 32 MiB)) beats split (max(work_i) + max(carry_j)).
+    assert _capture_pool_prime_plan([(700 * mib, 100 * mib), (300 * mib, 400 * mib)], 700 * mib) == (
+        832 * mib,
+        0,
+        0,
+    )
+    # When a single staged graph drives both peak_work and peak_carry and split_size <= unified_size,
+    # primes separate (prime_work, prime_carry) segments.
+    assert _capture_pool_prime_plan([(500 * mib, 200 * mib)], 500 * mib) == (0, 500 * mib, 200 * mib)
+
+
+def test_capture_collectives_enters_unique_collectives_in_order():
+    events = []
+
+    class FakeCollective:
+        def __init__(self, label):
+            self.label = label
+
+        def capture(self, *, stream):
+            label = self.label
+
+            class _Ctx:
+                def __enter__(self):
+                    events.append(("enter", label, stream))
+
+                def __exit__(self, exc_type, exc, tb):
+                    events.append(("exit", label, stream))
+
+            return _Ctx()
+
+    with _capture_collectives(None, stream="s0"):
+        assert events == []
+
+    first = FakeCollective("a")
+    second = FakeCollective("b")
+    with _capture_collectives(first, stream="s1"):
+        events.append(("body", "single"))
+    assert events == [
+        ("enter", "a", "s1"),
+        ("body", "single"),
+        ("exit", "a", "s1"),
+    ]
+
+    events.clear()
+    with _capture_collectives([first, None, second, first], stream="s2"):
+        events.append(("body", "multi"))
+    assert events == [
+        ("enter", "a", "s2"),
+        ("enter", "b", "s2"),
+        ("body", "multi"),
+        ("exit", "b", "s2"),
+        ("exit", "a", "s2"),
+    ]

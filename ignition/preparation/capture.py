@@ -22,6 +22,21 @@ from .compilation import _defer_full_collection
 from .host_memory import release_unused
 from .runtime_core import capture_graph, instantiate_graph, record_export_graph
 
+
+@contextmanager
+def _capture_collectives(collective, *, stream):
+    raw = (() if collective is None
+           else tuple(collective) if isinstance(collective, (tuple, list))
+           else (collective,))
+    seen = set()
+    with ExitStack() as stack:
+        for item in raw:
+            if item is not None and id(item) not in seen:
+                seen.add(id(item))
+                stack.enter_context(item.capture(stream=stream))
+        yield
+
+
 _warmup_streams = {}
 _warmup_pools = {}
 _captured_cublas_pools = {}
@@ -958,6 +973,37 @@ def _capture_order(names, compiled, coordinator):
     return allocation_order(names, sizes, coordinator)
 
 
+def _capture_pool_prime_plan(staged_peaks, largest_overall):
+    """Compute shared graph-pool priming sizes ``(prime_single, prime_work, prime_carry)``.
+
+    Pairs work + carry per forward when deciding whether priming is needed so independent
+    ``max(work_i) + max(carry_j)`` across different graphs are not summed, and skips extra
+    carry priming when a larger forward already covers every staged peak. Includes the 32 MiB
+    stream-local workspace slack so shrinking monolithic ``largest_overall`` below a staged
+    forward's ``work + carry + aux`` cannot undershoot and trigger a new-segment spill. When
+    one unified segment covering ``max(largest_overall, peak_combined)`` is smaller than
+    separate ``max(peak_work, largest_overall) + peak_carry`` segments, primes one contiguous
+    segment instead of splitting.
+    """
+    if not staged_peaks:
+        return 0, 0, 0
+    peak_work = max(work for work, _ in staged_peaks)
+    peak_carry = max(carry for _, carry in staged_peaks)
+    aux_slack = 32 << 20
+    peak_combined = max((work + carry + aux_slack for work, carry in staged_peaks), default=0)
+    needs_prime = any(
+        work >= (32 << 20) and carry > 0 and (work + carry + aux_slack) > largest_overall
+        for work, carry in staged_peaks
+    )
+    unified_size = max(largest_overall, peak_combined)
+    split_size = max(peak_work, largest_overall) + peak_carry
+    if needs_prime and (largest_overall > peak_work or unified_size < split_size):
+        return unified_size, 0, 0
+    if needs_prime:
+        return 0, max(peak_work, largest_overall), peak_carry
+    return 0, 0, 0
+
+
 @_defer_full_collection()
 def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      collective=None, coordinator=None, compile_decoder=True, materialize=None,
@@ -1179,19 +1225,24 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                             scratch_pool=scratch_pool,
                         )
             ordered_names = _capture_order(names, compiled, coordinator)
-            has_staged = any(getattr(fwd, "carry_allocation_bytes", 0) > 0 for fwd in compiled.values())
-            prime_work = (
-                max((max(getattr(fwd, "capture_allocation_sizes", ()), default=0) for fwd in compiled.values()), default=0)
-                if has_staged
-                else 0
+            staged_peaks = [
+                (
+                    max(getattr(fwd, "capture_allocation_sizes", ()), default=0),
+                    int(getattr(fwd, "carry_allocation_bytes", 0)),
+                )
+                for fwd in compiled.values()
+                if getattr(fwd, "carry_allocation_bytes", 0) > 0
+            ]
+            largest_overall = max(
+                (max(getattr(fwd, "capture_allocation_sizes", ()), default=0) for fwd in compiled.values()),
+                default=0,
             )
-            prime_carry = (
-                max((getattr(fwd, "carry_allocation_bytes", 0) for fwd in compiled.values()), default=0)
-                if has_staged
-                else 0
+            prime_single, prime_work, prime_carry = _capture_pool_prime_plan(
+                staged_peaks, largest_overall
             )
-            pool_primed = not (prime_work >= (32 << 20) and prime_carry > 0)
+            pool_primed = not (prime_single > 0 or (prime_work >= (32 << 20) and prime_carry > 0))
             with phase(progress, label, total=len(names)) as stage:
+                capture_baseline = torch.cuda.memory_allocated(device)
                 for name in ordered_names:
                     function = compiled.get(name, functions[name])
                     if hasattr(function, "materialize_for_capture"):
@@ -1208,7 +1259,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     stream.wait_stream(torch.cuda.current_stream(device))
                     exporting = retain_graphs and warmup_storage is not None
                     graph = torch.cuda.CUDAGraph(keep_graph=True) if exporting else capture_graph(retain_graphs=retain_graphs)
-                    communication = nullcontext() if collective is None else collective.capture(stream=stream)
+                    communication = _capture_collectives(collective, stream=stream)
                     def memory_detail():
                         free, total = torch.cuda.mem_get_info(device)
                         allocated = torch.cuda.memory_allocated(device)
@@ -1230,14 +1281,18 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         with _track_capture_min_compute_sms() as sm_tracker, _track_capture_cooperative_policies() as coop_policies:
                             with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
                                 if not pool_primed:
-                                    # Prime the shared graph pool with separate work, carry, and 32 MiB
-                                    # stream-workspace segments so ascending stage pools reuse one work
-                                    # segment and neither persistent carry tensors nor cuBLAS workspace
-                                    # splits it.
-                                    _work = torch.empty((prime_work,), dtype=torch.uint8, device=device)
-                                    _carry = torch.empty((prime_carry,), dtype=torch.uint8, device=device)
-                                    _aux = torch.empty((32 << 20,), dtype=torch.uint8, device=device)
-                                    del _work, _carry, _aux
+                                    if prime_single > 0:
+                                        _single = torch.empty((prime_single,), dtype=torch.uint8, device=device)
+                                        del _single
+                                    else:
+                                        # Prime the shared graph pool with separate work, carry, and 32 MiB
+                                        # stream-workspace segments so ascending stage pools reuse one work
+                                        # segment and neither persistent carry tensors nor cuBLAS workspace
+                                        # splits it.
+                                        _work = torch.empty((prime_work,), dtype=torch.uint8, device=device)
+                                        _carry = torch.empty((prime_carry,), dtype=torch.uint8, device=device)
+                                        _aux = torch.empty((32 << 20,), dtype=torch.uint8, device=device)
+                                        del _work, _carry, _aux
                                     pool_primed = True
                                 function()
                         min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
@@ -1268,6 +1323,11 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         cached = " (compiled cache hit)" if name in compiled and compiled[name].cache_hit else ""
                         progress(f"captured {name} in {monotonic() - started:.2f}s{cached}")
                     del function
+                    if torch.cuda.memory_allocated(device) > capture_baseline + (64 << 20):
+                        torch.cuda.synchronize(device)
+                        release_unused()
+                        torch.cuda.empty_cache()
+                        capture_baseline = torch.cuda.memory_allocated(device)
         if graphs:
             _record_captured_pool(device, pool)
             if trim_cublas:
