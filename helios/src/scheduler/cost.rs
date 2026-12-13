@@ -893,7 +893,7 @@ impl ActionCosts {
         let mut entries = Vec::with_capacity(graphs.len());
         let mut index = std::collections::HashMap::with_capacity(graphs.len());
         for graph in graphs {
-            if graph.kind.is_diffusion() {
+            if graph.kind.is_diffusion() || crate::model::catalog::is_context_variant(&graph.name) {
                 continue;
             }
             let key = Key {
@@ -2708,6 +2708,33 @@ mod tests {
             make_test_graph("decode_b1_b", GraphKind::Decode, 1, 1),
         ];
         assert!(ActionCosts::prepared(&duplicate_text, 256).is_err());
+    }
+
+    #[test]
+    fn prepared_skips_split_ctx_context_variants() {
+        let graphs = vec![
+            make_test_graph("decode_b1", GraphKind::Decode, 1, 1),
+            make_test_graph("prefill4096", GraphKind::Prefill, 1, 4096),
+            make_test_graph("prefill4096-split-ctx32768", GraphKind::Prefill, 1, 4096),
+            make_test_graph("terminal_prefill4096", GraphKind::TerminalPrefill, 1, 4096),
+            make_test_graph(
+                "terminal_prefill4096-split-ctx32768",
+                GraphKind::TerminalPrefill,
+                1,
+                4096,
+            ),
+            make_test_graph(
+                "terminal_prefill4096-split-ctx262144",
+                GraphKind::TerminalPrefill,
+                1,
+                4096,
+            ),
+        ];
+        let costs = ActionCosts::prepared(&graphs, 4096).unwrap();
+        assert_eq!(costs.len(), 3);
+        assert_eq!(costs.batches(GraphKind::Decode), &[1]);
+        assert_eq!(costs.batches(GraphKind::Prefill), &[1]);
+        assert_eq!(costs.batches(GraphKind::TerminalPrefill), &[1]);
     }
 
     #[test]
