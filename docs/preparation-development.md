@@ -295,9 +295,7 @@ For tight-VRAM exports where resident weights approach GPU capacity:
   `RecordedPreparationSession.set_skip_arena_aux_cublas_seed(skip=True)` omits
   seeding `ScratchArena._auxiliary_stream` when no cuBLAS operations run on it
   (while still seeding explicitly registered extra auxiliary streams),
-  `RecordedPreparationSession.clear_tuning_owners()` releases retained benchmark
-  resources, finalizers, and recorded requests on the owning thread once tuning
-  reaches `"ready"` prior to capture, `CoreStorage.trial_graph_pool()` owns a
+  `CoreStorage.trial_graph_pool()` owns a
   core-backed graph pool for non-exported trial captures that stays registered
   in `_preparation_pools` and blocks premature cuBLAS workspace clears while
   live, and `set_graph_instantiation_flags(graph, flags)` /

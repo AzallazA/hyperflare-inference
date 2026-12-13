@@ -876,8 +876,6 @@ def _has_live_captured_workspaces(device, pool, warmup_storage=None, *, snapshot
         return False
     if snapshot is None:
         snapshot = _cuda_memory_snapshot(device)
-    if snapshot is None:
-        return True
     pool_segs = _pool_segments(pool, device=device, snapshot=snapshot)
     if pool_segs is None or bool(pool_segs):
         return True

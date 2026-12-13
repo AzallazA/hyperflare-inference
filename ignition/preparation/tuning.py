@@ -702,13 +702,6 @@ class RecordedPreparationSession(PreparationSession):
             raise RuntimeError("preparation freeze requires completed tuning and binding finalization")
         return super().freeze()
 
-    def clear_tuning_owners(self):
-        """Release retained benchmark resources, finalizers, and recorded requests after tuning."""
-        self.check_thread()
-        if self._tune_status != "ready":
-            raise RuntimeError("clearing tuning owners requires completed tuning and binding finalization")
-        self._clear_tuning_owners()
-
     def _clear_tuning_owners(self):
         self._benchmark_resources.clear()
         self._finalizers.clear()

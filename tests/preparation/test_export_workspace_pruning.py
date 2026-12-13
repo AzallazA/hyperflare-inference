@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU unit tests for always-on warmup-pool / cuBLAS workspace pruning and aux-seed hooks."""
+"""Unit tests for always-on warmup-pool / cuBLAS workspace pruning and aux-seed hooks."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from contextlib import contextmanager
 from enum import IntEnum
 import struct
 import sys
-import threading
 from types import SimpleNamespace
 
 import pytest
@@ -569,55 +568,70 @@ def test_has_live_captured_workspaces_tracks_trial_graph_pools(monkeypatch):
     empty_snapshot = [{"device": 0, "segment_pool_id": (0, 777), "address": 0x3000, "total_size": 0x2000}]
     assert capture._has_live_captured_workspaces("cuda:0", graph_pool, storage, snapshot=empty_snapshot) is False
 
-    # Missing snapshot conservatively returns True.
-    monkeypatch.setattr(capture, "_cuda_memory_snapshot", lambda dev: None)
+    # snapshot=None delegates to _cuda_memory_snapshot(device).
+    monkeypatch.setattr(capture, "_cuda_memory_snapshot", lambda dev: live_snapshot)
     assert capture._has_live_captured_workspaces("cuda:0", graph_pool, storage, snapshot=None) is True
+    monkeypatch.setattr(capture, "_cuda_memory_snapshot", lambda dev: empty_snapshot)
+    assert capture._has_live_captured_workspaces("cuda:0", graph_pool, storage, snapshot=None) is False
 
 
-def test_clear_tuning_owners_releases_benchmark_resources_and_finalizers():
-    session = object.__new__(RecordedPreparationSession)
-    session._thread = threading.get_ident()
-    session.state = "OPEN"
-    session._tune_status = "ready"
-    session._benchmark_resources = {"bench": object()}
-    session._finalizers = [object()]
-    session._recorded_requests = {"k": "v"}
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_real_cuda_graph_walker_prunes_only_unreferenced_pool_block():
+    """Exercise the real cuda.bindings.driver + ctypes graph walker on a captured CUDA graph."""
+    pytest.importorskip("cuda.bindings.driver")
+    device_index = torch.cuda.current_device()
+    device = torch.device("cuda", device_index)
+    ws_pool = torch.cuda.MemPool()
+    stream = torch.cuda.Stream(device=device)
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
 
-    # Non-ready lifecycle states are rejected without clearing owners.
-    for status in ("collecting", "tuning", "finalizing", "releasing", "failed", "closed"):
-        session._tune_status = status
-        with pytest.raises(RuntimeError, match="completed tuning"):
-            session.clear_tuning_owners()
-    assert len(session._benchmark_resources) == 1
-    assert len(session._finalizers) == 1
-    assert len(session._recorded_requests) == 1
+    with torch.cuda.use_mem_pool(ws_pool):
+        referenced_buf = torch.zeros(4096, dtype=torch.float32, device=device)
+        unreferenced_buf = torch.zeros(4096, dtype=torch.float32, device=device)
 
-    # Closed base PreparationSession state is rejected.
-    session._tune_status = "ready"
-    session.state = "CLOSED"
-    with pytest.raises(RuntimeError, match="closed"):
-        session.clear_tuning_owners()
-    assert len(session._benchmark_resources) == 1
+    ref_ptr = referenced_buf.data_ptr()
+    unref_ptr = unreferenced_buf.data_ptr()
+    assert ref_ptr != unref_ptr
 
-    # Cross-thread calls are rejected without clearing owners.
-    session.state = "OPEN"
-    errors: list[BaseException] = []
+    # Warm up the kernel on the capture stream before entering CUDA graph capture.
+    with torch.cuda.stream(stream):
+        referenced_buf.add_(1.0)
+    stream.synchronize()
 
-    def _call_from_other_thread():
-        try:
-            session.clear_tuning_owners()
-        except BaseException as exc:
-            errors.append(exc)
+    try:
+        with torch.cuda.graph(graph, stream=stream):
+            referenced_buf.add_(1.0)
+        stream.synchronize()
 
-    worker = threading.Thread(target=_call_from_other_thread)
-    worker.start()
-    worker.join()
-    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
-    assert len(session._benchmark_resources) == 1
+        snapshot = torch.cuda.memory_snapshot(include_traces=False)
+        pool_blocks = [
+            (int(block["address"]), int(block["address"]) + int(block["size"]))
+            for seg in snapshot
+            if seg.get("device") == device_index
+            and tuple(seg.get("segment_pool_id", ())) == tuple(ws_pool.id)
+            for block in seg.get("blocks", ())
+            if block.get("state") == "active_allocated"
+        ]
+        ref_blocks = [rng for rng in pool_blocks if rng[0] <= ref_ptr < rng[1]]
+        unref_blocks = [rng for rng in pool_blocks if rng[0] <= unref_ptr < rng[1]]
+        assert len(ref_blocks) == 1
+        assert len(unref_blocks) == 1
+        assert ref_blocks[0] != unref_blocks[0]
 
-    # Owning thread in ready + OPEN state clears all retained tuning owners.
-    session.clear_tuning_owners()
+        pruned_by_pool = _unreferenced_workspace_pool_ranges(
+            {"decode": graph}, snapshot, (ws_pool,), device_index
+        )
+        pruned = pruned_by_pool.get(tuple(ws_pool.id), [])
+        assert unref_blocks[0] in pruned
+        assert ref_blocks[0] not in pruned
+        assert _unreferenced_cublas_workspace_ranges(
+            {"decode": graph}, snapshot, ws_pool, device_index
+        ) == pruned
 
-    assert session._benchmark_resources == {}
-    assert session._finalizers == []
-    assert session._recorded_requests == {}
+        before = float(referenced_buf[0].item())
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert float(referenced_buf[0].item()) == pytest.approx(before + 1.0)
+    finally:
+        torch.cuda.synchronize(device)
+        graph.reset()
