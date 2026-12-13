@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+#[cfg(test)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use blake2::digest::consts::U16;
 use blake2::{Blake2b, Digest};
@@ -95,6 +100,50 @@ fn hash_prefix_tail(
     }
 }
 
+fn append_hashed_blocks(
+    identity: [u8; 32],
+    tokens: &[u32],
+    events: &[ConditioningEvent],
+    block0: &OnceLock<[u8; 16]>,
+    #[cfg(test)] block_hash_count: &AtomicUsize,
+    out: &mut Vec<PrefixKey>,
+    start_block: usize,
+    target_blocks: usize,
+) {
+    debug_assert!(target_blocks > start_block);
+    debug_assert_eq!(out.len(), start_block + 1);
+    out.reserve(target_blocks - start_block);
+    let base_hash = prefix_block_base_hasher(identity);
+    let mut parent = *out.last().expect("boundaries always start with root");
+    let mut event_index = if events.is_empty() || start_block == 0 {
+        0
+    } else {
+        let start_pos = (start_block * HASH_BLOCK_TOKENS) as u64;
+        events.partition_point(|e| e.position < start_pos)
+    };
+    for block_idx in start_block..target_blocks {
+        let tok_start = block_idx * HASH_BLOCK_TOKENS;
+        let block_end_pos = ((block_idx + 1) * HASH_BLOCK_TOKENS) as u64;
+        let ev_start = event_index;
+        while event_index < events.len() && events[event_index].position < block_end_pos {
+            event_index += 1;
+        }
+        let boundary = finalize_prefix_block(
+            &base_hash,
+            parent,
+            &tokens[tok_start..tok_start + HASH_BLOCK_TOKENS],
+            &events[ev_start..event_index],
+        );
+        #[cfg(test)]
+        block_hash_count.fetch_add(1, Ordering::Relaxed);
+        if block_idx == 0 {
+            let _ = block0.set(boundary.digest);
+        }
+        out.push(boundary);
+        parent = boundary;
+    }
+}
+
 /// Incremental token and conditioning identity for a single model/recipe.
 /// Hash blocks contain 64 tokens independently of physical cache page geometry.
 ///
@@ -102,18 +151,54 @@ fn hash_prefix_tail(
 /// position retain caller order. A boundary at N contains positions less than N;
 /// appending conditioning at N cannot change that boundary's digest.
 ///
-/// Block digests are computed lazily on demand. Querying block 0 (`block0_key()` or
-/// `key_at(64)`) hashes only the first 64 tokens, allowing cold prefix-cache misses to
-/// bypass hashing blocks `1..N/64` on the TTFT critical path while producing bit-identical
-/// `PrefixKey` chains whenever full boundaries are needed (warm hits or checkpoint publication).
-#[derive(Clone, Debug)]
+/// Block digests are computed lazily and incrementally on demand. Querying block 0
+/// (`block0_digest()`, `block0_key()`, or `key_at(64)`) hashes only the first 64 tokens,
+/// and `key_at(n)` / `bucket_at(n)` extend cached block digests only through `n / 64`,
+/// allowing GPU-only cold misses and short shared-prefix probes to bypass hashing blocks
+/// beyond the queried endpoint while producing bit-identical `PrefixKey` chains.
+/// Non-empty host-store and Selene pool lookups still materialize the full chain via
+/// `aligned_boundaries()`.
+#[derive(Debug)]
 pub struct PrefixHistory {
     identity: [u8; 32],
     root: PrefixKey,
-    block0: OnceLock<PrefixKey>,
-    boundaries: OnceLock<Vec<PrefixKey>>,
+    block0: OnceLock<[u8; 16]>,
+    partial_boundaries: Mutex<Vec<PrefixKey>>,
+    full_boundaries: OnceLock<Vec<PrefixKey>>,
     tokens: Vec<u32>,
     events: Vec<ConditioningEvent>,
+    #[cfg(test)]
+    block_hash_count: Arc<AtomicUsize>,
+}
+
+impl Clone for PrefixHistory {
+    fn clone(&self) -> Self {
+        let block0 = OnceLock::new();
+        if let Some(&digest) = self.block0.get() {
+            let _ = block0.set(digest);
+        }
+        let full_boundaries = OnceLock::new();
+        let partial = if let Some(full) = self.full_boundaries.get() {
+            let _ = full_boundaries.set(full.clone());
+            Vec::new()
+        } else {
+            self.partial_boundaries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+        Self {
+            identity: self.identity,
+            root: self.root,
+            block0,
+            partial_boundaries: Mutex::new(partial),
+            full_boundaries,
+            tokens: self.tokens.clone(),
+            events: self.events.clone(),
+            #[cfg(test)]
+            block_hash_count: Arc::clone(&self.block_hash_count),
+        }
+    }
 }
 
 impl PrefixHistory {
@@ -142,9 +227,12 @@ impl PrefixHistory {
             identity,
             root,
             block0: OnceLock::new(),
-            boundaries: OnceLock::new(),
+            partial_boundaries: Mutex::new(Vec::new()),
+            full_boundaries: OnceLock::new(),
             tokens: Vec::new(),
             events: Vec::new(),
+            #[cfg(test)]
+            block_hash_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -166,72 +254,116 @@ impl PrefixHistory {
         &self.events[first..last]
     }
 
-    /// Computes and caches the aligned 64-token block-0 key without materializing
+    /// Computes and caches the aligned 64-token block-0 digest without materializing
     /// blocks `1..N/64`.
     #[inline]
-    pub fn block0_key(&self) -> Option<PrefixKey> {
+    pub fn block0_digest(&self) -> Option<[u8; 16]> {
         if self.tokens.len() < HASH_BLOCK_TOKENS {
             return None;
         }
-        if let Some(boundaries) = self.boundaries.get()
-            && boundaries.len() >= 2
-        {
-            return Some(boundaries[1]);
-        }
         Some(*self.block0.get_or_init(|| {
+            if let Some(full) = self.full_boundaries.get()
+                && full.len() >= 2
+            {
+                return full[1].digest;
+            }
             let base_hash = prefix_block_base_hasher(self.identity);
             let block0_events = self.events_in(0, HASH_BLOCK_TOKENS as u64);
+            #[cfg(test)]
+            self.block_hash_count.fetch_add(1, Ordering::Relaxed);
             finalize_prefix_block(
                 &base_hash,
                 self.root,
                 &self.tokens[..HASH_BLOCK_TOKENS],
                 block0_events,
             )
+            .digest
         }))
     }
 
-    fn materialize_boundaries(&self) -> &[PrefixKey] {
-        self.boundaries.get_or_init(|| {
-            let num_blocks = self.tokens.len() / HASH_BLOCK_TOKENS;
-            let mut out = Vec::with_capacity(1 + num_blocks);
-            out.push(self.root);
-            if num_blocks == 0 {
-                return out;
+    /// Computes and caches the aligned 64-token block-0 key without materializing
+    /// blocks `1..N/64`.
+    #[inline]
+    pub fn block0_key(&self) -> Option<PrefixKey> {
+        self.block0_digest().map(|digest| PrefixKey {
+            consumed_tokens: HASH_BLOCK_TOKENS as u64,
+            digest,
+        })
+    }
+
+    fn boundary_at(&self, block_idx: usize) -> PrefixKey {
+        if let Some(full) = self.full_boundaries.get() {
+            return full[block_idx];
+        }
+        let mut partial = self
+            .partial_boundaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if partial.len() <= block_idx {
+            if partial.is_empty() {
+                partial.push(self.root);
             }
-            let base_hash = prefix_block_base_hasher(self.identity);
-            let mut parent = self.root;
-            let mut start_block = 0usize;
-            if let Some(&b0) = self.block0.get() {
-                out.push(b0);
-                parent = b0;
-                start_block = 1;
+            if partial.len() == 1
+                && let Some(&b0_digest) = self.block0.get()
+            {
+                partial.push(PrefixKey {
+                    consumed_tokens: HASH_BLOCK_TOKENS as u64,
+                    digest: b0_digest,
+                });
             }
-            let mut event_index = if self.events.is_empty() || start_block == 0 {
-                0
-            } else {
-                let start_pos = (start_block * HASH_BLOCK_TOKENS) as u64;
-                self.events.partition_point(|e| e.position < start_pos)
-            };
-            for block_idx in start_block..num_blocks {
-                let tok_start = block_idx * HASH_BLOCK_TOKENS;
-                let block_end_pos = ((block_idx + 1) * HASH_BLOCK_TOKENS) as u64;
-                let ev_start = event_index;
-                while event_index < self.events.len()
-                    && self.events[event_index].position < block_end_pos
-                {
-                    event_index += 1;
-                }
-                let boundary = finalize_prefix_block(
-                    &base_hash,
-                    parent,
-                    &self.tokens[tok_start..tok_start + HASH_BLOCK_TOKENS],
-                    &self.events[ev_start..event_index],
+            let already_hashed = partial.len() - 1;
+            if block_idx > already_hashed {
+                append_hashed_blocks(
+                    self.identity,
+                    &self.tokens,
+                    &self.events,
+                    &self.block0,
+                    #[cfg(test)]
+                    &self.block_hash_count,
+                    &mut partial,
+                    already_hashed,
+                    block_idx,
                 );
-                if block_idx == 0 {
-                    let _ = self.block0.set(boundary);
-                }
-                out.push(boundary);
-                parent = boundary;
+            }
+        }
+        partial[block_idx]
+    }
+
+    fn materialize_full_boundaries(&self) -> &[PrefixKey] {
+        self.full_boundaries.get_or_init(|| {
+            let num_blocks = self.tokens.len() / HASH_BLOCK_TOKENS;
+            let mut out = {
+                let mut partial = self
+                    .partial_boundaries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *partial)
+            };
+            if out.is_empty() {
+                out.push(self.root);
+            }
+            if out.len() == 1
+                && num_blocks > 0
+                && let Some(&b0_digest) = self.block0.get()
+            {
+                out.push(PrefixKey {
+                    consumed_tokens: HASH_BLOCK_TOKENS as u64,
+                    digest: b0_digest,
+                });
+            }
+            let already_hashed = out.len() - 1;
+            if num_blocks > already_hashed {
+                append_hashed_blocks(
+                    self.identity,
+                    &self.tokens,
+                    &self.events,
+                    &self.block0,
+                    #[cfg(test)]
+                    &self.block_hash_count,
+                    &mut out,
+                    already_hashed,
+                    num_blocks,
+                );
             }
             out
         })
@@ -239,7 +371,34 @@ impl PrefixHistory {
 
     #[cfg(test)]
     pub fn is_materialized(&self) -> bool {
-        self.boundaries.get().is_some()
+        self.full_boundaries.get().is_some()
+            || !self
+                .partial_boundaries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn materialized_blocks(&self) -> usize {
+        if let Some(full) = self.full_boundaries.get() {
+            return full.len().saturating_sub(1);
+        }
+        self.partial_boundaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+            .saturating_sub(1)
+    }
+
+    #[cfg(test)]
+    pub fn block_hash_count(&self) -> usize {
+        self.block_hash_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_hash_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.block_hash_count)
     }
 
     pub fn key_at(&self, consumed_tokens: u64) -> Option<PrefixKey> {
@@ -272,9 +431,8 @@ impl PrefixHistory {
                 self.events_in(HASH_BLOCK_TOKENS as u64, consumed_tokens),
             ));
         }
-        let boundaries = self.materialize_boundaries();
         let index = end / HASH_BLOCK_TOKENS;
-        let parent = *boundaries.get(index)?;
+        let parent = self.boundary_at(index);
         if end.is_multiple_of(HASH_BLOCK_TOKENS) {
             return Some(parent);
         }
@@ -289,7 +447,7 @@ impl PrefixHistory {
     }
 
     pub fn aligned_boundaries(&self) -> &[PrefixKey] {
-        &self.materialize_boundaries()[1..]
+        &self.materialize_full_boundaries()[1..]
     }
 
     /// Digest of the aligned boundary at or below `consumed_tokens`, which keys
@@ -315,42 +473,23 @@ impl PrefixHistory {
         }
         self.tokens.extend_from_slice(tokens);
         self.events.extend_from_slice(events);
-        // Only hash incrementally if boundaries were already materialized; cold prompts stay
-        // unmaterialized so prefix-cache lookup can early-exit on block 0.
-        if let Some(boundaries) = self.boundaries.get_mut() {
+        // Only hash incrementally if full boundaries were already materialized; cold and
+        // partially-probed prompts remain lazy through `partial_boundaries`.
+        if let Some(boundaries) = self.full_boundaries.get_mut() {
             let target_blocks = self.tokens.len() / HASH_BLOCK_TOKENS;
             let already_hashed = boundaries.len() - 1;
             if target_blocks > already_hashed {
-                boundaries.reserve(target_blocks - already_hashed);
-                let base_hash = prefix_block_base_hasher(self.identity);
-                let mut parent = *boundaries.last().unwrap();
-                let start_pos = (already_hashed * HASH_BLOCK_TOKENS) as u64;
-                let mut event_index = if self.events.is_empty() {
-                    0
-                } else {
-                    self.events.partition_point(|e| e.position < start_pos)
-                };
-                for block_idx in already_hashed..target_blocks {
-                    let tok_start = block_idx * HASH_BLOCK_TOKENS;
-                    let block_end_pos = ((block_idx + 1) * HASH_BLOCK_TOKENS) as u64;
-                    let ev_start = event_index;
-                    while event_index < self.events.len()
-                        && self.events[event_index].position < block_end_pos
-                    {
-                        event_index += 1;
-                    }
-                    let boundary = finalize_prefix_block(
-                        &base_hash,
-                        parent,
-                        &self.tokens[tok_start..tok_start + HASH_BLOCK_TOKENS],
-                        &self.events[ev_start..event_index],
-                    );
-                    if block_idx == 0 {
-                        let _ = self.block0.set(boundary);
-                    }
-                    boundaries.push(boundary);
-                    parent = boundary;
-                }
+                append_hashed_blocks(
+                    self.identity,
+                    &self.tokens,
+                    &self.events,
+                    &self.block0,
+                    #[cfg(test)]
+                    &self.block_hash_count,
+                    boundaries,
+                    already_hashed,
+                    target_blocks,
+                );
             }
         }
         Ok(())
@@ -468,5 +607,68 @@ mod tests {
         piecewise.append(&tokens[135..320], &events[2..]).unwrap();
         assert_eq!(piecewise.aligned_boundaries(), whole.aligned_boundaries());
         assert_eq!(piecewise.key_at(320), whole.key_at(320));
+    }
+
+    #[test]
+    fn bounded_key_at_and_bucket_at_only_hash_through_queried_endpoint() {
+        let identity = [0x42; 32];
+        let num_blocks = 64; // 4096 tokens
+        let tokens: Vec<u32> = (0..(num_blocks * HASH_BLOCK_TOKENS + 17))
+            .map(|i| (i as u32).wrapping_mul(17).wrapping_add(3))
+            .collect();
+        let mut history = PrefixHistory::new(identity);
+        history.append(&tokens, &[]).unwrap();
+
+        assert!(!history.is_materialized());
+        assert_eq!(history.materialized_blocks(), 0);
+        assert_eq!(history.block_hash_count(), 0);
+
+        // Querying 128 tokens must hash only blocks 0..2, not all 64 blocks.
+        let k128 = history.key_at(128).unwrap();
+        assert_eq!(history.materialized_blocks(), 2);
+        assert_eq!(history.block_hash_count(), 2);
+
+        // Querying bucket_at(260) aligns to 256 (block 4) and reuses blocks 0..2.
+        let b260 = history.bucket_at(260).unwrap();
+        assert_eq!(b260, history.key_at(256).unwrap().digest);
+        assert_eq!(history.materialized_blocks(), 4);
+        assert_eq!(history.block_hash_count(), 4);
+
+        // Re-querying an already-hashed endpoint performs zero additional block hashes.
+        assert_eq!(history.key_at(128).unwrap(), k128);
+        assert_eq!(history.block_hash_count(), 4);
+
+        // Appending more tokens to a partially-materialized history keeps it bounded.
+        let extra: Vec<u32> = (0..128).map(|i| 90_000 + i).collect();
+        history.append(&extra, &[]).unwrap();
+        assert_eq!(history.materialized_blocks(), 4);
+        assert_eq!(history.block_hash_count(), 4);
+
+        // Cloning preserves partially materialized boundaries without re-hashing.
+        let cloned = history.clone();
+        assert_eq!(cloned.materialized_blocks(), 4);
+        assert_eq!(cloned.key_at(256).unwrap().digest, b260);
+        assert_eq!(cloned.block_hash_count(), 4);
+
+        // Materializing full boundaries reuses blocks 0..4 and hashes only the remainder.
+        let total_blocks = (tokens.len() + extra.len()) / HASH_BLOCK_TOKENS;
+        let full = history.aligned_boundaries();
+        assert_eq!(full.len(), total_blocks);
+        assert_eq!(history.materialized_blocks(), total_blocks);
+        assert_eq!(history.block_hash_count(), total_blocks);
+        assert_eq!(full[1], k128);
+        assert_eq!(full[3].digest, b260);
+
+        // Appending after full materialization extends full_boundaries incrementally.
+        let tail: Vec<u32> = (0..64).map(|i| 190_000 + i).collect();
+        history.append(&tail, &[]).unwrap();
+        assert_eq!(history.aligned_boundaries().len(), total_blocks + 1);
+        assert_eq!(history.block_hash_count(), total_blocks + 1);
+
+        let mut reference = PrefixHistory::new(identity);
+        reference.append(&tokens, &[]).unwrap();
+        reference.append(&extra, &[]).unwrap();
+        reference.append(&tail, &[]).unwrap();
+        assert_eq!(history.aligned_boundaries(), reference.aligned_boundaries());
     }
 }

@@ -2106,10 +2106,94 @@ fn cold_block0_prefix_lookup_skips_materializing_full_chain() {
         !cold.is_materialized(),
         "cold prefix miss on block 0 must not materialize blocks 1..N/64"
     );
+    assert_eq!(cold.block_hash_count(), 1);
 
     let warm = history(6, 0);
     assert!(!warm.is_materialized());
     let hit = cache.lookup(&warm).unwrap();
     assert_eq!(hit.consumed_tokens, 256);
-    assert!(warm.is_materialized());
+    assert_eq!(warm.materialized_blocks(), 4);
+    assert_eq!(warm.block_hash_count(), 4);
+}
+
+#[test]
+fn shared_block0_probe_against_short_checkpoint_bounds_hashing() {
+    let mut cache = cache();
+    let cached = history(4, 0); // 256 tokens
+    let cp = created(&mut cache, &cached, &proposal(None, 256, &[0, 1, 2, 3], 0, 0));
+
+    // Build a 4096-token (64-block) prompt that shares block 0 (0..64) and diverges at token 64.
+    let mut tokens: Vec<u32> = (0..64).collect();
+    tokens.extend((64..4096).map(|t| t + 100_000));
+    let mut shared_b0_miss = PrefixHistory::new([7; 32]);
+    shared_b0_miss.append(&tokens, &[]).unwrap();
+
+    let miss = cache.lookup(&shared_b0_miss).unwrap();
+    assert!(miss.checkpoint.is_none());
+    assert_eq!(
+        shared_b0_miss.materialized_blocks(),
+        4,
+        "shared-block-0 miss against 256-token checkpoint must only hash through block 4"
+    );
+    assert_eq!(shared_b0_miss.block_hash_count(), 4);
+
+    // Build a 4096-token prompt that matches all 256 cached tokens and diverges afterward.
+    let mut warm_tokens: Vec<u32> = (0..256).collect();
+    warm_tokens.extend((256..4096).map(|t| t + 200_000));
+    let mut warm = PrefixHistory::new([7; 32]);
+    warm.append(&warm_tokens, &[]).unwrap();
+
+    let hit = cache.lookup(&warm).unwrap();
+    assert_eq!(hit.checkpoint, Some(cp));
+    assert_eq!(hit.consumed_tokens, 256);
+    assert_eq!(warm.materialized_blocks(), 4);
+    assert_eq!(warm.block_hash_count(), 4);
+}
+
+#[test]
+fn lookup_and_ready_for_history_skip_hashing_when_unready_or_short_only() {
+    let mut cache = cache();
+    let probe = history(64, 500);
+
+    // Empty cache: zero block hashes.
+    assert!(cache.lookup(&probe).unwrap().checkpoint.is_none());
+    assert_eq!(cache.ready_for_history(&probe, 256), None);
+    assert_eq!(probe.block_hash_count(), 0);
+
+    // Unready-only cache (`ready_checkpoints == 0`): zero block hashes.
+    let pending_hist = history(4, 0);
+    let pending = created(
+        &mut cache,
+        &pending_hist,
+        &proposal(None, 256, &[0, 1, 2, 3], 0, 5),
+    );
+    assert!(cache.lookup(&probe).unwrap().checkpoint.is_none());
+    assert_eq!(cache.ready_for_history(&probe, 256), None);
+    assert_eq!(probe.block_hash_count(), 0);
+
+    // Ready checkpoint shorter than 64 tokens only: lookup avoids even block-0 hashing.
+    let mut short_hist = PrefixHistory::new([7; 32]);
+    short_hist.append(&(0..32u32).collect::<Vec<_>>(), &[]).unwrap();
+    let _short_cp = created(&mut cache, &short_hist, &proposal(None, 32, &[], 1, 0));
+    assert!(cache.lookup(&probe).unwrap().checkpoint.is_none());
+    assert_eq!(probe.block_hash_count(), 0);
+    assert_eq!(cache.ready_for_history(&probe, 256), None);
+    assert_eq!(probe.block_hash_count(), 0);
+
+    // Once the 256-token checkpoint becomes ready:
+    cache.advance_completed(Fence(5)).unwrap();
+    // Querying a different length (512) still skips hashing completely.
+    assert_eq!(cache.ready_for_history(&probe, 512), None);
+    assert_eq!(probe.block_hash_count(), 0);
+
+    // Querying matching length (256) with divergent block 0 hashes only block 0.
+    assert_eq!(cache.ready_for_history(&probe, 256), None);
+    assert_eq!(probe.block_hash_count(), 1);
+    assert_eq!(probe.materialized_blocks(), 0);
+
+    // Querying matching history at 256 finds the ready checkpoint with bounded hashing.
+    let matching = history(64, 0);
+    assert_eq!(cache.ready_for_history(&matching, 256), Some(pending));
+    assert_eq!(matching.materialized_blocks(), 4);
+    assert_eq!(matching.block_hash_count(), 4);
 }

@@ -1074,10 +1074,9 @@ impl RequestScheduler {
             if gpu_reused < raw_anchor {
                 gpu_reused
             } else if request.inbound_reused_tokens == 0 {
-                if request
-                    .history
-                    .key_at(raw_anchor as u64)
-                    .and_then(|key| self.cache.ready_by_prefix(&key))
+                if self
+                    .cache
+                    .ready_for_history(&request.history, raw_anchor as u64)
                     .is_some()
                 {
                     return Some(raw_anchor);
@@ -1532,13 +1531,13 @@ impl RequestScheduler {
             && request.consumed_tokens >= prompt_tokens as u64)
             .then_some((raw_anchor, prompt_tokens, anchor));
         let epoch = request.checkpoints.demand_epoch;
-        let key = request.history.key_at(anchor as u64);
+        let ready_id = self.cache.ready_for_history(&request.history, anchor as u64);
         if let Some(target) = latch
             && request.checkpoints.budgeted_anchor != Some(target)
         {
             self.request_mut(handle)?.checkpoints.budgeted_anchor = Some(target);
         }
-        if let Some(id) = key.and_then(|key| self.cache.ready_by_prefix(&key)) {
+        if let Some(id) = ready_id {
             let promoted = self.cache.checkpoint(id)?.retention_rank().role < RetentionRole::Anchor;
             self.cache.promote(id, RetentionRole::Anchor, epoch)?;
             if preserve_boundary {
@@ -7464,6 +7463,142 @@ mod tests {
             dp[0][0],
             20 * MS,
             "fallback pricer and PrefillCoverCatalog::solve_dp must agree on 20ms"
+        );
+    }
+
+    #[test]
+    fn cold_miss_stays_unmaterialized_through_init_and_hashes_at_most_once_across_publications() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        let mut graphs = super::super::tests::duration_graphs(2);
+        for graph in &mut graphs {
+            graph.estimated_duration_ns = match graph.kind {
+                GraphKind::Prefill => 20_000_000,
+                GraphKind::Decode => 5_000_000,
+                GraphKind::Speculative => 6_000_000,
+                GraphKind::Snapshot => 300_000,
+                GraphKind::Restore => 200_000,
+                GraphKind::Init => 50_000,
+                _ => 500_000,
+            };
+        }
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.2,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Request 1: cold-miss 1024-token (16-block) prompt with an interior boundary at 512
+        // and 4 generated tokens so both intermediate boundary publication (at 512) and
+        // terminal publication (on retire at 1028) execute.
+        let mut first_spec = super::super::tests::spec(1024, 4);
+        first_spec.prompt = (0..1024).map(|t| (t + 500) as u32).collect();
+        first_spec.message_boundaries = vec![512];
+
+        let plan_admit = scheduler.plan_admission(&first_spec).unwrap();
+        assert!(
+            !plan_admit.history().is_materialized(),
+            "empty-cache plan_admission must not materialize PrefixHistory"
+        );
+        assert_eq!(plan_admit.history().block_hash_count(), 0);
+        let first = scheduler
+            .admit_planned(first_spec, plan_admit, None)
+            .unwrap()
+            .handle;
+        let first_hashes = scheduler.request(first).unwrap().history.block_hash_counter();
+
+        // Step 1: GraphKind::Init invokes promote_request_anchor() inside commit().
+        let init_plan = scheduler.plan().expect("scheduler must plan Init");
+        assert_eq!(init_plan.kind, GraphKind::Init);
+        let mut fence_id = 1u64;
+        scheduler.commit(&init_plan, Fence(fence_id)).unwrap();
+        assert!(
+            !scheduler.request(first).unwrap().history.is_materialized(),
+            "commit(Init) -> promote_request_anchor must not materialize PrefixHistory on cold miss"
+        );
+        assert_eq!(
+            first_hashes.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "empty-cache Init commit must perform zero block hashes"
+        );
+        complete_test_step(&mut scheduler, &init_plan, Fence(fence_id), 1_000_000);
+
+        // Run through intermediate boundary publication (512) until RequestPhase::Finishing.
+        let mut saw_boundary_pub = false;
+        let mut steps = 0usize;
+        while scheduler.request(first).unwrap().phase != RequestPhase::Finishing {
+            steps += 1;
+            assert!(steps < 64, "request 1 did not finish within step bound");
+            let step = scheduler.plan().expect("request 1 must make progress");
+            fence_id += 1;
+            let fence = Fence(fence_id);
+            scheduler.commit(&step, fence).unwrap();
+            complete_test_step(&mut scheduler, &step, fence, 1_000_000);
+            if let Ok(req) = scheduler.request(first)
+                && req.prefix_tokens == 512
+                && !saw_boundary_pub
+            {
+                saw_boundary_pub = true;
+                assert_eq!(
+                    req.history.materialized_blocks(),
+                    8,
+                    "intermediate boundary publication at 512 must hash only 8 blocks"
+                );
+                assert_eq!(
+                    first_hashes.load(std::sync::atomic::Ordering::Relaxed),
+                    8
+                );
+            }
+        }
+        assert!(
+            saw_boundary_pub,
+            "expected intermediate boundary publication at 512 tokens"
+        );
+        // Terminal finish() -> retire() publishes at 1024+4 = 1028 tokens (16 complete
+        // 64-token blocks). Because publish_boundary() and retire() publish directly from
+        // request.history without cloning unmaterialized state, each block is hashed at
+        // most once across boundary + terminal publication (16 total).
+        let terminal_cp = scheduler.finish(first).unwrap();
+        assert!(
+            terminal_cp.is_some(),
+            "expected terminal checkpoint publication on retire()"
+        );
+        let total_hashes = first_hashes.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            total_hashes, 16,
+            "expected each of the 16 blocks to be hashed once across boundary + retire, got {total_hashes}"
+        );
+        assert!(scheduler.stats().snapshot_publications >= 2);
+
+        // Request 2: cold-miss 1024-token prompt against a NON-EMPTY cache with divergent block 0.
+        let mut second_spec = super::super::tests::spec(1024, 4);
+        second_spec.prompt = (0..1024).map(|t| (t + 90_000) as u32).collect();
+        second_spec.message_boundaries = vec![512];
+
+        let plan_admit2 = scheduler.plan_admission(&second_spec).unwrap();
+        assert!(
+            !plan_admit2.history().is_materialized(),
+            "block-0 cold miss in plan_admission must not materialize blocks 1..N/64"
+        );
+        assert_eq!(plan_admit2.history().block_hash_count(), 1);
+        let second = scheduler
+            .admit_planned(second_spec, plan_admit2, None)
+            .unwrap()
+            .handle;
+
+        let init_plan2 = scheduler.plan().expect("scheduler must plan Init for req 2");
+        assert_eq!(init_plan2.kind, GraphKind::Init);
+        fence_id += 1;
+        scheduler.commit(&init_plan2, Fence(fence_id)).unwrap();
+        assert!(
+            !scheduler.request(second).unwrap().history.is_materialized(),
+            "commit(Init) -> promote_request_anchor must not materialize blocks 1..N/64 on divergent block-0 miss"
+        );
+        assert_eq!(
+            scheduler.request(second).unwrap().history.block_hash_count(),
+            1,
+            "divergent block-0 miss must reuse cached block 0 without hashing blocks 1..N/64"
         );
     }
 }
