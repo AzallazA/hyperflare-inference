@@ -54,20 +54,6 @@ extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-/// Exit immediately after a confirmed clean drain without running object-by-object destructors
-/// over multi-gigabyte 4 KiB host mappings and CUDA allocations. The kernel and GPU driver
-/// reclaim host mappings, pinned memory, VMM allocations, and contexts at process exit, while
-/// all durable state (prefix store) is flushed before `session.close()` reports `drained = true`.
-#[cfg(unix)]
-fn fast_exit() -> ! {
-    use std::io::Write as _;
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    // SAFETY: Caller confirmed that `session.close()` drained all GPU work, host transfers, and
-    // durable flushes with zero errors and no local child peers remain to reap.
-    unsafe { libc::_exit(0) }
-}
-
 #[cfg(all(feature = "roce", not(target_os = "linux")))]
 compile_error!("the roce feature requires Linux");
 
@@ -424,11 +410,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
     phase.finish(config["model_id"].as_str().unwrap_or_default());
-    #[cfg(unix)]
-    let can_fast_exit = launched.is_none();
-    #[cfg(not(unix))]
-    let can_fast_exit = false;
-    serve(owner, config, progress, cluster, routing, advertise, can_fast_exit)?;
+    serve(owner, config, progress, cluster, routing, advertise)?;
     #[cfg(unix)]
     if let Some(peers) = launched {
         peers.finish().map_err(|e| e.to_string())?;
@@ -789,10 +771,9 @@ fn serve(
     )>,
     routing: cluster::Routing,
     advertise: bool,
-    can_fast_exit: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cluster.is_none() {
-        return serve_local(owner, config, progress, advertise, can_fast_exit);
+        return serve_local(owner, config, progress, advertise);
     }
     // SAFETY: This executable loads a trusted core and retains its resources
     // until the native server confirms every replay stream has drained.
@@ -908,7 +889,6 @@ fn serve_local(
     config: serde_json::Value,
     mut progress: StartupProgress,
     advertise: bool,
-    can_fast_exit: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let phase = progress.phase("Load tokenizer", None);
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
@@ -942,9 +922,7 @@ fn serve_local(
     server.stop_dashboard();
     std::thread::sleep(Duration::from_millis(50));
     let phase = progress.phase("Shut down server", None);
-    let begin = std::time::Instant::now();
     let shutdown = session.close();
-    let drained_in = begin.elapsed().as_secs_f64();
     if !shutdown.drained {
         return Err(shutdown
             .error
@@ -957,16 +935,8 @@ fn serve_local(
     if !STOP.load(Ordering::Relaxed) {
         return Err("native server stopped unexpectedly".into());
     }
-    #[cfg(unix)]
-    if can_fast_exit {
-        phase.finish(format!("drain {drained_in:.1}s"));
-        drop(progress);
-        fast_exit();
-    }
-    #[cfg(not(unix))]
-    let _ = can_fast_exit;
     drop(session);
-    phase.finish(format!("drain {drained_in:.1}s"));
+    phase.finish("");
     Ok(())
 }
 
