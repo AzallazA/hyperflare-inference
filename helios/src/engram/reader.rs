@@ -4866,27 +4866,47 @@ mod tests {
             assert_eq!(private.bytes(), expected.as_slice());
 
             #[cfg(target_os = "linux")]
-            if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
-                let prefix = format!("{:x}-", private.storage.address);
-                if let Some(vm_flags) = smaps
-                    .lines()
-                    .skip_while(|line| !line.starts_with(&prefix))
-                    .skip(1)
-                    .take_while(|line| !line.contains("-"))
-                    .find_map(|line| line.strip_prefix("VmFlags:"))
-                {
-                    let flags: Vec<&str> = vm_flags.split_whitespace().collect();
-                    match advice {
-                        ThpAdvice::Default => {
-                            assert!(!flags.contains(&"hg"), "unexpected hg flag: {vm_flags}");
-                            assert!(!flags.contains(&"nh"), "unexpected nh flag: {vm_flags}");
-                        }
-                        ThpAdvice::Huge => {
-                            assert!(!flags.contains(&"nh"), "unexpected nh flag: {vm_flags}");
-                        }
-                        ThpAdvice::NoHuge => {
-                            assert!(!flags.contains(&"hg"), "unexpected hg flag: {vm_flags}");
-                        }
+            {
+                let smaps =
+                    std::fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+                let addr = private.storage.address;
+                let end = addr + private.storage.nbytes;
+                let mut in_vma = false;
+                let mut vm_flags = None;
+                for line in smaps.lines() {
+                    if let Some((start_hex, end_hex)) =
+                        line.split_whitespace().next().and_then(|r| r.split_once('-'))
+                        && let (Ok(vma_start), Ok(vma_end)) = (
+                            usize::from_str_radix(start_hex, 16),
+                            usize::from_str_radix(end_hex, 16),
+                        )
+                    {
+                        in_vma = vma_start <= addr && end <= vma_end;
+                        continue;
+                    }
+                    if in_vma && let Some(flags_line) = line.strip_prefix("VmFlags:") {
+                        vm_flags = Some(flags_line);
+                        break;
+                    }
+                }
+                let vm_flags = vm_flags.unwrap_or_else(|| {
+                    panic!(
+                        "missing VmFlags entry in /proc/self/smaps for [{addr:#x}, {end:#x})"
+                    )
+                });
+                let flags: Vec<&str> = vm_flags.split_whitespace().collect();
+                match advice {
+                    ThpAdvice::Default => {
+                        assert!(!flags.contains(&"hg"), "unexpected hg flag: {vm_flags}");
+                        assert!(!flags.contains(&"nh"), "unexpected nh flag: {vm_flags}");
+                    }
+                    ThpAdvice::Huge => {
+                        assert!(flags.contains(&"hg"), "expected hg flag: {vm_flags}");
+                        assert!(!flags.contains(&"nh"), "unexpected nh flag: {vm_flags}");
+                    }
+                    ThpAdvice::NoHuge => {
+                        assert!(flags.contains(&"nh"), "expected nh flag: {vm_flags}");
+                        assert!(!flags.contains(&"hg"), "unexpected hg flag: {vm_flags}");
                     }
                 }
             }
