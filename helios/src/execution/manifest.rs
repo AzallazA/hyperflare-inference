@@ -84,6 +84,18 @@ pub enum GraphKind {
     DiffusionDecode,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum SubmissionClass {
+    /// Can occupy either slot of the 2-frame pipeline without blocking following frames.
+    Pipelines,
+    /// Blocks following frames until completion, but may chain behind a preceding
+    /// non-feedback frame when scheduler guards permit.
+    BlocksFollowing,
+    /// Requires the execution queue to drain completely empty before submission and
+    /// blocks following frames until completion.
+    RequiresEmptyQueue,
+}
+
 impl GraphKind {
     pub fn is_prefill(self) -> bool {
         matches!(self, Self::Prefill | Self::TerminalPrefill | Self::ScoredPrefill)
@@ -96,11 +108,42 @@ impl GraphKind {
         )
     }
 
+    pub fn submission_class(self) -> SubmissionClass {
+        match self {
+            Self::Decode
+            | Self::Speculative
+            | Self::Prefill
+            | Self::DiffusionDenoise => SubmissionClass::Pipelines,
+            Self::TerminalPrefill => SubmissionClass::BlocksFollowing,
+            Self::Init
+            | Self::Restore
+            | Self::Snapshot
+            | Self::ScoredPrefill
+            | Self::Mixed
+            | Self::Resume
+            | Self::Vision
+            | Self::DiffusionEncode
+            | Self::DiffusionDecode => SubmissionClass::RequiresEmptyQueue,
+        }
+    }
+
+    /// Whether submitting this graph prevents any subsequent graph from entering the
+    /// 2-frame pipeline until it completes (e.g. because host scheduling needs its
+    /// completion feedback or state transition before deciding what runs next).
+    pub fn blocks_following(self) -> bool {
+        self.submission_class() >= SubmissionClass::BlocksFollowing
+    }
+
+    /// Whether this graph requires the execution queue to drain empty before it is
+    /// submitted. `TerminalPrefill` blocks *following* frames once queued, but can
+    /// overlap H2D/IPC preparation behind a preceding non-feedback `Prefill` frame
+    /// (subject to scheduler-enforced fresh-cost and grammar guards).
+    pub fn requires_empty_queue(self) -> bool {
+        self.submission_class() >= SubmissionClass::RequiresEmptyQueue
+    }
+
     pub fn pipelines(self) -> bool {
-        matches!(
-            self,
-            Self::Decode | Self::Speculative | Self::Prefill | Self::DiffusionDenoise
-        )
+        self.submission_class() == SubmissionClass::Pipelines
     }
 
     pub fn samples(self) -> bool {
@@ -572,9 +615,26 @@ pub struct ExecutionManifest {
     /// one `Node::Copy` endpoint in peer memory (`Memory::Peer`). Empty when not
     /// populated (e.g. non-core manifests); absent entries default to `false`.
     pub peer_copy_graphs: Vec<bool>,
+    /// Optional per-graph CUDA `CUgraph` templates deferred for on-demand instantiation
+    /// and upload in [`crate::execution::GraphExecutor`]. Empty when all graphs are eagerly
+    /// instantiated; when populated, length matches `graphs` and `Some(tpl)` identifies a
+    /// deferred graph whose `GraphDescriptor::handle` carries `tpl.template`.
+    pub lazy_graphs: Vec<Option<super::LazyGraphTemplate>>,
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
     /// Optional dedicated persistent worker graphs launched once after startup tuning.
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
+}
+
+/// Valid token capacities for one-lane `Prefill`, `TerminalPrefill`, and `ScoredPrefill`
+/// production graphs: 64-aligned capacities (`>= 64`) plus sub-64 tail buckets (`16`, `32`).
+pub(crate) fn is_aligned_prefill_capacity(tokens: usize) -> bool {
+    matches!(tokens, 16 | 32) || (tokens >= 64 && tokens.is_multiple_of(64))
+}
+
+/// Valid manifest token capacity for single-request `Prefill`, `TerminalPrefill`, and
+/// `ScoredPrefill` (adds `1` explicitly for minimal unit-test manifests).
+fn valid_single_prefill_capacity(tokens: usize) -> bool {
+    tokens == 1 || is_aligned_prefill_capacity(tokens)
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
@@ -599,6 +659,17 @@ pub(crate) fn valid_packed_prefill_geometry(
 }
 
 impl ExecutionManifest {
+    /// True when graph `index` is deferred for on-demand instantiation.
+    pub fn is_lazy_graph(&self, index: usize) -> bool {
+        self.lazy_graphs.get(index).is_some_and(Option::is_some)
+    }
+
+    /// True when this core declares device/host `AsyncTransfer` channels whose host worker
+    /// submits `cuMemcpy*Async` on the shared `CUcontext` while GPU kernels wait for completion.
+    pub fn has_async_transfers(&self) -> bool {
+        self.async_transfer_channels > 0 || self.async_transfers.is_some()
+    }
+
     /// Verify that every `AsyncTransfer` channel owned by this rank remains healthy and running.
     pub fn check_async_transfers(&self) -> Result<()> {
         if let Some(health) = &self.async_transfers {
@@ -1056,11 +1127,40 @@ impl ExecutionManifest {
             }
         }
         self.validate_tuning()?;
+        if let Some(cache) = &self.cache {
+            cache
+                .validate()
+                .map_err(|error| Error::execution(ExecutionError::Manifest, error.to_string()))?;
+        }
         if !self.peer_copy_graphs.is_empty() && self.peer_copy_graphs.len() != self.graphs.len() {
             return Err(Error::execution(
                 ExecutionError::Manifest,
                 "peer_copy_graphs length must match graphs when populated",
             ));
+        }
+        if !self.lazy_graphs.is_empty() {
+            if self.lazy_graphs.len() != self.graphs.len() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "lazy_graphs length must match graphs when populated",
+                ));
+            }
+            for (graph, entry) in self.graphs.iter().zip(&self.lazy_graphs) {
+                if let Some(template) = entry {
+                    if template.template == 0 {
+                        return Err(Error::execution(
+                            ExecutionError::Manifest,
+                            "lazy graph template handle must be nonzero",
+                        ));
+                    }
+                    if template.template != graph.handle {
+                        return Err(Error::execution(
+                            ExecutionError::Manifest,
+                            "lazy graph descriptor handle must match its template handle",
+                        ));
+                    }
+                }
+            }
         }
         let mut names = HashSet::new();
         let mut host_spans = HashMap::<&str, (usize, usize)>::new();
@@ -1194,9 +1294,7 @@ impl ExecutionManifest {
                 }
                 GraphKind::Prefill | GraphKind::TerminalPrefill => {
                     if graph.batch_capacity == 1 {
-                        [1, 16].contains(&graph.token_capacity)
-                            || (graph.token_capacity >= 64
-                                && graph.token_capacity.is_multiple_of(64))
+                        valid_single_prefill_capacity(graph.token_capacity)
                     } else {
                         // `batch_capacity >= 2` packed prefill geometry was validated above.
                         graph.batch_capacity >= 2
@@ -1204,9 +1302,7 @@ impl ExecutionManifest {
                 }
                 GraphKind::ScoredPrefill => {
                     graph.batch_capacity == 1
-                        && ([1, 16].contains(&graph.token_capacity)
-                            || (graph.token_capacity >= 64
-                                && graph.token_capacity.is_multiple_of(64)))
+                        && valid_single_prefill_capacity(graph.token_capacity)
                 }
                 GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
                 GraphKind::DiffusionEncode

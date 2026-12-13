@@ -241,7 +241,21 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
   64-aligned `max(64, B) <= P <= B * W`, `P <= prefill_chunk_size`);
   single-request `prefill`, `terminal_prefill`, and `scored_prefill` use
   `batch_capacity = 1`, `packed_token_capacity = 0`, and token capacities `1`,
-  `16`, or a positive multiple of `64`.
+  `16`, `32`, or a positive multiple of `64` (32-token single-request `prefill`,
+  `terminal_prefill`, and `scored_prefill` graphs are accepted by Helios for
+  cores exported with sub-64 tail buckets; current in-repo
+  `ignition/preparation/execution.py` still requires multiples of `64` when
+  exporting `scored_prefill`).
+- A single-request `prefill` or `terminal_prefill` graph may optionally pair
+  with one or more long-context kernel-plan variants named
+  `<base>-split-ctx<N>`, where `<base>` is the name of an existing single-lane
+  `prefill` or `terminal_prefill` graph with identical kind, capacities, and
+  input bindings, and `<N>` is a positive decimal minimum starting token
+  position (no leading sign or non-digit characters). Ordinary catalog selection
+  ignores context variants; `select_context_variant` swaps in the matching
+  variant with the largest `N <= start_position` for single-lane prefill chunks
+  starting at `start_position` (when exported by Ignition preparation's
+  context-split kernel planner).
 - `vision` uses `batch_capacity = 1` and positive patch capacities listed in
   increasing order in `vision.patch_capacities`, each a multiple of
   `patches_per_feature`.
@@ -269,7 +283,12 @@ and blocks subsequent frames until its transfer completes.
 
 `request_slots` equals `max_active.next_power_of_two()`; runtime admission may
 use a smaller `SchedulerLimits.max_active` while transport buffers retain their
-captured strides and completion-frame extent. Continuation storage partitions
+captured strides and completion-frame extent. `prepared_sequence_tokens` and
+`SchedulerLimits.max_sequence_tokens` do not need to be multiples of
+`page_tokens` (the former `is_multiple_of(page_tokens)` catalog load check was
+removed so context-parallel page geometries such as 768 tokens across 3 ranks
+can serve a 2^20 context with a partial final page; all sizing, packing, and
+admission paths round up via `div_ceil(page_tokens)`). Continuation storage partitions
 row `0` (null), execution rows sized by selected concurrency and verification
 width, and prefix-cache snapshots independently of transport slot indices. Every
 graph uses `sampling_mode = "general"` (positive normal FP32 temperature);
@@ -382,12 +401,28 @@ probes, and phase transitions.
 Preallocated CUDA timing events wrap each captured graph:
 `FrameCompletion.timing.gpu_ns` records local GPU execution excluding uploads
 and completion transfer, `timing.wall_ns` spans host dispatch through all-rank
-completion observation, and `timing.queued` flags submissions dispatched with
-another frame outstanding (queued host intervals must not be summed as GPU busy
-time). Heliopause's `ExecutionCompletion` exposes `gpu_ns`, `wall_ns`, and
-`queued`. Submission sequences define the completion fence; resource retirement
-and shutdown wait for confirmed drain, retaining owners until process exit if
-drain is unconfirmed.
+completion observation, `timing.queued` (wire timing flags bit 0) flags
+submissions dispatched with another frame outstanding (queued host intervals
+must not be summed as GPU busy time), and `timing.cold_graph_build` (wire
+timing flags bit 1; wire values `> 3` are rejected) flags submissions that
+performed deferred lazy graph instantiation/upload so cold-build overhead is
+excluded from scheduler duration priors. Heliopause's `ExecutionCompletion`
+exposes `gpu_ns`, `wall_ns`, and `queued`. Submission sequences define the
+completion fence; resource retirement and shutdown wait for confirmed drain,
+retaining owners until process exit if drain is unconfirmed.
+
+`ExecutionManifest` also carries an optional runtime field:
+
+- `lazy_graphs`: runtime-synthesized inside Helios during core loading (not
+  serialized in the core protobuf); empty when every graph is eagerly
+  instantiated (including manifests built by `heliopause`, which currently
+  passes `Vec::new()`), or a per-graph `Option<LazyGraphTemplate>` vector of
+  length `graphs.len()` where each `Some` entry supplies a nonzero `CUgraph`
+  `template` handle equal to `graph.handle`, recorded instantiation `flags`, and
+  `node_count` for on-demand instantiation and VRAM reservation sizing inside
+  `GraphExecutor`. All ranks in a TP deployment must agree on `is_lazy_graph(i)`
+  and `has_async_transfers()` at handshake (`HELLO` `layout()` /
+  `threaded::same_layout`).
 
 ## Native runtime core
 

@@ -115,6 +115,9 @@ impl SchedulerLimits {
     }
 }
 
+/// Valid token capacities for one-lane `Prefill` / `TerminalPrefill` / `ScoredPrefill` graphs.
+#[allow(unused_imports)]
+pub(crate) use crate::execution::is_aligned_prefill_capacity;
 /// Required token capacities for a validated, 64-aligned prefill chunk limit.
 /// Prepared prefill token capacities: starting at 256, doubling to a step of at least 512 tokens
 /// and a quarter of the chunk, then growing by that step, then the chunk size itself. Matches
@@ -190,6 +193,8 @@ pub struct SchedulerStats {
     pub checkpoint_skip_storage: u64,
     pub checkpoint_extra_work_ns: u64,
     pub checkpoint_anchor_guards: usize,
+    pub context_variant_chunks: u64,
+    pub context_variant_tokens: u64,
 }
 
 #[derive(Clone)]
@@ -572,6 +577,15 @@ impl ScheduledStep {
             None => self.kind,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefillPrewarmHint {
+    pub kind: GraphKind,
+    pub batch_capacity: usize,
+    pub token_capacity: usize,
+    pub packed_token_capacity: usize,
+    pub start_position: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1003,7 +1017,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if catalog.last() != Some(&self.limits.prefill_chunk_size)
-            || catalog.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
+            || catalog.iter().any(|n| !is_aligned_prefill_capacity(*n))
             || catalog.windows(2).any(|pair| pair[0] == pair[1])
         {
             return Err(
@@ -1015,6 +1029,55 @@ impl RequestScheduler {
         Ok(())
     }
 
+    /// The shape catalogs of a prepared model, in start-up order: mixed, scored prefill,
+    /// terminal prefill, prefill, packed prefill, and speculative shapes. Context variants
+    /// (`<base>-split-ctx<N>`) are left out; they share their base's shape and the runtime swaps
+    /// them in at submit.
+    pub fn shape_catalogs(&mut self, graphs: &[crate::execution::GraphDescriptor]) -> Result<()> {
+        let graphs = crate::model::catalog::scheduling_graphs(graphs);
+        let of = |kind: GraphKind| graphs.iter().filter(move |g| g.kind == kind);
+        self.mixed_graphs(
+            &of(GraphKind::Mixed)
+                .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
+                .collect::<Vec<_>>(),
+        )?;
+        let mut scored = Vec::new();
+        let mut terminal = Vec::new();
+        let mut prefill = Vec::new();
+        let mut packed = Vec::new();
+        for graph in &graphs {
+            match (graph.kind, graph.batch_capacity) {
+                (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
+                (GraphKind::TerminalPrefill, 1) => terminal.push(graph.token_capacity),
+                (GraphKind::Prefill, 1) => prefill.push(graph.token_capacity),
+                (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => packed.push((
+                    graph.kind,
+                    graph.batch_capacity,
+                    graph.token_capacity,
+                    graph.packed_token_capacity,
+                )),
+                _ => {}
+            }
+        }
+        self.scored_prefill_graphs(&scored)?;
+        self.terminal_prefill_graphs(&terminal)?;
+        self.prefill_graphs(&prefill)?;
+        self.packed_prefill_graphs(&packed)?;
+        self.speculative_graphs(
+            &of(GraphKind::Speculative)
+                .map(|g| (g.batch_capacity, g.token_capacity))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// The runtime ran a prefill chunk of `tokens` prompt tokens on a long-context variant.
+    pub fn record_context_variant(&mut self, tokens: usize) {
+        self.stats.context_variant_chunks += 1;
+        self.stats.context_variant_tokens += tokens as u64;
+    }
+
     pub fn scored_prefill_graphs(&mut self, capacities: &[usize]) -> Result<()> {
         if self.submitted != Fence(0) || self.slots.iter().any(Slot::has_live_request) {
             return Err("scored prefill graphs must be selected before admission".into());
@@ -1022,7 +1085,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if !catalog.is_empty() && (catalog.last() != Some(&self.limits.prefill_chunk_size)
-            || catalog.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
+            || catalog.iter().any(|n| !is_aligned_prefill_capacity(*n))
             || catalog.windows(2).any(|p| p[0] == p[1])) {
             return Err("scored prefill capacities must cover the chunk size".into());
         }
@@ -1037,7 +1100,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if catalog.iter().any(|n| {
-            *n == 0 || !n.is_multiple_of(64) || *n > self.limits.prefill_chunk_size
+            !is_aligned_prefill_capacity(*n) || *n > self.limits.prefill_chunk_size
         }) || catalog.windows(2).any(|p| p[0] == p[1])
         {
             return Err(
@@ -1145,6 +1208,25 @@ impl RequestScheduler {
         work: usize,
         cut: Option<usize>,
     ) -> GraphKind {
+        self.resolve_prefill_kind_with_deferred(
+            request,
+            start,
+            capacity,
+            work,
+            cut,
+            request.deferred_prefill,
+        )
+    }
+
+    pub(super) fn resolve_prefill_kind_with_deferred(
+        &self,
+        request: &LiveRequest,
+        start: usize,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+        deferred_prefill: bool,
+    ) -> GraphKind {
         if request.prompt_logprobs {
             return GraphKind::ScoredPrefill;
         }
@@ -1157,7 +1239,7 @@ impl RequestScheduler {
         let needs_terminal =
             end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
         if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
-            return if request.deferred_prefill {
+            return if deferred_prefill {
                 GraphKind::TerminalPrefill
             } else {
                 GraphKind::Prefill
@@ -1494,7 +1576,7 @@ impl RequestScheduler {
             plan.packed_token_capacity, plan.prefill_capacity());
         let kind_requires_feedback = match plan.kind {
             GraphKind::Prefill => self.prefill_step_requires_feedback(plan),
-            kind => !kind.pipelines(),
+            kind => kind.blocks_following(),
         };
         plan.requires_feedback
             || kind_requires_feedback
@@ -1564,6 +1646,13 @@ impl RequestScheduler {
             .and_then(|submission| submission.as_text())
             .map(|submission| &submission.step)
             .ok_or_else(|| "unknown scheduled submission".into())
+    }
+    /// Returns true when at least one in-flight text submission is not purely `Snapshot`/`Resume`.
+    pub fn has_prewarm_eligible_submission(&self) -> bool {
+        self.submissions.values().any(|sub| {
+            sub.as_text()
+                .is_some_and(|text| !matches!(text.step.kind, GraphKind::Snapshot | GraphKind::Resume))
+        })
     }
     /// KV pages newly entering a request at `fence` whose backing previously held aliased snapshot
     /// rows and must be zeroed on the model stream before launching the graph.

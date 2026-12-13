@@ -8,7 +8,10 @@
 //! timer, and `WFET`/`WFE` parks armed on a word's exclusive monitor. Shared by the graph
 //! executor's frame-completion wait and the RoCE proxy's idle doorbell wait.
 
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 const HWCAP_EVTSTRM: libc::c_ulong = 1 << 11;
 const HWCAP2_WFXT: libc::c_ulong = 1 << 31;
@@ -110,6 +113,18 @@ pub(crate) unsafe fn wait_change_wfe(word: *const u32, old: u32) {
             options(nostack),
         );
     }
+}
+
+/// Wait up to `limit_us` microseconds for an `AtomicU64` to differ from `old`.
+pub(crate) fn wait_u64_change(word: &AtomicU64, old: u64, limit_us: u64) -> bool {
+    if !wfxt_available() {
+        std::hint::spin_loop();
+        return word.load(Ordering::Acquire) != old;
+    }
+    let deadline = ticks() + frequency() * limit_us / 1_000_000;
+    // SAFETY: `word` is a live, 8-byte aligned AtomicU64 in coherent host memory and WFxT is available.
+    unsafe { wait_change_wfet_u64(word.as_ptr() as *const u64, old, deadline) };
+    word.load(Ordering::Acquire) != old
 }
 
 #[cfg(all(test, feature = "runtime-core"))]

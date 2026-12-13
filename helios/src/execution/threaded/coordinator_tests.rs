@@ -157,6 +157,8 @@ type SubmitHook = Box<dyn FnMut(usize, Fence, usize, bool) -> Result<Option<Fenc
 type CompletionHook = Box<dyn FnMut(Fence, usize) -> Result<FrameCompletion> + Send>;
 type CloseHook = Box<dyn FnMut() -> Shutdown + Send>;
 type MigrateHook = Box<dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + Send>;
+type PrewarmHook = Box<dyn FnMut(usize, usize) -> Result<bool> + Send>;
+type EvictHook = Box<dyn FnMut(usize) -> Result<bool> + Send>;
 
 struct FakeRankEngine {
     manifest: ExecutionManifest,
@@ -170,6 +172,10 @@ struct FakeRankEngine {
     on_complete: Option<CompletionHook>,
     on_close: Option<CloseHook>,
     on_migrate: Option<MigrateHook>,
+    can_prewarm: bool,
+    on_prewarm: Option<PrewarmHook>,
+    can_evict_idle: bool,
+    on_evict_idle: Option<EvictHook>,
     extra_poll_results: VecDeque<Result<FrameCompletion>>,
     trace: Arc<EngineTrace>,
 }
@@ -189,6 +195,10 @@ impl FakeRankEngine {
             on_complete: None,
             on_close: None,
             on_migrate: None,
+            can_prewarm: false,
+            on_prewarm: None,
+            can_evict_idle: false,
+            on_evict_idle: None,
             extra_poll_results: VecDeque::new(),
             trace: Arc::clone(&trace),
         };
@@ -274,19 +284,18 @@ impl ThreadedRankEngine for FakeRankEngine {
             return hook(call_index, graph, fence, requires_empty_queue || blocks_following);
         }
         let descriptor = &self.manifest.graphs[graph];
-        let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();
-        let blocks_following = blocks_following || !descriptor.can_pipeline();
-        let pending_matches_predecessor =
-            super::protocol::trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
-                self.in_flight
-                    .iter()
-                    .all(|&(_, g, is_barrier)| !is_barrier && self.manifest.graphs[g].kind == pred)
-            });
+        let (requires_empty_queue, blocks_following) =
+            super::protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
+        let chain_state = super::protocol::PendingChainState::from_frames(
+            self.in_flight
+                .iter()
+                .map(|&(_, g, is_barrier)| (&self.manifest.graphs[g], is_barrier)),
+        );
         let must_be_empty = super::protocol::step_requires_empty_queue(
             descriptor.kind,
             requires_empty_queue,
             blocks_following,
-            pending_matches_predecessor,
+            chain_state,
         );
         if !self.default_can_submit(must_be_empty) {
             return Ok(None);
@@ -294,17 +303,17 @@ impl ThreadedRankEngine for FakeRankEngine {
         Ok(Some(fence))
     }
 
-    fn submit(
+    fn submit_prepared(
         &mut self,
         graph: usize,
         _uploads: &[Upload<'_>],
         cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        self.submit_step(graph, _uploads, cleared_pages, grammar, grammar)
+        self.submit_prepared_step(graph, _uploads, cleared_pages, grammar, grammar)
     }
 
-    fn submit_step(
+    fn submit_prepared_step(
         &mut self,
         graph: usize,
         _uploads: &[Upload<'_>],
@@ -385,6 +394,44 @@ impl ThreadedRankEngine for FakeRankEngine {
         Ok(())
     }
 
+    fn can_prewarm_in_flight(&self) -> bool {
+        if self.manifest.has_async_transfers() && !self.in_flight.is_empty() {
+            return false;
+        }
+        self.can_prewarm
+    }
+
+    fn can_prewarm_lazy_graph(&self, _graph_index: usize) -> bool {
+        if self.manifest.has_async_transfers() && !self.in_flight.is_empty() {
+            return false;
+        }
+        self.can_prewarm
+    }
+
+    fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        if let Some(hook) = self.on_prewarm.as_mut() {
+            return hook(graph_index, self.in_flight.len());
+        }
+        if self.manifest.has_async_transfers() && !self.in_flight.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.can_prewarm)
+    }
+
+    fn can_evict_idle_prefill(&self) -> bool {
+        self.in_flight.is_empty() && self.can_evict_idle
+    }
+
+    fn evict_idle_prefill(&mut self) -> Result<bool> {
+        if let Some(hook) = self.on_evict_idle.as_mut() {
+            return hook(self.in_flight.len());
+        }
+        if !self.in_flight.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.can_evict_idle)
+    }
+
     fn close(&mut self) -> Shutdown {
         self.closed = true;
         self.trace.closed.store(true, Ordering::Release);
@@ -454,6 +501,7 @@ fn spawn_coordinator(
         watchdog: None,
         started: true,
         next_epoch: 1,
+        next_prewarm_epoch: 1,
         pending: VecDeque::with_capacity(2),
         poison: None,
         shutdown: None,
@@ -948,6 +996,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -985,6 +1034,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -1248,6 +1298,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -1295,6 +1346,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -1392,6 +1444,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -1823,4 +1876,276 @@ fn zero_local_and_peer_caches_validates_enqueues_and_syncs_all_peers() {
             "sync_peer:3",
         ]
     );
+}
+
+#[test]
+fn prewarm_lazy_graph_skips_while_peer_outstanding_on_async_transfer_core() {
+    let mut manifest = test_manifest();
+    manifest.async_transfer_channels = 1;
+
+    let local_release = Arc::new(AtomicU64::new(0));
+    let peer_release = Arc::new(AtomicU64::new(0));
+    let local_prewarms = Arc::new(AtomicUsize::new(0));
+    let peer_prewarms = Arc::new(AtomicUsize::new(0));
+
+    let (mut local, _) = FakeRankEngine::new(manifest.clone(), Arc::clone(&local_release));
+    local.can_prewarm = true;
+    let lp = Arc::clone(&local_prewarms);
+    local.on_prewarm = Some(Box::new(move |_g, outstanding| {
+        assert_eq!(outstanding, 0);
+        lp.fetch_add(1, Ordering::AcqRel);
+        Ok(true)
+    }));
+
+    let (mut peer, _) = FakeRankEngine::new(manifest, Arc::clone(&peer_release));
+    peer.can_prewarm = true;
+    let pp = Arc::clone(&peer_prewarms);
+    peer.on_prewarm = Some(Box::new(move |_g, outstanding| {
+        if outstanding > 0 {
+            return Ok(false);
+        }
+        pp.fetch_add(1, Ordering::AcqRel);
+        Ok(true)
+    }));
+
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+    assert_eq!(coord.submit_step(0, &[], &[], false, false).unwrap(), Some(Fence(1)));
+
+    // Complete fence 1 on rank 0 while peer rank 1 is still executing it:
+    // local.outstanding() == 0, but coordinator.outstanding() == 1.
+    local_release.store(1, Ordering::Release);
+    assert!(coord.poll().unwrap().is_none());
+    assert_eq!(coord.local.outstanding(), 0);
+    assert_eq!(coord.outstanding(), 1);
+
+    // Prewarm must return Ok(false) without broadcasting or poisoning either rank.
+    assert!(!coord.prewarm_lazy_graph(2).unwrap());
+    assert_eq!(local_prewarms.load(Ordering::Acquire), 0);
+    assert_eq!(peer_prewarms.load(Ordering::Acquire), 0);
+    assert!(!coord.is_poisoned());
+
+    // Once peer rank 1 also completes fence 1, coordinator.outstanding() == 0 and lockstep prewarm succeeds.
+    peer_release.store(1, Ordering::Release);
+    let started = Instant::now();
+    loop {
+        if coord.poll().unwrap().is_some() {
+            break;
+        }
+        assert!(started.elapsed() < TEST_TIMEOUT, "timed out waiting for peer completion");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(coord.outstanding(), 0);
+    assert!(coord.prewarm_lazy_graph(2).unwrap());
+    assert_eq!(local_prewarms.load(Ordering::Acquire), 1);
+    assert_eq!(peer_prewarms.load(Ordering::Acquire), 1);
+
+    let shutdown = coord.close();
+    assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+}
+
+#[test]
+fn prewarm_and_idle_evict_fail_hard_when_peer_returns_false() {
+    // 1. Peer returning Ok(false) on lockstep prewarm must fail hard and poison coordinator.
+    {
+        let manifest = test_manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let (mut local, _) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        local.can_prewarm = true;
+        let (mut peer, _) = FakeRankEngine::new(manifest, Arc::clone(&release));
+        peer.can_prewarm = false; // Peer disagrees with rank 0.
+
+        let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+        let err = coord
+            .prewarm_lazy_graph(2)
+            .expect_err("peer Ok(false) on lockstep prewarm must fail hard");
+        assert!(
+            err.to_string().contains("rank lazy graph prewarm state differs"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.is_poisoned());
+        let _ = coord.close();
+    }
+
+    // 2. Peer returning Ok(false) on lockstep idle eviction must fail hard and poison coordinator.
+    {
+        let manifest = test_manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let (mut local, _) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        local.can_evict_idle = true;
+        let (mut peer, _) = FakeRankEngine::new(manifest, Arc::clone(&release));
+        peer.can_evict_idle = false; // Peer disagrees with rank 0.
+
+        let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+        let err = coord
+            .evict_idle_prefill()
+            .expect_err("peer Ok(false) on lockstep idle eviction must fail hard");
+        assert!(
+            err.to_string()
+                .contains("rank idle lazy prefill eviction state differs"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.is_poisoned());
+        let _ = coord.close();
+    }
+}
+
+#[test]
+fn rank0_validate_submission_step_error_poisons_and_drains_peers() {
+    struct FailingValidateEngine {
+        manifest: ExecutionManifest,
+        completed: Fence,
+        poison: Option<Error>,
+    }
+    impl ThreadedRankEngine for FailingValidateEngine {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn can_submit(&self, _grammar: bool) -> bool {
+            self.poison.is_none()
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            if let Some(err) = &self.poison {
+                return Err(err.clone());
+            }
+            Ok(Fence(self.completed.0 + 1))
+        }
+        fn validate_submission(
+            &mut self,
+            _graph: usize,
+            _uploads: &[Upload<'_>],
+            _cleared_pages: &[PageId],
+            _grammar: bool,
+        ) -> Result<Option<Fence>> {
+            let err = invalid("cuGraphInstantiateWithFlags: CUDA_ERROR_OUT_OF_MEMORY (2)");
+            self.poison = Some(err.clone());
+            Err(err)
+        }
+        fn submit_prepared(
+            &mut self,
+            _graph: usize,
+            _uploads: &[Upload<'_>],
+            _cleared_pages: &[PageId],
+            _grammar: bool,
+        ) -> Result<Option<Fence>> {
+            unreachable!("must not submit after rank-0 validation failure")
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
+            Ok(())
+        }
+        fn finish_startup(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn completed_fence(&self) -> Fence {
+            self.completed
+        }
+        fn is_poisoned(&self) -> bool {
+            self.poison.is_some()
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+        fn abandon(&mut self, error: Error) -> Shutdown {
+            Shutdown {
+                drained: false,
+                error: Some(error),
+            }
+        }
+    }
+
+    let manifest = test_manifest();
+    let ring = Arc::new(DispatchRing::new(manifest.input_frame_bytes.max(64), 16));
+    let watchdog_state = Arc::new(WatchdogState::new());
+    let peer_ring = Arc::clone(&ring);
+    let peer_thread = thread::spawn(move || {
+        let event = peer_ring.wait_next_or_prewarm(1, 1);
+        assert!(matches!(event, super::RankEvent::Drain));
+        Shutdown {
+            drained: true,
+            error: None,
+        }
+    });
+    let (sender, _commands) = mpsc::channel();
+    let (_replies, receiver) = mpsc::channel();
+    let mut coord = ThreadedCoordinator {
+        local: FailingValidateEngine {
+            manifest,
+            completed: Fence(17),
+            poison: None,
+        },
+        peer_zeros: Vec::new(),
+        peers: vec![Peer {
+            sender,
+            receiver,
+            thread: Some(peer_thread),
+        }],
+        ring: Arc::clone(&ring),
+        watchdog_state,
+        watchdog: None,
+        started: true,
+        next_epoch: 1,
+        next_prewarm_epoch: 1,
+        pending: VecDeque::with_capacity(2),
+        poison: None,
+        shutdown: None,
+        timeout: TEST_TIMEOUT,
+    };
+
+    let err = coord
+        .submit_step(0, &[], &[], false, false)
+        .expect_err("rank-0 validate failure must propagate");
+    assert!(err.to_string().contains("CUDA_ERROR_OUT_OF_MEMORY"));
+    assert!(
+        coord.is_poisoned(),
+        "coordinator must be poisoned on rank-0 validate_submission_step failure"
+    );
+    assert!(
+        ring.drain_requested(),
+        "coordinator must request drain so peers exit cleanly"
+    );
+
+    let shutdown = coord.close();
+    assert!(!shutdown.drained);
+    assert!(
+        shutdown
+            .error
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("CUDA_ERROR_OUT_OF_MEMORY"))
+    );
+}
+
+#[test]
+fn poll_prewarm_with_seqcst_dekker_wakeup_wakes_parked_peer() {
+    let ring = Arc::new(DispatchRing::new(64, 4));
+    assert_eq!(ring.poll_prewarm_with(1, Ordering::SeqCst), None);
+
+    for round in 1..=8u64 {
+        let peer_ring = Arc::clone(&ring);
+        let waiter = thread::spawn(move || peer_ring.wait_next_or_prewarm(1, round));
+        if round % 2 == 0 {
+            thread::sleep(super::HANDOFF_POLL + Duration::from_millis(2));
+        } else {
+            thread::yield_now();
+        }
+        let graph_idx = (round as usize) + 10;
+        ring.request_prewarm(round, graph_idx);
+        let event = waiter.join().expect("waiter must not panic");
+        assert_eq!(
+            event,
+            super::RankEvent::Prewarm(round, graph_idx),
+            "round {round}: parked peer must observe prewarm without lost wakeup"
+        );
+        assert_eq!(
+            ring.poll_prewarm_with(round, Ordering::SeqCst),
+            Some((round, graph_idx))
+        );
+    }
 }

@@ -629,6 +629,25 @@ reference on a page drops to zero in `RequestScheduler::release_snapshot`
   byte of each destination page from a live KV checkpoint and clears any
   remaining dirty reclaimed bit on those destination pages.
 
+## Multi-rank lazy-graph layout & cold-miss timing
+
+The cross-rank control wire protocol (`helios/src/execution/parallel/wire.rs`)
+identifies its schema version and per-rank execution layout in the `HELLO`
+`layout()` header (protocol version **11**; mixed-version or mismatched-layout
+ranks fail fast at handshake before any step preparation):
+
+- **Handshake layout equality (`HELLO` `layout()` & `threaded::same_layout`):**
+  Every rank must agree on per-graph lazy deferral masks (`is_lazy_graph(i)`)
+  and `has_async_transfers()` in addition to graph I/O schema and cache
+  ownership layout; heterogeneous ranks fail fast at handshake so lazy-cache
+  residency and `AsyncTransfer` drain rules stay lockstep across all ranks.
+- **Cold-miss draining & timing flags:** When a deferred lazy graph executable
+  requires cold instantiation on a rank with `AsyncTransfer` channels, ranks
+  drain outstanding work (`must_be_empty = true`) before `cuGraphInstantiateWithFlags`
+  to avoid the 3-way `CUcontext` lock deadlock with copy workers, and `COMPLETE`
+  timing flags carry bit 0 (`queued`) and bit 1 (`cold_graph_build`) so cold
+  instantiation overhead is excluded from scheduler duration priors.
+
 ## Mixed execution contract
 
 Mixed graphs declare `batch_capacity` in `2..=request_slots` (`<= 64`,

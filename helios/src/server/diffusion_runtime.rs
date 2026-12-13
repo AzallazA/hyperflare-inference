@@ -2327,6 +2327,7 @@ pub(crate) mod tests {
                     gpu_ns,
                     wall_ns: 1_000_000,
                     queued: false,
+                    cold_graph_build: false,
                     readiness: None,
                 },
                 records: records.into(),
@@ -2643,6 +2644,7 @@ pub(crate) mod tests {
             collectives: None,
             async_transfers: None,
             peer_copy_graphs: Vec::new(),
+            lazy_graphs: Vec::new(),
         };
 
         let iteration_bounds = IterationBounds {

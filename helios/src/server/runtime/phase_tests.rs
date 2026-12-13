@@ -509,7 +509,7 @@ fn worker_complete_records_request_timing_snapshot() {
     let (incoming, generation) = fixture.incoming(vec![0; 13], 4);
     sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
-    worker.inputs = Some(crate::model::Inputs::new(worker.config, executor.manifest()).unwrap());
+    worker.inputs = Some(crate::model::Inputs::new(worker.config, RuntimeExecutor::manifest(&executor)).unwrap());
     worker.scheduler.enable_speculation(&[1, 4]).unwrap();
     worker.scheduler.fixed_speculative_width(Some(4)).unwrap();
     let _ = worker.admit().unwrap();
@@ -573,7 +573,7 @@ fn worker_submit_filters_graph_kinds_and_requeue_resets_pre_token_submission() {
     let (incoming, generation) = fixture.incoming(vec![0; 80], 4);
     sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
-    worker.inputs = Some(crate::model::Inputs::new(worker.config, executor.manifest()).unwrap());
+    worker.inputs = Some(crate::model::Inputs::new(worker.config, RuntimeExecutor::manifest(&executor)).unwrap());
     let _ = worker.admit().unwrap();
 
     // Non-forward Init must not stamp first_step_ns.
@@ -2857,6 +2857,7 @@ fn observe_prefill(worker: &mut Worker<'_>, cap: usize, work: usize, pos: u64, n
             gpu_ns,
             wall_ns: ns,
             queued: false,
+            cold_graph_build: false,
             readiness: None,
         },
     );
@@ -11609,6 +11610,7 @@ fn observe_prefill_rate_updates_on_half_filled_single_lane_prefill_and_skips_par
         gpu_ns,
         wall_ns: 10_000_000,
         queued: false,
+        cold_graph_build: false,
         readiness: None,
     };
 

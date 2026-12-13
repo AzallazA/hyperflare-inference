@@ -2911,6 +2911,7 @@ mod tests {
             gpu_ns,
             wall_ns: ns,
             queued,
+            cold_graph_build: false,
             readiness: None,
         }
     }
@@ -3098,6 +3099,7 @@ mod tests {
             buffers,
             graphs,
             peer_copy_graphs: vec![],
+            lazy_graphs: vec![],
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -4388,6 +4390,7 @@ mod lifecycle_tests {
             }],
             graphs,
             peer_copy_graphs: vec![],
+            lazy_graphs: vec![],
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -4959,6 +4962,7 @@ mod omni_tests {
             gpu_ns,
             wall_ns: ns,
             queued,
+            cold_graph_build: false,
             readiness: None,
         }
     }
@@ -5738,6 +5742,7 @@ mod omni_tests {
             }],
             graphs: manifest_graphs,
             peer_copy_graphs: vec![],
+            lazy_graphs: vec![],
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
@@ -6182,6 +6187,7 @@ mod omni_tests {
                 },
             ],
             peer_copy_graphs: vec![],
+            lazy_graphs: vec![],
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,

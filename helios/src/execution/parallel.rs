@@ -190,6 +190,9 @@ trait ParallelRankEngine {
         blocks_following: bool,
     ) -> Result<Option<Fence>>;
     fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()>;
+    fn is_graph_resident(&self, _graph: usize) -> bool {
+        true
+    }
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
         Ok(())
@@ -214,6 +217,12 @@ trait ParallelRankEngine {
     }
     fn reset_collectives(&mut self) -> Result<()> {
         Ok(())
+    }
+    fn completed_fence(&self) -> Fence {
+        Fence(0)
+    }
+    fn is_poisoned(&self) -> bool {
+        false
     }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
@@ -283,6 +292,9 @@ impl ParallelRankEngine for GraphExecutor {
     fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
         GraphExecutor::zero_kv_pages(self, pages)
     }
+    fn is_graph_resident(&self, graph: usize) -> bool {
+        GraphExecutor::is_graph_resident(self, graph)
+    }
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
         GraphExecutor::poll(self)
     }
@@ -309,6 +321,12 @@ impl ParallelRankEngine for GraphExecutor {
     }
     fn reset_collectives(&mut self) -> Result<()> {
         GraphExecutor::reset_collectives(self)
+    }
+    fn completed_fence(&self) -> Fence {
+        GraphExecutor::completed_fence(self)
+    }
+    fn is_poisoned(&self) -> bool {
+        GraphExecutor::is_poisoned(self)
     }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
@@ -651,6 +669,9 @@ impl TensorParallelExecutor {
         self.0.zero_kv_pages(pages)
     }
 
+    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
+        self.0.local.is_graph_resident(graph_index)
+    }
     pub fn close(&mut self) -> Shutdown {
         self.0.close()
     }
@@ -790,6 +811,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> bool {
+        let requires_empty_queue = requires_empty_queue || !self.local.is_graph_resident(graph);
         self.poison.is_none()
             && self.shutdown.is_none()
             && !(self.reset_pending && !self.pending.is_empty())
@@ -954,6 +976,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 "graph index out of range",
             ));
         };
+        let requires_empty_queue = requires_empty_queue || !self.local.is_graph_resident(graph);
         let (requires_empty_queue, blocks_following) =
             protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
         if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
@@ -964,15 +987,32 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         {
             self.rollover_collectives()?;
         }
-        let Some(fence) = self.local.validate_submission_step(
+        let fence = match self.local.validate_submission_step(
             graph,
             uploads,
             cleared_pages,
             requires_empty_queue,
             blocks_following,
-        )?
-        else {
-            return Ok(None);
+        ) {
+            Ok(Some(fence)) => fence,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                if self.local.is_poisoned() {
+                    let graph_name = self
+                        .local
+                        .manifest()
+                        .graphs
+                        .get(graph)
+                        .map(|g| g.name.as_str())
+                        .unwrap_or("<unknown>");
+                    eprintln!(
+                        "flare: fatal rank error (rank=0 phase=validate_step graph={graph_name}[{graph}] last_completed={} error={error})",
+                        self.local.completed_fence().0,
+                    );
+                    self.poison = Some(error.clone());
+                }
+                return Err(error);
+            }
         };
         let queued = !self.pending.is_empty();
         self.pending.push_back(Pending {

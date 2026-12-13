@@ -271,7 +271,12 @@ fn rank_coordinator_matches_model_edges() {
                             &manifest,
                         )
                     {
-                        let barrier = blocks_following || !manifest.graphs[graph].can_pipeline();
+                        let barrier = effective_step_barriers(
+                            &manifest.graphs[graph],
+                            requires_empty_queue,
+                            blocks_following,
+                        )
+                        .1;
                         let mut after = state.fork();
                         after.submitted += 1;
                         after
@@ -823,9 +828,10 @@ fn single_flag_step_barriers_maps_grammar_non_pipelining_and_oob_graphs() {
         assert_eq!(single_flag_step_barriers(&manifest, graph, true), (true, true));
     }
     // Non-pipelining graphs (TerminalPrefill=2, output_bindings=4) and out-of-range indices
-    // require an empty queue even when grammar is false.
+    // require both an empty queue and a trailing barrier on the legacy single-flag API even when
+    // grammar is false (so single-flag callers never opt into disjoint 2-frame pipelining).
     for graph in [2, 4, 99] {
-        assert_eq!(single_flag_step_barriers(&manifest, graph, false), (true, false));
+        assert_eq!(single_flag_step_barriers(&manifest, graph, false), (true, true));
         assert_eq!(single_flag_step_barriers(&manifest, graph, true), (true, true));
     }
 }

@@ -1081,6 +1081,21 @@ pub(crate) trait RuntimeExecutor: 'static {
         Ok(())
     }
     fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()>;
+    fn is_graph_resident(&self, _graph_index: usize) -> bool {
+        true
+    }
+    fn can_prewarm_in_flight(&self) -> bool {
+        false
+    }
+    fn prewarm_lazy_graph(&mut self, _graph_index: usize) -> Result<bool> {
+        Ok(false)
+    }
+    fn can_evict_idle_prefill(&self) -> bool {
+        false
+    }
+    fn evict_idle_prefill(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
     }
@@ -1172,6 +1187,21 @@ impl RuntimeExecutor for RankExecutor {
     fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
         RankExecutor::zero_kv_pages(self, pages)
     }
+    fn is_graph_resident(&self, graph_index: usize) -> bool {
+        RankExecutor::is_graph_resident(self, graph_index)
+    }
+    fn can_prewarm_in_flight(&self) -> bool {
+        RankExecutor::can_prewarm_in_flight(self)
+    }
+    fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        RankExecutor::prewarm_lazy_graph(self, graph_index)
+    }
+    fn can_evict_idle_prefill(&self) -> bool {
+        RankExecutor::can_evict_idle_prefill(self)
+    }
+    fn evict_idle_prefill(&mut self) -> Result<bool> {
+        RankExecutor::evict_idle_prefill(self)
+    }
     fn synchronize_idle(&self) -> Result<()> {
         RankExecutor::synchronize_idle(self)
     }
@@ -1200,6 +1230,184 @@ impl RuntimeExecutor for RankExecutor {
     }
     fn close(&mut self) -> Shutdown {
         RankExecutor::close(self)
+    }
+}
+
+trait IdlePrefillBackend {
+    fn manifest(&self) -> &ExecutionManifest;
+    fn is_graph_resident(&self, graph_index: usize) -> bool;
+    fn can_evict_idle_prefill(&self) -> bool;
+    fn evict_idle_prefill(&mut self) -> Result<bool>;
+    fn can_prewarm_in_flight(&self) -> bool;
+    fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool>;
+}
+
+impl<E: RuntimeExecutor> IdlePrefillBackend for E {
+    fn manifest(&self) -> &ExecutionManifest {
+        RuntimeExecutor::manifest(self)
+    }
+
+    fn is_graph_resident(&self, graph_index: usize) -> bool {
+        RuntimeExecutor::is_graph_resident(self, graph_index)
+    }
+
+    fn can_evict_idle_prefill(&self) -> bool {
+        RuntimeExecutor::can_evict_idle_prefill(self)
+    }
+
+    fn evict_idle_prefill(&mut self) -> Result<bool> {
+        RuntimeExecutor::evict_idle_prefill(self)
+    }
+
+    fn can_prewarm_in_flight(&self) -> bool {
+        RuntimeExecutor::can_prewarm_in_flight(self)
+    }
+
+    fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        RuntimeExecutor::prewarm_lazy_graph(self, graph_index)
+    }
+}
+
+/// Yieldable idle prefill prewarm + eviction controller.
+///
+/// Keeps up to `slots - 1` lazy prefill graphs resident while idle (reserving 1 free slot for
+/// on-demand in-flight prewarm) and bounds packed-graph rewarming per idle episode so a full
+/// cache with 2 pipeline-protected solo graphs or higher-priority solo graphs can never enter an
+/// evict/rewarm oscillation loop.
+struct IdlePrefillPrewarmState {
+    slots: usize,
+    order: Vec<usize>,
+    cursor: usize,
+    packed_rewarm_blocked: bool,
+    packed_rewarm_attempts: usize,
+}
+
+impl IdlePrefillPrewarmState {
+    fn new(manifest: &ExecutionManifest, slots: usize) -> Self {
+        let order = crate::execution::select_idle_prefill_prewarm_order(
+            &manifest.graphs,
+            &manifest.lazy_graphs,
+            slots,
+        );
+        Self {
+            slots,
+            order,
+            cursor: 0,
+            packed_rewarm_blocked: false,
+            packed_rewarm_attempts: 0,
+        }
+    }
+
+    fn reset_idle_episode(&mut self) {
+        self.packed_rewarm_blocked = false;
+        self.packed_rewarm_attempts = 0;
+    }
+
+    fn has_pending(&self) -> bool {
+        self.cursor < self.order.len()
+    }
+
+    fn count_resident<B: IdlePrefillBackend>(backend: &B) -> (usize, usize) {
+        let manifest = backend.manifest();
+        let mut total = 0usize;
+        let mut packed = 0usize;
+        for (index, g) in manifest.graphs.iter().enumerate() {
+            if g.kind != GraphKind::Speculative
+                && manifest
+                    .lazy_graphs
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .is_some()
+                && backend.is_graph_resident(index)
+            {
+                total += 1;
+                if g.batch_capacity >= 2 {
+                    packed += 1;
+                }
+            }
+        }
+        (total, packed)
+    }
+
+    /// Proactively evict one LRU prefill victim while idle (`outstanding == 0`) so the next
+    /// in-flight prewarm has a free slot without calling `cuGraphExecDestroy` while a GPU graph
+    /// executes. Only re-arms the idle prewarm cursor when a non-packed victim was evicted; if
+    /// eviction had to displace a packed graph, suppresses further packed rewarms for this idle
+    /// episode so evict/rewarm oscillation is impossible.
+    fn evict_idle_if_needed<B: IdlePrefillBackend>(&mut self, backend: &mut B) -> Result<bool> {
+        if !backend.can_evict_idle_prefill() {
+            return Ok(false);
+        }
+        let (_, packed_before) = Self::count_resident(backend);
+        if !backend.evict_idle_prefill()? {
+            return Ok(false);
+        }
+        let (_, packed_after) = Self::count_resident(backend);
+        if packed_after < packed_before {
+            self.packed_rewarm_blocked = true;
+        } else if !self.packed_rewarm_blocked {
+            self.cursor = 0;
+        }
+        Ok(true)
+    }
+
+    /// Prewarm at most one deferred prefill graph during an idle tick.
+    ///
+    /// Leaves 1 free slot (`slots - 1`) for on-demand in-flight prewarm. When `slots - 1` graphs
+    /// are resident, allows a packed replacement into the free slot only when strictly fewer than
+    /// `slots - 3` packed graphs are resident (`resident_packed + 3 < slots`, accounting for 2
+    /// pipeline-protected solo entries plus the free slot) and no packed eviction has occurred in
+    /// the current idle episode.
+    fn prewarm_next_idle<B: IdlePrefillBackend>(&mut self, backend: &mut B) -> Result<bool> {
+        if !backend.can_prewarm_in_flight() || self.cursor >= self.order.len() {
+            return Ok(false);
+        }
+        let (resident_lazy_prefill, resident_packed_lazy_prefill) = Self::count_resident(backend);
+        let idle_slot_cap = self.slots.saturating_sub(1);
+        while self.cursor < self.order.len()
+            && backend.is_graph_resident(self.order[self.cursor])
+        {
+            self.cursor += 1;
+        }
+        let next_graph =
+            if resident_lazy_prefill < idle_slot_cap && self.cursor < self.order.len() {
+                let graph = self.order[self.cursor];
+                self.cursor += 1;
+                Some(graph)
+            } else if resident_lazy_prefill == idle_slot_cap
+                && !self.packed_rewarm_blocked
+                && self.packed_rewarm_attempts < self.slots
+                && resident_packed_lazy_prefill.saturating_add(3) < self.slots
+            {
+                let manifest = backend.manifest();
+                let mut found = None;
+                while self.cursor < self.order.len() {
+                    let candidate = self.order[self.cursor];
+                    self.cursor += 1;
+                    if !backend.is_graph_resident(candidate)
+                        && manifest
+                            .graphs
+                            .get(candidate)
+                            .is_some_and(|g| g.batch_capacity >= 2)
+                    {
+                        found = Some(candidate);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    self.packed_rewarm_attempts += 1;
+                }
+                found
+            } else {
+                None
+            };
+        if let Some(graph) = next_graph {
+            backend.prewarm_lazy_graph(graph)
+        } else {
+            self.cursor = self.order.len();
+            Ok(false)
+        }
     }
 }
 
@@ -1635,57 +1843,7 @@ impl ModelRuntime {
                     .and_then(|()| {
                         scheduler.fixed_speculative_width(worker_config.speculative_fixed_width)
                     })
-                    .and_then(|()| {
-                        scheduler.mixed_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|g| g.kind == GraphKind::Mixed)
-                                .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .and_then(|()| {
-                        let mut scored = Vec::new();
-                        let mut terminal = Vec::new();
-                        let mut prefill = Vec::new();
-                        let mut packed = Vec::new();
-                        for graph in &executor.manifest().graphs {
-                            match (graph.kind, graph.batch_capacity) {
-                                (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
-                                (GraphKind::TerminalPrefill, 1) => {
-                                    terminal.push(graph.token_capacity)
-                                }
-                                (GraphKind::Prefill, 1) => prefill.push(graph.token_capacity),
-                                (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => packed
-                                    .push((
-                                        graph.kind,
-                                        graph.batch_capacity,
-                                        graph.token_capacity,
-                                        graph.packed_token_capacity,
-                                    )),
-                                _ => {}
-                            }
-                        }
-                        scheduler.scored_prefill_graphs(&scored)?;
-                        scheduler.terminal_prefill_graphs(&terminal)?;
-                        scheduler.prefill_graphs(&prefill)?;
-                        scheduler.packed_prefill_graphs(&packed)
-                    })
-                    .and_then(|()| {
-                        scheduler.speculative_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|graph| matches!(graph.kind, GraphKind::Speculative))
-                                .map(|graph| (graph.batch_capacity, graph.token_capacity))
-                                .collect::<std::collections::BTreeSet<_>>()
-                                .into_iter()
-                                .collect::<Vec<_>>(),
-                        )
-                    })
+                    .and_then(|()| scheduler.shape_catalogs(&executor.manifest().graphs))
                 {
                     let mut shutdown = executor.close();
                     close_store(store, &mut shutdown);
@@ -1742,6 +1900,7 @@ impl ModelRuntime {
                 // shared KV-codec and disk threads), and image preparation have started
                 // so background workers keep the full process cpuset.
                 flare_eos::prefer_high_capacity_cpus();
+                crate::os::pin_current_thread(1);
                 worker.update_metrics();
                 worker_health.store(true, Ordering::Release);
                 let _ = ready_tx.send(Ok(()));
@@ -2510,15 +2669,24 @@ impl<'a> Worker<'a> {
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
+        let mut idle_prewarm = IdlePrefillPrewarmState::new(
+            executor.manifest(),
+            crate::execution::DEFAULT_LAZY_PREFILL_CACHE_SLOTS,
+        );
+        let mut prewarm_checked_for_window = false;
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 if self.sleep_step(executor)?.is_break() {
                     return Ok(());
                 }
+                idle_prewarm.reset_idle_episode();
+                prewarm_checked_for_window = false;
                 continue;
             }
             self.check_async_transfers()?;
             if self.poll_admin_command(executor)? {
+                idle_prewarm.reset_idle_episode();
+                prewarm_checked_for_window = false;
                 continue;
             }
             let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
@@ -2553,6 +2721,21 @@ impl<'a> Worker<'a> {
                 progress |= submitted;
             }
             if progress {
+                prewarm_checked_for_window = false;
+            } else if executor.outstanding() > 0 && !prewarm_checked_for_window {
+                if executor.can_prewarm_in_flight()
+                    && self.scheduler.has_prewarm_eligible_submission()
+                {
+                    if self.prewarm_next_prefill_graph(executor)? {
+                        progress = true;
+                    } else {
+                        prewarm_checked_for_window = true;
+                    }
+                } else {
+                    prewarm_checked_for_window = true;
+                }
+            }
+            if progress {
                 self.update_metrics();
             }
             self.metrics.scheduler_trace.details(|| {
@@ -2577,7 +2760,9 @@ impl<'a> Worker<'a> {
                     }),
                 }
             });
-            if !progress {
+            if progress {
+                idle_prewarm.reset_idle_episode();
+            } else {
                 if executor.outstanding() > 0 {
                     // A park already yielded to the kernel or hardware wait; only fall back to
                     // cooperative spin-yield when the executor did not park.
@@ -2586,10 +2771,43 @@ impl<'a> Worker<'a> {
                         thread::yield_now();
                     }
                 } else {
+                    prewarm_checked_for_window = false;
                     self.scheduler.assert_idle()?;
+                    idle_prewarm.evict_idle_if_needed(executor)?;
+                    // Yieldably pre-populate reserved lazy prefill cache slots (up to
+                    // `max_slots - 1`, leaving 1 free slot for on-demand in-flight prewarm) one
+                    // graph per completely idle tick, yielding immediately if any request arrives.
+                    if executor.can_prewarm_in_flight()
+                        && idle_prewarm.has_pending()
+                        && !self.draining_for_sleep
+                        && self.active.iter().all(Option::is_none)
+                        && self.pending.is_empty()
+                        && self.parked.is_empty()
+                        && self.omni.as_ref().is_none_or(|o| {
+                            o.waiting.is_empty() && o.active.iter().all(Option::is_none)
+                        })
+                        && self.store_outbound_in_flight == 0
+                        && !self.store.as_ref().is_some_and(|s| s.inbound_in_flight() > 0)
+                    {
+                        match self.receiver.try_recv() {
+                            Ok(message) => {
+                                idle_prewarm.reset_idle_episode();
+                                self.enqueue_message(message);
+                                continue;
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                            Err(mpsc::TryRecvError::Empty) => {}
+                        }
+                        if idle_prewarm.prewarm_next_idle(executor)? {
+                            continue;
+                        }
+                    }
                     let wait = self.idle_wait();
                     match self.receiver.recv_timeout(wait) {
-                        Ok(message) => self.enqueue_message(message),
+                        Ok(message) => {
+                            idle_prewarm.reset_idle_episode();
+                            self.enqueue_message(message);
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                     }
@@ -3051,6 +3269,53 @@ impl<'a> Worker<'a> {
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(std::ops::ControlFlow::Continue(())),
             Err(mpsc::RecvTimeoutError::Disconnected) => Ok(std::ops::ControlFlow::Break(())),
         }
+    }
+
+    /// While a `Prefill` chunk is executing on the GPU and no immediate step can be submitted,
+    /// pre-instantiate and upload the next predicted lazy prefill/tail graph across all ranks on
+    /// single-rank and same-process threaded TP non-`AsyncTransfer` cores so CPU instantiation
+    /// overlaps behind the in-flight GPU chunk instead of stalling the next chunk. On
+    /// `AsyncTransfer` cores and multi-process TP executors, `prewarm_lazy_graph` returns
+    /// `Ok(false)` and deferred shapes instantiate on cold queue drain.
+    fn prewarm_next_prefill_graph<E: RuntimeExecutor>(&self, executor: &mut E) -> Result<bool> {
+        if !executor.can_prewarm_in_flight() {
+            return Ok(false);
+        }
+        let hints = self.scheduler.prefill_prewarm_hints();
+        if hints.is_empty() {
+            return Ok(false);
+        }
+        for hint in hints {
+            let graph = {
+                let manifest = executor.manifest();
+                let Ok(base_graph) = crate::model::catalog::select_shape_with_drafts(
+                    self.config,
+                    manifest,
+                    hint.kind,
+                    hint.batch_capacity,
+                    hint.token_capacity,
+                    0,
+                    hint.packed_token_capacity,
+                    0,
+                    SamplingMode::General,
+                ) else {
+                    continue;
+                };
+                if hint.batch_capacity == 1 {
+                    crate::model::catalog::select_context_variant(
+                        manifest,
+                        base_graph,
+                        hint.start_position,
+                    )
+                } else {
+                    base_graph
+                }
+            };
+            if executor.prewarm_lazy_graph(graph)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn idle_wait(&self) -> std::time::Duration {
@@ -5131,7 +5396,17 @@ impl<'a> Worker<'a> {
         Ok(true)
     }
 
+    #[cfg(test)]
     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
+        self.reserve_and_pack_for_graph(step, fence, None)
+    }
+
+    fn reserve_and_pack_for_graph(
+        &mut self,
+        step: &ScheduledPlan,
+        fence: crate::cache::Fence,
+        graph_index: Option<usize>,
+    ) -> Result<()> {
         self.scheduler.commit(step, fence)?;
         let inputs = self
             .inputs
@@ -5169,6 +5444,15 @@ impl<'a> Worker<'a> {
             self.preparing_image = None;
             self.scheduler
                 .conditioned_inputs_ready(request.request, false)?;
+        } else if let Some(graph_index) = graph_index {
+            crate::model::pack_inputs_for_graph(
+                inputs,
+                self.config,
+                &self.scheduler,
+                step,
+                &self.admissions,
+                graph_index,
+            )?;
         } else {
             crate::model::pack_inputs(
                 inputs,
@@ -5185,7 +5469,7 @@ impl<'a> Worker<'a> {
         self.check_async_transfers()?;
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
-        let graph = crate::model::catalog::select_shape_with_drafts(
+        let base_graph = crate::model::catalog::select_shape_with_drafts(
             self.config,
             executor.manifest(),
             step.kind,
@@ -5196,18 +5480,31 @@ impl<'a> Worker<'a> {
             step.draft_tokens,
             SamplingMode::General,
         )?;
+        let (graph, variant_tokens) = match (step.kind, step.lanes.as_slice()) {
+            (GraphKind::Prefill | GraphKind::TerminalPrefill, [lane])
+                if step.mixed.is_none() && step.batch_capacity == 1 =>
+            {
+                let variant = crate::model::catalog::select_context_variant(
+                    executor.manifest(),
+                    base_graph,
+                    lane.start_position,
+                );
+                (variant, (variant != base_graph).then_some(lane.tokens))
+            }
+            _ => (base_graph, None),
+        };
         let empty_queue = self.scheduler.plan_requires_empty_queue(step);
         let feedback = self.scheduler.plan_requires_feedback(step);
-        if !executor.can_submit_step(graph, empty_queue, feedback)
-            || !self
-                .scheduler
-                .submission_window_available(step.estimated_duration_ns())
-        {
+        let blocks_following = feedback;
+        if !executor.can_submit_step(graph, empty_queue, blocks_following) {
             return Ok(false);
         }
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
-        self.reserve_and_pack(step, fence)?;
+        self.reserve_and_pack_for_graph(step, fence, Some(base_graph))?;
+        if let Some(tokens) = variant_tokens {
+            self.scheduler.record_context_variant(tokens);
+        }
         debug_assert_eq!(
             self.scheduler
                 .submitted_step(fence)
@@ -5270,7 +5567,7 @@ impl<'a> Worker<'a> {
             &uploads,
             self.scheduler.cleared_pages(fence)?,
             empty_queue,
-            feedback,
+            blocks_following,
         )? != Some(fence)
         {
             return Err("executor refused a reserved scheduler submission".into());
@@ -8150,6 +8447,7 @@ mod tests {
             async_transfer_channels: 0,
             queued_upload_module: None,
             peer_copy_graphs: Vec::new(),
+            lazy_graphs: Vec::new(),
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),
         };
@@ -8349,6 +8647,310 @@ mod tests {
             validate_channel_health("experts", 2, ChannelState::Stopped, None)
                 .expect_err("unexpectedly stopped channel must fail step health check");
         assert!(stopped_err.to_string().contains("Stopped"));
+    }
+
+    #[test]
+    fn idle_prefill_prewarm_terminates_without_oscillation_with_packed_and_protected_solo_graphs() {
+        use crate::cache::Fence;
+        use crate::execution::{
+            DEFAULT_LAZY_PREFILL_CACHE_SLOTS, ExecutionManifest, GraphDescriptor, LazyGraphCache,
+            LazyGraphTemplate, SamplingMode,
+        };
+
+        struct FakeIdleBackend {
+            manifest: ExecutionManifest,
+            cache: LazyGraphCache<usize>,
+            next_fence: u64,
+            evictions: usize,
+            prewarms: usize,
+        }
+
+        impl IdlePrefillBackend for FakeIdleBackend {
+            fn manifest(&self) -> &ExecutionManifest {
+                &self.manifest
+            }
+
+            fn is_graph_resident(&self, graph_index: usize) -> bool {
+                self.cache.contains(graph_index)
+            }
+
+            fn can_evict_idle_prefill(&self) -> bool {
+                self.cache.needs_idle_evict()
+            }
+
+            fn evict_idle_prefill(&mut self) -> Result<bool> {
+                let evicted = self.cache.evict_one_idle::<Error, _, _>(
+                    Fence(self.next_fence),
+                    Some(Fence(self.next_fence)),
+                    || Ok(()),
+                    |_| Ok(()),
+                )?;
+                if evicted {
+                    self.evictions += 1;
+                }
+                Ok(evicted)
+            }
+
+            fn can_prewarm_in_flight(&self) -> bool {
+                true
+            }
+
+            fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+                let prewarmed = self.cache.prewarm::<Error, _>(
+                    graph_index,
+                    Fence(self.next_fence),
+                    0,
+                    || Ok(graph_index + 1),
+                )?;
+                if prewarmed {
+                    self.prewarms += 1;
+                }
+                Ok(prewarmed)
+            }
+        }
+
+        let slots = DEFAULT_LAZY_PREFILL_CACHE_SLOTS; // 16
+        assert_eq!(slots, 16);
+
+        let make_manifest = |num_packed: usize, num_solo: usize| -> ExecutionManifest {
+            let mut graphs = Vec::with_capacity(num_packed + num_solo);
+            let mut lazy_graphs = Vec::with_capacity(num_packed + num_solo);
+            for i in 0..num_packed {
+                graphs.push(GraphDescriptor {
+                    confidence_width: 0,
+                    draft_tokens: 0,
+                    name: format!("packed_prefill_{i}"),
+                    kind: GraphKind::Prefill,
+                    sampling_mode: SamplingMode::General,
+                    handle: 0x1000 + i,
+                    batch_capacity: 2,
+                    token_capacity: 1024,
+                    packed_token_capacity: 4096 + i * 256,
+                    prefill_capacity: 0,
+                    estimated_duration_ns: 0,
+                    input_bindings: Vec::new(),
+                    tuned_bindings: Vec::new(),
+                    output_bindings: Vec::new(),
+                });
+                lazy_graphs.push(Some(LazyGraphTemplate {
+                    template: 0x1000 + i,
+                    flags: 0,
+                    node_count: 10,
+                }));
+            }
+            for i in 0..num_solo {
+                graphs.push(GraphDescriptor {
+                    confidence_width: 0,
+                    draft_tokens: 0,
+                    name: format!("solo_prefill_{i}"),
+                    kind: GraphKind::Prefill,
+                    sampling_mode: SamplingMode::General,
+                    handle: 0x2000 + i,
+                    batch_capacity: 1,
+                    token_capacity: 512 + i * 64,
+                    packed_token_capacity: 0,
+                    prefill_capacity: 0,
+                    estimated_duration_ns: 0,
+                    input_bindings: Vec::new(),
+                    tuned_bindings: Vec::new(),
+                    output_bindings: Vec::new(),
+                });
+                lazy_graphs.push(Some(LazyGraphTemplate {
+                    template: 0x2000 + i,
+                    flags: 0,
+                    node_count: 10,
+                }));
+            }
+            ExecutionManifest {
+                engram: None,
+                collectives: None,
+                async_transfers: None,
+                cache: None,
+                offload: None,
+                abi_version: 1,
+                completion_token_capacity: 64,
+                context: 1,
+                device: 0,
+                max_active: 4,
+                input_frame_bytes: 0,
+                buffers: Vec::new(),
+                graphs,
+                async_transfer_channels: 0,
+                queued_upload_module: None,
+                peer_copy_graphs: Vec::new(),
+                lazy_graphs,
+                tuning_graphs: Vec::new(),
+                persistent_workers: Vec::new(),
+            }
+        };
+
+        // Case 1: 15 packed graphs in catalog + 2 protected solo graphs.
+        // Cache starts with 13 packed graphs + 2 pipeline-protected solo graphs (15 == slots - 1)
+        // while 2 more packed graphs in `idle_prewarm_order` are non-resident.
+        // Previously `13 + 3 <= 16` triggered an infinite evict/rewarm loop!
+        {
+            let manifest = make_manifest(15, 2);
+            let mut cache = LazyGraphCache::new(slots);
+            // Launch 13 packed graphs at early fences 1..=13, then 2 solo graphs at fences 14..=15
+            // so the 2 solo graphs occupy `PIPELINE_PROTECTED_RECENT`.
+            for i in 0..13 {
+                cache
+                    .resolve::<Error, _, _, _>(
+                        i,
+                        Fence((i + 1) as u64),
+                        Fence(i as u64),
+                        || Ok(i + 1),
+                        || Ok(()),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+            }
+            for s in 0..2 {
+                let idx = 15 + s;
+                cache
+                    .resolve::<Error, _, _, _>(
+                        idx,
+                        Fence((14 + s) as u64),
+                        Fence((13 + s) as u64),
+                        || Ok(idx + 1),
+                        || Ok(()),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+            }
+            let mut backend = FakeIdleBackend {
+                manifest,
+                cache,
+                next_fence: 20,
+                evictions: 0,
+                prewarms: 0,
+            };
+            let mut state = IdlePrefillPrewarmState::new(backend.manifest(), slots);
+            let mut ticks = 0usize;
+            while ticks < 64 {
+                ticks += 1;
+                let evicted = state.evict_idle_if_needed(&mut backend).unwrap();
+                let prewarmed = state.prewarm_next_idle(&mut backend).unwrap();
+                if !evicted && !prewarmed {
+                    break;
+                }
+            }
+            assert!(
+                ticks <= 2,
+                "13 packed + 2 protected solo graphs must terminate immediately (took {ticks} ticks)"
+            );
+            assert_eq!(backend.evictions, 0);
+            assert_eq!(backend.prewarms, 0);
+            assert!(!state.has_pending());
+        }
+
+        // Case 2: 14 packed graphs + 2 protected solo graphs already filling all 16 slots.
+        // Idle eviction must evict 1 packed graph (since both solo graphs are protected),
+        // record `packed_rewarm_blocked`, and terminate without rewarming it back in!
+        {
+            let manifest = make_manifest(15, 2);
+            let mut cache = LazyGraphCache::new(slots);
+            for i in 0..14 {
+                cache
+                    .resolve::<Error, _, _, _>(
+                        i,
+                        Fence((i + 1) as u64),
+                        Fence(i as u64),
+                        || Ok(i + 1),
+                        || Ok(()),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+            }
+            for s in 0..2 {
+                let idx = 15 + s;
+                cache
+                    .resolve::<Error, _, _, _>(
+                        idx,
+                        Fence((15 + s) as u64),
+                        Fence((14 + s) as u64),
+                        || Ok(idx + 1),
+                        || Ok(()),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+            }
+            let mut backend = FakeIdleBackend {
+                manifest,
+                cache,
+                next_fence: 25,
+                evictions: 0,
+                prewarms: 0,
+            };
+            let mut state = IdlePrefillPrewarmState::new(backend.manifest(), slots);
+            let mut ticks = 0usize;
+            while ticks < 64 {
+                ticks += 1;
+                let evicted = state.evict_idle_if_needed(&mut backend).unwrap();
+                let prewarmed = state.prewarm_next_idle(&mut backend).unwrap();
+                if !evicted && !prewarmed {
+                    break;
+                }
+            }
+            assert!(
+                ticks <= 3,
+                "14 packed + 2 protected solo graphs must terminate after single idle eviction (took {ticks} ticks)"
+            );
+            assert_eq!(backend.evictions, 1);
+            assert_eq!(backend.prewarms, 0);
+            assert_eq!(IdlePrefillPrewarmState::count_resident(&backend), (15, 13));
+        }
+
+        // Case 3: 10 prewarmed packed graphs (`last_fence = 0`) + 5 launched solo graphs
+        // (`last_fence >= 1`) with an 11th packed graph missing. Even though `10 + 3 < 16`,
+        // `evict_idle_prefill` evicts a packed graph instead of a solo graph; the packed-victim
+        // guard must stop oscillation immediately after the single packed eviction.
+        {
+            let manifest = make_manifest(12, 5);
+            let mut cache = LazyGraphCache::new(slots);
+            for i in 0..10 {
+                cache
+                    .prewarm::<Error, _>(i, Fence(1), 0, || Ok(i + 1))
+                    .unwrap();
+            }
+            for s in 0..5 {
+                let idx = 12 + s;
+                cache
+                    .resolve::<Error, _, _, _>(
+                        idx,
+                        Fence((10 + s) as u64),
+                        Fence((9 + s) as u64),
+                        || Ok(idx + 1),
+                        || Ok(()),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+            }
+            let mut backend = FakeIdleBackend {
+                manifest,
+                cache,
+                next_fence: 30,
+                evictions: 0,
+                prewarms: 0,
+            };
+            let mut state = IdlePrefillPrewarmState::new(backend.manifest(), slots);
+            let mut ticks = 0usize;
+            while ticks < 64 {
+                ticks += 1;
+                let evicted = state.evict_idle_if_needed(&mut backend).unwrap();
+                let prewarmed = state.prewarm_next_idle(&mut backend).unwrap();
+                if !evicted && !prewarmed {
+                    break;
+                }
+            }
+            assert!(
+                ticks <= 4,
+                "packed-only eviction fallback must terminate promptly without oscillation (took {ticks} ticks)"
+            );
+            assert_eq!(backend.prewarms, 1);
+            assert_eq!(backend.evictions, 1);
+            assert_eq!(IdlePrefillPrewarmState::count_resident(&backend), (15, 10));
+        }
     }
 }
 

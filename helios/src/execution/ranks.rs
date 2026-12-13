@@ -89,7 +89,7 @@ impl RankExecutorInner {
         match self {
             Self::Local(executor) => executor.park(),
             Self::Parallel(executor) => executor.park(),
-            Self::Threaded(_) => false,
+            Self::Threaded(executor) => executor.park(),
         }
     }
 
@@ -198,6 +198,50 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
+    fn is_graph_resident(&self, graph_index: usize) -> bool {
+        match self {
+            Self::Local(executor) => executor.is_graph_resident(graph_index),
+            Self::Parallel(executor) => executor.is_graph_resident(graph_index),
+            Self::Threaded(executor) => executor.is_graph_resident(graph_index),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn can_prewarm_in_flight(&self) -> bool {
+        match self {
+            Self::Local(executor) => executor.can_prewarm_in_flight(),
+            Self::Parallel(_) => false,
+            Self::Threaded(executor) => executor.can_prewarm_in_flight(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        match self {
+            Self::Local(executor) => executor.prewarm_lazy_graph(graph_index),
+            Self::Parallel(_) => Ok(false),
+            Self::Threaded(executor) => executor.prewarm_lazy_graph(graph_index),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn can_evict_idle_prefill(&self) -> bool {
+        match self {
+            Self::Local(executor) => executor.can_evict_idle_prefill(),
+            Self::Parallel(_) => false,
+            Self::Threaded(executor) => executor.can_evict_idle_prefill(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn evict_idle_prefill(&mut self) -> Result<bool> {
+        match self {
+            Self::Local(executor) => executor.evict_idle_prefill(),
+            Self::Parallel(_) => Ok(false),
+            Self::Threaded(executor) => executor.evict_idle_prefill(),
+        }
+    }
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -421,6 +465,30 @@ impl RankExecutor {
         self.inner.zero_kv_pages(pages)
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
+        self.inner.is_graph_resident(graph_index)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn can_prewarm_in_flight(&self) -> bool {
+        self.inner.can_prewarm_in_flight()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        self.inner.prewarm_lazy_graph(graph_index)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn can_evict_idle_prefill(&self) -> bool {
+        self.inner.can_evict_idle_prefill()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
+        self.inner.evict_idle_prefill()
+    }
     pub(crate) fn close(&mut self) -> Shutdown {
         let shutdown = self.inner.close();
         self.leases.finish_shutdown(&shutdown);
@@ -462,5 +530,113 @@ mod tests {
             err.to_string().contains("peer_copy_graphs"),
             "unexpected validation error: {err}"
         );
+    }
+
+    #[test]
+    fn pipelined_nonterminal_prefill_peer_graphs_coordinate_gate_without_deadlock_or_starvation() {
+        use std::collections::VecDeque;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use std::thread;
+        use std::time::Duration;
+
+        use crate::execution::{
+            GraphKind,
+            threaded::protocol::{PendingFrame, can_submit_pending},
+        };
+        use crate::offload::CopyEngineGate;
+
+        struct StubPending {
+            fence: Fence,
+            graph: usize,
+            grammar: bool,
+            ready: Vec<bool>,
+            completions: Vec<Option<FrameCompletion>>,
+        }
+        impl PendingFrame for StubPending {
+            fn fence(&self) -> Fence { self.fence }
+            fn graph(&self) -> usize { self.graph }
+            fn blocks_following(&self) -> bool { self.grammar }
+            fn committed(&self) -> bool { true }
+            fn ready(&self) -> &[bool] { &self.ready }
+            fn ready_mut(&mut self) -> &mut [bool] { &mut self.ready }
+            fn completions(&self) -> &[Option<FrameCompletion>] { &self.completions }
+            fn completions_mut(&mut self) -> &mut [Option<FrameCompletion>] { &mut self.completions }
+        }
+
+        let mut m = manifest();
+        m.graphs[0].kind = GraphKind::Prefill;
+        let mut term = m.graphs[0].clone();
+        term.name = "terminal-prefill".into();
+        term.kind = GraphKind::TerminalPrefill;
+        m.graphs.push(term);
+        m.peer_copy_graphs = vec![true, true];
+
+        let gate = Arc::new(CopyEngineGate::new());
+        let offload_completed = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let g_worker = Arc::clone(&gate);
+        let s_worker = Arc::clone(&stop);
+        let c_worker = Arc::clone(&offload_completed);
+        let offload = thread::spawn(move || {
+            for _ in 0..6 {
+                let _guard = g_worker
+                    .enter_offload_batch(crate::offload::OffloadPriority::Urgent)
+                    .unwrap();
+                c_worker.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(1));
+            }
+            s_worker.store(true, Ordering::Release);
+        });
+
+        let mut leases = PeerGraphLeases::new(Some(Arc::clone(&gate)), m.peer_copy_graphs.clone());
+        let mut pending: VecDeque<StubPending> = VecDeque::new();
+        let mut next_fence = 1u64;
+        let mut pipelined_pairs = 0usize;
+
+        for round in 0..40 {
+            let terminal = round % 7 == 6;
+            let graph = usize::from(terminal);
+            let barrier = m.graphs[graph].kind.requires_empty_queue();
+            let blocks_following = m.graphs[graph].kind.blocks_following();
+            while !(!leases.should_drain_for_offload() && can_submit_pending(&pending, barrier, &m)) {
+                let done = pending.pop_front().expect("drained empty queue while blocked");
+                leases.release_through(done.fence);
+            }
+            let guard = leases.enter(graph).unwrap();
+            let fence = Fence(next_fence);
+            next_fence += 1;
+            leases.track(Some(fence), guard);
+            pending.push_back(StubPending {
+                fence,
+                graph,
+                grammar: blocks_following,
+                ready: vec![],
+                completions: vec![],
+            });
+            if pending.len() == 2 {
+                pipelined_pairs += 1;
+            }
+            if terminal {
+                assert!(!can_submit_pending(&pending, false, &m));
+                while let Some(done) = pending.pop_front() {
+                    leases.release_through(done.fence);
+                }
+            } else if pending.len() == 2 && !stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+                let done = pending.pop_front().unwrap();
+                leases.release_through(done.fence);
+            }
+        }
+        while let Some(done) = pending.pop_front() {
+            leases.release_through(done.fence);
+        }
+        leases.clear();
+        offload.join().unwrap();
+        assert!(pipelined_pairs >= 4, "expected 2-frame pipelined Prefill submissions");
+        assert_eq!(offload_completed.load(Ordering::Acquire), 6);
     }
 }

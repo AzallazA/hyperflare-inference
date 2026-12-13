@@ -45,6 +45,39 @@ fn rank_layout_includes_resolved_completion_capacity() {
 }
 
 #[test]
+fn rank_layout_compares_lazy_graph_mask_and_async_transfers() {
+    let mut manifest = crate::execution::tests::manifest();
+    let mut peer = manifest.clone();
+    assert_eq!(layout(&manifest), layout(&peer));
+
+    let tpl_root = crate::execution::LazyGraphTemplate {
+        template: manifest.graphs[0].handle,
+        flags: 0,
+        node_count: 10,
+    };
+    let tpl_peer = crate::execution::LazyGraphTemplate {
+        template: peer.graphs[0].handle + 0x2000,
+        flags: 0,
+        node_count: 10,
+    };
+    manifest.lazy_graphs = vec![Some(tpl_root)];
+    peer.lazy_graphs = vec![Some(tpl_peer)];
+    assert_eq!(layout(&manifest), layout(&peer));
+
+    peer.lazy_graphs = vec![None];
+    assert_ne!(layout(&manifest), layout(&peer));
+    peer.lazy_graphs = Vec::new();
+    assert_ne!(layout(&manifest), layout(&peer));
+
+    peer.lazy_graphs = vec![Some(tpl_peer)];
+    assert_eq!(layout(&manifest), layout(&peer));
+    manifest.async_transfer_channels = 1;
+    assert_ne!(layout(&manifest), layout(&peer));
+    peer.async_transfer_channels = 1;
+    assert_eq!(layout(&manifest), layout(&peer));
+}
+
+#[test]
 fn rank_layout_requires_equal_cache_capacities_and_snapshot_exclusions() {
     let mut manifest = super::super::tests::manifest();
     let mut cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
@@ -351,7 +384,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 12);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 13);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -639,6 +672,27 @@ fn rank_timing_rejects_truncation_and_preserves_zero_duration() {
 }
 
 #[test]
+fn wire_timing_rejects_unknown_flags_above_three() {
+    for valid_flags in 0usize..=3 {
+        let mut bytes = Vec::new();
+        for value in [1, 100, 200, valid_flags, 0] {
+            number(&mut bytes, value);
+        }
+        let parsed = timing(&mut Reader(&bytes)).unwrap();
+        assert_eq!(parsed.queued, (valid_flags & 1) != 0);
+        assert_eq!(parsed.cold_graph_build, (valid_flags & 2) != 0);
+    }
+    let mut bad = Vec::new();
+    for value in [1, 100, 200, 4, 0] {
+        number(&mut bad, value);
+    }
+    assert!(
+        timing(&mut Reader(&bad)).is_err(),
+        "wire timing must reject unknown flags > 3"
+    );
+}
+
+#[test]
 fn wire_prepare_rejects_cleared_page_outside_cache_capacity() {
     let mut m = super::super::tests::manifest();
     let mut cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
@@ -647,7 +701,6 @@ fn wire_prepare_rejects_cleared_page_outside_cache_capacity() {
     let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
     let mut sender = Channel::new(root_stream).unwrap();
     let mut receiver = Channel::new(peer_stream).unwrap();
-
     // Valid cleared pages round-trip in order.
     let valid_pages = [PageId(3), PageId(0), PageId(2)];
     wire::prepare_into(
@@ -1273,17 +1326,16 @@ mod coordinator_tests {
                 requires_empty_queue,
                 blocks_following,
             );
-            let pending_matches_predecessor =
-                protocol::trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
-                    self.in_flight
-                        .iter()
-                        .all(|&(_, g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
-                });
+            let chain_state = protocol::PendingChainState::from_frames(
+                self.in_flight
+                    .iter()
+                    .map(|&(_, g, blocks)| (&self.manifest.graphs[g], blocks)),
+            );
             let must_be_empty = protocol::step_requires_empty_queue(
                 descriptor.kind,
                 requires_empty_queue,
                 blocks_following,
-                pending_matches_predecessor,
+                chain_state,
             );
             !self.closed
                 && self.in_flight.len() < 2
@@ -2578,6 +2630,177 @@ mod coordinator_tests {
         overflow.extend_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
         assert!(wire::decode_page_ids(&overflow).is_err());
     }
+
+    #[test]
+    fn parallel_can_submit_step_enforces_non_pipelining_and_cold_lazy_barriers_while_frame_in_flight() {
+        let mut manifest = crate::execution::tests::manifest();
+        // Graph 0: pipelining Prefill;
+        // Graph 1: non-pipelining Init;
+        // Graph 2: non-pipelining Snapshot;
+        // Graph 3: non-pipelining TerminalPrefill;
+        // Graph 4: non-pipelining DiffusionEncode (never chains);
+        // Graph 5: Prefill with output_bindings (always requires empty queue);
+        // Graph 6: cold lazy Prefill (marked non-resident on local engine).
+        manifest.graphs[0].kind = crate::execution::GraphKind::Prefill;
+        for (name, kind, with_output) in [
+            ("init", crate::execution::GraphKind::Init, false),
+            ("snapshot", crate::execution::GraphKind::Snapshot, false),
+            ("terminal_prefill", crate::execution::GraphKind::TerminalPrefill, false),
+            ("diff_encode", crate::execution::GraphKind::DiffusionEncode, false),
+            ("prefill_with_out", crate::execution::GraphKind::Prefill, true),
+            ("prefill_cold_lazy", crate::execution::GraphKind::Prefill, false),
+        ] {
+            let mut g = manifest.graphs[0].clone();
+            g.name = name.into();
+            g.kind = kind;
+            if with_output {
+                g.output_bindings.push(crate::execution::OutputReadback {
+                    buffer_name: "completion_records".into(),
+                    rank_zero_only: true,
+                });
+            }
+            manifest.graphs.push(g);
+        }
+        assert!(manifest.graphs[0].can_pipeline());
+        assert!(!manifest.graphs[1].can_pipeline());
+        assert!(!manifest.graphs[2].can_pipeline());
+        assert!(!manifest.graphs[3].can_pipeline());
+        assert!(!manifest.graphs[4].can_pipeline());
+        assert!(!manifest.graphs[5].can_pipeline());
+
+        struct ColdLazyWrapper {
+            inner: FakeParallelEngine,
+            cold_graph: usize,
+        }
+        impl ParallelRankEngine for ColdLazyWrapper {
+            fn manifest(&self) -> &ExecutionManifest { self.inner.manifest() }
+            fn outstanding(&self) -> usize { self.inner.outstanding() }
+            fn park(&self) -> bool { self.inner.park() }
+            fn can_submit(&self, grammar: bool) -> bool { self.inner.can_submit(grammar) }
+            fn can_submit_step(&self, graph: usize, req: bool, blocks: bool) -> bool {
+                self.inner.can_submit_step(graph, req, blocks)
+            }
+            fn next_fence(&self) -> Result<Fence> { self.inner.next_fence() }
+            fn validate_submission_step(
+                &mut self,
+                graph: usize,
+                uploads: &[Upload<'_>],
+                cleared: &[PageId],
+                req: bool,
+                blocks: bool,
+            ) -> Result<Option<Fence>> {
+                self.inner.validate_submission_step(graph, uploads, cleared, req, blocks)
+            }
+            fn submit_step(
+                &mut self,
+                graph: usize,
+                uploads: &[Upload<'_>],
+                cleared: &[PageId],
+                req: bool,
+                blocks: bool,
+            ) -> Result<Option<Fence>> {
+                self.inner.submit_step(graph, uploads, cleared, req, blocks)
+            }
+            fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+                self.inner.zero_kv_pages(pages)
+            }
+            fn is_graph_resident(&self, graph: usize) -> bool {
+                graph != self.cold_graph
+            }
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> { self.inner.poll() }
+            fn close(&mut self) -> Shutdown { self.inner.close() }
+            fn abandon(&mut self, error: Error) -> Shutdown { self.inner.abandon(error) }
+        }
+
+        let release = Arc::new(AtomicU64::new(0));
+        let (local_inner, _local_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let local = ColdLazyWrapper { inner: local_inner, cold_graph: 6 };
+        let (peer, _peer_trace) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+        let (root_sock, peer_sock) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer_handle = spawn_peer(
+            peer,
+            peer_sock,
+            Arc::new(WatchdogState::new()),
+            Duration::from_secs(5),
+        );
+        let mut coord = test_coordinator(local, [root_sock]);
+
+        // Empty queue: every graph (including non-pipelining and cold-lazy) is submittable.
+        for graph in 0..7 {
+            assert!(
+                coord.can_submit_step(graph, false, false),
+                "empty queue must allow graph {graph}"
+            );
+        }
+
+        // Submit pipelining graph 0 (Prefill); advance until committed so Frame-2 window opens.
+        let fence = coord
+            .submit(0, &[], &[], false)
+            .unwrap()
+            .expect("empty queue must accept pipelining Prefill");
+        assert_eq!(coord.outstanding(), 1);
+        let commit_deadline = Instant::now() + Duration::from_secs(5);
+        while !coord.pending.front().is_some_and(|f| f.committed) {
+            assert!(coord.poll().unwrap().is_none());
+            assert!(Instant::now() < commit_deadline, "timed out waiting for frame 1 commit");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Resident pipelining Prefill (0) and disjoint-pipelining Init/Snapshot/TerminalPrefill
+        // (1..=3 with blocks_following = false) may queue behind committed Prefill.
+        assert!(coord.can_submit_step(0, false, false));
+        for graph in 1..=3 {
+            assert!(coord.can_submit_step(graph, false, false));
+            // Legacy single-flag submit() must still enforce !can_pipeline() barrier.
+            assert!(
+                coord.submit(graph, &[], &[], false).unwrap().is_none(),
+                "single-flag submit must block non-pipelining graph {graph}"
+            );
+        }
+
+        // Non-chainable graphs (DiffusionEncode=4, output_bindings=5, cold-lazy Prefill=6,
+        // and out-of-bounds=99) must be rejected by both can_submit_step and submit_step while
+        // a frame is in flight.
+        for (graph, label) in [
+            (4, "DiffusionEncode"),
+            (5, "output_bindings"),
+            (6, "cold_lazy"),
+            (99, "out-of-bounds"),
+        ] {
+            assert!(
+                !coord.can_submit_step(graph, false, false),
+                "in-flight frame must block {label} graph {graph} in can_submit_step"
+            );
+            if graph < 99 {
+                assert!(
+                    coord.submit_step(graph, &[], &[], false, false).unwrap().is_none(),
+                    "submit_step must agree with can_submit_step for {label} graph {graph}"
+                );
+            }
+        }
+
+        // Release and drain Frame 1; all graphs become submittable again.
+        release.store(fence.0, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(done) = coord.poll().unwrap() {
+                assert_eq!(done.fence, fence);
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for frame 1");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(coord.outstanding(), 0);
+        for graph in 0..7 {
+            assert!(
+                coord.can_submit_step(graph, false, false),
+                "drained queue must allow graph {graph}"
+            );
+        }
+
+        assert!(coord.close().drained);
+        assert!(peer_handle.join().unwrap().drained);
+    }
 }
 
 
@@ -2649,17 +2872,16 @@ mod handoff_perf_tests {
                 requires_empty_queue,
                 blocks_following,
             );
-            let pending_matches_predecessor =
-                protocol::trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
-                    self.pending.iter().all(|frame| {
-                        !frame.blocks_following && self.manifest.graphs[frame.graph].kind == pred
-                    })
-                });
+            let chain_state = protocol::PendingChainState::from_frames(
+                self.pending
+                    .iter()
+                    .map(|frame| (&self.manifest.graphs[frame.graph], frame.blocks_following)),
+            );
             let must_be_empty = protocol::step_requires_empty_queue(
                 descriptor.kind,
                 requires_empty_queue,
                 blocks_following,
-                pending_matches_predecessor,
+                chain_state,
             );
             !self.closed
                 && self.pending.len() < 2

@@ -310,18 +310,17 @@ impl ParallelRankEngine for MockEngine {
         let (requires_empty_queue, blocks_following) =
             protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
         let state = self.control.state.lock().unwrap();
-        let pending_matches_predecessor =
-            protocol::trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
-                state
-                    .outstanding_frames
-                    .iter()
-                    .all(|&(_, g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
-            });
+        let chain_state = protocol::PendingChainState::from_frames(
+            state
+                .outstanding_frames
+                .iter()
+                .map(|&(_, g, blocks)| (&self.manifest.graphs[g], blocks)),
+        );
         let must_be_empty = protocol::step_requires_empty_queue(
             descriptor.kind,
             requires_empty_queue,
             blocks_following,
-            pending_matches_predecessor,
+            chain_state,
         );
         state.shutdown.is_none()
             && state.outstanding < 2
@@ -361,20 +360,17 @@ impl ParallelRankEngine for MockEngine {
         {
             return result.clone();
         }
-        let pending_matches_predecessor =
-            protocol::trailing_barrier_predecessor(self.manifest.graphs[graph].kind).is_some_and(
-                |pred| {
-                    state
-                        .outstanding_frames
-                        .iter()
-                        .all(|&(_, g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
-                },
-            );
+        let chain_state = protocol::PendingChainState::from_frames(
+            state
+                .outstanding_frames
+                .iter()
+                .map(|&(_, g, blocks)| (&self.manifest.graphs[g], blocks)),
+        );
         let must_be_empty = protocol::step_requires_empty_queue(
             self.manifest.graphs[graph].kind,
             requires_empty_queue,
             blocks_following,
-            pending_matches_predecessor,
+            chain_state,
         );
         if state.outstanding >= 2
             || state.outstanding_frames.iter().any(|&(_, _, blocks)| blocks)
@@ -410,19 +406,17 @@ impl ParallelRankEngine for MockEngine {
             {
                 return result.clone();
             }
-            let pending_matches_predecessor =
-                protocol::trailing_barrier_predecessor(self.manifest.graphs[graph].kind)
-                    .is_some_and(|pred| {
-                        state
-                            .outstanding_frames
-                            .iter()
-                            .all(|&(_, g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
-                    });
+            let chain_state = protocol::PendingChainState::from_frames(
+                state
+                    .outstanding_frames
+                    .iter()
+                    .map(|&(_, g, blocks)| (&self.manifest.graphs[g], blocks)),
+            );
             let must_be_empty = protocol::step_requires_empty_queue(
                 self.manifest.graphs[graph].kind,
                 requires_empty_queue,
                 blocks_following,
-                pending_matches_predecessor,
+                chain_state,
             );
             if state.shutdown.is_some()
                 || state.outstanding >= 2
@@ -1959,7 +1953,8 @@ fn peer_rank_async_transfer_fault_aborts_before_sending_complete() {
     use crate::execution::AsyncTransferHealth;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    let manifest0 = pipelined_manifest();
+    let mut manifest0 = pipelined_manifest();
+    manifest0.async_transfers = Some(AsyncTransferHealth::new(Arc::new(|| Ok(()))));
     let mut manifest1 = pipelined_manifest();
     let peer_fault = Arc::new(AtomicU32::new(ErrorCode::Ok as u32));
     let peer_fault_reader = peer_fault.clone();
@@ -2814,6 +2809,95 @@ fn submit_step_chains_trailing_barrier_behind_prefill_with_commit_barrier_and_pa
 }
 
 #[test]
+fn submit_blocks_non_pipelining_graphs_when_peer_still_running_with_grammar_false() {
+    let mut manifest = super::super::tests::manifest();
+    manifest.graphs[0].kind = GraphKind::Decode;
+    let mut terminal = manifest.graphs[0].clone();
+    terminal.name = "terminal_prefill".into();
+    terminal.kind = GraphKind::TerminalPrefill;
+    terminal.batch_capacity = 1;
+    terminal.handle += 0x100;
+    let mut init = manifest.graphs[0].clone();
+    init.name = "init".into();
+    init.kind = GraphKind::Init;
+    init.handle += 0x200;
+    let mut resume = manifest.graphs[0].clone();
+    resume.name = "resume".into();
+    resume.kind = GraphKind::Resume;
+    resume.handle += 0x300;
+    manifest.graphs.push(terminal);
+    manifest.graphs.push(init);
+    manifest.graphs.push(resume);
+    manifest.validate().unwrap();
+
+    let local_ctrl = MockControl::new();
+    let peer_ctrl = MockControl::new();
+    let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+    let pm = manifest.clone();
+    let pc = peer_ctrl.clone();
+    let peer_thread = thread::spawn(move || {
+        serve_rank_with(
+            peer_stream,
+            1,
+            2,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(pm, pc),
+        )
+    });
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(
+        manifest.clone(),
+        vec![root_stream],
+        move |m| Ok(MockEngine::new(m, lc)),
+    )
+    .unwrap();
+
+    // Submit Decode frame 1 and complete it ONLY on rank 0 while peer rank 1 is still running.
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
+    while local_ctrl.state.lock().unwrap().submitted.is_empty() {
+        assert!(coord.poll().unwrap().is_none());
+        thread::sleep(Duration::from_millis(1));
+    }
+    peer_ctrl.wait_submitted(1);
+    local_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 100));
+    assert!(coord.poll().unwrap().is_none());
+    assert_eq!(coord.local.outstanding(), 0);
+    assert_eq!(coord.pending.len(), 1);
+
+    // Non-pipelining graphs (TerminalPrefill, Init, Resume) with grammar = false must return
+    // Ok(None) while frame 1 is still running on rank 1, without poisoning the cluster.
+    for graph_idx in [1usize, 2, 3] {
+        assert_eq!(
+            coord.submit(graph_idx, &[], &[], false).unwrap(),
+            None,
+            "graph index {graph_idx} must not submit with grammar=false while peer rank 1 is busy"
+        );
+    }
+    assert!(coord.poison.is_none());
+
+    // Once peer rank 1 finishes frame 1, submitting TerminalPrefill with grammar = false succeeds.
+    peer_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 200));
+    assert_eq!(poll_until_some(&mut coord).fence, Fence(1));
+    assert_eq!(coord.submit(1, &[], &[], false).unwrap(), Some(Fence(2)));
+    while local_ctrl.state.lock().unwrap().submitted.len() < 2 {
+        assert!(coord.poll().unwrap().is_none());
+        thread::sleep(Duration::from_millis(1));
+    }
+    peer_ctrl.wait_submitted(2);
+    local_ctrl.complete_frame(default_completion(&manifest, Fence(2), 1, 100));
+    peer_ctrl.complete_frame(default_completion(&manifest, Fence(2), 1, 200));
+    assert_eq!(poll_until_some(&mut coord).fence, Fence(2));
+
+    let shutdown = coord.close();
+    assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+    let peer_shutdown = peer_thread.join().unwrap();
+    assert!(
+        peer_shutdown.drained && peer_shutdown.error.is_none(),
+        "{peer_shutdown:?}"
+    );
+}
+
+#[test]
 fn zero_kv_pages_validates_bounds_before_broadcast_and_drains_stray_reply_on_local_error() {
     // Case 0: missing cache geometry rejects non-empty zero_kv_pages with Manifest before broadcast.
     {
@@ -2855,7 +2939,6 @@ fn zero_kv_pages_validates_bounds_before_broadcast_and_drains_stray_reply_on_loc
         let peer_shutdown = peer_thread.join().unwrap();
         assert!(!peer_shutdown.drained);
     }
-
     let mut manifest = pipelined_manifest();
     let mut cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
     cache.page_capacity = 8;
@@ -2948,7 +3031,6 @@ fn zero_kv_pages_validates_bounds_before_broadcast_and_drains_stray_reply_on_loc
         assert!(!peer_shutdown.drained);
     }
 }
-
 #[test]
 fn cleared_pages_and_inflight_zero_kv_pages_round_trip_across_socket_ranks() {
     let mut manifest = pipelined_manifest();

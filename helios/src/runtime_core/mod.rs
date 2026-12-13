@@ -266,6 +266,8 @@ pub struct NativeResources {
     functions: HashMap<usize, Handle>,
     templates: Vec<Handle>,
     executables: Vec<Handle>,
+    lazy_templates: Vec<Option<crate::execution::LazyGraphTemplate>>,
+    lazy_is_spec: Vec<bool>,
     names: Vec<String>,
     /// Graphs containing at least one Copy Engine `Node::Copy` with a `Memory::Peer` endpoint.
     peer_copy_graphs: Vec<bool>,
@@ -711,6 +713,38 @@ fn payload_selection(deployment: usize, rank: u32) -> crate::core::protection::S
     }
 }
 
+/// Pure-CPU pre-decoded module cubins, globals, and ELF stack requirements for one rank,
+/// allowing cubin decompression and ELF parsing to overlap with GPU weight loading without
+/// touching any CUDA context concurrently.
+pub(in crate::runtime_core) struct PreloadedKernels {
+    modules: HashMap<String, (Vec<u8>, Vec<Vec<u8>>)>,
+}
+
+impl PreloadedKernels {
+    pub(in crate::runtime_core) fn load<F: payload::Files>(
+        files: &F,
+        core: &Core,
+        skip_module: Option<&str>,
+    ) -> Result<Self> {
+        let mut modules = HashMap::with_capacity(core.modules.len());
+        for module in &core.modules {
+            if skip_module == Some(module.name.as_str()) {
+                continue;
+            }
+            let image = files.read(core, &module.file)?;
+            if !image.starts_with(b"\x7fELF") {
+                return Err(invalid("module image is not a compiled cubin"));
+            }
+            let mut globals = Vec::with_capacity(module.globals.len());
+            for global in &module.globals {
+                globals.push(files.read(core, &global.file)?);
+            }
+            modules.insert(module.name.clone(), (image, globals));
+        }
+        Ok(Self { modules })
+    }
+}
+
 impl NativeResources {
     /// Load compiled code and persistent storage, then bind and instantiate graphs.
     ///
@@ -980,6 +1014,8 @@ impl NativeResources {
                 functions: HashMap::new(),
                 templates: vec![],
                 executables: vec![],
+                lazy_templates: vec![],
+                lazy_is_spec: vec![],
                 names: vec![],
                 peer_copy_graphs: vec![],
                 peer_access_graphs: vec![],
@@ -1140,7 +1176,7 @@ impl NativeResources {
                             .is_some_and(|a| a.nbytes > 0)
                 })
                 .try_fold(0usize, |total, allocation| {
-                    total.checked_add(allocation.nbytes)
+                    total.checked_add(mixed_device_bytes(allocation).unwrap_or(allocation.nbytes))
                 })
                 .ok_or_else(|| invalid("core device footprint overflows address space"))?;
             let free = self.available_memory()?;
@@ -1173,33 +1209,58 @@ impl NativeResources {
                     continue;
                 }
                 let mut base = 0;
+                let mut device_mappings = Vec::new();
                 let size = allocation.nbytes + allocation.alignment - 1;
                 let address = if let Some(address) = allocation.address {
                     match allocation.memory {
                         Memory::Device => {
-                            let properties = AllocationProperties {
-                                kind: 1,
-                                handles: 0,
-                                location: Location {
-                                    kind: 1,
-                                    device: self.device,
+                            // Merged expert banks (`mixed-<index>-<device bytes>`): the prefix is
+                            // device memory and the rest pinned host-NUMA memory, mapped contiguously.
+                            let device_bytes =
+                                mixed_device_bytes(allocation).unwrap_or(allocation.nbytes);
+                            let mut numa = 0;
+                            if device_bytes < allocation.nbytes {
+                                driver.check(
+                                    "cuDeviceGetAttribute",
+                                    (driver.device_attribute)(&mut numa, 134, self.device),
+                                )?;
+                            }
+                            device_mappings = map_vmm_segments(
+                                address,
+                                [
+                                    (0, device_bytes, Location { kind: 1, device: self.device }),
+                                    (
+                                        device_bytes,
+                                        allocation.nbytes - device_bytes,
+                                        Location { kind: 3, device: numa.max(0) },
+                                    ),
+                                ],
+                                |seg_addr, nbytes, location| {
+                                    let properties = AllocationProperties {
+                                        kind: 1,
+                                        handles: 0,
+                                        location,
+                                        windows: null_mut(),
+                                        flags: [0; 8],
+                                    };
+                                    let mut physical = 0;
+                                    driver.check(
+                                        "cuMemCreate",
+                                        (driver.physical_create)(
+                                            &mut physical,
+                                            nbytes,
+                                            &properties,
+                                            0,
+                                        ),
+                                    )?;
+                                    let mapped = (driver.map)(seg_addr, nbytes, 0, physical, 0);
+                                    (driver.physical_release)(physical);
+                                    driver.check("cuMemMap", mapped)
                                 },
-                                windows: null_mut(),
-                                flags: [0; 8],
-                            };
-                            let mut physical = 0;
-                            driver.check(
-                                "cuMemCreate",
-                                (driver.physical_create)(
-                                    &mut physical,
-                                    allocation.nbytes,
-                                    &properties,
-                                    0,
-                                ),
+                                |seg_addr, seg_bytes| {
+                                    (driver.unmap)(seg_addr, seg_bytes);
+                                },
                             )?;
-                            let mapped = (driver.map)(address, allocation.nbytes, 0, physical, 0);
-                            (driver.physical_release)(physical);
-                            driver.check("cuMemMap", mapped)?;
                         }
                         Memory::MappedHost => unreachable!(),
                         // The owning rank maps peer storage and grants this rank access.
@@ -1218,13 +1279,7 @@ impl NativeResources {
                         nbytes: allocation.nbytes,
                         memory: allocation.memory,
                         fixed: allocation.address.is_some(),
-                        mappings: if allocation.address.is_some()
-                            && matches!(allocation.memory, Memory::Device)
-                        {
-                            vec![(address, allocation.nbytes)]
-                        } else {
-                            Vec::new()
-                        },
+                        mappings: device_mappings,
                     },
                 );
                 if allocation.address.is_some() && matches!(allocation.memory, Memory::Device) {
@@ -1630,7 +1685,7 @@ impl NativeResources {
         reserve_codec_partition: bool,
     ) -> Result<()> {
         unsafe {
-            self.prepare_kernels_with_codec(
+            self.prepare_kernels_with_preloaded_and_codec(
                 files,
                 core,
                 phase,
@@ -1638,10 +1693,12 @@ impl NativeResources {
                 reserve_codec_partition,
                 None,
                 None,
+                None,
             )
         }
     }
 
+    #[cfg(test)]
     unsafe fn prepare_kernels_with_codec<F: payload::Files>(
         &mut self,
         files: &F,
@@ -1652,22 +1709,56 @@ impl NativeResources {
         codec_cubin: Option<&[u8]>,
         free_before_upload: Option<&AtomicU64>,
     ) -> Result<()> {
+        unsafe {
+            self.prepare_kernels_with_preloaded_and_codec(
+                files,
+                core,
+                phase,
+                skip_module,
+                reserve_codec_partition,
+                None,
+                codec_cubin,
+                free_before_upload,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn prepare_kernels_with_preloaded_and_codec<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+        phase: &Phase,
+        skip_module: Option<&str>,
+        reserve_codec_partition: bool,
+        mut preloaded: Option<PreloadedKernels>,
+        codec_cubin: Option<&[u8]>,
+        free_before_upload: Option<&AtomicU64>,
+    ) -> Result<()> {
         let driver = self.driver.clone();
         unsafe {
-            // Read and decompress each non-skipped cubin once so static ELF64 stack-limit
-            // analysis and cuModuleLoadData share the in-memory bytes without a second read.
-            let mut loaded_images: Vec<(&format::Module, Vec<u8>)> =
+            // Read and decompress each non-skipped cubin once (reusing PreloadedKernels when
+            // overlapped with GPU weight loading) so static ELF64 stack-limit analysis and
+            // cuModuleLoadData share the in-memory bytes without a second read.
+            let mut loaded_images: Vec<(&format::Module, Vec<u8>, Option<Vec<Vec<u8>>>)> =
                 Vec::with_capacity(core.modules.len());
             for module in &core.modules {
                 if skip_module == Some(module.name.as_str()) {
                     phase.advance(1);
                     continue;
                 }
-                let image = files.read(core, &module.file)?;
-                if !image.starts_with(b"\x7fELF") {
-                    return Err(invalid("module image is not a compiled cubin"));
+                if let Some((image, globals)) = preloaded
+                    .as_mut()
+                    .and_then(|cache| cache.modules.remove(&module.name))
+                {
+                    loaded_images.push((module, image, Some(globals)));
+                } else {
+                    let image = files.read(core, &module.file)?;
+                    if !image.starts_with(b"\x7fELF") {
+                        return Err(invalid("module image is not a compiled cubin"));
+                    }
+                    loaded_images.push((module, image, None));
                 }
-                loaded_images.push((module, image));
             }
             // Configure recorded limits and Green Context partitions after VA
             // reservations and mappings so cuCtxSetLimit cannot claim core VA.
@@ -1695,7 +1786,7 @@ impl NativeResources {
             // stack for every kernel in the selected catalog before loading the new graphs.
             let by_name: HashMap<&str, &[u8]> = loaded_images
                 .iter()
-                .map(|(module, image)| (module.name.as_str(), image.as_slice()))
+                .map(|(module, image, _)| (module.name.as_str(), image.as_slice()))
                 .collect();
             let kernel_stack = stack_limit::analyze_core_stack_need_from_images(
                 core,
@@ -1828,7 +1919,7 @@ impl NativeResources {
                 &self.peer_table_allocations,
             );
             let mut modules: HashMap<String, Handle> = self.modules.iter().cloned().collect();
-            for (module, image) in loaded_images {
+            for (module, image, preloaded_globals) in loaded_images {
                 if modules.contains_key(&module.name) {
                     phase.advance(1);
                     continue;
@@ -1841,6 +1932,7 @@ impl NativeResources {
                 self.modules.push((module.name.clone(), handle));
                 modules.insert(module.name.clone(), handle);
                 let mut module_uses_peer = false;
+                let mut globals_iter = preloaded_globals.map(IntoIterator::into_iter);
                 for global in &module.globals {
                     let symbol = CString::new(global.symbol.as_str()).unwrap();
                     let (mut address, mut size) = (0, 0);
@@ -1848,7 +1940,10 @@ impl NativeResources {
                         "cuModuleGetGlobal_v2",
                         (driver.module_global)(&mut address, &mut size, handle, symbol.as_ptr()),
                     )?;
-                    let mut contents = files.read(core, &global.file)?;
+                    let mut contents = match globals_iter.as_mut().and_then(Iterator::next) {
+                        Some(bytes) => bytes,
+                        None => files.read(core, &global.file)?,
+                    };
                     if size != global.nbytes || contents.len() != size {
                         return Err(invalid(format!(
                             "module global size mismatch for {}",
@@ -1973,6 +2068,43 @@ impl NativeResources {
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
             let uploaded: HashSet<_> = self.names.iter().cloned().collect();
+            let deferred = core
+                .execution
+                .as_ref()
+                .map(|execution| {
+                    let excluded: HashSet<&str> = execution
+                        .tuning_graphs
+                        .iter()
+                        .map(|g| g.name.as_str())
+                        .chain(
+                            execution
+                                .persistent_workers
+                                .iter()
+                                .map(|w| w.graph.as_str()),
+                        )
+                        .collect();
+                    let specs: Vec<crate::execution::LazyGraphSpec<'_>> = execution
+                        .graphs
+                        .iter()
+                        .map(|g| crate::execution::LazyGraphSpec {
+                            name: g.name.as_str(),
+                            kind: g.kind.as_str(),
+                            batch_capacity: g.batch_capacity as usize,
+                            token_capacity: g.token_capacity as usize,
+                            packed_token_capacity: g.packed_token_capacity as usize,
+                            draft_tokens: g.draft_tokens.unwrap_or(0) as usize,
+                        })
+                        .collect();
+                    crate::execution::select_deferred_graphs_with_variants(
+                        &specs,
+                        &excluded,
+                        true,
+                        true,
+                        crate::execution::LazySpecPolicy::HotOnly,
+                        true,
+                    )
+                })
+                .unwrap_or_default();
             for graph in &core.graphs {
                 if uploaded.contains(&graph.name) {
                     phase.advance(graph.node_count as u64 + 1);
@@ -2630,6 +2762,22 @@ impl NativeResources {
                 }
                 dependencies.finish()?;
                 records.finish()?;
+                if let Some(is_spec) = deferred.is_deferred(graph.name.as_str()) {
+                    // Retain the validated CUgraph template (already pushed to `self.templates`)
+                    // and defer instantiation + upload until first launch inside `GraphExecutor`.
+                    self.executables.push(null_mut());
+                    self.lazy_templates.push(Some(crate::execution::LazyGraphTemplate {
+                        template: handle as usize,
+                        flags: graph.flags,
+                        node_count: graph.node_count,
+                    }));
+                    self.lazy_is_spec.push(is_spec);
+                    self.names.push(graph.name.clone());
+                    self.peer_copy_graphs.push(has_peer_copies);
+                    self.peer_access_graphs.push(has_peer_access);
+                    phase.advance(1);
+                    continue;
+                }
                 let mut executable = null_mut();
                 let instantiate_status =
                     (driver.graph_instantiate)(&mut executable, handle, graph.flags);
@@ -2641,6 +2789,8 @@ impl NativeResources {
                     partition_cluster,
                 )?;
                 self.executables.push(executable);
+                self.lazy_templates.push(None);
+                self.lazy_is_spec.push(false);
                 self.names.push(graph.name.clone());
                 self.peer_copy_graphs.push(has_peer_copies);
                 self.peer_access_graphs.push(has_peer_access);
@@ -2768,6 +2918,47 @@ impl NativeResources {
     /// peer-access graphs (`peer_access_graphs`) rather than only `Node::Copy(Memory::Peer)`.
     pub(super) fn set_gate_peer_access(&mut self, gate: bool) {
         self.gate_peer_access = gate;
+    }
+
+    pub(super) fn lazy_prefill_graph_count(&self) -> usize {
+        self.lazy_templates
+            .iter()
+            .zip(&self.lazy_is_spec)
+            .filter(|(entry, is_spec)| entry.is_some() && !**is_spec)
+            .count()
+    }
+
+    pub(super) fn lazy_spec_graph_count(&self) -> usize {
+        self.lazy_templates
+            .iter()
+            .zip(&self.lazy_is_spec)
+            .filter(|(entry, is_spec)| entry.is_some() && **is_spec)
+            .count()
+    }
+
+    pub(super) fn lazy_graph_reserve_bytes(&self) -> u64 {
+        let mut prefill_nodes = Vec::new();
+        let mut spec_nodes = Vec::new();
+        for (entry, &is_spec) in self.lazy_templates.iter().zip(&self.lazy_is_spec) {
+            if let Some(tpl) = entry {
+                if is_spec {
+                    spec_nodes.push(tpl.node_count);
+                } else {
+                    prefill_nodes.push(tpl.node_count);
+                }
+            }
+        }
+        let prefill_reserve = crate::execution::lazy_graph_reserve_bytes_with_cap(
+            &prefill_nodes,
+            crate::execution::DEFAULT_LAZY_PREFILL_CACHE_SLOTS,
+            crate::execution::DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
+        );
+        let spec_reserve = crate::execution::lazy_spec_reserve_bytes_with_cap(
+            &spec_nodes,
+            crate::execution::lazy_spec_cache_slots_for(spec_nodes.len()),
+            crate::execution::DEFAULT_LAZY_SPEC_SLOT_CAP_MIB,
+        );
+        prefill_reserve.saturating_add(spec_reserve)
     }
 
     /// True when prepared graph `index` must acquire `CopyEngineGate` during serving.
@@ -3328,8 +3519,12 @@ impl NativeResources {
                 partition.destroy_streams(&self.driver);
             }
             for executable in self.executables.drain(..).rev() {
-                (self.driver.executable_destroy)(executable);
+                if !executable.is_null() {
+                    (self.driver.executable_destroy)(executable);
+                }
             }
+            self.lazy_templates.clear();
+            self.lazy_is_spec.clear();
             for graph in self.templates.drain(..).rev() {
                 (self.driver.graph_destroy)(graph);
             }
@@ -3737,6 +3932,50 @@ fn validate_graph_confirmed_cluster_size(
         )));
     }
     Ok(())
+}
+
+/// Map one or more contiguous VMM segments at `base_address`, unmapping any already-mapped
+/// prefix in reverse order if a subsequent segment fails `cuMemCreate` or `cuMemMap`.
+fn map_vmm_segments<I, F, U>(
+    base_address: u64,
+    segments: I,
+    mut map_one: F,
+    mut unmap_one: U,
+) -> Result<Vec<(u64, usize)>>
+where
+    I: IntoIterator<Item = (usize, usize, Location)>,
+    F: FnMut(u64, usize, Location) -> Result<()>,
+    U: FnMut(u64, usize),
+{
+    let mut mapped = Vec::new();
+    for (offset, nbytes, location) in segments {
+        if nbytes == 0 {
+            continue;
+        }
+        let seg_addr = base_address + offset as u64;
+        if let Err(err) = map_one(seg_addr, nbytes, location) {
+            for (addr, bytes) in mapped.drain(..).rev() {
+                unmap_one(addr, bytes);
+            }
+            return Err(err);
+        }
+        mapped.push((seg_addr, nbytes));
+    }
+    Ok(mapped)
+}
+
+/// Merged expert bank (`mixed-<index>-<device bytes>`): device bytes of a VRAM/host-NUMA allocation.
+pub(in crate::runtime_core) fn mixed_device_bytes(allocation: &format::Allocation) -> Option<usize> {
+    mixed_device_bytes_named(&allocation.name, allocation.nbytes as u64).map(|bytes| bytes as usize)
+}
+
+/// Same, from an allocation name and size (wire bundle indexes carry names, not `format::Allocation`s).
+/// A declared device prefix larger than the allocation is rejected (treated as a plain device allocation)
+/// instead of underflowing the host tail size.
+pub(super) fn mixed_device_bytes_named(name: &str, nbytes: u64) -> Option<u64> {
+    let rest = name.strip_prefix("mixed-")?;
+    let bytes: u64 = rest.rsplit_once('-')?.1.parse().ok()?;
+    (bytes <= nbytes).then_some(bytes)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5430,6 +5669,56 @@ mod peer_usage_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn mixed_bank_vmm_segment_failure_unmaps_earlier_segments_in_reverse() {
+        let base = 0x1000_0000u64;
+        let seg0_bytes = 64 * 1024 * 1024;
+        let seg1_bytes = 128 * 1024 * 1024;
+
+        let mut unmapped = Vec::new();
+        let ok = map_vmm_segments(
+            base,
+            [
+                (0, 0, Location { kind: 1, device: 0 }),
+                (0, seg1_bytes, Location { kind: 3, device: 0 }),
+            ],
+            |_, _, _| Ok(()),
+            |addr, bytes| unmapped.push((addr, bytes)),
+        )
+        .unwrap();
+        assert_eq!(ok, vec![(base, seg1_bytes)]);
+        assert!(unmapped.is_empty());
+
+        let mut mapped_calls = Vec::new();
+        let mut unmapped = Vec::new();
+        let err = map_vmm_segments(
+            base,
+            [
+                (0, seg0_bytes, Location { kind: 1, device: 0 }),
+                (seg0_bytes, seg1_bytes, Location { kind: 3, device: 1 }),
+            ],
+            |addr, bytes, loc| {
+                mapped_calls.push((addr, bytes, loc.kind));
+                if loc.kind == 3 {
+                    Err(invalid("cuMemCreate: CUDA_ERROR_OUT_OF_MEMORY (2)"))
+                } else {
+                    Ok(())
+                }
+            },
+            |addr, bytes| unmapped.push((addr, bytes)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("CUDA_ERROR_OUT_OF_MEMORY"));
+        assert_eq!(
+            mapped_calls,
+            vec![
+                (base, seg0_bytes, 1),
+                (base + seg0_bytes as u64, seg1_bytes, 3),
+            ]
+        );
+        assert_eq!(unmapped, vec![(base, seg0_bytes)]);
     }
 
     #[test]
@@ -7951,6 +8240,28 @@ where
                 ));
             }
         }
+        // Preserve individual MappedHost allocations <= 512 MiB as indivisible CUDA host
+        // registrations: cuGraphAddMemcpyNode rejects a single H2D copy whose source spans
+        // two separate cuMemHostRegister_v2 regions.
+        let mut indivisible_allocs: Vec<(u64, u64)> = core
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.sizing.is_none()
+                    && matches!(a.memory, Memory::MappedHost)
+                    && a.nbytes > 0
+                    && a.nbytes <= REGISTER_CHUNK_BYTES
+                    && !existing_allocations
+                        .get(&a.name)
+                        .is_some_and(|s| s.nbytes > 0)
+            })
+            .filter_map(|a| {
+                let addr = a.address?;
+                Some((addr, addr.checked_add(a.nbytes as u64)?))
+            })
+            .collect();
+        indivisible_allocs.sort_unstable_by_key(|&(addr, _)| addr);
+        let page_size = host_page_size();
         for &(span_addr, span_bytes, flags) in mapped_spans {
             // Registration does not pin host memory for an integrated GPU, and a
             // swapped-out page turns each GPU access during replay into a fault.
@@ -7960,7 +8271,12 @@ where
                     "cannot lock {span_bytes} bytes of mapped host storage: {error}; raise RLIMIT_MEMLOCK"
                 )));
             }
-            for (chunk_addr, chunk_bytes) in registration_chunks(span_addr, span_bytes) {
+            for (chunk_addr, chunk_bytes) in registration_chunks_preserving_allocations(
+                span_addr,
+                span_bytes,
+                &indivisible_allocs,
+                page_size,
+            ) {
                 pending.chunks.push((chunk_addr, chunk_bytes, flags));
             }
         }
@@ -8171,25 +8487,78 @@ fn prefault_slices(allocations: impl Iterator<Item = (usize, usize)>) -> Vec<(us
     slices
 }
 
+#[cfg(unix)]
+fn host_page_size() -> u64 {
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if raw > 0 && (raw as u64).is_power_of_two() {
+        raw as u64
+    } else {
+        4096
+    }
+}
+
 #[cfg(any(unix, test))]
-fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
+fn registration_chunks_preserving_allocations(
+    span_addr: u64,
+    span_bytes: usize,
+    indivisible_allocs: &[(u64, u64)],
+    page_size: u64,
+) -> Vec<(u64, usize)> {
     let mut chunks = Vec::new();
     let Some(span_end) = span_addr.checked_add(span_bytes as u64) else {
         return chunks;
     };
+    let page = if page_size.is_power_of_two() && page_size > 0 {
+        page_size
+    } else {
+        4096
+    };
+    // Expand indivisible allocations to OS page boundaries and merge overlaps so no cut
+    // splits an indivisible allocation or causes two registrations to share an OS page.
+    let mut protected_raw: Vec<(u64, u64)> = indivisible_allocs
+        .iter()
+        .filter_map(|&(start, end)| {
+            if end <= span_addr || start >= span_end || start >= end {
+                return None;
+            }
+            let p_start = (start & !(page - 1)).max(span_addr);
+            let p_end = end
+                .checked_add(page - 1)
+                .map(|v| v & !(page - 1))
+                .unwrap_or(span_end)
+                .min(span_end);
+            (p_start < p_end).then_some((p_start, p_end))
+        })
+        .collect();
+    protected_raw.sort_unstable();
+    let protected = merge_sorted_intervals(protected_raw);
+
     let align = REGISTER_CHUNK_BYTES as u64;
     let mut cur = span_addr;
     while cur < span_end {
         let next_aligned = (cur.saturating_add(align)) & !(align - 1);
-        let next = if next_aligned > cur {
+        let mut next = if next_aligned > cur {
             next_aligned.min(span_end)
         } else {
             span_end
         };
+        if next < span_end
+            && let Some(&(p_start, p_end)) = protected
+                .iter()
+                .find(|&&(p_start, p_end)| p_start < next && next < p_end)
+        {
+            next = if p_start > cur { p_start } else { p_end };
+        }
         chunks.push((cur, (next - cur) as usize));
         cur = next;
     }
     chunks
+}
+
+#[cfg(any(unix, test))]
+#[allow(dead_code)]
+fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
+    registration_chunks_preserving_allocations(span_addr, span_bytes, &[], 4096)
 }
 
 #[cfg(test)]
@@ -8220,6 +8589,71 @@ mod startup_overlap_tests {
         assert_eq!(
             registration_chunks(0x1000_0000, 64 << 20),
             vec![(0x1000_0000, 64 << 20)]
+        );
+    }
+
+    #[test]
+    fn registration_chunks_preserve_straddling_mapped_host_allocations() {
+        let align = REGISTER_CHUNK_BYTES as u64; // 0x2000_0000 (512 MiB)
+        let span_start = 0x0c00_8000_0000u64;
+        let span_len = 1024 << 20; // [0xc0080000000 .. 0xc00c0000000)
+        // Mirrors a 60 MiB host staging buffer straddling 0xc00a0000000.
+        let stage_start = 0x0c00_9d7d_6000u64;
+        let stage_len = 62_914_560u64; // 60 MiB
+        let stage_end = stage_start + stage_len;
+        assert!(stage_start < span_start + align && span_start + align < stage_end);
+
+        let chunks = registration_chunks_preserving_allocations(
+            span_start,
+            span_len,
+            &[(stage_start, stage_end)],
+            4096,
+        );
+        assert_eq!(
+            chunks,
+            vec![
+                (span_start, (stage_start - span_start) as usize),
+                (stage_start, stage_len as usize),
+                (stage_end, (span_start + span_len as u64 - stage_end) as usize),
+            ]
+        );
+        // Contiguous coverage with zero gaps/overlaps and every boundary 4 KiB aligned.
+        let mut cur = span_start;
+        for &(addr, bytes) in &chunks {
+            assert_eq!(addr, cur);
+            assert_eq!(addr % 4096, 0);
+            assert!(bytes > 0);
+            cur += bytes as u64;
+        }
+        assert_eq!(cur, span_start + span_len as u64);
+        // The straddling staging allocation lies wholly within one chunk.
+        assert!(
+            chunks
+                .iter()
+                .any(|&(a, b)| a <= stage_start && stage_end <= a + b as u64)
+        );
+    }
+
+    #[test]
+    fn registration_chunks_merge_subpage_adjacent_indivisible_allocations() {
+        let align = REGISTER_CHUNK_BYTES as u64;
+        let span_start = 2 * align;
+        let span_len = 2 * REGISTER_CHUNK_BYTES;
+        let boundary = 3 * align;
+        // Two sub-page allocations sharing the boundary page and the page before it.
+        let chunks = registration_chunks_preserving_allocations(
+            span_start,
+            span_len,
+            &[(boundary - 512, boundary + 128), (boundary + 256, boundary + 1024)],
+            4096,
+        );
+        assert_eq!(
+            chunks,
+            vec![
+                (span_start, REGISTER_CHUNK_BYTES - 4096),
+                (boundary - 4096, 8192),
+                (boundary + 4096, REGISTER_CHUNK_BYTES - 4096),
+            ]
         );
     }
 

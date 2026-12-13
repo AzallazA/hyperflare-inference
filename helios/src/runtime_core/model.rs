@@ -694,6 +694,7 @@ impl NativeModel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_batch_graphs(
         &mut self,
         cores: &[Core],
@@ -702,6 +703,7 @@ impl NativeModel {
         active: usize,
         codec_gpu_module: Option<&str>,
         reserve_codec_partition: bool,
+        preloaded_kernels: &mut Option<Vec<super::PreloadedKernels>>,
         free_before_upload: Option<&AtomicU64>,
     ) -> Result<()> {
         let kernels = cores.iter().map(|p| p.functions.len() as u64).sum::<u64>();
@@ -711,14 +713,20 @@ impl NativeModel {
         let recorded_stack_limit = cores
             .first()
             .and_then(|core| super::stack_limit::recorded_stack_limit(&core.context.limits));
+        let preloaded_slots = std::sync::Mutex::new(match preloaded_kernels.take() {
+            Some(items) => items.into_iter().map(Some).collect::<Vec<_>>(),
+            None => (0..cores.len()).map(|_| None).collect::<Vec<_>>(),
+        });
         self.parallel(cores, files, |rank, core, path| unsafe {
             let codec_cubin = gpu_codec_cubins.get(rank.rank).map(|c| c.as_slice());
-            rank.prepare_kernels_with_codec(
+            let preloaded = preloaded_slots.lock().unwrap()[rank.rank].take();
+            rank.prepare_kernels_with_preloaded_and_codec(
                 path,
                 core,
                 &phase,
                 codec_gpu_module,
                 reserve_codec_partition,
+                preloaded,
                 codec_cubin,
                 free_before_upload,
             )
@@ -743,13 +751,43 @@ impl NativeModel {
             rank.prepare_graphs(files, core, &phase)
         })?;
         let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
-        phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
+        let lazy_prefill = self
+            .ranks
+            .first()
+            .map_or(0, NativeResources::lazy_prefill_graph_count);
+        let lazy_spec = self
+            .ranks
+            .first()
+            .map_or(0, NativeResources::lazy_spec_graph_count);
+        if lazy_prefill > 0 || lazy_spec > 0 {
+            let prefill_slots = crate::execution::DEFAULT_LAZY_PREFILL_CACHE_SLOTS;
+            let spec_slots = crate::execution::lazy_spec_cache_slots_for(lazy_spec);
+            let reserve_mib = self
+                .ranks
+                .iter()
+                .map(NativeResources::lazy_graph_reserve_bytes)
+                .max()
+                .unwrap_or(0)
+                .div_ceil(1 << 20);
+            if lazy_spec > 0 {
+                phase.finish(format!(
+                    "concurrency {active} · {lazy_prefill} lazy prefill ({prefill_slots} slots) + {lazy_spec} lazy spec ({spec_slots} slots, {reserve_mib} MiB reserve)"
+                ));
+            } else {
+                phase.finish(format!(
+                    "concurrency {active} · {lazy_prefill} lazy prefill ({prefill_slots} slots, {reserve_mib} MiB reserve)"
+                ));
+            }
+        } else {
+            phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
+        }
         Ok(())
     }
 
     /// The smallest graph set belongs to every candidate. Its measured CUDA footprint
     /// estimates larger catalogs. An optimistic check can rule out an upload. The final
     /// choice uses the measured budget after upload.
+    #[allow(clippy::too_many_arguments)]
     fn fit_batch_graphs(
         &mut self,
         core: &mut Core,
@@ -761,6 +799,7 @@ impl NativeModel {
         options: &LoadOptions,
         initial: &[super::memory::MemorySnapshot],
         embedding_host_bytes: u64,
+        preloaded_kernels: &mut Option<Vec<super::PreloadedKernels>>,
     ) -> Result<ControlFlow<usize, usize>> {
         use super::memory::{CacheSizing, CacheSizingMode};
         use super::selection::{BatchCatalog, batch_catalog_ranges, batch_resource_bytes};
@@ -811,6 +850,7 @@ impl NativeModel {
                 last,
                 codec,
                 false,
+                preloaded_kernels,
                 (index == 0 && estimate_first && ranges.len() > 1).then_some(&free_before_upload),
             ) {
                 Err(crate::Error::Execution(crate::ExecutionError::Driver(error)))
@@ -1528,6 +1568,7 @@ impl NativeModel {
             let mut pending_registrations: Vec<super::PendingHostRegistration> = (0..devices.len())
                 .map(|_| super::PendingHostRegistration::default())
                 .collect();
+            let mut preloaded_kernels: Option<Vec<super::PreloadedKernels>> = None;
             if overlap_host_alloc {
                 let collected = std::sync::Mutex::new(
                     (0..devices.len())
@@ -1536,26 +1577,31 @@ impl NativeModel {
                 );
                 let reserved_slots = std::sync::Mutex::new(reserved_mapped_host);
                 let device_plans_ref = &device_plans;
-                model.parallel(cores, files, |rank, core, path| {
-                    let reserved = reserved_slots
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())[rank.rank]
-                        .take()
-                        .unwrap_or_default();
-                    let pending = rank.load_device_overlapping_mapped_host(
-                        path.path(),
-                        core,
-                        &load_phase,
-                        devices.len(),
-                        &device_plans_ref[rank.rank],
-                        reserved,
-                    )?;
-                    collected
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())[rank.rank] =
-                        Some(pending);
-                    Ok(())
-                })?;
+                preloaded_kernels = Some(model.parallel_with_kernel_preload(
+                    cores,
+                    files,
+                    codec_gpu_module.as_deref(),
+                    |rank, core, path| {
+                        let reserved = reserved_slots
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())[rank.rank]
+                            .take()
+                            .unwrap_or_default();
+                        let pending = rank.load_device_overlapping_mapped_host(
+                            path.path(),
+                            core,
+                            &load_phase,
+                            devices.len(),
+                            &device_plans_ref[rank.rank],
+                            reserved,
+                        )?;
+                        collected
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())[rank.rank] =
+                            Some(pending);
+                        Ok(())
+                    },
+                )?);
                 pending_registrations = collected
                     .into_inner()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1564,16 +1610,21 @@ impl NativeModel {
                     .collect();
             } else if device_planned_bytes > 0 {
                 let device_plans_ref = &device_plans;
-                model.parallel(cores, files, |rank, core, path| {
-                    let peer_tables = rank.load_device_plan(
-                        path.path(),
-                        core,
-                        &load_phase,
-                        &device_plans_ref[rank.rank],
-                    )?;
-                    rank.record_peer_tables(peer_tables);
-                    Ok(())
-                })?;
+                preloaded_kernels = Some(model.parallel_with_kernel_preload(
+                    cores,
+                    files,
+                    codec_gpu_module.as_deref(),
+                    |rank, core, path| {
+                        let peer_tables = rank.load_device_plan(
+                            path.path(),
+                            core,
+                            &load_phase,
+                            &device_plans_ref[rank.rank],
+                        )?;
+                        rank.record_peer_tables(peer_tables);
+                        Ok(())
+                    },
+                )?);
             }
             // A changing embedding staging size, shared DRAM, or coordinated prefix-pool
             // registration can change the budget between catalogs. Those paths size a cold load.
@@ -1697,6 +1748,7 @@ impl NativeModel {
                         options,
                         &initial,
                         embedding_host_bytes,
+                        &mut preloaded_kernels,
                     )?);
                 } else {
                     model.prepare_batch_graphs(
@@ -1706,6 +1758,7 @@ impl NativeModel {
                         active,
                         codec_gpu_module.as_deref(),
                         reserve_codec_partition,
+                        &mut preloaded_kernels,
                         None,
                     )?;
                     prepare_embeddings(model, stage_progress)?;
@@ -2509,6 +2562,54 @@ impl NativeModel {
                 .collect();
             results.into_iter().collect()
         })
+    }
+
+    fn parallel_with_kernel_preload(
+        &mut self,
+        cores: &[Core],
+        files: &FilesRef,
+        skip_module: Option<&str>,
+        operation: impl Fn(&mut NativeResources, &Core, &FilesRef) -> Result<()> + Sync,
+    ) -> Result<Vec<super::PreloadedKernels>> {
+        let (load_res, preload_res) = thread::scope(|scope| {
+            let kernel_preloader = thread::Builder::new()
+                .name("flare-kernel-preload".into())
+                .spawn_scoped(scope, move || {
+                    thread::scope(|inner| {
+                        let mut workers = Vec::with_capacity(cores.len());
+                        for (rank_idx, core) in cores.iter().enumerate() {
+                            workers.push(
+                                thread::Builder::new()
+                                    .name(format!("flare-kernel-preload-{rank_idx}"))
+                                    .spawn_scoped(inner, move || {
+                                        super::PreloadedKernels::load(files, core, skip_module)
+                                    })
+                                    .map_err(|e| invalid(format!("start kernel preloader: {e}")))?,
+                            );
+                        }
+                        let mut out = Vec::with_capacity(workers.len());
+                        for worker in workers {
+                            out.push(
+                                worker
+                                    .join()
+                                    .map_err(|_| invalid("kernel preloader panicked"))??,
+                            );
+                        }
+                        Ok(out)
+                    })
+                });
+            let load_res = self.parallel(cores, files, operation);
+            let preload_res = match kernel_preloader {
+                Ok(handle) => handle
+                    .join()
+                    .map_err(|_| invalid("kernel preloader coordinator panicked"))
+                    .and_then(|res| res),
+                Err(e) => Err(invalid(format!("start kernel preloader: {e}"))),
+            };
+            (load_res, preload_res)
+        });
+        load_res?;
+        preload_res
     }
 
     pub fn manifests(&self) -> Result<Vec<ExecutionManifest>> {

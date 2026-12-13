@@ -1499,6 +1499,17 @@ def main():
             check_mutations(
                 cargo,
                 ROOT / "helios/src/execution/parallel/wire.rs",
+                "execution::parallel::tests::wire_timing_rejects_unknown_flags_above_three",
+                [
+                    ("wire timing accepts unknown flags > 3",
+                     "    if present > 1 || flags > 3 || (present == 0 && gpu_ns != 0) {",
+                     "    if present > 1 || (present == 0 && gpu_ns != 0) {",
+                     "wire timing must reject unknown flags > 3"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/parallel/wire.rs",
                 "execution::parallel::tests::wire_prepare_rejects_cleared_page_outside_cache_capacity",
                 [
                     ("wire prepare accepts cleared page outside cache capacity",
@@ -1540,6 +1551,21 @@ def main():
             check_mutations(
                 cargo,
                 ROOT / "helios/src/execution/threaded.rs",
+                "execution::threaded::coordinator_tests::prewarm_lazy_graph_skips_while_peer_outstanding_on_async_transfer_core",
+                [
+                    ("threaded prewarm ignores coordinator outstanding on AsyncTransfer core",
+                     "        if self.local.manifest().has_async_transfers() && self.outstanding() > 0 {\n"
+                     "            return Ok(false);\n"
+                     "        }",
+                     "        if false {\n"
+                     "            return Ok(false);\n"
+                     "        }",
+                     "rank lazy graph prewarm state differs"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/threaded.rs",
                 "execution::threaded::coordinator_tests::zero_local_and_peer_caches_validates_enqueues_and_syncs_all_peers",
                 [
                     ("ThreadedCoordinator peer_zeros enqueue skipped",
@@ -1556,6 +1582,31 @@ def main():
                      "    }",
                      "    let _ = peers;",
                      "assertion `left == right` failed"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/threaded.rs",
+                "execution::threaded::coordinator_tests::prewarm_and_idle_evict_fail_hard_when_peer_returns_false",
+                [
+                    ("rank_loop silently acks peer Ok(false) on lockstep lazy prewarm",
+                     "                            if warmed {\n"
+                     "                                Ok(())\n"
+                     "                            } else {\n"
+                     "                                Err(invalid(\"rank lazy graph prewarm state differs\"))\n"
+                     "                            }",
+                     "                            let _ = warmed;\n"
+                     "                            Ok(())",
+                     "peer Ok(false) on lockstep prewarm must fail hard"),
+                    ("rank_loop silently acks peer Ok(false) on lockstep idle evict",
+                     "                        if evicted {\n"
+                     "                            Ok(())\n"
+                     "                        } else {\n"
+                     "                            Err(invalid(\"rank idle lazy prefill eviction state differs\"))\n"
+                     "                        }",
+                     "                        let _ = evicted;\n"
+                     "                        Ok(())",
+                     "peer Ok(false) on lockstep idle eviction must fail hard"),
                 ],
             )
             check_mutations(
@@ -1582,6 +1633,17 @@ def main():
                      "                }",
                      "                Ok((ZEROED_KV_PAGES, _)) if false => continue,",
                      "expected rank message 7, received 25"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::submit_blocks_non_pipelining_graphs_when_peer_still_running_with_grammar_false",
+                [
+                    ("ParallelCoordinator::submit weakens non-pipelining barrier check",
+                     "                .is_none_or(|g| !g.can_pipeline());",
+                     "                .is_none_or(|g| g.kind.requires_empty_queue());",
+                     "must not submit with grammar=false while peer rank 1 is busy"),
                 ],
             )
             check_mutations(

@@ -525,10 +525,22 @@ pools reserve full virtual extents in the upper half of each rank's 1 TiB
 reservation (fixed resources occupy the lower half) and store no payload. For
 shared peer caches, Helios maps the owning rank's physical prefix and grants
 readers access; peer records allocate no storage. After fixed resources,
-kernels, and selected graphs load and upload, Helios leaves 64 MiB for driver
-overhead plus optional `reserve_bytes` (default `0`), taking the minimum
-remaining budget across ranks (Linux `MemAvailable` capped by CUDA device total
-on integrated GPUs; CUDA free device memory on discrete GPUs). Dedicated rows
+kernels, and selected graphs load and upload, Helios leaves 64 MiB
+(`HEADROOM_BYTES`) for driver overhead plus optional `reserve_bytes` (default
+`0`), and automatically deducts a non-tunable lazy-graph VRAM safety
+reservation per rank (`NativeResources::lazy_graph_reserve_bytes`, summed
+across integrated ranks on unified-DRAM GPUs) before sizing the KV cache,
+taking the minimum remaining budget across ranks (Linux `MemAvailable` capped
+by CUDA device total on integrated GPUs; CUDA free device memory on discrete
+GPUs). For deferred prefill/vision graphs, Helios reserves
+`min(top_nodes * 2,560 B + active_slots * 1 MiB + 6 MiB, active_slots * 9 MiB, 256 MiB)`
+(`DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB = 9` MiB/slot over up to 16 active slots,
+144 MiB default ceiling); for deferred speculative graphs, Helios reserves
+`min(top_nodes * 3,072 B + active_slots * 1.25 MiB + 8 MiB, active_slots * 4 MiB, 256 MiB)`
+(`DEFAULT_LAZY_SPEC_SLOT_CAP_MIB = 4` MiB/slot over 10 or 24 active slots,
+96 MiB default ceiling)—up to 240 MiB/rank combined under default slot counts—because a cold
+`cuGraphInstantiateWithFlags` OOM at serving time is fatal and poisons the
+executor rather than shrinking KV capacity. Dedicated rows
 comprise null row `0` plus `selected_concurrency * execution_rows_per_request`.
 When `row_bytes >= 2 * alignment`, Helios aliases the `floor(row_bytes /
 alignment)` leading full granules of null row `0` onto one shared zeroed
