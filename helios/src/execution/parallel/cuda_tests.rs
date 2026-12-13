@@ -179,7 +179,7 @@ fn four_cuda_ranks_over_tcp_measure_active_pipelined_and_idle_handoff() {
         // Warmup 20 rounds.
         for i in 0..20usize {
             let fence = executor
-                .submit(0, &borrowed(&owned_pair[i & 1]), false)
+                .submit(0, &borrowed(&owned_pair[i & 1]), &[], false)
                 .unwrap()
                 .unwrap();
             loop {
@@ -201,7 +201,7 @@ fn four_cuda_ranks_over_tcp_measure_active_pipelined_and_idle_handoff() {
         for i in 0..200usize {
             let t0 = Instant::now();
             let fence = executor
-                .submit(0, &borrowed(&owned_pair[i & 1]), false)
+                .submit(0, &borrowed(&owned_pair[i & 1]), &[], false)
                 .unwrap()
                 .unwrap();
             loop {
@@ -222,7 +222,7 @@ fn four_cuda_ranks_over_tcp_measure_active_pipelined_and_idle_handoff() {
         for pair in 0..100usize {
             let t1 = Instant::now();
             let f1 = executor
-                .submit(0, &borrowed(&owned_pair[pair & 1]), false)
+                .submit(0, &borrowed(&owned_pair[pair & 1]), &[], false)
                 .unwrap()
                 .unwrap();
             let mut completed_first = false;
@@ -240,7 +240,7 @@ fn four_cuda_ranks_over_tcp_measure_active_pipelined_and_idle_handoff() {
             }
             let t2 = Instant::now();
             let f2 = executor
-                .submit(0, &borrowed(&owned_pair[(pair + 1) & 1]), false)
+                .submit(0, &borrowed(&owned_pair[(pair + 1) & 1]), &[], false)
                 .unwrap()
                 .unwrap();
             if !completed_first {
@@ -248,7 +248,7 @@ fn four_cuda_ranks_over_tcp_measure_active_pipelined_and_idle_handoff() {
                 assert_eq!(executor.outstanding(), 2);
                 assert!(
                     executor
-                        .submit(0, &borrowed(&owned_pair[(pair + 1) & 1]), false)
+                        .submit(0, &borrowed(&owned_pair[(pair + 1) & 1]), &[], false)
                         .unwrap()
                         .is_none()
                 );
@@ -283,7 +283,7 @@ fn four_cuda_ranks_over_tcp_measure_active_pipelined_and_idle_handoff() {
         for i in 0..20usize {
             let t0 = Instant::now();
             let fence = executor
-                .submit(0, &borrowed(&owned_pair[i & 1]), false)
+                .submit(0, &borrowed(&owned_pair[i & 1]), &[], false)
                 .unwrap()
                 .unwrap();
             loop {

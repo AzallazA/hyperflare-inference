@@ -351,7 +351,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 11);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 12);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -364,7 +364,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
                             buffer: "tokens", offset: 8 + index * 80 * 1024 * 1024 / parts, bytes,
                         }).collect();
                     let mut packets = 0;
-                    wire::prepare_into(&mut Vec::new(), &manifest, Fence(7), 0, true, true, &uploads, |tag, data| {
+                    wire::prepare_into(&mut Vec::new(), &manifest, Fence(7), 0, true, true, &uploads, &[], |tag, data| {
                         assert!(data.len() <= 64 * 1024 * 1024);
                         assert_eq!(tag, if packets == 0 { PREPARE_MORE } else { PREPARE });
                         packets += 1;
@@ -374,8 +374,9 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
                     sender.send(DRAIN, &[]).unwrap();
                 });
                 let (tag, packet) = receiver.wait(false).unwrap();
-                let (fence, graph, requires_empty_queue, blocks_following, owned) =
+                let (fence, graph, requires_empty_queue, blocks_following, owned, cleared) =
                     receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
+                assert!(cleared.is_empty());
                 assert_eq!(
                     (fence, graph, requires_empty_queue, blocks_following),
                     (Fence(7), 0, true, true)
@@ -409,13 +410,14 @@ fn small_prepare_preserves_one_packet_and_upload_extents() {
     let (sender, receiver) = crate::execution::rank_stream::test_pair().unwrap();
     let mut sender = Channel::new(sender).unwrap();
     let mut receiver = Channel::new(receiver).unwrap();
-    wire::prepare_into(&mut Vec::new(), &manifest, Fence(3), 0, false, false, &input, |tag, data| {
+    wire::prepare_into(&mut Vec::new(), &manifest, Fence(3), 0, false, false, &input, &[], |tag, data| {
         assert_eq!(tag, PREPARE);
         sender.send(tag, data)
     }).unwrap();
     let (tag, packet) = receiver.wait(false).unwrap();
-    let (fence, graph, requires_empty_queue, blocks_following, owned) =
+    let (fence, graph, requires_empty_queue, blocks_following, owned, cleared) =
         receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
+    assert!(cleared.is_empty());
     assert_eq!(
         (fence, graph, requires_empty_queue, blocks_following),
         (Fence(3), 0, false, false)
@@ -450,6 +452,7 @@ fn prepare_step_flags_roundtrip_all_combinations() {
             req_empty,
             blocks_following,
             &[],
+            &[],
             |tag, data| {
                 assert_eq!(tag, PREPARE);
                 sender.send(tag, data)
@@ -457,13 +460,14 @@ fn prepare_step_flags_roundtrip_all_combinations() {
         )
         .unwrap();
         let (tag, bytes) = receiver.wait(false).unwrap();
-        let (got_fence, got_graph, got_req_empty, got_blocks, owned) =
+        let (got_fence, got_graph, got_req_empty, got_blocks, owned, cleared) =
             receive_prepare(&mut receiver, &manifest, tag, bytes).unwrap();
         assert_eq!(
             (got_fence, got_graph, got_req_empty, got_blocks),
             (fence, 0, req_empty, blocks_following)
         );
         assert!(owned.is_empty());
+        assert!(cleared.is_empty());
     }
 }
 
@@ -635,6 +639,60 @@ fn rank_timing_rejects_truncation_and_preserves_zero_duration() {
 }
 
 #[test]
+fn wire_prepare_rejects_cleared_page_outside_cache_capacity() {
+    let mut m = super::super::tests::manifest();
+    let mut cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
+    cache.page_capacity = 4;
+    m.cache = Some(cache);
+    let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+    let mut sender = Channel::new(root_stream).unwrap();
+    let mut receiver = Channel::new(peer_stream).unwrap();
+
+    // Valid cleared pages round-trip in order.
+    let valid_pages = [PageId(3), PageId(0), PageId(2)];
+    wire::prepare_into(
+        &mut Vec::new(),
+        &m,
+        Fence(1),
+        0,
+        false,
+        false,
+        &[],
+        &valid_pages,
+        |tag, bytes| sender.send(tag, bytes),
+    )
+    .unwrap();
+    let (tag, bytes) = receiver.wait(false).unwrap();
+    let (fence, graph, requires_empty_queue, blocks_following, owned, cleared) =
+        receive_prepare(&mut receiver, &m, tag, bytes).unwrap();
+    assert_eq!(
+        (fence, graph, requires_empty_queue, blocks_following),
+        (Fence(1), 0, false, false)
+    );
+    assert!(owned.is_empty());
+    assert_eq!(cleared, valid_pages);
+
+    // Cleared page id >= cache.page_capacity must be rejected.
+    wire::prepare_into(
+        &mut Vec::new(),
+        &m,
+        Fence(2),
+        0,
+        false,
+        false,
+        &[],
+        &[PageId(4)],
+        |tag, bytes| sender.send(tag, bytes),
+    )
+    .unwrap();
+    let (tag, bytes) = receiver.wait(false).unwrap();
+    assert!(
+        receive_prepare(&mut receiver, &m, tag, bytes).is_err(),
+        "receive_prepare must reject cleared page id >= cache page_capacity"
+    );
+}
+
+#[test]
 fn rank_completion_requires_every_record() {
     let root = completed(1);
     let mut peer = completed(1);
@@ -720,7 +778,7 @@ fn logprob_uploads_budget_count_and_prefix_wire_bytes_separately() {
     let manifest = super::super::tests::with_logprobs(crate::execution::MAX_LOGPROB_TOKEN_IDS);
     let measure = |uploads: &[Upload<'_>]| {
         let mut size = 0;
-        wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, uploads, |_, bytes| {
+        wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, uploads, &[], |_, bytes| {
             size += bytes.len();
             Ok(())
         })
@@ -764,7 +822,7 @@ fn two_frame_window_retains_preparing_and_unconsumed_completions() {
     let mut manifest = crate::execution::tests::manifest();
     manifest.graphs[0].kind = crate::execution::GraphKind::Decode;
     let frame = |sequence| Pending {
-        fence: Fence(sequence), graph: 0, requires_empty_queue: false, blocks_following: false, uploads: Vec::new(),
+        fence: Fence(sequence), graph: 0, requires_empty_queue: false, blocks_following: false, uploads: Vec::new(), cleared_pages: Vec::new(),
         dispatched: Instant::now(), committed: false, queued: sequence > 1,
         ready: vec![false; 3], completions: (0..4).map(|_| None).collect(),
     };
@@ -980,7 +1038,7 @@ fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
         receive_prepare(&mut rx, &rx_manifest, tag, bytes).unwrap()
     });
     let mut packet_count = 0usize;
-    wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &uploads, |tag, packet| {
+    wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &uploads, &[], |tag, packet| {
         packet_count += 1;
         tx.send(tag, packet)
     })
@@ -990,7 +1048,8 @@ fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
         "test must split uploads across multiple prepare packets"
     );
 
-    let (fence, graph, requires_empty_queue, blocks_following, received) = receiver.join().unwrap();
+    let (fence, graph, requires_empty_queue, blocks_following, received, cleared) = receiver.join().unwrap();
+    assert!(cleared.is_empty());
     assert_eq!(
         (fence, graph, requires_empty_queue, blocks_following),
         (Fence(1), 0, false, false)
@@ -1238,6 +1297,7 @@ mod coordinator_tests {
             &mut self,
             graph: usize,
             _uploads: &[Upload<'_>],
+            _cleared_pages: &[PageId],
             requires_empty_queue: bool,
             blocks_following: bool,
         ) -> Result<Option<Fence>> {
@@ -1256,6 +1316,7 @@ mod coordinator_tests {
             &mut self,
             graph: usize,
             _uploads: &[Upload<'_>],
+            _cleared_pages: &[PageId],
             requires_empty_queue: bool,
             blocks_following: bool,
         ) -> Result<Option<Fence>> {
@@ -1281,6 +1342,9 @@ mod coordinator_tests {
             self.in_flight.push_back((fence, graph, blocks_following));
             self.trace.submitted.lock().unwrap().push(fence);
             Ok(Some(fence))
+        }
+        fn zero_kv_pages(&mut self, _pages: &[u32]) -> Result<()> {
+            Ok(())
         }
         fn poll(&mut self) -> Result<Option<FrameCompletion>> {
             let Some(&(fence, graph, _)) = self.in_flight.front() else {
@@ -1384,12 +1448,14 @@ mod coordinator_tests {
             &mut self,
             graph: usize,
             uploads: &[Upload<'_>],
+            cleared_pages: &[PageId],
             requires_empty_queue: bool,
             blocks_following: bool,
         ) -> Result<Option<Fence>> {
             self.inner.validate_submission_step(
                 graph,
                 uploads,
+                cleared_pages,
                 requires_empty_queue,
                 blocks_following,
             )
@@ -1398,11 +1464,20 @@ mod coordinator_tests {
             &mut self,
             graph: usize,
             uploads: &[Upload<'_>],
+            cleared_pages: &[PageId],
             requires_empty_queue: bool,
             blocks_following: bool,
         ) -> Result<Option<Fence>> {
-            self.inner
-                .submit_step(graph, uploads, requires_empty_queue, blocks_following)
+            self.inner.submit_step(
+                graph,
+                uploads,
+                cleared_pages,
+                requires_empty_queue,
+                blocks_following,
+            )
+        }
+        fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+            self.inner.zero_kv_pages(pages)
         }
         fn poll(&mut self) -> Result<Option<FrameCompletion>> {
             self.inner.poll()
@@ -1518,7 +1593,7 @@ mod coordinator_tests {
         coord.watchdog = Some(watchdog);
 
         // Submit frame 1, drive READY -> COMMIT -> barrier-synchronized submit on all 3 ranks.
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[0].committed {
             assert!(coord.poll().unwrap().is_none());
@@ -1526,7 +1601,7 @@ mod coordinator_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         // Pipeline frame 2 while frame 1 is still in flight.
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(2)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[1].committed {
             assert!(coord.poll().unwrap().is_none());
@@ -1580,7 +1655,7 @@ mod coordinator_tests {
 
         let mut coord = test_coordinator(local, [root1, root2]);
 
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let err = poll_until(&mut coord, Duration::from_secs(5))
             .expect_err("disagreeing rank 2 record must poison coordinator");
         assert!(err.to_string().contains("rank 2:"), "unexpected error: {err}");
@@ -1662,7 +1737,7 @@ mod coordinator_tests {
 
         let mut coord = test_coordinator(local, [root1]);
 
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[0].committed {
             assert!(coord.poll().unwrap().is_none());
@@ -1772,7 +1847,7 @@ mod coordinator_tests {
         assert!(coord_wd_rx.try_recv().is_err(), "idle coordinator watchdog must not fire");
 
         // Submit frame 1 -> peer commits and wedges inside park().
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[0].committed {
             assert!(coord.poll().unwrap().is_none());
@@ -1853,7 +1928,7 @@ mod coordinator_tests {
         assert_eq!(*peer1_trace.migrated.lock().unwrap(), vec![batch.clone()]);
 
         // Rejects migration while a frame is in flight without poisoning.
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let err = coord.migrate_kv_pages(&batch).unwrap_err();
         assert!(err.to_string().contains("frames are outstanding"), "{err}");
         release.store(1, Ordering::Release);
@@ -1990,14 +2065,14 @@ mod coordinator_tests {
         let mut coord = test_coordinator(local, [root1, root2]);
 
         // Pipeline 2 frames so both slots are in flight.
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[0].committed {
             assert!(coord.poll().unwrap().is_none());
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(2)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[1].committed {
             assert!(coord.poll().unwrap().is_none());
@@ -2015,7 +2090,7 @@ mod coordinator_tests {
         // Backpressure holds new submissions until frame 2 drains; no rollover yet.
         assert!(coord.reset_pending);
         assert!(!coord.can_submit(false));
-        assert_eq!(coord.submit(0, &[], false).unwrap(), None);
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), None);
         assert!(events.lock().unwrap().is_empty());
 
         // Frame 2 finishes and returns its completion before rollover runs so a rollover
@@ -2052,7 +2127,7 @@ mod coordinator_tests {
         }
 
         // Normal submissions resume cleanly after rollover.
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(3)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(3)));
         release.store(3, Ordering::Release);
         let c3 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
         assert_eq!(c3.fence, Fence(3));
@@ -2102,7 +2177,7 @@ mod coordinator_tests {
         let mut coord = test_coordinator(local, [root1]);
 
         assert!(coord.can_submit(false));
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let c1 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
         assert_eq!(c1.fence, Fence(1));
 
@@ -2153,7 +2228,7 @@ mod coordinator_tests {
         let mut coord = test_coordinator(local, [root1, root2]);
 
         let err = coord
-            .submit(0, &[], false)
+            .submit(0, &[], &[], false)
             .expect_err("peer 1 pause failure must fail and poison coordinator");
         assert!(
             err.to_string().contains("injected peer 1 pause drain failure"),
@@ -2165,7 +2240,7 @@ mod coordinator_tests {
             0,
             "RESET_ROCE must never run when PAUSE_ROCE fails"
         );
-        assert!(coord.submit(0, &[], false).is_err());
+        assert!(coord.submit(0, &[], &[], false).is_err());
         assert!(coord.poll().is_err());
 
         let shutdown = coord.close();
@@ -2212,7 +2287,7 @@ mod coordinator_tests {
         let mut coord = test_coordinator(local, [root1, root2]);
 
         let err = coord
-            .submit(0, &[], false)
+            .submit(0, &[], &[], false)
             .expect_err("peer 2 reset failure must fail and poison coordinator");
         assert!(
             err.to_string().contains("injected peer 2 counters memset failure"),
@@ -2264,14 +2339,14 @@ mod coordinator_tests {
 
         // Pipeline 2 frames, trip rollover on frame 1 so `reset_pending` is armed with frame 2
         // still in flight, then close().
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[0].committed {
             assert!(coord.poll().unwrap().is_none());
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(2)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[1].committed {
             assert!(coord.poll().unwrap().is_none());
@@ -2332,7 +2407,7 @@ mod coordinator_tests {
 
             let mut coord = test_coordinator(local, [root1, root2]);
 
-            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
             rollover_flag.store(true, Ordering::Release);
             release.store(1, Ordering::Release);
 
@@ -2357,7 +2432,7 @@ mod coordinator_tests {
                 assert_eq!(reset_count.load(Ordering::Relaxed), 0);
             }
             assert!(coord.poll().is_err());
-            assert!(coord.submit(0, &[], false).is_err());
+            assert!(coord.submit(0, &[], &[], false).is_err());
 
             let shutdown = coord.close();
             assert!(!shutdown.drained);
@@ -2406,7 +2481,7 @@ mod coordinator_tests {
         // Rank 0 broadcasts PAUSE_ROCE, then fails locally; peers have replied PAUSED_ROCE and
         // are waiting in serve_rank_loop with roce_paused == true.
         let err = coord
-            .submit(0, &[], false)
+            .submit(0, &[], &[], false)
             .expect_err("local rank 0 pause failure must fail closed");
         assert!(err.to_string().contains("local rank 0 pause failed"), "{err}");
         assert!(coord.poison.is_some());
@@ -2467,6 +2542,7 @@ mod coordinator_tests {
             (SLEEP, vec![SLEEP_OP_VALIDATE, 1], SLEPT),
             (WAKE, vec![], WOKEN),
             (MIGRATE_KV, encode_page_pairs(&[]), MIGRATED_KV),
+            (ZERO_KV_PAGES, wire::encode_page_ids(&[]).unwrap(), ZEROED_KV_PAGES),
         ] {
             let (peer, _trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
             let (root, sock) = crate::execution::rank_stream::test_pair().unwrap();
@@ -2479,6 +2555,28 @@ mod coordinator_tests {
             assert!(err.contains("RoCE collectives are paused"), "tag {bad_tag}: {err}");
             assert!(!handle.join().unwrap().drained);
         }
+    }
+
+    #[test]
+    fn page_id_wire_helpers_round_trip_and_reject_malformed_packets() {
+        assert_eq!(
+            wire::decode_page_ids(&wire::encode_page_ids(&[]).unwrap()).unwrap(),
+            Vec::<u32>::new()
+        );
+        let pages = [7u32, 6, 5, 4, u32::MAX];
+        let encoded = wire::encode_page_ids(&pages).unwrap();
+        assert_eq!(wire::decode_page_ids(&encoded).unwrap(), pages);
+        // Truncated packet fails.
+        assert!(wire::decode_page_ids(&encoded[..encoded.len() - 1]).is_err());
+        // Trailing bytes fail.
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(wire::decode_page_ids(&trailing).is_err());
+        // Out-of-u32-range value fails.
+        let mut overflow = Vec::new();
+        number(&mut overflow, 1);
+        overflow.extend_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
+        assert!(wire::decode_page_ids(&overflow).is_err());
     }
 }
 
@@ -2577,6 +2675,7 @@ mod handoff_perf_tests {
             &mut self,
             graph: usize,
             _uploads: &[Upload<'_>],
+            _cleared_pages: &[PageId],
             requires_empty_queue: bool,
             blocks_following: bool,
         ) -> Result<Option<Fence>> {
@@ -2596,12 +2695,14 @@ mod handoff_perf_tests {
             &mut self,
             graph: usize,
             uploads: &[Upload<'_>],
+            cleared_pages: &[PageId],
             requires_empty_queue: bool,
             blocks_following: bool,
         ) -> Result<Option<Fence>> {
             let Some(fence) = self.validate_submission_step(
                 graph,
                 uploads,
+                cleared_pages,
                 requires_empty_queue,
                 blocks_following,
             )?
@@ -2627,6 +2728,10 @@ mod handoff_perf_tests {
                 ready_at: start + self.frame_duration,
             });
             Ok(Some(fence))
+        }
+
+        fn zero_kv_pages(&mut self, _pages: &[u32]) -> Result<()> {
+            Ok(())
         }
 
         fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -2892,7 +2997,7 @@ mod handoff_perf_tests {
             }];
 
             for _ in 0..15 {
-                let fence = coord.submit(0, &uploads, false).unwrap().unwrap();
+                let fence = coord.submit(0, &uploads, &[], false).unwrap().unwrap();
                 loop {
                     if let Some(done) = coord.poll().unwrap() {
                         assert_eq!(done.fence, fence);
@@ -2907,7 +3012,7 @@ mod handoff_perf_tests {
             }
 
             for _ in 0..10 {
-                let f1 = coord.submit(0, &uploads, false).unwrap().unwrap();
+                let f1 = coord.submit(0, &uploads, &[], false).unwrap().unwrap();
                 let mut completed_first = false;
                 while !coord.can_submit(false) {
                     if let Some(done) = coord.poll().unwrap() {
@@ -2920,10 +3025,10 @@ mod handoff_perf_tests {
                         std::thread::yield_now();
                     }
                 }
-                let f2 = coord.submit(0, &uploads, false).unwrap().unwrap();
+                let f2 = coord.submit(0, &uploads, &[], false).unwrap().unwrap();
                 if !completed_first {
                     assert_eq!(coord.outstanding(), 2);
-                    assert!(coord.submit(0, &uploads, false).unwrap().is_none());
+                    assert!(coord.submit(0, &uploads, &[], false).unwrap().is_none());
                 }
                 let expected_fences: &[Fence] = if completed_first { &[f2] } else { &[f1, f2] };
                 for &expected in expected_fences {
@@ -2941,7 +3046,7 @@ mod handoff_perf_tests {
             }
 
             std::thread::sleep(Duration::from_millis(20));
-            let fence = coord.submit(0, &uploads, false).unwrap().unwrap();
+            let fence = coord.submit(0, &uploads, &[], false).unwrap().unwrap();
             loop {
                 if let Some(done) = coord.poll().unwrap() {
                     assert_eq!(done.fence, fence);
@@ -3003,7 +3108,7 @@ mod handoff_perf_tests {
         }];
 
         // Submit frame 1; release_gate == false guarantees frame 1 stays in-flight deterministically.
-        let f1 = coord.submit(0, &uploads, false).unwrap().unwrap();
+        let f1 = coord.submit(0, &uploads, &[], false).unwrap().unwrap();
         while !coord.can_submit(false) {
             assert!(coord.poll().unwrap().is_none());
             if !coord.park() {
@@ -3015,7 +3120,7 @@ mod handoff_perf_tests {
 
         // Submit pipelined frame 2; peer must wake immediately on socket POLLIN and commit frame 2
         // BEFORE release_gate is opened.
-        let f2 = coord.submit(0, &uploads, false).unwrap().unwrap();
+        let f2 = coord.submit(0, &uploads, &[], false).unwrap().unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !coord.pending.get(1).is_some_and(|frame| frame.committed) {
             assert!(Instant::now() < deadline, "pipelined frame 2 did not commit");
@@ -3081,7 +3186,7 @@ mod handoff_perf_tests {
         let wall_start = Instant::now();
         let coord_cpu_start = current_thread_cpu_ns();
         for _ in 0..15 {
-            let fence = coord.submit(0, &uploads, false).unwrap().unwrap();
+            let fence = coord.submit(0, &uploads, &[], false).unwrap().unwrap();
             loop {
                 if let Some(done) = coord.poll().unwrap() {
                     assert_eq!(done.fence, fence);
@@ -3149,7 +3254,7 @@ mod handoff_perf_tests {
             offset: 0,
             bytes: &step_bytes,
         }];
-        wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &uploads, |tag, data| {
+        wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &uploads, &[], |tag, data| {
             chan.send(tag, data)
         })
         .unwrap();
@@ -3197,7 +3302,7 @@ mod handoff_perf_tests {
             offset: 0,
             bytes: &step_bytes,
         }];
-        let _fence = coord.submit(0, &uploads, false).unwrap().unwrap();
+        let _fence = coord.submit(0, &uploads, &[], false).unwrap().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let err = loop {
             assert!(Instant::now() < deadline, "coordinator did not observe peer fault");

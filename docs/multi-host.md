@@ -27,7 +27,9 @@ peer permissions across all ranks before resuming graph execution. When idle, ra
 coordinates online two-tier KV page migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV`
 (`19`), and between-frame RoCE sequence rollover for 32-bit sequence cores (proxy ABIs 9, 10,
 11, and 14) over `PAUSE_ROCE` (`20`), `PAUSED_ROCE` (`21`), `RESET_ROCE` (`22`), and
-`RESUMED_ROCE` (`23`).
+`RESUMED_ROCE` (`23`). Rank zero also coordinates explicit reclaimed KV page zeroing before
+host prefix restores over `ZERO_KV_PAGES` (`24`) and `ZEROED_KV_PAGES` (`25`), and appends
+in-stream `cleared_pages` to terminal `PREPARE` packets.
 
 ## Requirements
 
