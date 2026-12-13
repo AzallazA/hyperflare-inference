@@ -518,3 +518,55 @@ pub fn select_shape_with_drafts(
     }
     Ok(index)
 }
+
+/// Long-context variant marker: a single-request `Prefill` or `TerminalPrefill` graph named
+/// `<base>-split-ctx<tokens>` is a long-context variant of the graph named `<base>`: same kind,
+/// shape, and uploads, with a different kernel plan (such as a row-split indexer).
+pub const CONTEXT_VARIANT_MARK: &str = "-split-ctx";
+
+/// `(base name, minimum start position)` of a context variant graph name, else `None`.
+pub fn context_variant(name: &str) -> Option<(&str, u64)> {
+    let (base, tail) = name.rsplit_once(CONTEXT_VARIANT_MARK)?;
+    if base.is_empty() || tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    tail.parse::<u64>()
+        .ok()
+        .filter(|&min| min > 0)
+        .map(|min| (base, min))
+}
+
+/// True for a context variant graph name (see [`CONTEXT_VARIANT_MARK`]).
+pub fn is_context_variant(name: &str) -> bool {
+    context_variant(name).is_some()
+}
+
+#[cfg(test)]
+mod context_variant_tests {
+    use super::*;
+
+    #[test]
+    fn context_variant_names_parse_strictly() {
+        assert_eq!(
+            context_variant("prefill4096-split-ctx32768"),
+            Some(("prefill4096", 32768))
+        );
+        assert_eq!(
+            context_variant("terminal_prefill4096-no-mtp-split-ctx65536"),
+            Some(("terminal_prefill4096-no-mtp", 65536))
+        );
+        assert!(is_context_variant("prefill4096-split-ctx32768"));
+        for name in [
+            "prefill4096",
+            "prefill4096-no-mtp",
+            "prefill4096-split-ctx",
+            "prefill4096-split-ctx0",
+            "prefill4096-split-ctx12x",
+            "-split-ctx4096",
+            "prefill4096-split-ctx-5",
+        ] {
+            assert_eq!(context_variant(name), None, "{name}");
+            assert!(!is_context_variant(name), "{name}");
+        }
+    }
+}

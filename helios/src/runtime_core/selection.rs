@@ -399,9 +399,11 @@ impl LoadOptions {
                     }
                     || (kind == GraphKind::Speculative && graph.token_capacity > 1 && graph.packed_token_capacity > token_capacity)
                     || !names.insert(graph.name.clone())
+                    // A context variant (`<base>-split-ctx<N>`) shares its base's shape by
+                    // design; include its minimum start position in the uniqueness key.
                     || !variants.insert((graph.kind.clone(), graph.sampling_mode.clone(), graph.batch_capacity,
                         graph.token_capacity, graph.prefill_capacity, graph.packed_token_capacity, graph.draft_tokens, graph.draft_source, graph.speculation_enabled,
-                        output_key)) {
+                        output_key, crate::model::catalog::context_variant(&graph.name).map(|(_, min)| min))) {
                     return Err(invalid("invalid or duplicate serving graph variant"));
                 }
             }
@@ -3380,6 +3382,102 @@ mod tests {
                 "speculative omni selection dropped required graph kind {required_kind}"
             );
         }
+    }
+
+    #[test]
+    fn context_variant_min_context_disambiguates_serving_graph_uniqueness() {
+        let make_core = |extra_prefill_names: &[&str]| {
+            let mut core = host_wide_round_core();
+            let graphs = &mut core.execution.as_mut().unwrap().graphs;
+            let mut base_prefill = graphs
+                .iter()
+                .find(|g| g.kind == "decode" && g.batch_capacity == 1)
+                .unwrap()
+                .clone();
+            base_prefill.name = "prefill1024".into();
+            base_prefill.kind = "prefill".into();
+            base_prefill.batch_capacity = 1;
+            base_prefill.token_capacity = 1024;
+            base_prefill.packed_token_capacity = 0;
+            base_prefill.speculation_enabled = None;
+            base_prefill.draft_tokens = None;
+            base_prefill.verify_tokens = None;
+            base_prefill.draft_source = 0;
+            graphs.push(base_prefill.clone());
+            for &name in extra_prefill_names {
+                let mut variant = base_prefill.clone();
+                variant.name = name.into();
+                graphs.push(variant);
+            }
+            refresh_graph_resources(&mut core);
+            core
+        };
+        let make_cfg = || {
+            serde_json::json!({
+                "prefill_chunk_size": 1024,
+                "speculative_widths": [1, 8],
+                "speculative_token_capacity": 24
+            })
+        };
+
+        // Distinct `-split-ctx<N>` thresholds alongside the base shape are accepted.
+        let mut cores = [make_core(&[
+            "prefill1024-split-ctx32768",
+            "prefill1024-split-ctx262144",
+        ])];
+        let mut cfg = make_cfg();
+        LoadOptions {
+            mtp_draft_tokens: Some(0),
+            ..Default::default()
+        }
+        .select(&mut cores, &mut cfg)
+        .unwrap();
+        let kept: Vec<_> = cores[0]
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .filter(|g| g.kind == "prefill")
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                "prefill1024",
+                "prefill1024-split-ctx32768",
+                "prefill1024-split-ctx262144",
+            ]
+        );
+
+        // Two variants sharing the same shape and threshold are still rejected.
+        let mut dup_threshold = [make_core(&[
+            "prefill1024-split-ctx32768",
+            "prefill1024-alt-split-ctx32768",
+        ])];
+        let err = LoadOptions {
+            mtp_draft_tokens: Some(0),
+            ..Default::default()
+        }
+        .select(&mut dup_threshold, &mut make_cfg())
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid or duplicate serving graph variant"),
+            "{err}"
+        );
+
+        // Two non-variant prefill graphs with the same shape are still rejected.
+        let mut dup_base = [make_core(&["prefill1024-duplicate"])];
+        let err = LoadOptions {
+            mtp_draft_tokens: Some(0),
+            ..Default::default()
+        }
+        .select(&mut dup_base, &mut make_cfg())
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid or duplicate serving graph variant"),
+            "{err}"
+        );
     }
 
 }
