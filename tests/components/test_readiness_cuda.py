@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
 @torch.no_grad()
 def test_captured_wait_separates_readiness_from_graph_work_and_preserves_frames():
     frame = torch.zeros(1, dtype=torch.int32, device="cuda:0")
-    timings = ReadinessTimings.allocate(frame, 1)
+    timings = ReadinessTimings.allocate(frame, 1, enabled=True)
     flag = MappedHostAllocation((1,), torch.int32, frame.device)
     flag.host_view.zero_()
     compute, delivery = torch.cuda.Stream(), torch.cuda.Stream()
