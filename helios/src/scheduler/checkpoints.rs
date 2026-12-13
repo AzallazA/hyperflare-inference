@@ -609,9 +609,6 @@ impl<'a> IntervalPrefillPricer<'a> {
             let mut best: Option<(usize, u64, bool)> = None;
             let mut max_work = 0usize;
             for entry in self.catalog {
-                if self.has_terminal_catalog && cur_deferred && !entry.has_terminal {
-                    continue;
-                }
                 let mut through = start.saturating_add(entry.capacity).min(limit);
                 if let Some(span) = self
                     .prefill_spans
@@ -624,6 +621,16 @@ impl<'a> IntervalPrefillPricer<'a> {
                 if work == 0 {
                     continue;
                 }
+                let clears_deferred_full = !entry.has_terminal
+                    && entry.capacity > RequestScheduler::SUFFIX_REPLAY_WINDOW
+                    && work > RequestScheduler::SUFFIX_REPLAY_WINDOW;
+                if self.has_terminal_catalog
+                    && cur_deferred
+                    && !entry.has_terminal
+                    && !clears_deferred_full
+                {
+                    continue;
+                }
                 let is_terminal = entry.has_terminal
                     && (through >= limit
                         || (self.terminal_window > 0
@@ -633,6 +640,13 @@ impl<'a> IntervalPrefillPricer<'a> {
                 }
                 let adds_work = work > max_work;
                 max_work = max_work.max(work);
+                if is_terminal
+                    && !terminal_only
+                    && !adds_work
+                    && best.is_some_and(|(w, _, _)| w == work)
+                {
+                    continue;
+                }
                 let predictor = if is_terminal {
                     entry.terminal
                 } else {
@@ -648,13 +662,14 @@ impl<'a> IntervalPrefillPricer<'a> {
                     return None;
                 };
                 let nanos = predictor.predict(work, start as u64);
-                let next_deferred = if !self.has_terminal_catalog || is_terminal {
-                    false
-                } else if entry.has_terminal {
-                    true
-                } else {
-                    cur_deferred
-                };
+                let next_deferred =
+                    if !self.has_terminal_catalog || is_terminal || clears_deferred_full {
+                        false
+                    } else if entry.has_terminal {
+                        true
+                    } else {
+                        cur_deferred
+                    };
                 if cheaper(work, nanos, best.map(|(w, n, _)| (w, n))) {
                     best = Some((work, nanos, next_deferred));
                 }
@@ -1001,8 +1016,26 @@ impl RequestScheduler {
             .anchor_split_ns(start, end, anchor)
     }
 
+    /// Maximum trailing generation-prompt token count absorbed on single-token (`max_new_tokens <= 1`)
+    /// reasoning requests that never produce a multi-token reply worth resuming on a future turn.
+    const SINGLE_TOKEN_TAIL_MERGE_MAX_TOKENS: usize = 16;
+
+    pub(super) fn should_preserve_message_anchor(request: &LiveRequest) -> bool {
+        request.preserve_message_anchor && request.max_new_tokens > 1
+    }
+
+    fn skip_single_token_interior_anchor_split(request: &LiveRequest, raw_anchor: usize) -> bool {
+        request.preserve_message_anchor
+            && request.max_new_tokens <= 1
+            && raw_anchor < request.prompt_tokens
+            && request.prompt_tokens.saturating_sub(raw_anchor)
+                <= Self::SINGLE_TOKEN_TAIL_MERGE_MAX_TOKENS
+            && request.prefix_tokens != raw_anchor as u64
+    }
+
     fn budget_interior_anchor(&self, request: &LiveRequest) -> bool {
-        self.policy.checkpoint_extra_work_fraction == 0.0 || !request.preserve_message_anchor
+        self.policy.checkpoint_extra_work_fraction == 0.0
+            || !Self::should_preserve_message_anchor(request)
     }
 
     pub(super) fn request_anchor_endpoint(&self, request: &LiveRequest) -> Option<usize> {
@@ -1010,6 +1043,9 @@ impl RequestScheduler {
             return None;
         }
         let raw_anchor = request.checkpoint_anchor();
+        if Self::skip_single_token_interior_anchor_split(request, raw_anchor) {
+            return Some(request.prompt_tokens);
+        }
         if raw_anchor >= request.prompt_tokens
             || request.prefix_tokens == raw_anchor as u64
             || !self.budget_interior_anchor(request)
@@ -1149,7 +1185,10 @@ impl RequestScheduler {
         // retain best-effort interior anchors under nonzero fractions and fall
         // back to the zero-split prompt end under zero fraction.
         let (anchor, anchor_split_ns) = if raw_anchor < request.prompt_tokens {
-            if !self.budget_interior_anchor(request) {
+            if Self::skip_single_token_interior_anchor_split(request, raw_anchor) {
+                accounting.budgeted_anchor = Some((raw_anchor, request.prompt_tokens, request.prompt_tokens));
+                (request.prompt_tokens, 0)
+            } else if !self.budget_interior_anchor(request) {
                 accounting.budgeted_anchor = None;
                 (raw_anchor, 0)
             } else if raw_anchor > start {
@@ -1314,24 +1353,42 @@ impl RequestScheduler {
         (accounting, unknown, budget)
     }
 
-    pub(super) fn estimated_checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
-        let (accounting, _, _) = self.checkpoint_selection_cached(request, false);
+    fn next_checkpoint_cut(
+        &self,
+        request: &LiveRequest,
+        accounting: &CheckpointAccounting,
+    ) -> Option<usize> {
         let start = Self::prefill_cursor(request);
+        let rows = self.policy.prefill_merge_min_rows;
+        let min_end = if rows > 0 && start as u64 == request.prefix_tokens {
+            start.saturating_add(rows)
+        } else {
+            0
+        };
+        let kept = if self.policy.prefill_tail_merge
+            && !Self::should_preserve_message_anchor(request)
+        {
+            None
+        } else {
+            request.message_boundaries.last().copied()
+        };
         accounting
             .cuts
             .iter()
-            .find(|cut| cut.endpoint > start)
             .map(|cut| cut.endpoint)
+            .find(|&end| {
+                end > start && (end >= min_end || Some(end) == kept || end == request.prompt_tokens)
+            })
+    }
+
+    pub(super) fn estimated_checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
+        let (accounting, _, _) = self.checkpoint_selection_cached(request, false);
+        self.next_checkpoint_cut(request, &accounting)
     }
 
     pub(super) fn checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
         let (accounting, _, _) = self.checkpoint_selection(request);
-        let start = Self::prefill_cursor(request);
-        accounting
-            .cuts
-            .iter()
-            .find(|cut| cut.endpoint > start)
-            .map(|cut| cut.endpoint)
+        self.next_checkpoint_cut(request, &accounting)
     }
 
     pub(super) fn plan_checkpoints(&self, step: &ScheduledStep) -> Vec<CapturePlan> {
@@ -1363,8 +1420,13 @@ impl RequestScheduler {
                 .find(|cut| cut.role == RetentionRole::Anchor)
                 .map_or_else(|| request.checkpoint_anchor(), |cut| cut.endpoint);
             let end = lane.start_position as usize + lane.tokens;
-            let deferred_after =
-                (request.deferred_prefill || non_terminal) && kind != GraphKind::TerminalPrefill;
+            let deferred_after = (request.deferred_prefill || non_terminal)
+                && !self.completes_deferred_prefill_step(
+                    kind,
+                    step.batch_capacity,
+                    step.token_capacity,
+                    lane.tokens,
+                );
             let cut = accounting
                 .cuts
                 .iter()
@@ -1540,17 +1602,24 @@ impl RequestScheduler {
                 None
             };
             if destination.is_none() {
-                let mut quote = plan.quote.clone();
-                if cut.role == RetentionRole::Anchor {
+                let fresh_anchor = cut.role == RetentionRole::Anchor;
+                let quote = if fresh_anchor {
                     let rank = RetentionRank {
                         use_epoch: accounting.demand_epoch,
                         role: cut.role,
                         consumed_tokens: cut.endpoint as u64,
                     };
-                    quote = self.quote_snapshots(1, 0, rank);
-                }
+                    self.quote_snapshots(1, 0, rank)
+                } else {
+                    plan.quote.clone()
+                };
                 if let Some(quote) = quote {
-                    if let Some(mut rows) = self.apply_snapshot_quote(&quote)? {
+                    let rows = if fresh_anchor {
+                        Some(self.apply_fresh_snapshot_quote(&quote)?)
+                    } else {
+                        self.apply_snapshot_quote(&quote)?
+                    };
+                    if let Some(mut rows) = rows {
                         if plan.reserve_guard {
                             let guard = rows.remove(0);
                             self.request_mut(handle)?.anchor_guard = Some(guard);
@@ -1569,9 +1638,8 @@ impl RequestScheduler {
                     consumed_tokens: plan.anchor as u64,
                 };
                 if let Some(quote) = self.quote_snapshots(1, 0, rank) {
-                    if let Some(rows) = self.apply_snapshot_quote(&quote)? {
-                        self.request_mut(handle)?.anchor_guard = rows.first().copied();
-                    }
+                    let rows = self.apply_fresh_snapshot_quote(&quote)?;
+                    self.request_mut(handle)?.anchor_guard = rows.first().copied();
                 }
             }
             if let Some(snapshot) = destination {
@@ -1706,7 +1774,7 @@ impl RequestScheduler {
         let gain_ns = self.checkpoint_span_prefill_ns(request.prefix_tokens, request.consumed_tokens);
         let quote = self.quote_snapshots_with_budget(1, 0, rank, Some(gain_ns));
         let rows = match quote {
-            Some(quote) => self.apply_snapshot_quote(&quote)?,
+            Some(quote) => Some(self.apply_fresh_snapshot_quote(&quote)?),
             None => None,
         };
         let snapshot = rows.and_then(|rows| rows.first().copied());
@@ -2297,7 +2365,10 @@ mod tests {
         partial_scheduler
             .terminal_prefill_graphs(&term_caps)
             .unwrap();
-        assert_eq!(partial_scheduler.terminal_prefill_window(), partial_caps[0]);
+        assert_eq!(
+            partial_scheduler.terminal_prefill_window(),
+            partial_caps[0].min(RequestScheduler::SUFFIX_REPLAY_WINDOW)
+        );
         for &cap in &partial_caps {
             let full_0 = 2_000_000 + cap as u64 * 25_000;
             let quarter_0 = 2_000_000 + (cap / 4).max(1) as u64 * 25_000;
@@ -2435,8 +2506,9 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
+            let boundary = if refresh { 200 } else { 100 };
             let mut spec = super::super::tests::spec(prompt_tokens, 1);
-            spec.message_boundaries = vec![100, prompt_tokens];
+            spec.message_boundaries = vec![boundary, prompt_tokens];
             let handle = scheduler.admit(spec).unwrap();
             let records = |sequence: i64, consumed: usize| {
                 let output = consumed == prompt_tokens;
@@ -2478,7 +2550,7 @@ mod tests {
             assert_eq!(held.len(), 16);
             assert_eq!(scheduler.free_snapshots.len(), 0);
             let request = scheduler.request(handle).unwrap();
-            assert_eq!(scheduler.estimated_checkpoint_cut(request), Some(100));
+            assert_eq!(scheduler.estimated_checkpoint_cut(request), Some(boundary));
             assert_eq!(scheduler.checkpoint_cut(request), Some(prompt_tokens));
             let plan = scheduler.plan().unwrap();
             assert_eq!(plan.kind, GraphKind::Prefill);
@@ -5845,6 +5917,38 @@ mod tests {
     }
 
     #[test]
+    fn prefill_tail_merge_depends_solely_on_preserve_message_anchor() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 4);
+        linear_costs(&mut scheduler);
+        scheduler
+            .configure_policy(PolicyConfig {
+                prefill_tail_merge: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+
+        // With `preserve_message_anchor = false`, a tiny 64-token tail past message boundary
+        // 960 merges into the 1024-token chunk (`prefill_work = 1024`).
+        let mut mergeable = super::super::tests::spec(1024, 3);
+        mergeable.message_boundaries = vec![960];
+        mergeable.preserve_message_anchor = false;
+        let h_merge = scheduler.admit(mergeable).unwrap();
+        let req_merge = scheduler.request(h_merge).unwrap();
+        assert_eq!(scheduler.prefill_work_from(req_merge, 0, 1024, Some(960)), 1024);
+        scheduler.cancel(h_merge).unwrap();
+
+        // With `preserve_message_anchor = true`, the interior message anchor at 960 is
+        // never merged across (`prefill_work = 960`).
+        let mut preserved = super::super::tests::spec(1024, 3);
+        preserved.message_boundaries = vec![960];
+        preserved.preserve_message_anchor = true;
+        let h_pres = scheduler.admit(preserved).unwrap();
+        let req_pres = scheduler.request(h_pres).unwrap();
+        assert_eq!(scheduler.prefill_work_from(req_pres, 0, 1024, Some(960)), 960);
+        scheduler.cancel(h_pres).unwrap();
+    }
+
+    #[test]
     fn measured_snapshot_cost_retains_terminal_captures_after_long_decode_or_idle() {
         let mut scheduler = super::super::tests::scheduler(2, 128, 4);
         linear_costs(&mut scheduler);
@@ -6912,24 +7016,26 @@ mod tests {
 
     #[test]
     fn interval_prefill_fallback_preserves_deferred_state_on_partial_terminal_catalog() {
-        // Subcase A: `all_affine` with a partial terminal catalog (`prefill = [256, 512]`,
-        // `terminal = [512]`) where 512 is cheaper per token at pos=0 but crosses over to 256
+        // Subcase A: `all_affine` with a partial terminal catalog (`prefill = [128, 512]`,
+        // `terminal = [512]`) where 512 is cheaper per token at pos=0 but crosses over to 128
         // before pos=512 (`chunks == 0`), forcing the fallback loop at start=0. Taking non-terminal
-        // 512 must set `cur_deferred = true` so subsequent steps cannot select non-terminal 256.
+        // 512 must set `cur_deferred = true` so subsequent steps cannot select non-terminal 128
+        // (`128 <= SUFFIX_REPLAY_WINDOW`).
         let mut sched = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &[512]);
-        sched.prefill_graphs(&[256, 512]).unwrap();
+        sched.prefill_graphs(&[128, 512]).unwrap();
         sched
             .advance_to(sched.now_ns + sched.policy.estimate_ttl_ns + 1)
             .unwrap();
-        // 256: flat 100 ns/tok (25_600 ns at all depths).
-        observe_prefill(&mut sched, 256, 256, 0, 25_600);
-        observe_prefill(&mut sched, 256, 64, 0, 6_400);
-        observe_prefill(&mut sched, 256, 256, 4096, 25_600);
-        // 512: cheaper at pos=0 (46_080 ns = 90 ns/tok), steeper depth slope so it crosses 256
-        // around pos=256 (< 512), making `all_affine` yield `chunks == 0` at start=0.
+        // 128: flat 100 ns/tok (12_800 ns at all depths).
+        observe_prefill(&mut sched, 128, 128, 0, 12_800);
+        observe_prefill(&mut sched, 128, 64, 0, 6_400);
+        observe_prefill(&mut sched, 128, 128, 4096, 12_800);
+        // 512: cheaper at pos=0 (46_080 ns = 90 ns/tok), steeper depth slope across strata
+        // (pos=0 and pos=4096) so it crosses 128 around pos=256 (< 512), making `all_affine`
+        // yield `chunks == 0` at start=0.
         observe_prefill(&mut sched, 512, 512, 0, 46_080);
         observe_prefill(&mut sched, 512, 128, 0, 11_520);
-        observe_prefill(&mut sched, 512, 512, 1024, 46_080 + 20_480);
+        observe_prefill(&mut sched, 512, 512, 4096, 46_080 + 81_920);
         measure(&mut sched, GraphKind::TerminalPrefill, 512, 60_000);
 
         let catalog = sched.prefill_catalog_costs_for(false);
@@ -7202,7 +7308,7 @@ mod tests {
         let caps4 = [128usize, 256, 384, 512];
         let mut s3d = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &caps4);
         s3d.terminal_prefill_graphs(&[512]).unwrap();
-        assert_eq!(s3d.terminal_prefill_window(), 384);
+        assert_eq!(s3d.terminal_prefill_window(), RequestScheduler::SUFFIX_REPLAY_WINDOW);
         s3d.advance_to(s3d.now_ns + s3d.policy.estimate_ttl_ns + 1).unwrap();
         for &c in &caps4 {
             let full_0 = 2_000_000 + c as u64 * 25_000;

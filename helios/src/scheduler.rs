@@ -24,7 +24,9 @@ mod utility;
 pub use utility::ValueRate;
 #[cfg(feature = "server")]
 pub(crate) use cost::observed_duration_ns;
-pub use policy::{PolicyConfig, RequestAccounting};
+#[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+pub use cost::RetainedGraphCost;
+pub use policy::{PolicyConfig, RequestAccounting, TtftOrder};
 type PlanOrigin = refresh::PlanOrigin<cost::Key>;
 pub use sharing::{EvictedCheckpoint, NextAdmission};
 pub mod speculation;
@@ -115,6 +117,10 @@ impl SchedulerLimits {
     }
 }
 
+/// Maximum stranded final-step tail length (tokens) that triggers penultimate chunk balancing.
+const PREFILL_TAIL_BALANCE_MAX_TAIL: usize = 4096;
+/// Minimum `prefill_chunk_size` for tail balancing so small chunk sizes (<= 8192) stay untouched.
+const PREFILL_TAIL_BALANCE_MIN_CHUNK: usize = 12_288;
 /// Valid token capacities for one-lane `Prefill` / `TerminalPrefill` / `ScoredPrefill` graphs.
 #[allow(unused_imports)]
 pub(crate) use crate::execution::is_aligned_prefill_capacity;
@@ -210,7 +216,9 @@ pub struct RequestSpec {
     /// it finishes through its terminal checkpoint and the runtime readmits its history.
     pub growable_output: bool,
     /// Retain the last eligible interior message boundary as the conversation anchor
-    /// under nonzero `checkpoint_extra_work_fraction` instead of budgeting its split.
+    /// under nonzero `checkpoint_extra_work_fraction` instead of budgeting its split
+    /// (also guards against merging across the interior message anchor when
+    /// `prefill_tail_merge` is enabled).
     pub preserve_message_anchor: bool,
 }
 
@@ -671,6 +679,12 @@ struct TextSubmission {
     origin: PlanOrigin,
     timing: SubmittedTiming,
     cold_seed_prefill: bool,
+    /// Whether this in-flight `Prefill`/`TerminalPrefill`/`Snapshot` permits a strictly
+    /// slot-disjoint `Prefill`/`TerminalPrefill`/`Init`/`Snapshot` Frame 2 to pipeline behind it.
+    allows_disjoint_prefill_following: bool,
+    /// Whether this in-flight single-lane large-prompt `Init` permits its own slot's Chunk 0
+    /// (`start_position == 0`) `Prefill`/`TerminalPrefill` Frame 2 to pipeline behind it.
+    allows_init_prefill_following: bool,
 }
 
 enum SubmissionPayload {
@@ -847,6 +861,7 @@ pub struct RequestScheduler {
     page_holds_row_bytes: Vec<bool>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
+    rounds_scratch: std::cell::RefCell<rounds::RoundsScratch>,
     retired: Vec<RetiredRequest>,
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
@@ -889,6 +904,10 @@ pub struct RequestScheduler {
     /// writeback to promote to the urgent gate cadence until checkpoints unpin.
     pinned_eviction_pressure: bool,
     admissions: u64,
+    /// Rounds left before the TTFT guard forces the overdue request again.
+    ttft_interleave: u32,
+    /// `TtftOrder::Shortest`: the next guarded round belongs to the oldest overdue request.
+    ttft_owe_oldest: bool,
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -956,6 +975,7 @@ impl RequestScheduler {
             projection_scratch: std::cell::RefCell::new(
                 cache_memory::ProjectionScratch::default(),
             ),
+            rounds_scratch: std::cell::RefCell::new(rounds::RoundsScratch::default()),
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
@@ -990,6 +1010,8 @@ impl RequestScheduler {
             compacted_ancestors: HashMap::new(),
             pinned_eviction_pressure: false,
             admissions: 0,
+            ttft_interleave: 0,
+            ttft_owe_oldest: false,
         })
     }
 
@@ -1154,6 +1176,7 @@ impl RequestScheduler {
                 .filter(|capacity| self.terminal_prefill_catalog.binary_search(capacity).is_err())
                 .max()
                 .unwrap_or(0)
+                .min(Self::SUFFIX_REPLAY_WINDOW)
         };
     }
 
@@ -1182,8 +1205,43 @@ impl RequestScheduler {
         }
     }
 
+    pub(super) fn completes_deferred_prefill_step(
+        &self,
+        kind: GraphKind,
+        batch: usize,
+        capacity: usize,
+        work: usize,
+    ) -> bool {
+        if batch <= 1 {
+            self.completes_deferred_prefill(kind, capacity, work)
+        } else {
+            kind == GraphKind::TerminalPrefill
+        }
+    }
+
+    /// Maximum SWA suffix dependency window (`PreparedDecoderSuffix(window=128)`):
+    /// a non-terminal prefill chunk must leave strictly more than 128 tokens before the
+    /// next stop so the following full-suffix prefill chunk establishes a fresh SWA boundary
+    /// via `replay_start` without reading prior chunk SWA KV.
+    pub(super) const SUFFIX_REPLAY_WINDOW: usize = 128;
+
     pub(super) fn terminal_prefill_window(&self) -> usize {
         self.terminal_prefill_window
+    }
+
+    pub(super) fn completes_deferred_prefill(
+        &self,
+        kind: GraphKind,
+        capacity: usize,
+        work: usize,
+    ) -> bool {
+        if kind == GraphKind::TerminalPrefill {
+            return true;
+        }
+        kind == GraphKind::Prefill
+            && !self.is_non_terminal_prefill(kind, capacity)
+            && capacity > Self::SUFFIX_REPLAY_WINDOW
+            && work > Self::SUFFIX_REPLAY_WINDOW
     }
 
     pub(super) fn prefill_cursor(request: &LiveRequest) -> usize {
@@ -1239,7 +1297,9 @@ impl RequestScheduler {
         let needs_terminal =
             end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
         if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
-            return if deferred_prefill {
+            return if deferred_prefill
+                && !self.completes_deferred_prefill(GraphKind::Prefill, capacity, work)
+            {
                 GraphKind::TerminalPrefill
             } else {
                 GraphKind::Prefill
@@ -1250,6 +1310,50 @@ impl RequestScheduler {
         } else {
             GraphKind::Prefill
         }
+    }
+
+    /// Whether a solo `TerminalPrefill` step at `capacity` is strictly padding-dominated
+    /// for `(request, start, work, cut)` by a smaller registered full-suffix `Prefill`
+    /// graph that performs the exact same `work` and clears `deferred_prefill` when set.
+    pub(super) fn terminal_prefill_dominated_by_prefill_from(
+        &self,
+        request: &LiveRequest,
+        start: usize,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+    ) -> bool {
+        if request.prompt_logprobs || work == 0 {
+            return false;
+        }
+        self.prefill_catalog
+            .iter()
+            .copied()
+            .take_while(|&cap| cap < capacity)
+            .any(|cap| {
+                cap >= work
+                    && !self.is_non_terminal_prefill(GraphKind::Prefill, cap)
+                    && (!request.deferred_prefill
+                        || self.completes_deferred_prefill(GraphKind::Prefill, cap, work))
+                    && self.prefill_work_from(request, start, cap, cut) == work
+                    && self.costs.prefill_entry(GraphKind::Prefill, cap).is_some()
+            })
+    }
+
+    pub(super) fn terminal_prefill_dominated_by_prefill(
+        &self,
+        request: &LiveRequest,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+    ) -> bool {
+        self.terminal_prefill_dominated_by_prefill_from(
+            request,
+            Self::prefill_cursor(request),
+            capacity,
+            work,
+            cut,
+        )
     }
 
     pub(super) fn prefill_requires_terminal_completion(
@@ -1278,10 +1382,21 @@ impl RequestScheduler {
             return false;
         }
         if request.deferred_prefill {
-            let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {
-                return false;
-            };
-            return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;
+            let can_complete_via_full_prefill = remaining > Self::SUFFIX_REPLAY_WINDOW
+                && self
+                    .prefill_catalog
+                    .iter()
+                    .find(|&&cap| cap >= remaining)
+                    .is_some_and(|&cap| {
+                        self.completes_deferred_prefill(GraphKind::Prefill, cap, remaining)
+                            && self.prefill_work_from(request, start, cap, cut) >= remaining
+                    });
+            if !can_complete_via_full_prefill {
+                let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {
+                    return false;
+                };
+                return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;
+            }
         }
         let Some(&max_capacity) = self.prefill_catalog.last() else {
             return false;
@@ -1297,10 +1412,9 @@ impl RequestScheduler {
             .is_ok()
     }
 
-    /// Whether no legal non-terminal `Prefill` capacity can advance `request` from `start`.
-    /// Terminal-capable `Prefill` shapes absent from `terminal_prefill_catalog` remain legal
-    /// when `!request.deferred_prefill`, alongside terminal-catalog chunks that stop before
-    /// the tail-protection window and `next_stop`.
+    /// Whether no legal non-terminal `Prefill` capacity can advance `request` from `start`
+    /// (including full-state capacities absent from `terminal_prefill_catalog` when allowed,
+    /// and terminal-catalog chunks that stop before the tail-protection window and `next_stop`).
     pub(super) fn prefill_must_complete_terminally_from(
         &self,
         request: &LiveRequest,
@@ -1310,13 +1424,7 @@ impl RequestScheduler {
         if !self.prefill_requires_terminal_completion_from(request, start, cut) {
             return false;
         }
-        let catalog = if request.deferred_prefill {
-            &self.terminal_prefill_catalog
-        } else {
-            &self.prefill_catalog
-        };
-        let limit = if request.deferred_prefill { 0 } else { self.terminal_prefill_window };
-        for &capacity in catalog {
+        for &capacity in &self.prefill_catalog {
             let work = self.prefill_work_from(request, start, capacity, cut);
             if work == 0 {
                 continue;
@@ -1326,22 +1434,34 @@ impl RequestScheduler {
             {
                 return false;
             }
-            if capacity >= limit {
-                return true;
-            }
         }
         true
     }
 
     pub(super) fn has_active_age_priced_stream(&self) -> bool {
-        self.slots.iter().filter_map(|s| s.request.as_ref()).any(|r| {
-            if policy::terminal_cleanup(r) {
-                self.policy.terminal_age_price > 0.0
-            } else {
-                self.policy.decode_age_price > 0.0
-                    && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume)
-            }
+        self.has_active_age_priced_stream_excluding(0)
+    }
+
+    pub(super) fn has_active_age_priced_stream_excluding(&self, excluded_slot_mask: u64) -> bool {
+        self.slots.iter().enumerate().any(|(slot, entry)| {
+            (excluded_slot_mask & (1u64 << slot)) == 0
+                && entry.request.as_ref().is_some_and(|r| {
+                    if policy::terminal_cleanup(r) {
+                        self.policy.terminal_age_price > 0.0
+                    } else {
+                        self.policy.decode_age_price > 0.0
+                            && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume)
+                    }
+                })
         })
+    }
+
+    /// Returns true when at least one live (non-cancelled) inbound request is waiting on an
+    /// active prefix restore ticket.
+    pub(super) fn has_live_prefix_ticket_waiter(&self) -> bool {
+        self.tickets
+            .values()
+            .any(|ticket| !ticket.waiters.is_empty())
     }
 
     pub(super) fn prefill_requires_terminal_completion_for_age(
@@ -1491,6 +1611,24 @@ impl RequestScheduler {
         Ok(())
     }
 
+    #[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
+    pub(crate) fn graph_cost_revision(&self) -> u64 {
+        self.costs.cost_revision()
+    }
+
+    #[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
+    pub(crate) fn retained_graph_costs(&self) -> Vec<RetainedGraphCost> {
+        self.costs.retained_durations()
+    }
+
+    #[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
+    pub(crate) fn restore_graph_costs(&mut self, records: &[RetainedGraphCost]) -> Result<usize> {
+        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+            return Err("scheduler costs must be restored before admission".into());
+        }
+        self.costs.restore_durations(records)
+    }
+
     pub fn estimated_duration_ns(&self, step: &ScheduledStep) -> Option<u64> {
         self.costs.get(step)
     }
@@ -1578,22 +1716,303 @@ impl RequestScheduler {
             GraphKind::Prefill => self.prefill_step_requires_feedback(plan),
             kind => kind.blocks_following(),
         };
+        let key = cost::Key::from_step(plan);
+        // Already-measured ordinary pipelining steps (`Decode`, `Speculative`, non-feedback
+        // `Prefill`) refresh expired TTL estimates asynchronously from CUDA event timing
+        // (`timing.gpu_ns`, which isolates GPU replay duration even when `timing.queued` is
+        // true) without stalling 2-frame pipelining. Warm already-measured `Speculative`
+        // `RefreshStart` and `AcceptanceStart` probes likewise stay 2-frame pipelined while
+        // `refresh.active` gates duplicate probes; cold unmeasured `Discovery` probes drain
+        // the pipeline (`requires_feedback = true`) so cold lazy graph instantiation never
+        // overlaps a live in-flight collective graph on `resources.model`.
+        let step_duration = self.costs.duration_for_step(plan, key);
+        let pipeline_spec_probe = plan.kind == GraphKind::Speculative
+            && !matches!(plan.origin, PlanOrigin::Discovery)
+            && step_duration.is_some_and(|ns| ns > 0);
+        let cost_requires_feedback = if pipeline_spec_probe {
+            false
+        } else {
+            match plan.origin {
+                PlanOrigin::Ordinary if !kind_requires_feedback => {
+                    step_duration.is_none_or(|ns| ns == 0)
+                }
+                _ => !self.costs.is_fresh_for_step(plan, key),
+            }
+        };
+        let probe_requires_feedback = plan.origin.is_probe() && !pipeline_spec_probe;
         plan.requires_feedback
             || kind_requires_feedback
             || self.capabilities.completion_inputs.iter().any(|(key, inputs)| *key == geometry && !inputs.is_empty())
             || plan.lanes.iter().any(|lane| self.request(lane.request).is_ok_and(|request|
                 request.grammar_constrained))
-            || !self.costs.is_fresh(cost::Key::from_step(plan))
+            || cost_requires_feedback
+            || probe_requires_feedback
+    }
+
+    /// Returns true when `request` can safely chain a strictly slot-disjoint `Init` or `Snapshot`
+    /// onto Frame 2 behind an in-flight `TerminalPrefill` (fresh cost, no grammar/logprob/
+    /// armed-capture/completion-input barrier, disjoint slot).
+    pub(super) fn can_chain_disjoint_lifecycle(
+        &self,
+        kind: GraphKind,
+        request: &LiveRequest,
+    ) -> bool {
+        if !matches!(kind, GraphKind::Init | GraphKind::Snapshot) {
+            return false;
+        }
+        if request.grammar_constrained
+            || request.prompt_logprobs
+            || request.checkpoint_capture.is_some()
+            || (self.in_flight_slot_mask() & (1u64 << request.handle.slot)) != 0
+        {
+            return false;
+        }
+        self.costs.batches(kind).iter().any(|&batch| {
+            let key = cost::Key {
+                drafts: 0,
+                kind,
+                batch,
+                tokens: 1,
+                prefill: 0,
+                packed: 0,
+            };
+            let geometry = (kind, batch, 0, 1, 0, 0);
+            self.costs.is_fresh(key)
+                && !self
+                    .capabilities
+                    .completion_inputs
+                    .iter()
+                    .any(|(k, inputs)| *k == geometry && !inputs.is_empty())
+        })
+    }
+
+    /// Returns true when the 2-frame disjoint prefill pipeline should drain cleanly instead of
+    /// chaining behind an in-flight feedback prefill:
+    /// - Any active request awaits a non-chainable `Snapshot` or a tiny terminal prefill tail
+    ///   (`remaining <= 16`) for its first token, OR
+    /// - Under `ttft_target_ms > 0`, any overdue request awaits `Restore` or a non-chainable `Init`.
+    pub(super) fn has_disjoint_prefill_drain_waiter(&self) -> bool {
+        let check_overdue_init = self.policy.ttft_target_ms > 0.0;
+        let ttft_target_ns = (self.policy.ttft_target_ms * 1e6) as u64;
+        let in_flight_mask = self.in_flight_slot_mask();
+        self.slots
+            .iter()
+            .filter_map(|entry| entry.request.as_ref())
+            .any(|request| {
+                if (in_flight_mask & (1u64 << request.handle.slot)) != 0 {
+                    return false;
+                }
+                match request.phase {
+                    RequestPhase::Snapshot => {
+                        !self.can_chain_disjoint_lifecycle(GraphKind::Snapshot, request)
+                    }
+                    RequestPhase::Prefill if policy::awaiting_first_token(request) => {
+                        let remaining = request
+                            .prompt_tokens
+                            .saturating_sub(Self::prefill_cursor(request));
+                        remaining > 0 && remaining <= 16
+                    }
+                    RequestPhase::Initialize => {
+                        check_overdue_init
+                            && self.now_ns.saturating_sub(request.accounting.arrival_ns)
+                                >= ttft_target_ns
+                            && !self.can_chain_disjoint_lifecycle(GraphKind::Init, request)
+                    }
+                    RequestPhase::Restore => {
+                        check_overdue_init
+                            && self.now_ns.saturating_sub(request.accounting.arrival_ns)
+                                >= ttft_target_ns
+                    }
+                    _ => false,
+                }
+            })
+    }
+
+    /// Whether an in-flight `Prefill`/`TerminalPrefill` or `Snapshot` plan permits a strictly
+    /// slot-disjoint Frame 2 to pipeline behind it on the same CUDA stream.
+    ///
+    /// For `Prefill`/`TerminalPrefill`, restricted to large single-lane chunks (`lanes.len() == 1`
+    /// with `token_capacity >= 2048` or continuation `start_position > 0`) so small burst arrivals
+    /// still coalesce into wide packed terminal-prefill batches. For `Snapshot`, allows strictly
+    /// slot-disjoint heavy `Prefill`/`TerminalPrefill` to chain behind the ~0.03 ms `Snapshot`.
+    pub(crate) fn plan_allows_disjoint_prefill_following(&self, plan: &ScheduledPlan) -> bool {
+        if self.has_disjoint_prefill_drain_waiter()
             || plan.origin.is_probe()
+            || plan.origin == PlanOrigin::Discovery
+        {
+            return false;
+        }
+        let geometry = (
+            plan.kind,
+            plan.batch_capacity,
+            plan.draft_tokens,
+            plan.token_capacity,
+            plan.packed_token_capacity,
+            plan.prefill_capacity(),
+        );
+        if self
+            .capabilities
+            .completion_inputs
+            .iter()
+            .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+        {
+            return false;
+        }
+        if plan.kind == GraphKind::Snapshot {
+            let plan_mask = plan
+                .lanes
+                .iter()
+                .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot));
+            if !plan.checkpoint_plans.is_empty()
+                || self.has_active_age_priced_stream_excluding(plan_mask)
+                || !self.costs.is_fresh(cost::Key::from_step(plan))
+            {
+                return false;
+            }
+            return !plan.lanes.iter().any(|lane| {
+                self.request(lane.request).map_or(true, |request| {
+                    request.grammar_constrained
+                        || request.prompt_logprobs
+                        || request.checkpoint_capture.is_some()
+                })
+            });
+        }
+        if !matches!(plan.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            || plan.lanes.len() != 1
+            || (plan.token_capacity < 2048 && plan.lanes[0].start_position == 0)
+            || self.has_active_age_priced_stream()
+        {
+            return false;
+        }
+        !plan.lanes.iter().any(|lane| {
+            self.request(lane.request).map_or(true, |request| {
+                request.grammar_constrained
+                    || request.prompt_logprobs
+                    || request.checkpoint_capture.is_some()
+            })
+        })
+    }
+
+    /// Whether an in-flight single-lane `Init` permits its own slot's Chunk 0
+    /// (`start_position == 0`) `Prefill`/`TerminalPrefill` Frame 2 to pipeline behind it on the
+    /// same CUDA stream.
+    pub(crate) fn plan_allows_init_prefill_following(&self, plan: &ScheduledPlan) -> bool {
+        if plan.kind != GraphKind::Init
+            || plan.lanes.len() != 1
+            || !plan.checkpoint_plans.is_empty()
+            || self.has_active_age_priced_stream()
+            || self.has_disjoint_prefill_drain_waiter()
+            || plan.origin.is_probe()
+            || !self.costs.is_fresh(cost::Key::from_step(plan))
+        {
+            return false;
+        }
+        let geometry = (
+            plan.kind,
+            plan.batch_capacity,
+            plan.draft_tokens,
+            plan.token_capacity,
+            plan.packed_token_capacity,
+            plan.prefill_capacity(),
+        );
+        if self
+            .capabilities
+            .completion_inputs
+            .iter()
+            .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+        {
+            return false;
+        }
+        let Ok(request) = self.request(plan.lanes[0].request) else {
+            return false;
+        };
+        request.phase == RequestPhase::Initialize
+            && request.prompt_tokens >= 2048
+            && request.prefix_tokens == 0
+            && request.vision_patches.is_empty()
+            && request.conditioned_windows.len() <= 1
+            && !request.grammar_constrained
+            && !request.prompt_logprobs
+            && request.checkpoint_capture.is_none()
+    }
+
+    /// Whether `plan` must block all following submissions at the executor level.
+    ///
+    /// Returns `false` for `TerminalPrefill`/`Snapshot` (or feedback `Prefill`) when strictly
+    /// slot-disjoint Frame 2 pipelining is permitted, and for single-lane large-prompt `Init`
+    /// when Chunk 0 same-stream pipelining is permitted.
+    pub fn plan_blocks_following_executor(&self, plan: &ScheduledPlan) -> bool {
+        self.plan_requires_feedback(plan)
+            && !self.plan_allows_disjoint_prefill_following(plan)
+            && !self.plan_allows_init_prefill_following(plan)
+    }
+
+    pub(super) fn in_flight_blocks_all_following(&self) -> bool {
+        self.submissions.values().any(|sub| {
+            if let Some(text) = sub.as_text() {
+                text.step.requires_feedback
+                    && !text.allows_disjoint_prefill_following
+                    && !text.allows_init_prefill_following
+            } else {
+                sub.blocks_following
+            }
+        })
+    }
+
+    pub(super) fn in_flight_disjoint_prefill_only(&self) -> bool {
+        !self.submissions.is_empty()
+            && self.submissions.values().all(|sub| sub.as_text().is_some())
+            && self.submissions.values().any(|sub| {
+                let text = sub.as_text().unwrap();
+                text.step.requires_feedback && text.allows_disjoint_prefill_following
+            })
+            && self.submissions.values().all(|sub| {
+                let text = sub.as_text().unwrap();
+                !text.step.requires_feedback || text.allows_disjoint_prefill_following
+            })
+    }
+
+    /// Returns `Some(slot_mask)` when a single `Init` frame permitting same-slot Chunk 0 prefill
+    /// pipelining is the sole in-flight submission.
+    pub(super) fn in_flight_init_prefill_only(&self) -> Option<u64> {
+        if self.submissions.len() != 1 {
+            return None;
+        }
+        let text = self.submissions.values().next()?.as_text()?;
+        if text.step.kind == GraphKind::Init
+            && text.allows_init_prefill_following
+            && text.step.lanes.len() == 1
+        {
+            Some(1u64 << text.step.lanes[0].request.slot)
+        } else {
+            None
+        }
+    }
+
+    /// Returns true when at least one in-flight text submission is not purely `Snapshot`/`Resume`.
+    pub fn has_prewarm_eligible_submission(&self) -> bool {
+        self.submissions.values().any(|sub| {
+            sub.as_text()
+                .is_some_and(|text| !matches!(text.step.kind, GraphKind::Snapshot | GraphKind::Resume))
+        })
+    }
+
+    pub(super) fn in_flight_slot_mask(&self) -> u64 {
+        self.submissions
+            .values()
+            .filter_map(Submission::as_text)
+            .flat_map(|text| text.step.lanes.iter())
+            .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot))
     }
 
     /// Whether `plan` must wait for the in-flight execution queue to drain empty before
     /// submission.
     ///
-    /// `TerminalPrefill` and sampling `Prefill` tail chunks still set `requires_feedback = true`
-    /// so nothing can follow them until completion, but may overlap H2D/Engram preparation
-    /// behind a preceding non-feedback `Prefill` chunk when no age-priced stream, grammar,
-    /// checkpoint capture, logprob, completion input, probe, or stale cost barrier is active.
+    /// - `TerminalPrefill` and sampling `Prefill` tail chunks may chain behind non-feedback
+    ///   `Prefill`, strictly slot-disjoint `Prefill`/`TerminalPrefill`/`Snapshot`, or same-slot
+    ///   large-prompt `Init` when no grammar/logprob/capture/probe/age-priced barrier applies.
+    /// - `Init`, `Resume`, and `Snapshot` may chain behind strictly slot-disjoint non-feedback
+    ///   text frames (and `Init`/`Snapshot` behind strictly slot-disjoint `Prefill`/`TerminalPrefill`).
     pub fn plan_requires_empty_queue(&self, plan: &ScheduledPlan) -> bool {
         let geometry = (
             plan.kind,
@@ -1603,13 +2022,199 @@ impl RequestScheduler {
             plan.packed_token_capacity,
             plan.prefill_capacity(),
         );
+        // Lazy prefill prewarming is always active, so stale prefill/terminal-prefill costs do not
+        // force an empty-queue drain barrier ahead of prefill chunks.
         match plan.kind {
-            GraphKind::TerminalPrefill | GraphKind::Prefill if self.plan_requires_feedback(plan) => {
-                !self.submissions.values().all(|sub| {
-                    sub.as_text()
-                        .is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)
-                })
-                    || self.has_active_age_priced_stream()
+            GraphKind::TerminalPrefill => {
+                let in_flight_snapshot_mask = if !self.submissions.is_empty()
+                    && self.submissions.values().all(|sub| {
+                        sub.as_text().is_some_and(|text| {
+                            text.step.kind == GraphKind::Snapshot
+                                && text.allows_disjoint_prefill_following
+                        })
+                    })
+                {
+                    self.in_flight_slot_mask()
+                } else {
+                    0
+                };
+                let in_flight_compatible = self.submissions.values().all(|sub| {
+                    let Some(text) = sub.as_text() else {
+                        return false;
+                    };
+                    let step = &text.step;
+                    (step.kind == GraphKind::Prefill && !step.requires_feedback)
+                        || (plan.lanes.len() == 1
+                            && (plan.token_capacity >= 2048 || plan.lanes[0].start_position > 0)
+                            && text.allows_disjoint_prefill_following
+                            && matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                            && !step.lanes.iter().any(|in_flight| {
+                                plan.lanes
+                                    .iter()
+                                    .any(|lane| lane.request.slot == in_flight.request.slot)
+                            }))
+                        || (((plan.lanes.len() == 1
+                            && (plan.token_capacity >= 2048 || plan.lanes[0].start_position > 0))
+                            || plan.packed_token_capacity >= 2048)
+                            && text.allows_disjoint_prefill_following
+                            && step.kind == GraphKind::Snapshot
+                            && !step.lanes.iter().any(|in_flight| {
+                                plan.lanes
+                                    .iter()
+                                    .any(|lane| lane.request.slot == in_flight.request.slot)
+                            }))
+                        || (plan.lanes.len() == 1
+                            && plan.lanes[0].start_position == 0
+                            && text.allows_init_prefill_following
+                            && step.kind == GraphKind::Init
+                            && step.lanes.len() == 1
+                            && step.lanes[0].request == plan.lanes[0].request)
+                });
+                !in_flight_compatible
+                    || self.has_active_age_priced_stream_excluding(in_flight_snapshot_mask)
+                    || self
+                        .capabilities
+                        .completion_inputs
+                        .iter()
+                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+                    || plan.lanes.iter().any(|lane| {
+                        self.request(lane.request).map_or(true, |request| {
+                            request.grammar_constrained
+                                || request.prompt_logprobs
+                                || request.checkpoint_capture.is_some()
+                        })
+                    })
+                    || plan.origin.is_probe()
+            }
+            GraphKind::Prefill
+                if self.plan_requires_feedback(plan)
+                    || self.in_flight_disjoint_prefill_only()
+                    || self.in_flight_init_prefill_only().is_some() =>
+            {
+                let in_flight_snapshot_mask = if !self.submissions.is_empty()
+                    && self.submissions.values().all(|sub| {
+                        sub.as_text().is_some_and(|text| {
+                            text.step.kind == GraphKind::Snapshot
+                                && text.allows_disjoint_prefill_following
+                        })
+                    })
+                {
+                    self.in_flight_slot_mask()
+                } else {
+                    0
+                };
+                let in_flight_compatible = self.submissions.values().all(|sub| {
+                    let Some(text) = sub.as_text() else {
+                        return false;
+                    };
+                    let step = &text.step;
+                    (step.kind == GraphKind::Prefill && !step.requires_feedback)
+                        || (plan.lanes.len() == 1
+                            && (plan.token_capacity >= 2048 || plan.lanes[0].start_position > 0)
+                            && text.allows_disjoint_prefill_following
+                            && matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                            && !step.lanes.iter().any(|in_flight| {
+                                plan.lanes
+                                    .iter()
+                                    .any(|lane| lane.request.slot == in_flight.request.slot)
+                            }))
+                        || (((plan.lanes.len() == 1
+                            && (plan.token_capacity >= 2048 || plan.lanes[0].start_position > 0))
+                            || plan.packed_token_capacity >= 2048)
+                            && text.allows_disjoint_prefill_following
+                            && step.kind == GraphKind::Snapshot
+                            && !step.lanes.iter().any(|in_flight| {
+                                plan.lanes
+                                    .iter()
+                                    .any(|lane| lane.request.slot == in_flight.request.slot)
+                            }))
+                        || (plan.lanes.len() == 1
+                            && plan.lanes[0].start_position == 0
+                            && text.allows_init_prefill_following
+                            && step.kind == GraphKind::Init
+                            && step.lanes.len() == 1
+                            && step.lanes[0].request == plan.lanes[0].request)
+                });
+                !in_flight_compatible
+                    || self.has_active_age_priced_stream_excluding(in_flight_snapshot_mask)
+                    || self
+                        .capabilities
+                        .completion_inputs
+                        .iter()
+                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+                    || plan.lanes.iter().any(|lane| {
+                        self.request(lane.request).map_or(true, |request| {
+                            request.grammar_constrained
+                                || request.prompt_logprobs
+                                || request.checkpoint_capture.is_some()
+                        })
+                    })
+                    || plan.origin.is_probe()
+            }
+            GraphKind::Init | GraphKind::Resume => {
+                let in_flight_compatible = self.submissions.values().all(|sub| {
+                    let Some(text) = sub.as_text() else {
+                        return false;
+                    };
+                    let step = &text.step;
+                    ((!step.requires_feedback
+                        && matches!(
+                            step.kind,
+                            GraphKind::Decode | GraphKind::Speculative | GraphKind::Prefill
+                        ))
+                        || (plan.kind == GraphKind::Init
+                            && text.allows_disjoint_prefill_following
+                            && matches!(
+                                step.kind,
+                                GraphKind::Prefill | GraphKind::TerminalPrefill
+                            )))
+                        && !step.lanes.iter().any(|in_flight| {
+                            plan.lanes
+                                .iter()
+                                .any(|lane| lane.request.slot == in_flight.request.slot)
+                        })
+                });
+                !in_flight_compatible
+                    || !plan.checkpoint_plans.is_empty()
+                    || self
+                        .capabilities
+                        .completion_inputs
+                        .iter()
+                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+                    || plan.lanes.iter().any(|lane| {
+                        self.request(lane.request).map_or(true, |request| {
+                            request.grammar_constrained
+                                || request.prompt_logprobs
+                                || request.checkpoint_capture.is_some()
+                        })
+                    })
+                    || !self.costs.is_fresh(cost::Key::from_step(plan))
+                    || plan.origin.is_probe()
+            }
+            GraphKind::Snapshot => {
+                let in_flight_compatible = self.submissions.values().all(|sub| {
+                    let Some(text) = sub.as_text() else {
+                        return false;
+                    };
+                    let step = &text.step;
+                    ((!step.requires_feedback
+                        && matches!(
+                            step.kind,
+                            GraphKind::Decode | GraphKind::Speculative | GraphKind::Prefill
+                        ))
+                        || (text.allows_disjoint_prefill_following
+                            && matches!(
+                                step.kind,
+                                GraphKind::Prefill | GraphKind::TerminalPrefill
+                            )))
+                        && !step.lanes.iter().any(|in_flight| {
+                            plan.lanes
+                                .iter()
+                                .any(|lane| lane.request.slot == in_flight.request.slot)
+                        })
+                });
+                !in_flight_compatible
+                    || !plan.checkpoint_plans.is_empty()
                     || self
                         .capabilities
                         .completion_inputs
@@ -1630,9 +2235,16 @@ impl RequestScheduler {
     }
 
     fn selected_cost(&self, key: cost::Key) -> SelectedCost {
-        let (retained_ns, observed_at_ns, fresh) = self.costs.observation(key).unwrap_or((0, None, false));
+        self.selected_cost_for_spec_bin(key, 0)
+    }
+
+    fn selected_cost_for_spec_bin(&self, key: cost::Key, spec_bin: usize) -> SelectedCost {
+        let (retained_ns, observed_at_ns, fresh) = self
+            .costs
+            .observation_for_spec_bin(key, spec_bin)
+            .unwrap_or((0, None, false));
         SelectedCost { retained_ns, observed_at_ns, selected_at_ns: self.now_ns,
-            freshness: if observed_at_ns.is_none() { CostFreshness::Unknown }
+            freshness: if retained_ns == 0 { CostFreshness::Unknown }
                 else if fresh { CostFreshness::Fresh } else { CostFreshness::Stale } }
     }
 
@@ -1646,13 +2258,6 @@ impl RequestScheduler {
             .and_then(|submission| submission.as_text())
             .map(|submission| &submission.step)
             .ok_or_else(|| "unknown scheduled submission".into())
-    }
-    /// Returns true when at least one in-flight text submission is not purely `Snapshot`/`Resume`.
-    pub fn has_prewarm_eligible_submission(&self) -> bool {
-        self.submissions.values().any(|sub| {
-            sub.as_text()
-                .is_some_and(|text| !matches!(text.step.kind, GraphKind::Snapshot | GraphKind::Resume))
-        })
     }
     /// KV pages newly entering a request at `fence` whose backing previously held aliased snapshot
     /// rows and must be zeroed on the model stream before launching the graph.
@@ -2714,12 +3319,45 @@ impl RequestScheduler {
             }
             return Err(error);
         }
+        let fresh_admission = accounting.is_none();
+        let mut checkpoints = match accounting {
+            Some(accounting) => accounting,
+            None => match self.cache.new_use_epoch() {
+                Ok(epoch) => CheckpointAccounting::for_epoch(
+                    epoch,
+                    consumed as usize,
+                    spec.prompt.len(),
+                ),
+                Err(error) => {
+                    if let Some(id) = pinned {
+                        let _ = self.cache.unpin(id);
+                    }
+                    return Err(error);
+                }
+            },
+        };
+        checkpoints.clear_reservations();
+        let demand_epoch = checkpoints.demand_epoch;
+        // Only touch the checkpoint this admission actually pinned; a request joining an
+        // existing inbound ticket (`pinned == None`) may have had its `lookup.checkpoint`
+        // evicted during `ensure_resources()`. Run all fallible cache updates before
+        // mutating `tickets` or popping `free_pages` so admission stays atomic on error.
+        if let Some(id) = pinned {
+            let touched = if fresh_admission {
+                self.cache.touch_hit(id, demand_epoch)
+            } else {
+                self.cache.touch(id, demand_epoch)
+            };
+            if let Err(error) = touched {
+                let _ = self.cache.unpin(id);
+                return Err(error);
+            }
+        }
         let generation = self.slots[slot].generation + 1;
         let handle = RequestHandle {
             slot: slot as u32,
             generation,
         };
-        let fresh_admission = accounting.is_none();
         let mut ticket = None;
         if let Some(inbound) = &inbound {
             if creating {
@@ -2771,19 +3409,6 @@ impl RequestScheduler {
         } else {
             (RequestPhase::Initialize, None, None, Vec::new())
         };
-        let mut checkpoints = match accounting {
-            Some(accounting) => accounting,
-            None => CheckpointAccounting::for_epoch(self.cache.new_use_epoch()?, consumed as usize, spec.prompt.len()),
-        };
-        checkpoints.clear_reservations();
-        let demand_epoch = checkpoints.demand_epoch;
-        if let Some(id) = lookup.checkpoint {
-            if fresh_admission {
-                self.cache.touch_hit(id, demand_epoch)?;
-            } else {
-                self.cache.touch(id, demand_epoch)?;
-            }
-        }
         let message_boundaries = spec.message_boundaries;
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
@@ -2991,6 +3616,18 @@ impl RequestScheduler {
     /// Queue GPU-ready checkpoint notifications for an attached host store.
     pub fn enable_publications(&mut self) {
         self.track_publications = true;
+    }
+
+    /// Whether any GPU-ready checkpoint publication is queued for the host store.
+    #[cfg(feature = "server")]
+    pub(crate) fn has_pending_publications(&self) -> bool {
+        !self.publications.is_empty()
+    }
+
+    /// Whether any inbound host-store fetch ticket is currently active.
+    #[cfg(feature = "server")]
+    pub(crate) fn has_inbound_waiting(&self) -> bool {
+        !self.tickets.is_empty()
     }
 
     /// GPU-ready checkpoints offered since the previous call, each once and
@@ -3447,12 +4084,125 @@ impl RequestScheduler {
         Ok(())
     }
 
+    /// Rebalance a full-chunk solo non-terminal `Prefill` plan when it would strand a tiny
+    /// `< 4096`-token final tail (e.g. 128K `131072 = 6*18432 + 20480` splitting `20480` into
+    /// `12288 + 8192` instead of `18432 + 2048`).
+    ///
+    /// Preserves KV-page alignment (`capabilities.page_tokens`), atomic `prefill_spans`,
+    /// checkpoint cuts, packed/mixed prefill, and `C > 1` age-priced interactive scheduling.
+    fn maybe_balance_prefill_tail(&self, plan: ScheduledPlan) -> ScheduledPlan {
+        if !self.policy.prefill_tail_balance
+            || plan.step.kind != GraphKind::Prefill
+            || plan.step.batch_capacity != 1
+            || plan.step.mixed.is_some()
+            || plan.step.packed_token_capacity != 0
+            || plan.step.lanes.len() != 1
+            || plan.origin.is_probe()
+            || plan
+                .checkpoint_plans
+                .iter()
+                .any(checkpoints::CapturePlan::requires_feedback)
+            || self.has_active_age_priced_stream()
+        {
+            return plan;
+        }
+        let chunk_size = self.limits.prefill_chunk_size;
+        if chunk_size < PREFILL_TAIL_BALANCE_MIN_CHUNK {
+            return plan;
+        }
+        let lane = &plan.step.lanes[0];
+        if lane.tokens != chunk_size || plan.step.token_capacity != chunk_size {
+            return plan;
+        }
+        let Ok(request) = self.request(lane.request) else {
+            return plan;
+        };
+        if request.prompt_logprobs || request.checkpoint_capture.is_some() {
+            return plan;
+        }
+        let start = lane.start_position as usize;
+        let cut = self.checkpoint_cut(request);
+        let next_stop = cut
+            .unwrap_or(request.prompt_tokens)
+            .min(request.prefill_limit())
+            .min(request.prompt_tokens);
+        let remaining = next_stop.saturating_sub(start);
+        let tail_threshold = PREFILL_TAIL_BALANCE_MAX_TAIL.min(chunk_size / 4);
+        if remaining <= chunk_size || remaining >= chunk_size.saturating_add(tail_threshold) {
+            return plan;
+        }
+        let page_align = self.capabilities.page_tokens.max(1);
+        let half = remaining.div_ceil(2);
+        let aligned_target = half.div_ceil(page_align).saturating_mul(page_align);
+        let max_final_cap = self
+            .terminal_prefill_catalog
+            .last()
+            .copied()
+            .unwrap_or(chunk_size);
+        let preserve_skip_suffix = self.is_non_terminal_prefill(GraphKind::Prefill, chunk_size);
+        let chosen = self.prefill_catalog.iter().copied().find_map(|cap| {
+            if cap < aligned_target || cap >= chunk_size || !cap.is_multiple_of(page_align) {
+                return None;
+            }
+            if preserve_skip_suffix && !self.is_non_terminal_prefill(GraphKind::Prefill, cap) {
+                return None;
+            }
+            let tail = remaining - cap;
+            if tail <= Self::SUFFIX_REPLAY_WINDOW || tail > max_final_cap {
+                return None;
+            }
+            let end = start.saturating_add(cap);
+            if request
+                .prefill_spans
+                .iter()
+                .any(|s| s.start < end && end < s.end)
+            {
+                return None;
+            }
+            if self.resolve_prefill_kind_from(request, start, cap, cap, cut) != GraphKind::Prefill {
+                return None;
+            }
+            let duration_ns = self
+                .costs
+                .prefill_duration(GraphKind::Prefill, cap, cap, start as u64)?;
+            if duration_ns == 0 && plan.estimated_duration_ns > 0 {
+                return None;
+            }
+            Some((cap, duration_ns))
+        });
+        let Some((balanced_cap, duration_ns)) = chosen else {
+            return plan;
+        };
+        let mut balanced = plan.clone();
+        balanced.step.token_capacity = balanced_cap;
+        balanced.step.lanes[0].tokens = balanced_cap;
+        let key = cost::Key::from_step(&balanced.step);
+        balanced.selected_cost = self.selected_cost(key);
+        balanced.estimated_duration_ns = duration_ns;
+        balanced.origin = if duration_ns == 0 {
+            PlanOrigin::Discovery
+        } else {
+            PlanOrigin::Ordinary
+        };
+        balanced.cold_seed_prefill = false;
+        balanced.checkpoint_plans = self.plan_checkpoints(&balanced.step);
+        balanced.step.requires_feedback = self.plan_requires_feedback(&balanced);
+        if balanced.step.validate_mixed().is_err()
+            || (self.plan_requires_empty_queue(&balanced) && !self.submissions.is_empty())
+            || !self.submission_window_available(balanced.estimated_duration_ns)
+        {
+            return plan;
+        }
+        balanced
+    }
+
     /// Plans one autoregressive text operation without submitting GPU work or reserving new pages.
     pub fn plan(&self) -> Option<ScheduledPlan> {
         if !self.text_enabled || self.submissions.values().any(Submission::is_diffusion) {
             return None;
         }
         self.select_plan()
+            .map(|plan| self.maybe_balance_prefill_tail(plan))
     }
 
     /// Plans the highest-value-rate next operation across all enabled modalities
@@ -3496,7 +4246,11 @@ impl RequestScheduler {
         let queue_empty = self.submissions.is_empty();
         let text_in_flight = self.submissions.values().any(|sub| sub.as_text().is_some());
         let diff_in_flight = self.submissions.values().any(Submission::is_diffusion);
-        if text_in_flight && self.window_remaining().is_none() {
+        if text_in_flight
+            && (self.window_remaining().is_none()
+                || self.in_flight_disjoint_prefill_only()
+                || self.in_flight_init_prefill_only().is_some())
+        {
             return None;
         }
         let window_ns = self
@@ -3678,9 +4432,10 @@ impl RequestScheduler {
             return Err("submission fences must increase within int64 range".into());
         }
         let key = cost::Key::from_step(step);
-        let observed_at_ns = self.costs.observation(key).and_then(|(_, observed, _)| observed);
         let origin = match plan.origin {
-            PlanOrigin::Ordinary if observed_at_ns.is_none() => PlanOrigin::Discovery,
+            PlanOrigin::Ordinary if self.costs.duration_for_step(step, key).unwrap_or(0) == 0 => {
+                PlanOrigin::Discovery
+            }
             origin => origin,
         };
         self.refresh.validate(origin)?;
@@ -3690,7 +4445,9 @@ impl RequestScheduler {
             return Err("acceptance learning requires an adaptive speculative choice".into());
         }
         if let PlanOrigin::RefreshStart(target) = origin {
-            if self.costs.duration_key(target).is_none_or(|duration| duration == 0) || self.costs.is_fresh(target) {
+            if self.costs.duration_for_step(step, target).is_none_or(|duration| duration == 0)
+                || self.costs.is_fresh_for_step(step, target)
+            {
                 return Err("refresh target must have a stale measured cost".into());
             }
             if target != key {
@@ -3698,17 +4455,57 @@ impl RequestScheduler {
             }
         }
         let feedback = self.plan_requires_feedback(plan);
-        let empty_queue = self.plan_requires_empty_queue(plan);
+        let requires_empty_queue = self.plan_requires_empty_queue(plan);
+        let allows_disjoint_prefill_following = self.plan_allows_disjoint_prefill_following(plan);
+        let allows_init_prefill_following = self.plan_allows_init_prefill_following(plan);
+        let blocks_following =
+            feedback && !allows_disjoint_prefill_following && !allows_init_prefill_following;
         if self.submissions.len() >= 2
-            || (empty_queue && !self.submissions.is_empty())
-            || self
-                .submissions
-                .values()
-                .any(|sub| sub.blocks_following || sub.is_diffusion())
+            || (requires_empty_queue && !self.submissions.is_empty())
+            || self.in_flight_blocks_all_following()
+            || self.submissions.values().any(Submission::is_diffusion)
         {
             return Err("submission window or feedback barrier is full".into());
         }
-        if !self.submission_window_available(plan.estimated_duration_ns) {
+        if self.in_flight_disjoint_prefill_only() {
+            let plan_slots = step
+                .lanes
+                .iter()
+                .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot));
+            let in_flight_has_snapshot = self
+                .submissions
+                .values()
+                .filter_map(Submission::as_text)
+                .any(|s| s.step.kind == GraphKind::Snapshot);
+            let allowed_disjoint_kind = if in_flight_has_snapshot {
+                matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            } else {
+                matches!(
+                    step.kind,
+                    GraphKind::Prefill
+                        | GraphKind::TerminalPrefill
+                        | GraphKind::Init
+                        | GraphKind::Snapshot
+                )
+            };
+            if !allowed_disjoint_kind || (plan_slots & self.in_flight_slot_mask()) != 0 {
+                return Err("in-flight execution requires completion feedback".into());
+            }
+        }
+        if let Some(init_slot_mask) = self.in_flight_init_prefill_only() {
+            let plan_slots = step
+                .lanes
+                .iter()
+                .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot));
+            if !matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                || step.lanes.len() != 1
+                || step.lanes[0].start_position != 0
+                || plan_slots != init_slot_mask
+            {
+                return Err("in-flight execution requires completion feedback".into());
+            }
+        }
+        if !self.can_submit_plan_window(plan) {
             return Err("in-flight execution requires completion feedback".into());
         }
         for (lane, epoch) in step.lanes.iter().zip(&plan.epochs) {
@@ -3746,7 +4543,11 @@ impl RequestScheduler {
         let expected_tokens = std::array::from_fn(|slot| step.lanes.iter().enumerate()
             .find(|(_, lane)| lane.request.slot as usize == slot).map_or(0.0, |(row, lane)| {
                 if step.lane_kind(row) == GraphKind::Speculative {
-                    self.expected_speculative_tokens(self.request(lane.request).unwrap(), expected_lengths.as_ref().map_or(lane.tokens, |lengths| lengths[slot]))
+                    self.expected_speculative_tokens(
+                        self.request(lane.request).unwrap(),
+                        step.batch_capacity,
+                        expected_lengths.as_ref().map_or(lane.tokens, |lengths| lengths[slot]),
+                    )
                 } else if matches!(step.lane_kind(row), GraphKind::Decode | GraphKind::Resume) { 1.0 }
                 else if step.lane_kind(row).is_prefill() { lane.tokens as f64 } else { 0.0 }
             }));
@@ -3799,6 +4600,7 @@ impl RequestScheduler {
                 }
             }
         }
+        self.note_ttft_round(step);
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
         self.costs.record_attempt(key);
@@ -3820,10 +4622,12 @@ impl RequestScheduler {
                     origin,
                     timing: submitted_timing,
                     cold_seed_prefill,
+                    allows_disjoint_prefill_following,
+                    allows_init_prefill_following,
                 }),
                 expected_finish_ns,
                 estimated_duration_ns: plan.estimated_duration_ns,
-                blocks_following: feedback,
+                blocks_following,
                 participants,
             },
         );
@@ -3933,6 +4737,14 @@ impl RequestScheduler {
                 "completion contains an active physical slot outside the submitted lanes".into(),
             );
         }
+        // Packed speculative graphs with narrowed target widths execute and report
+        // `effective_width = min(token_capacity, draft_tokens + 1)` while preserving the logical
+        // `token_capacity` graph signature.
+        let valid_spec_width = |vw: i64| -> bool {
+            vw == step.token_capacity as i64
+                || (step.packed_token_capacity != 0
+                    && vw == step.token_capacity.min(step.draft_tokens.saturating_add(1)) as i64)
+        };
         // Validate every live lane before committing any completion state.
         if step.kind == GraphKind::Speculative && step.packed_token_capacity != 0 {
             let mut physical = 0usize;
@@ -3943,7 +4755,7 @@ impl RequestScheduler {
                 if record.status != 0 && record.status != 3 {
                     let offered = usize::try_from(vector.offered_drafts)
                         .map_err(|_| "negative speculative prefix offer")?;
-                    if offered >= lane.tokens || vector.verification_width != step.token_capacity as i64 {
+                    if offered >= lane.tokens || !valid_spec_width(vector.verification_width) {
                         return Err("speculative round completion exceeds its frozen lane ceiling".into());
                     }
                     if record.status == 2 && vector.emitted_count == 0 {
@@ -4010,7 +4822,7 @@ impl RequestScheduler {
             if let Some(vector) = record.vector.as_ref() {
                 if vector.emitted_count != emitted
                     || (matches!(kind, GraphKind::Speculative)
-                        && (vector.verification_width != width
+                        && (!valid_spec_width(vector.verification_width)
                             || record.consumed_tokens - request.consumed_tokens as i64 != emitted))
                 {
                     return Err("token vector does not match committed request progress".into());
@@ -4043,6 +4855,7 @@ impl RequestScheduler {
                     )
                     && record.generated_tokens == request.generated_tokens as i64)
                 || (record.status == 1
+                    && request.error_code.is_none()
                     && matches!(
                         request.phase,
                         RequestPhase::Finishing | RequestPhase::Snapshot
@@ -4055,7 +4868,9 @@ impl RequestScheduler {
                 );
             }
         }
-        self.refresh.validate_completion(step.origin, timing)?;
+        let allow_queued_spec_probe = step.step.kind == GraphKind::Speculative;
+        self.refresh
+            .validate_completion_for(step.origin, timing, allow_queued_spec_probe)?;
         let removed = self.submissions.remove(&fence).unwrap();
         let participants = removed.participants;
         let SubmissionPayload::Text(submission) = removed.payload else {
@@ -4083,6 +4898,12 @@ impl RequestScheduler {
         let mut window_snapshots = Vec::new();
         for (row, lane) in step.lanes.iter().enumerate() {
             let kind = step.lane_kind(row);
+            let non_terminal_prefill = self.is_non_terminal_prefill_step(
+                kind,
+                step.batch_capacity,
+                step.token_capacity,
+                step.packed_token_capacity,
+            );
             let record = &records[lane.request.slot as usize];
             if matches!(
                 kind,
@@ -4097,8 +4918,10 @@ impl RequestScheduler {
                 let was_terminal_cleanup =
                     kind == GraphKind::Snapshot && policy::terminal_cleanup(request);
                 request.pending -= 1;
-                if record.status == 3 {
-                    request.error_code = Some(record.error_code);
+                if record.status == 3 || request.error_code.is_some() {
+                    if record.status == 3 {
+                        request.error_code.get_or_insert(record.error_code);
+                    }
                     request.terminal_snapshot_ready = false;
                     request.phase = RequestPhase::Finishing;
                     if self.snapshot_discovery == Some(lane.request) {
@@ -4132,32 +4955,49 @@ impl RequestScheduler {
                 }
                 continue;
             }
-            let (finished, prefill, output, preserve_first_output_wait) =
+            let (finished, prefill, output, clears_deferred, preserve_first_output_wait) =
                 match self.request(lane.request) {
                     Ok(request) => {
-                        let finished = record.status == 3
+                        let errored = record.status == 3 || request.error_code.is_some();
+                        let finished = errored
                             || ((record.status >= 2
                                 || record.generated_tokens == request.max_new_tokens as i64)
                                 && record.consumed_tokens >= request.prompt_tokens as i64);
-                        let prefill = if kind.is_prefill() {
+                        let prefill = if !errored && kind.is_prefill() {
                             record.consumed_tokens as u64 - request.consumed_tokens
                         } else {
                             0
                         };
-                        let output =
-                            (record.generated_tokens - request.generated_tokens as i64) as u32;
+                        let output = if !errored {
+                            (record.generated_tokens - request.generated_tokens as i64) as u32
+                        } else {
+                            0
+                        };
+                        let clears_deferred = kind == GraphKind::TerminalPrefill
+                            || (step.batch_capacity <= 1
+                                && kind == GraphKind::Prefill
+                                && !non_terminal_prefill
+                                && step.token_capacity > Self::SUFFIX_REPLAY_WINDOW
+                                && (prefill as usize) > Self::SUFFIX_REPLAY_WINDOW);
                         let preserve = self.preserves_first_output_wait(
-                            kind, request, record, finished, prefill, output,
+                            kind,
+                            request,
+                            record,
+                            finished,
+                            prefill,
+                            output,
+                            clears_deferred,
                         );
-                        (finished, prefill, output, preserve)
+                        (finished, prefill, output, clears_deferred, preserve)
                     }
                     Err(_) => continue,
                 };
             let request = self.request_mut(lane.request).unwrap();
             request.pending -= 1;
-            if matches!(kind, GraphKind::Speculative)
-                && record.status != 3
-            {
+            if record.status == 3 {
+                request.error_code.get_or_insert(record.error_code);
+            }
+            if matches!(kind, GraphKind::Speculative) && request.error_code.is_none() {
                 let vector = record.vector.as_ref().unwrap();
                 let offered = vector.offered_drafts as usize;
                 let survival = survival.map(|rows| rows[lane.request.slot as usize].as_slice());
@@ -4190,32 +5030,31 @@ impl RequestScheduler {
                     }
                 }
             }
-            if record.status == 3 {
-                request.error_code = Some(record.error_code);
-            }
-            if record.status != 3 {
+            if request.error_code.is_none() {
                 request
                     .accounting
                     .credit(prefill, output, now_ns, preserve_first_output_wait);
                 useful_tokens[lane.request.slot as usize] = prefill + u64::from(output);
-            }
-            if kind == GraphKind::TerminalPrefill && record.status != 3 {
-                request.deferred_prefill = false;
-            }
-            request.consumed_tokens = record.consumed_tokens as u64;
-            if record.generated_tokens > request.generated_tokens as i64 {
-                request.accounting.pending_publication_fence = Some(fence);
-                let count = (record.generated_tokens - request.generated_tokens as i64) as usize;
-                for index in 0..count {
-                    let token = record.vector.as_ref().map_or(record.token_id, |v| v.tokens[index]) as u32;
-                    request.history.append(&[token], &[])?;
-                    request.tokens.push(token);
-                    request.generated_tokens += 1;
-                    generated.push(GeneratedToken {
-                        request: lane.request,
-                        token,
-                        finished: finished && index + 1 == count,
-                    });
+                if clears_deferred {
+                    request.deferred_prefill = false;
+                }
+                request.consumed_tokens = record.consumed_tokens as u64;
+                if record.generated_tokens > request.generated_tokens as i64 {
+                    request.accounting.pending_publication_fence = Some(fence);
+                    let count = (record.generated_tokens - request.generated_tokens as i64) as usize;
+                    for index in 0..count {
+                        let token =
+                            record.vector.as_ref().map_or(record.token_id, |v| v.tokens[index])
+                                as u32;
+                        request.history.append(&[token], &[])?;
+                        request.tokens.push(token);
+                        request.generated_tokens += 1;
+                        generated.push(GeneratedToken {
+                            request: lane.request,
+                            token,
+                            finished: finished && index + 1 == count,
+                        });
+                    }
                 }
             }
             request.phase = if finished {
@@ -4774,3 +5613,692 @@ mod lifecycle_tests;
 
 #[cfg(test)]
 mod speculative_lifecycle_tests;
+
+#[cfg(test)]
+mod tail_balance_tests {
+    use super::*;
+    use crate::execution::{ExecutionTiming, GraphDescriptor};
+    use crate::model::VisionCapabilities;
+
+    fn make_ds41_scheduler(
+        prefill_caps: &[usize],
+        terminal_caps: &[usize],
+        chunk_size: usize,
+        max_seq: usize,
+    ) -> RequestScheduler {
+        let pages = (max_seq / 128 + 64) as u32;
+        let limits = SchedulerLimits {
+            max_active: 8,
+            request_slots: 8,
+            max_sequence_tokens: max_seq,
+            prefill_chunk_size: chunk_size,
+            pages,
+            snapshots: 16,
+        };
+        let caps = SchedulerCapabilities {
+            completion_token_capacity: 1,
+            vocabulary: 129_280,
+            page_tokens: 128,
+            vision: VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: Vec::new(),
+            speculative_allocations: Vec::new(),
+            state_rows_per_request: None,
+            core_parameters: Vec::new(),
+        };
+        let mut sched = RequestScheduler::new([0x41; 32], limits, caps).unwrap();
+        sched.prefill_graphs(prefill_caps).unwrap();
+        if !terminal_caps.is_empty() {
+            sched.terminal_prefill_graphs(terminal_caps).unwrap();
+        }
+        let mk_graph = |name: String, kind: GraphKind, token_capacity: usize, ns: u64| GraphDescriptor {
+            confidence_width: 0,
+            draft_tokens: 0,
+            name,
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 0,
+            batch_capacity: 1,
+            token_capacity,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: ns,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+            output_bindings: Vec::new(),
+        };
+        let mut graphs = vec![
+            mk_graph("init_b1".into(), GraphKind::Init, 1, 100_000),
+            mk_graph("decode_b1".into(), GraphKind::Decode, 1, 5_000_000),
+            mk_graph("resume_b1".into(), GraphKind::Resume, 1, 500_000),
+            mk_graph("snapshot_b1".into(), GraphKind::Snapshot, 1, 500_000),
+        ];
+        for &cap in prefill_caps {
+            graphs.push(mk_graph(
+                format!("prefill_{cap}"),
+                GraphKind::Prefill,
+                cap,
+                5_000_000 + (cap as u64) * 5_000,
+            ));
+        }
+        for &cap in terminal_caps {
+            graphs.push(mk_graph(
+                format!("terminal_prefill_{cap}"),
+                GraphKind::TerminalPrefill,
+                cap,
+                10_000_000 + (cap as u64) * 6_000,
+            ));
+        }
+        sched.measured_graph_durations(&graphs).unwrap();
+        sched
+    }
+
+    fn run_all_prefill_chunks(
+        sched: &mut RequestScheduler,
+        handle: RequestHandle,
+        prompt_len: usize,
+    ) -> Vec<(GraphKind, usize, usize, u64)> {
+        let mut fence = 1u64;
+        let mut chunks = Vec::new();
+        loop {
+            let plan = sched.plan().expect("expected schedulable step");
+            let kind = plan.kind;
+            let cap = plan.token_capacity;
+            let lane = plan.lanes[0].clone();
+            sched.commit(&plan, Fence(fence)).unwrap();
+            let dur = plan.estimated_duration_ns().max(100_000);
+            let mut timing = ExecutionTiming::default();
+            timing.gpu_ns[0] = Some(dur);
+            let mut records = vec![CompletionRecord::default(); 8];
+            match kind {
+                GraphKind::Init => {
+                    records[handle.slot as usize] = CompletionRecord {
+                        generation: handle.generation as i64,
+                        submission_sequence: fence as i64,
+                        status: 1,
+                        token_id: -1,
+                        ..Default::default()
+                    };
+                    sched.complete(Fence(fence), &records, timing).unwrap();
+                }
+                GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                    chunks.push((kind, cap, lane.tokens, lane.start_position));
+                    let new_consumed = lane.start_position + lane.tokens as u64;
+                    let is_done = new_consumed as usize >= prompt_len;
+                    records[handle.slot as usize] = CompletionRecord {
+                        generation: handle.generation as i64,
+                        submission_sequence: fence as i64,
+                        status: 1,
+                        consumed_tokens: new_consumed as i64,
+                        generated_tokens: i64::from(is_done),
+                        token_id: if is_done { 42 } else { -1 },
+                        ..Default::default()
+                    };
+                    sched.complete(Fence(fence), &records, timing).unwrap();
+                    if is_done {
+                        break;
+                    }
+                }
+                other => panic!("unexpected graph kind during prefill: {other:?}"),
+            }
+            fence += 1;
+        }
+        chunks
+    }
+
+    #[test]
+    fn balances_128k_ds41_penultimate_chunk_to_12288_plus_8192_page_aligned() {
+        let ds41_caps = [
+            128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
+            18432,
+        ];
+        let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
+        let mut sched = make_ds41_scheduler(&ds41_caps, &ds41_term, 18_432, 131_072 + 128);
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+
+        let prompt_len = 131_072usize; // 6 * 18432 + 20480
+        let handle = sched
+            .admit(RequestSpec {
+                prompt: vec![7; prompt_len],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
+        assert_eq!(chunks.len(), 8);
+        for &(kind, cap, work, start) in &chunks[..6] {
+            assert_eq!((kind, cap, work), (GraphKind::Prefill, 18_432, 18_432));
+            assert_eq!(start % 128, 0);
+        }
+        // Penultimate chunk: 20480 balanced -> 12288 (0 padding, 128-aligned, non-terminal)
+        assert_eq!(chunks[6], (GraphKind::Prefill, 12_288, 12_288, 110_592));
+        assert_eq!((chunks[6].3 as usize + chunks[6].2) % 128, 0);
+        // Final chunk: 8192 in 8448 TerminalPrefill bucket
+        assert_eq!(chunks[7], (GraphKind::TerminalPrefill, 8_448, 8_192, 122_880));
+        let total: usize = chunks.iter().map(|c| c.2).sum();
+        assert_eq!(total, prompt_len);
+    }
+
+    #[test]
+    fn disabling_tail_balance_restores_unbalanced_18432_plus_2048_split() {
+        let ds41_caps = [
+            128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
+            18432,
+        ];
+        let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
+        let mut sched = make_ds41_scheduler(&ds41_caps, &ds41_term, 18_432, 131_072 + 128);
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: false,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+
+        let prompt_len = 131_072usize;
+        let handle = sched
+            .admit(RequestSpec {
+                prompt: vec![7; prompt_len],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
+        assert_eq!(chunks.len(), 8);
+        assert_eq!(chunks[6].2, 18_432);
+        assert_eq!(chunks[7].2, 2_048);
+    }
+
+    #[test]
+    fn non_tiny_tail_at_or_above_4096_is_not_rebalanced() {
+        let ds41_caps = [
+            128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
+            18432,
+        ];
+        let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
+        let mut sched = make_ds41_scheduler(&ds41_caps, &ds41_term, 18_432, 32_768);
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+
+        // remaining = 18432 + 4096 = 22528 -> tail == 4096 (not < 4096), keep 18432 + 4096
+        let prompt_len = 18_432 + 4_096;
+        let handle = sched
+            .admit(RequestSpec {
+                prompt: vec![9; prompt_len],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
+        assert_eq!(chunks[0], (GraphKind::Prefill, 18_432, 18_432, 0));
+        let total: usize = chunks.iter().map(|c| c.2).sum();
+        assert_eq!(total, prompt_len);
+    }
+
+    #[test]
+    fn dense_prefill_capacities_18432_splits_20480_evenly_into_10240_plus_10240() {
+        let caps = [
+            256usize, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432,
+        ];
+        let mut sched = make_ds41_scheduler(&caps, &[], 18_432, 32_768);
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+
+        let prompt_len = 20_480usize;
+        let handle = sched
+            .admit(RequestSpec {
+                prompt: vec![3; prompt_len],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0], (GraphKind::Prefill, 10_240, 10_240, 0));
+        assert_eq!(chunks[1], (GraphKind::Prefill, 10_240, 10_240, 10_240));
+    }
+
+    #[test]
+    fn respects_atomic_prefill_spans_and_does_not_split_span() {
+        let ds41_caps = [
+            128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
+            18432,
+        ];
+        let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
+        let mut sched = make_ds41_scheduler(&ds41_caps, &ds41_term, 18_432, 32_768);
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+
+        let prompt_len = 20_480usize;
+        let handle = sched
+            .admit(RequestSpec {
+                prompt: vec![5; prompt_len],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        // Span covering 12288 and 15360 forces fallback to 18432 instead of splitting the span.
+        sched.set_prefill_spans(handle, &[12_000..16_000]).unwrap();
+        let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].2, 18_432);
+        assert_eq!(chunks[1].2, 2_048);
+    }
+
+    #[test]
+    fn pipelined_spec_probes_and_snapshot_chaining() {
+        // Verify RefreshState::validate_completion_for accepts queued GPU timing for pipelined
+        // Speculative probes while still rejecting queued wall-only timing.
+        let refresh = refresh::RefreshState::default();
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(6_000_000);
+        let queued_gpu = ExecutionTiming {
+            gpu_ns,
+            wall_ns: 12_000_000,
+            queued: true,
+            ..Default::default()
+        };
+        let queued_wall_only = ExecutionTiming {
+            wall_ns: 12_000_000,
+            queued: true,
+            ..Default::default()
+        };
+        assert!(
+            refresh
+                .validate_completion_for(
+                    PlanOrigin::RefreshStart(cost::Key {
+                        drafts: 5,
+                        kind: GraphKind::Speculative,
+                        batch: 16,
+                        tokens: 6,
+                        prefill: 0,
+                        packed: 64,
+                    }),
+                    queued_gpu,
+                    true,
+                )
+                .is_ok()
+        );
+        assert!(
+            refresh
+                .validate_completion_for(PlanOrigin::AcceptanceStart(5_000_000), queued_gpu, true)
+                .is_ok()
+        );
+        assert!(
+            refresh
+                .validate_completion_for(
+                    PlanOrigin::AcceptanceStart(5_000_000),
+                    queued_wall_only,
+                    true,
+                )
+                .is_err()
+        );
+        assert!(
+            refresh
+                .validate_completion_for(PlanOrigin::AcceptanceStart(5_000_000), queued_gpu, false)
+                .is_err()
+        );
+
+        // Verify slot-disjoint Snapshot chains behind an in-flight Decode frame, while
+        // slot-overlapping Snapshot still requires an empty queue.
+        let mut sched = make_ds41_scheduler(&[64, 128], &[], 128, 2048);
+        let req_a = sched
+            .admit(RequestSpec {
+                prompt: vec![1; 64],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let req_b = sched
+            .admit(RequestSpec {
+                prompt: vec![2; 64],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let mut seq = 1u64;
+        for h in [req_a, req_b] {
+            for _ in 0..4 {
+                if sched.request(h).unwrap().phase == RequestPhase::Decode {
+                    break;
+                }
+                let p = sched.plan().unwrap();
+                let f = Fence(seq);
+                seq += 1;
+                sched.commit(&p, f).unwrap();
+                let mut recs = vec![CompletionRecord::default(); 64];
+                for lane in &p.lanes {
+                    let live = sched.request(lane.request).unwrap();
+                    let state_transfer = matches!(
+                        p.kind,
+                        GraphKind::Init | GraphKind::Snapshot | GraphKind::Restore
+                    );
+                    let next_consumed = if state_transfer {
+                        live.consumed_tokens
+                    } else {
+                        live.consumed_tokens + lane.tokens as u64
+                    };
+                    let next_gen = if p.kind == GraphKind::Prefill
+                        && next_consumed >= live.prompt_tokens as u64
+                    {
+                        1
+                    } else {
+                        live.generated_tokens
+                    };
+                    recs[lane.request.slot as usize] = CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: f.0 as i64,
+                        status: 1,
+                        consumed_tokens: next_consumed as i64,
+                        generated_tokens: next_gen as i64,
+                        token_id: if state_transfer { -1 } else { 42 },
+                        error_code: 0,
+                        vector: None,
+                        ..CompletionRecord::default()
+                    };
+                }
+                sched
+                    .complete(
+                        f,
+                        &recs,
+                        ExecutionTiming {
+                            gpu_ns,
+                            wall_ns: 1_000_000,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        let dec_a = ScheduledPlan {
+            owner: Arc::clone(&sched.plan_owner),
+            step: ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::Decode,
+                batch_capacity: 1,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                mixed: None,
+                lanes: vec![ScheduledLane {
+                    request: req_a,
+                    start_position: sched.request(req_a).unwrap().consumed_tokens,
+                    tokens: 1,
+                }],
+                requires_feedback: false,
+            },
+            epochs: vec![sched.request(req_a).unwrap().epoch],
+            checkpoint_plans: Vec::new(),
+            estimated_duration_ns: 1_000_000,
+            rate: ValueRate::new(1_000_000, 0.0, 0.0),
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            selected_cost: SelectedCost::default(),
+            cold_seed_prefill: false,
+        };
+        let f_dec = Fence(seq);
+        sched.commit(&dec_a, f_dec).unwrap();
+
+        let snap_b = ScheduledPlan {
+            owner: Arc::clone(&sched.plan_owner),
+            step: ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::Snapshot,
+                batch_capacity: 1,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                mixed: None,
+                lanes: vec![ScheduledLane {
+                    request: req_b,
+                    start_position: sched.request(req_b).unwrap().consumed_tokens,
+                    tokens: 0,
+                }],
+                requires_feedback: true,
+            },
+            epochs: vec![sched.request(req_b).unwrap().epoch],
+            checkpoint_plans: Vec::new(),
+            estimated_duration_ns: 500_000,
+            rate: ValueRate::new(500_000, 0.0, 0.0),
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            selected_cost: SelectedCost::default(),
+            cold_seed_prefill: false,
+        };
+        assert!(sched.plan_requires_feedback(&snap_b));
+        assert!(
+            !sched.plan_requires_empty_queue(&snap_b),
+            "slot-disjoint Snapshot should chain behind in-flight Decode"
+        );
+
+        let snap_a = ScheduledPlan {
+            owner: Arc::clone(&sched.plan_owner),
+            step: ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::Snapshot,
+                batch_capacity: 1,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                mixed: None,
+                lanes: vec![ScheduledLane {
+                    request: req_a,
+                    start_position: sched.request(req_a).unwrap().consumed_tokens,
+                    tokens: 0,
+                }],
+                requires_feedback: true,
+            },
+            epochs: vec![sched.request(req_a).unwrap().epoch],
+            checkpoint_plans: Vec::new(),
+            estimated_duration_ns: 500_000,
+            rate: ValueRate::new(500_000, 0.0, 0.0),
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            selected_cost: SelectedCost::default(),
+            cold_seed_prefill: false,
+        };
+        assert!(
+            sched.plan_requires_empty_queue(&snap_a),
+            "slot-overlapping Snapshot must require an empty queue"
+        );
+    }
+
+    #[test]
+    fn tail_balance_never_replaces_measured_chunk_with_unmeasured_candidate() {
+        let caps = [
+            256usize, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432,
+        ];
+        let mut sched = make_ds41_scheduler(&caps, &[], 18_432, 32_768);
+        // Leave every intermediate balanced capacity unmeasured (0 ns), measuring only 18432 & 2048.
+        sched.costs = cost::ActionCosts::prepared(
+            &caps
+                .iter()
+                .map(|&c| GraphDescriptor {
+                    name: format!("p{c}"),
+                    kind: GraphKind::Prefill,
+                    sampling_mode: crate::execution::SamplingMode::General,
+                    confidence_width: 0,
+                    draft_tokens: 0,
+                    handle: c,
+                    batch_capacity: 1,
+                    token_capacity: c,
+                    packed_token_capacity: 0,
+                    prefill_capacity: 0,
+                    estimated_duration_ns: 0,
+                    input_bindings: vec![],
+                    tuned_bindings: vec![],
+                    output_bindings: Vec::new(),
+                })
+                .chain([
+                    GraphDescriptor {
+                        name: "init".into(),
+                        kind: GraphKind::Init,
+                        sampling_mode: crate::execution::SamplingMode::General,
+                        confidence_width: 0,
+                        draft_tokens: 0,
+                        handle: 1,
+                        batch_capacity: 1,
+                        token_capacity: 1,
+                        packed_token_capacity: 0,
+                        prefill_capacity: 0,
+                        estimated_duration_ns: 0,
+                        input_bindings: vec![],
+                        tuned_bindings: vec![],
+                        output_bindings: Vec::new(),
+                    },
+                    GraphDescriptor {
+                        name: "decode".into(),
+                        kind: GraphKind::Decode,
+                        sampling_mode: crate::execution::SamplingMode::General,
+                        confidence_width: 0,
+                        draft_tokens: 0,
+                        handle: 2,
+                        batch_capacity: 1,
+                        token_capacity: 1,
+                        packed_token_capacity: 0,
+                        prefill_capacity: 0,
+                        estimated_duration_ns: 0,
+                        input_bindings: vec![],
+                        tuned_bindings: vec![],
+                        output_bindings: Vec::new(),
+                    },
+                ])
+                .collect::<Vec<_>>(),
+            1,
+        )
+        .unwrap();
+        let make_step = |kind, cap| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        };
+        sched.costs.set_measured(&make_step(GraphKind::Init, 1), 100_000);
+        sched.costs.set_measured(&make_step(GraphKind::Decode, 1), 100_000);
+        sched.costs.set_measured(&make_step(GraphKind::Prefill, 18_432), 18_000_000);
+        sched.costs.set_measured(&make_step(GraphKind::Prefill, 2_048), 4_000_000);
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+        let handle = sched
+            .admit(RequestSpec {
+                prompt: vec![3; 20_480],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let init_plan = sched.plan().unwrap();
+        assert_eq!(init_plan.kind, GraphKind::Init);
+        sched.commit(&init_plan, Fence(1)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 64];
+        recs[handle.slot as usize] = CompletionRecord {
+            generation: handle.generation as i64,
+            submission_sequence: 1,
+            status: 1,
+            consumed_tokens: 0,
+            generated_tokens: 0,
+            token_id: -1,
+            ..CompletionRecord::default()
+        };
+        sched.complete(Fence(1), &recs, ExecutionTiming::default()).unwrap();
+
+        let next = sched.plan().unwrap();
+        assert_eq!(next.kind, GraphKind::Prefill);
+        assert_eq!(next.token_capacity, 18_432, "must not replace measured 18432 chunk with unmeasured candidate");
+        assert_eq!(next.origin, PlanOrigin::Ordinary);
+        assert!(next.estimated_duration_ns > 0);
+    }
+
+    #[test]
+    fn prefill_must_complete_terminally_checks_larger_full_state_capacity_past_atomic_span() {
+        let mut sched = make_ds41_scheduler(&[256, 512], &[256], 512, 4096);
+        assert_eq!(sched.terminal_prefill_window, 128);
+        let handle = sched
+            .admit(RequestSpec {
+                prompt: vec![7; 448],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let slot = handle.slot as usize;
+        // Mark request deferred and add an atomic span [64, 320):
+        // capacity 256 clips at span.start => work = 64 (<= 128 -> TerminalPrefill),
+        // while capacity 512 clears the span => work = 448 (> 128, full-state Prefill).
+        let req = sched.slots[slot].request.as_mut().unwrap();
+        req.deferred_prefill = true;
+        req.prefill_spans.push(64..320);
+        let req = sched.request(handle).unwrap();
+        assert!(
+            !sched.prefill_must_complete_terminally_from(req, 0, None),
+            "full-state capacity 512 clears atomic span with work > 128 and resolves to Prefill"
+        );
+    }
+}
