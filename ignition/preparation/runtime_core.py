@@ -458,47 +458,36 @@ def _publisher_metadata(publisher):
     return None if publisher is None else publisher.native_request
 
 
-def _warmup_pool_inactive_ranges(snapshot, warmup_pool, device) -> list[tuple[int, int]]:
-    """Return ``(start, end)`` ranges for every segment in ``storage._warmup_pool`` on ``device``.
-
-    Warmup workspaces are seeded solely on the dedicated warmup stream and are never bound by any
-    captured serving graph, yet their ``active_allocated`` block remains inside ``storage.mappings``
-    unless explicitly marked inactive before Heliopause's conservative reachability scan.
-    """
-    if warmup_pool is None:
-        return []
-    pool_id = getattr(warmup_pool, "id", None)
-    if pool_id is None:
-        return []
-    target_id = tuple(pool_id)
-    return [
-        (int(segment["address"]), int(segment["address"]) + int(segment["total_size"]))
-        for segment in snapshot
-        if segment.get("device") == device
-        and tuple(segment.get("segment_pool_id", ())) == target_id
-        and int(segment.get("total_size", 0)) > 0
-    ]
-
-
-def _unreferenced_cublas_workspace_ranges(graphs, snapshot, ws_pool, device) -> list[tuple[int, int]]:
-    """Return ``(start, end)`` ranges for active ``_cublas_workspace_pool`` blocks not referenced by any graph.
+def _unreferenced_workspace_pool_ranges(
+    graphs, snapshot, pools, device
+) -> dict[tuple[int, ...], list[tuple[int, int]]]:
+    """Return unreferenced active block ``(start, end)`` ranges per workspace pool on ``device``.
 
     Inspects 8-byte-aligned pointer words across every captured kernel/memset/memcpy node (recursing
-    into child graphs) so genuinely bound cuBLAS workspaces stay retained while dead pre-seeded
-    workspaces cannot be falsely retained by an unaligned 8-byte reachability coincidence.
+    into child graphs) so genuinely bound cuBLAS workspaces in either ``_warmup_pool`` or
+    ``_cublas_workspace_pool`` stay retained while dead pre-seeded workspaces cannot be falsely
+    retained by an unaligned 8-byte reachability coincidence.
     Non-workspace synchronization nodes (including ``CU_GRAPH_NODE_TYPE_BATCH_MEM_OP``, events,
     empty, host, and external semaphore nodes) are skipped cleanly without aborting inspection.
-    Conservatively returns ``[]`` if any graph lacks a live CUDA template or inspection fails.
+    Conservatively returns ``{}`` if any graph lacks a live CUDA template or inspection fails.
     """
-    if ws_pool is None or not graphs:
-        return []
-    pool_id = getattr(ws_pool, "id", None)
-    if pool_id is None:
-        return []
-    target_id = tuple(pool_id)
-    blocks: list[tuple[int, int, int]] = []
+    if not graphs:
+        return {}
+    target_ids: set[tuple[int, ...]] = set()
+    for pool in pools:
+        if pool is None:
+            continue
+        pool_id = getattr(pool, "id", None)
+        if pool_id is not None:
+            target_ids.add(tuple(pool_id))
+    if not target_ids:
+        return {}
+    blocks: list[tuple[int, int, int, tuple[int, ...]]] = []
     for segment in snapshot:
-        if segment.get("device") != device or tuple(segment.get("segment_pool_id", ())) != target_id:
+        if segment.get("device") != device:
+            continue
+        seg_pool_id = tuple(segment.get("segment_pool_id", ()))
+        if seg_pool_id not in target_ids:
             continue
         for block in segment.get("blocks", ()):
             if block.get("state") != "active_allocated":
@@ -507,22 +496,22 @@ def _unreferenced_cublas_workspace_ranges(graphs, snapshot, ws_pool, device) -> 
             size = int(block.get("size", 0))
             req = int(block.get("requested_size", size))
             if addr > 0 and size > 0 and req > 0:
-                blocks.append((addr, addr + size, addr + req))
+                blocks.append((addr, addr + size, addr + min(req, size), seg_pool_id))
     if not blocks:
-        return []
+        return {}
     raw_graphs: list[int] = []
     for graph in graphs.values():
         if isinstance(graph, RecordedExportGraph):
-            return []
+            return {}
         raw_fn = getattr(graph, "raw_cuda_graph", None)
         if not callable(raw_fn):
-            return []
+            return {}
         try:
             handle = int(raw_fn())
         except Exception:
-            return []
+            return {}
         if not handle:
-            return []
+            return {}
         raw_graphs.append(handle)
 
     import struct
@@ -530,15 +519,16 @@ def _unreferenced_cublas_workspace_ranges(graphs, snapshot, ws_pool, device) -> 
     try:
         from cuda.bindings import driver as cuda
     except Exception:
-        return []
+        return {}
 
-    ws_min = min(addr for addr, _, _ in blocks)
-    ws_max = max(req_end for _, _, req_end in blocks)
+    ws_min = min(addr for addr, _, _, _ in blocks)
+    ws_max = max(req_end for _, _, req_end, _ in blocks)
+    all_addrs = {addr for addr, _, _, _ in blocks}
     referenced: set[int] = set()
 
     def _mark_addr(val: int) -> None:
         if ws_min <= val < ws_max:
-            for addr, _, req_end in blocks:
+            for addr, _, req_end, _ in blocks:
                 if addr <= val < req_end:
                     referenced.add(addr)
                     return
@@ -600,7 +590,7 @@ def _unreferenced_cublas_workspace_ranges(graphs, snapshot, ws_pool, device) -> 
         if st != ok:
             return False
         for node in nodes[:int(actual)]:
-            if len(referenced) == len(blocks):
+            if len(referenced) == len(all_addrs):
                 return True
             st, ntype = cuda.cuGraphNodeGetType(node)
             if st != ok:
@@ -629,30 +619,50 @@ def _unreferenced_cublas_workspace_ranges(graphs, snapshot, ws_pool, device) -> 
                         if sz < 8:
                             continue
                         p_val = ptrs[i]
-                        if p_val:
-                            _scan_aligned_u64(C.string_at(p_val, sz))
+                        if not p_val:
+                            return False
+                        _scan_aligned_u64(C.string_at(p_val, sz))
                 elif extra_ptr:
                     # Parse CU_LAUNCH_PARAM_BUFFER_POINTER (1) / CU_LAUNCH_PARAM_BUFFER_SIZE (2).
                     extra_arr = C.cast(C.c_void_p(extra_ptr), C.POINTER(C.c_void_p))
                     buf_ptr, buf_size, i = 0, 0, 0
+                    saw_ptr = False
+                    saw_size = False
+                    saw_end = False
                     while i < 64:
                         tag = extra_arr[i] or 0
                         if tag == 0:
+                            saw_end = True
                             break
                         if tag == 1:
                             buf_ptr = extra_arr[i + 1] or 0
+                            saw_ptr = True
                             i += 2
                         elif tag == 2:
                             sz_ptr = extra_arr[i + 1] or 0
-                            if sz_ptr:
-                                buf_size = C.cast(C.c_void_p(sz_ptr), C.POINTER(C.c_size_t))[0]
+                            if not sz_ptr:
+                                return False
+                            buf_size = int(C.cast(C.c_void_p(sz_ptr), C.POINTER(C.c_size_t))[0])
+                            saw_size = True
                             i += 2
                         else:
                             return False
-                    if buf_ptr and buf_size >= 8:
+                    if not saw_end:
+                        return False
+                    if not saw_ptr and not saw_size:
+                        sizes = _func_param_sizes(func)
+                        if sizes is None or sizes:
+                            return False
+                    elif not buf_ptr or buf_size < 8:
+                        return False
+                    else:
                         _scan_aligned_u64(C.string_at(buf_ptr, buf_size))
                 else:
-                    return False
+                    # Zero-parameter kernels carry kernelParams == 0 and extra == 0; fail closed
+                    # only if the function actually declares parameters or param inspection fails.
+                    sizes = _func_param_sizes(func)
+                    if sizes is None or sizes:
+                        return False
             elif ntype_val == nt_memset:
                 st, mparams = cuda.cuGraphMemsetNodeGetParams(node)
                 if st != ok:
@@ -679,12 +689,27 @@ def _unreferenced_cublas_workspace_ranges(graphs, snapshot, ws_pool, device) -> 
     try:
         for gh in raw_graphs:
             if not _walk_graph(gh):
-                return []
-            if len(referenced) == len(blocks):
-                return []
+                return {}
+            if len(referenced) == len(all_addrs):
+                return {}
     except Exception:
+        return {}
+    result: dict[tuple[int, ...], list[tuple[int, int]]] = {}
+    for addr, end, _, seg_pool_id in blocks:
+        if addr not in referenced:
+            result.setdefault(seg_pool_id, []).append((addr, end))
+    return result
+
+
+def _unreferenced_cublas_workspace_ranges(graphs, snapshot, ws_pool, device) -> list[tuple[int, int]]:
+    """Return ``(start, end)`` ranges for active workspace-pool blocks not referenced by any graph."""
+    if ws_pool is None:
         return []
-    return [(addr, end) for addr, end, _ in blocks if addr not in referenced]
+    pool_id = getattr(ws_pool, "id", None)
+    if pool_id is None:
+        return []
+    target_id = tuple(pool_id)
+    return _unreferenced_workspace_pool_ranges(graphs, snapshot, (ws_pool,), device).get(target_id, [])
 
 
 def export_model(prepared, images, storage, path, *, options, progress=None, publisher=None, bundle_only=False,
@@ -709,6 +734,9 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     ws_pool = getattr(storage, "_cublas_workspace_pool", None)
     if ws_pool is not None:
         zero_pool_ids.add(tuple(ws_pool.id))
+    warmup_pool = getattr(storage, "_warmup_pool", None)
+    if warmup_pool is not None:
+        zero_pool_ids.add(tuple(warmup_pool.id))
     # Filter unfiltered memory_snapshot() in Python (avoids PyTorch 2.14.1 mempool_id refcount
     # underflow when pool_id[1] > 256) and mark live cuBLAS workspace scratch initialize="zero".
     import torch
@@ -721,17 +749,33 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         and tuple(segment.get("segment_pool_id", ())) in zero_pool_ids
     )
     inactive = storage.unused_ranges()
-    warmup_pool = getattr(storage, "_warmup_pool", None)
-    warmup_inactive = _warmup_pool_inactive_ranges(snapshot, warmup_pool, storage.device)
+    unreferenced_by_pool = _unreferenced_workspace_pool_ranges(
+        prepared.graphs, snapshot, (warmup_pool, ws_pool), storage.device
+    )
+    warmup_pool_id = (
+        None
+        if warmup_pool is None or getattr(warmup_pool, "id", None) is None
+        else tuple(warmup_pool.id)
+    )
+    ws_pool_id = (
+        None
+        if ws_pool is None or getattr(ws_pool, "id", None) is None
+        else tuple(ws_pool.id)
+    )
+    warmup_inactive = [] if warmup_pool_id is None else unreferenced_by_pool.get(warmup_pool_id, [])
     if warmup_inactive:
         import sys
         print(
-            f"rank {storage.rank}: warmup pool excluded from export reachability: "
+            f"rank {storage.rank}: unreferenced warmup pool workspaces excluded from export reachability: "
             + ", ".join(f"{(end - start) / (1 << 20):.0f} MiB at {start:#x}" for start, end in warmup_inactive),
             file=sys.stderr,
             flush=True,
         )
-    unused_ws = _unreferenced_cublas_workspace_ranges(prepared.graphs, snapshot, ws_pool, storage.device)
+    unused_ws = (
+        []
+        if ws_pool_id is None or ws_pool_id == warmup_pool_id
+        else unreferenced_by_pool.get(ws_pool_id, [])
+    )
     if unused_ws:
         import sys
         print(

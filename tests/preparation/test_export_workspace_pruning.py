@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from enum import IntEnum
 import struct
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +21,7 @@ from ignition.preparation import capture, memory_inventory, provenance, runtime_
 from ignition.preparation.runtime_core import (
     RecordedExportGraph,
     _unreferenced_cublas_workspace_ranges,
-    _warmup_pool_inactive_ranges,
+    _unreferenced_workspace_pool_ranges,
 )
 from ignition.preparation.tuning import RecordedPreparationSession
 
@@ -110,21 +111,49 @@ def _install_fake_cuda_driver(
     monkeypatch.setitem(sys.modules, "cuda.bindings.driver", fake_driver)
 
 
-def test_warmup_pool_inactive_ranges_filters_device_pool_and_size():
+def test_warmup_pool_preserves_graph_referenced_blocks_and_prunes_unreferenced(monkeypatch):
     warmup_pool = SimpleNamespace(id=(0, 77))
     snapshot = [
-        {"device": 0, "segment_pool_id": (0, 77), "address": 0x100000, "total_size": 0x200000},
-        {"device": 0, "segment_pool_id": (0, 77), "address": 0x400000, "total_size": 0},
-        {"device": 1, "segment_pool_id": (0, 77), "address": 0x500000, "total_size": 0x200000},
-        {"device": 0, "segment_pool_id": (0, 88), "address": 0x900000, "total_size": 0x200000},
-        {"device": 0, "segment_pool_id": (0, 77), "address": 0xD00000, "total_size": 0x100000},
+        {
+            "device": 0,
+            "segment_pool_id": (0, 77),
+            "address": 0x10000000,
+            "total_size": 0x4000000,
+            "blocks": [
+                # Referenced by a captured graph (e.g. aux stream seeded in warmup_pool when clearing skipped)
+                {"state": "active_allocated", "address": 0x10000000, "size": 0x2000000, "requested_size": 0x800000},
+                # Unreferenced warmup block -> safe to prune
+                {"state": "active_allocated", "address": 0x12000000, "size": 0x2000000, "requested_size": 0x800000},
+                {"state": "inactive", "address": 0x14000000, "size": 0x1000000, "requested_size": 0x1000000},
+            ],
+        },
+        {
+            "device": 1,
+            "segment_pool_id": (0, 77),
+            "address": 0x50000000,
+            "total_size": 0x2000000,
+            "blocks": [
+                {"state": "active_allocated", "address": 0x50000000, "size": 0x2000000, "requested_size": 0x800000},
+            ],
+        },
     ]
-    assert _warmup_pool_inactive_ranges(snapshot, warmup_pool, 0) == [
-        (0x100000, 0x300000),
-        (0xD00000, 0xE00000),
-    ]
-    assert _warmup_pool_inactive_ranges(snapshot, None, 0) == []
-    assert _warmup_pool_inactive_ranges(snapshot, SimpleNamespace(), 0) == []
+
+    kp_arg0 = C.c_uint64(0x10000080)
+    kp_array = (C.c_void_p * 1)(C.addressof(kp_arg0))
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={300: [1]},
+        node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
+        kernel_params={1: SimpleNamespace(func=2001, kernelParams=C.addressof(kp_array), extra=0)},
+        func_param_sizes={2001: (8,)},
+    )
+
+    graph = SimpleNamespace(raw_cuda_graph=lambda: 300)
+    pruned = _unreferenced_cublas_workspace_ranges({"decode": graph}, snapshot, warmup_pool, 0)
+    assert pruned == [(0x12000000, 0x14000000)]
+    assert _unreferenced_cublas_workspace_ranges({"decode": graph}, snapshot, None, 0) == []
+    assert _unreferenced_cublas_workspace_ranges({"decode": graph}, snapshot, SimpleNamespace(), 0) == []
+    assert _unreferenced_workspace_pool_ranges({}, snapshot, (warmup_pool,), 0) == {}
 
 
 def test_unreferenced_cublas_workspace_ranges_handles_batch_mem_op_and_non_memory_nodes(monkeypatch):
@@ -245,18 +274,132 @@ def test_unreferenced_cublas_workspace_ranges_conservatively_bails_on_conditiona
     ) == []
 
 
+def test_driver_walker_fails_closed_on_malformed_or_unterminated_extra(monkeypatch):
+    ws_pool = SimpleNamespace(id=(0, 55))
+    snapshot = [
+        {
+            "device": 0,
+            "segment_pool_id": (0, 55),
+            "blocks": [
+                {"state": "active_allocated", "address": 0x40000000, "size": 0x2000000, "requested_size": 0x800000},
+            ],
+        }
+    ]
+    graph = SimpleNamespace(raw_cuda_graph=lambda: 100)
+
+    # 1. Unterminated extra array hitting the 64-entry cap without CU_LAUNCH_PARAM_END (tag == 0).
+    buf = C.create_string_buffer(struct.pack("<Q", 0x99999999), 8)
+    sz_ok = C.c_size_t(8)
+    unterminated = (C.c_void_p * 64)()
+    for idx in range(0, 64, 2):
+        unterminated[idx] = 1
+        unterminated[idx + 1] = C.addressof(buf)
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={100: [1]},
+        node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
+        kernel_params={1: SimpleNamespace(func=1001, kernelParams=0, extra=C.addressof(unterminated))},
+    )
+    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == []
+
+    # 2. Non-empty extra entry with buf_ptr == 0.
+    null_buf_extra = (C.c_void_p * 5)(1, 0, 2, C.addressof(sz_ok), 0)
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={100: [1]},
+        node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
+        kernel_params={1: SimpleNamespace(func=1001, kernelParams=0, extra=C.addressof(null_buf_extra))},
+    )
+    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == []
+
+    # 3. Non-empty extra entry with buf_size < 8.
+    sz_small = C.c_size_t(4)
+    small_buf_extra = (C.c_void_p * 5)(1, C.addressof(buf), 2, C.addressof(sz_small), 0)
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={100: [1]},
+        node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
+        kernel_params={1: SimpleNamespace(func=1001, kernelParams=0, extra=C.addressof(small_buf_extra))},
+    )
+    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == []
+
+    # 4. Non-empty extra entry with null sz_ptr.
+    null_sz_ptr_extra = (C.c_void_p * 5)(1, C.addressof(buf), 2, 0, 0)
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={100: [1]},
+        node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
+        kernel_params={1: SimpleNamespace(func=1001, kernelParams=0, extra=C.addressof(null_sz_ptr_extra))},
+    )
+    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == []
+
+    # 5. Non-empty extra entry omitting CU_LAUNCH_PARAM_BUFFER_SIZE.
+    missing_sz_extra = (C.c_void_p * 3)(1, C.addressof(buf), 0)
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={100: [1]},
+        node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
+        kernel_params={1: SimpleNamespace(func=1001, kernelParams=0, extra=C.addressof(missing_sz_extra))},
+    )
+    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == []
+
+
+def test_driver_walker_handles_zero_param_kernel_without_disabling_pruning(monkeypatch):
+    ws_pool = SimpleNamespace(id=(0, 55))
+    snapshot = [
+        {
+            "device": 0,
+            "segment_pool_id": (0, 55),
+            "blocks": [
+                {"state": "active_allocated", "address": 0x40000000, "size": 0x2000000, "requested_size": 0x800000},
+            ],
+        }
+    ]
+    graph = SimpleNamespace(raw_cuda_graph=lambda: 100)
+
+    # Zero-parameter kernel (kernelParams == 0 and extra == 0, cuFuncGetParamInfo reports 0 params)
+    # is safely inspected and allows pruning to proceed.
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={100: [1]},
+        node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
+        kernel_params={1: SimpleNamespace(func=1001, kernelParams=0, extra=0)},
+        func_param_sizes={1001: ()},
+    )
+    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == [
+        (0x40000000, 0x42000000)
+    ]
+
+    # Kernel declaring parameters yet providing neither kernelParams nor extra still fails closed.
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={100: [1]},
+        node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
+        kernel_params={1: SimpleNamespace(func=1002, kernelParams=0, extra=0)},
+        func_param_sizes={1002: (8,)},
+    )
+    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == []
+
+
 def test_export_model_always_prunes_warmup_pool_and_unreferenced_cublas_ws(monkeypatch, tmp_path):
     graph_pool = SimpleNamespace(id=(0, 2))
     ws_pool = SimpleNamespace(id=(0, 3))
     warmup_pool = SimpleNamespace(id=(0, 4))
 
+    # Graph node 3 references a live warmup_pool block at 0x7000000 (must be preserved!),
+    # while warmup_pool block 0x5000000 and ws_pool block 0x200000 are unreferenced (must be pruned!).
+    kp_arg0 = C.c_uint64(0x7000000)
+    kp_array = (C.c_void_p * 1)(C.addressof(kp_arg0))
     _install_fake_cuda_driver(
         monkeypatch,
-        graph_nodes={500: [1, 2]},
+        graph_nodes={500: [1, 2, 3]},
         node_types={
             1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_BATCH_MEM_OP,
             2: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY,
+            3: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL,
         },
+        kernel_params={3: SimpleNamespace(func=3001, kernelParams=C.addressof(kp_array), extra=0)},
+        func_param_sizes={3001: (8,)},
     )
 
     def fake_snapshot(*args, **kwargs):
@@ -272,7 +415,16 @@ def test_export_model_always_prunes_warmup_pool_and_unreferenced_cublas_ws(monke
                     {"state": "active_allocated", "address": 0x200000, "size": 0x2000000, "requested_size": 0x800000},
                 ],
             },
-            {"device": 0, "segment_pool_id": warmup_pool.id, "address": 0x5000000, "total_size": 0x2000000},
+            {
+                "device": 0,
+                "segment_pool_id": warmup_pool.id,
+                "address": 0x5000000,
+                "total_size": 0x4000000,
+                "blocks": [
+                    {"state": "active_allocated", "address": 0x5000000, "size": 0x2000000, "requested_size": 0x800000},
+                    {"state": "active_allocated", "address": 0x7000000, "size": 0x2000000, "requested_size": 0x800000},
+                ],
+            },
         ]
 
     captured_requests = []
@@ -337,6 +489,7 @@ def test_export_model_always_prunes_warmup_pool_and_unreferenced_cublas_ws(monke
     req = captured_requests[0]
     assert (0x9000000, 0x9100000) in req["inactive"]
     assert (0x5000000, 0x7000000) in req["inactive"]
+    assert (0x7000000, 0x9000000) not in req["inactive"]
     assert (0x200000, 0x2200000) in req["inactive"]
     assert (0x5000000, 0x2000000) in req["zero_ranges"]
     assert (0x200000, 0x2000000) in req["zero_ranges"]
@@ -423,12 +576,48 @@ def test_has_live_captured_workspaces_tracks_trial_graph_pools(monkeypatch):
 
 def test_clear_tuning_owners_releases_benchmark_resources_and_finalizers():
     session = object.__new__(RecordedPreparationSession)
-    session._benchmark_resources = [object(), object()]
+    session._thread = threading.get_ident()
+    session.state = "OPEN"
+    session._tune_status = "ready"
+    session._benchmark_resources = {"bench": object()}
     session._finalizers = [object()]
     session._recorded_requests = {"k": "v"}
 
+    # Non-ready lifecycle states are rejected without clearing owners.
+    for status in ("collecting", "tuning", "finalizing", "releasing", "failed", "closed"):
+        session._tune_status = status
+        with pytest.raises(RuntimeError, match="completed tuning"):
+            session.clear_tuning_owners()
+    assert len(session._benchmark_resources) == 1
+    assert len(session._finalizers) == 1
+    assert len(session._recorded_requests) == 1
+
+    # Closed base PreparationSession state is rejected.
+    session._tune_status = "ready"
+    session.state = "CLOSED"
+    with pytest.raises(RuntimeError, match="closed"):
+        session.clear_tuning_owners()
+    assert len(session._benchmark_resources) == 1
+
+    # Cross-thread calls are rejected without clearing owners.
+    session.state = "OPEN"
+    errors: list[BaseException] = []
+
+    def _call_from_other_thread():
+        try:
+            session.clear_tuning_owners()
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=_call_from_other_thread)
+    worker.start()
+    worker.join()
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    assert len(session._benchmark_resources) == 1
+
+    # Owning thread in ready + OPEN state clears all retained tuning owners.
     session.clear_tuning_owners()
 
-    assert session._benchmark_resources == []
+    assert session._benchmark_resources == {}
     assert session._finalizers == []
     assert session._recorded_requests == {}

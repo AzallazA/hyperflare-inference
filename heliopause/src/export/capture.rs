@@ -1682,10 +1682,25 @@ fn storage_ranges(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
     Ok(merge_ranges(intervals))
 }
 
+fn allocation_boundaries(allocations: &[Allocation], external: &[(u64, u64)]) -> Vec<u64> {
+    let mut boundaries: Vec<u64> = allocations
+        .iter()
+        .flat_map(|a| [a.address, a.address.saturating_add(a.nbytes)])
+        .chain(
+            external
+                .iter()
+                .flat_map(|&(address, nbytes)| [address, address.saturating_add(nbytes)]),
+        )
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+}
+
 /// Split merged `[start, end)` ranges at explicit allocation boundaries so a single
 /// `cuMemsetD8_v2` never spans two adjacent CUDA allocations (for example, consecutive
-/// `cuMemHostRegister_v2` mapped-host regions, where CUDA rejects cross-registration memsets
-/// with `CUDA_ERROR_INVALID_VALUE`).
+/// `cuMemHostRegister_v2` mapped-host regions or adjacent external device allocations,
+/// where CUDA rejects cross-allocation memsets with `CUDA_ERROR_INVALID_VALUE`).
 fn split_ranges_at_boundaries(ranges: &[(u64, u64)], boundaries: &[u64]) -> Vec<(u64, u64)> {
     if boundaries.is_empty() {
         return ranges.to_vec();
@@ -3780,12 +3795,7 @@ pub(crate) fn capture_rank(
         })
         .collect();
     let zero = storage_ranges(&clear_ranges)?;
-    let mut boundaries: Vec<u64> = allocations
-        .iter()
-        .flat_map(|a| [a.address, a.address.saturating_add(a.nbytes)])
-        .collect();
-    boundaries.sort_unstable();
-    boundaries.dedup();
+    let boundaries = allocation_boundaries(&allocations, &external);
     let memset_ranges = split_ranges_at_boundaries(&zero, &boundaries);
     for &(start, end) in &memset_ranges {
         cu!(
@@ -7599,6 +7609,47 @@ mod tests {
                 (0x5000_0000_0000, 0x5000_0000_1000),
                 (0x5000_0000_1000, 0x5000_0000_3000),
                 (0x5000_0000_4000, 0x5000_0000_5000),
+            ]
+        );
+    }
+
+    #[test]
+    fn allocation_boundaries_includes_external_allocations_inside_merged_granule() {
+        // Two adjacent external CUDA allocations grouped into a single granule-sized Allocation
+        // must still contribute their individual [address, address + nbytes) boundaries so a
+        // merged disposable zero range never spans across the external boundary.
+        let allocations = vec![Allocation {
+            name: "external-0".into(),
+            address: 0x6000_0000_0000,
+            nbytes: 0x0020_0000,
+            alignment: 0x0020_0000,
+            initialize: "snapshot".into(),
+            relocations: vec![],
+            preserve_address: true,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        }];
+        let external = vec![
+            (0x6000_0000_0000, 0x0008_0000),
+            (0x6000_0008_0000, 0x0018_0000),
+        ];
+        let boundaries = allocation_boundaries(&allocations, &external);
+        assert_eq!(
+            boundaries,
+            vec![0x6000_0000_0000, 0x6000_0008_0000, 0x6000_0020_0000]
+        );
+        let merged = storage_ranges(&[
+            (0x6000_0000_0000, 0x0008_0000),
+            (0x6000_0008_0000, 0x0018_0000),
+        ])
+        .unwrap();
+        assert_eq!(merged, vec![(0x6000_0000_0000, 0x6000_0020_0000)]);
+        assert_eq!(
+            split_ranges_at_boundaries(&merged, &boundaries),
+            vec![
+                (0x6000_0000_0000, 0x6000_0008_0000),
+                (0x6000_0008_0000, 0x6000_0020_0000),
             ]
         );
     }

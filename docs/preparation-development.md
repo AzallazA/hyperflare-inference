@@ -71,7 +71,13 @@ capture- and side-stream cuBLAS workspaces are routed into
 `CoreStorage.cublas_workspace_pool()` (a core-backed preparation pool outside
 `graph_pool` whose inactive tails are emitted by `unused_ranges()` for
 granule trimming and whose active workspace scratch is marked `zero_ranges`
-so export never archives scratch bytes as `"snapshot"` data). Inductor's
+so export never archives scratch bytes as `"snapshot"` data). During
+`export_model()`, Ignition walks retained CUDA graph templates via the driver
+API to exclude unreferenced active blocks in both `CoreStorage.warmup_pool()`
+and `CoreStorage.cublas_workspace_pool()` from reachability scanning and mark
+their segments disposable (`zero_ranges`), preserving any block referenced by a
+captured graph and falling back conservatively if any graph lacks a live
+template or cannot be inspected. Inductor's
 `"combined"` memory pool uses deterministic flat 1D offset packing with
 multi-stage strip-packing compaction (`ignition/runtime_patches/memory_planning.py`)
 for large pools (`>= 64 MiB`), eliminating guillotine fragmentation while
@@ -285,10 +291,18 @@ For tight-VRAM exports where resident weights approach GPU capacity:
 - `worker_device_bytes_override(nbytes)` and `tuning_growth_bytes_override(nbytes)`
   scope tighter per-worker and tuning-growth estimates without changing defaults.
 - `RecordedPreparationSession.add_auxiliary_streams(streams)` registers extra
-  side streams for cuBLAS workspace seeding outside transient pools, and
-  `set_graph_instantiation_flags(graph, flags)` / `graph_instantiation_flags(graph)`
-  manage validated CUDA graph instantiation flag overrides on recorded retained
-  graph templates.
+  side streams for cuBLAS workspace seeding outside transient pools,
+  `RecordedPreparationSession.set_skip_arena_aux_cublas_seed(skip=True)` omits
+  seeding `ScratchArena._auxiliary_stream` when no cuBLAS operations run on it
+  (while still seeding explicitly registered extra auxiliary streams),
+  `RecordedPreparationSession.clear_tuning_owners()` releases retained benchmark
+  resources, finalizers, and recorded requests on the owning thread once tuning
+  reaches `"ready"` prior to capture, `CoreStorage.trial_graph_pool()` owns a
+  core-backed graph pool for non-exported trial captures that stays registered
+  in `_preparation_pools` and blocks premature cuBLAS workspace clears while
+  live, and `set_graph_instantiation_flags(graph, flags)` /
+  `graph_instantiation_flags(graph)` manage validated CUDA graph instantiation
+  flag overrides on recorded retained graph templates.
 
 ## Tensor-parallel compilation
 
