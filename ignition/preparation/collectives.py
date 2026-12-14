@@ -417,8 +417,11 @@ class CollectivePreparation:
         gathered = [None] * len(self.ranks)
         dist.all_gather_object(gathered, local, group=self.group)
         operation_ranks = getattr(self, "operation_ranks", {})
+        divergent_decl_requests = getattr(self, "_divergent_decl_requests", ())
         differing = set()
         for name in local:
+            if name in divergent_decl_requests:
+                continue
             ranks = operation_ranks.get(name, self.ranks)
             positions = [index for index, rank in enumerate(self.ranks) if rank in ranks]
             if not positions:
@@ -450,6 +453,7 @@ class CollectivePreparation:
         dist.all_gather_object(gathered, local, group=self.group)
         chosen_decl, decl_participants = {}, {}
         chosen_name, name_participants = {}, {}
+        name_decls = {}
         for rank_entries in gathered:
             seen_decl, seen_name = set(), set()
             for decl_key, name_key, payload, config in rank_entries:
@@ -458,14 +462,18 @@ class CollectivePreparation:
                     seen_decl.add(decl_key)
                     decl_participants[decl_key] = decl_participants.get(decl_key, 0) + 1
                 chosen_name.setdefault(name_key, (payload, config))
+                name_decls.setdefault(name_key, set()).add(decl_key)
                 if name_key not in seen_name:
                     seen_name.add(name_key)
                     name_participants[name_key] = name_participants.get(name_key, 0) + 1
         common_decl = {key for key, count in decl_participants.items() if count > 1}
         common_name = {key for key, count in name_participants.items() if count > 1}
+        self._divergent_decl_requests = {
+            name_key[0] for name_key, decls in name_decls.items() if len(decls) > 1
+        }
 
         def target_for(decl_key, name_key):
-            if name_key in common_name:
+            if name_key in common_name and len(name_decls.get(name_key, ())) == 1:
                 return chosen_name[name_key]
             if decl_key in common_decl:
                 return chosen_decl[decl_key]
