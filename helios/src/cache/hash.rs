@@ -291,6 +291,35 @@ impl PrefixHistory {
         })
     }
 
+    fn extend_boundaries(&self, out: &mut Vec<PrefixKey>, target_blocks: usize) {
+        if out.is_empty() {
+            out.push(self.root);
+        }
+        if out.len() == 1
+            && target_blocks > 0
+            && let Some(&b0_digest) = self.block0.get()
+        {
+            out.push(PrefixKey {
+                consumed_tokens: HASH_BLOCK_TOKENS as u64,
+                digest: b0_digest,
+            });
+        }
+        let already_hashed = out.len() - 1;
+        if target_blocks > already_hashed {
+            append_hashed_blocks(
+                self.identity,
+                &self.tokens,
+                &self.events,
+                &self.block0,
+                #[cfg(test)]
+                &self.block_hash_count,
+                out,
+                already_hashed,
+                target_blocks,
+            );
+        }
+    }
+
     fn boundary_at(&self, block_idx: usize) -> PrefixKey {
         if let Some(full) = self.full_boundaries.get() {
             return full[block_idx];
@@ -300,31 +329,7 @@ impl PrefixHistory {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if partial.len() <= block_idx {
-            if partial.is_empty() {
-                partial.push(self.root);
-            }
-            if partial.len() == 1
-                && let Some(&b0_digest) = self.block0.get()
-            {
-                partial.push(PrefixKey {
-                    consumed_tokens: HASH_BLOCK_TOKENS as u64,
-                    digest: b0_digest,
-                });
-            }
-            let already_hashed = partial.len() - 1;
-            if block_idx > already_hashed {
-                append_hashed_blocks(
-                    self.identity,
-                    &self.tokens,
-                    &self.events,
-                    &self.block0,
-                    #[cfg(test)]
-                    &self.block_hash_count,
-                    &mut partial,
-                    already_hashed,
-                    block_idx,
-                );
-            }
+            self.extend_boundaries(&mut partial, block_idx);
         }
         partial[block_idx]
     }
@@ -339,32 +344,7 @@ impl PrefixHistory {
                     .unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *partial)
             };
-            if out.is_empty() {
-                out.push(self.root);
-            }
-            if out.len() == 1
-                && num_blocks > 0
-                && let Some(&b0_digest) = self.block0.get()
-            {
-                out.push(PrefixKey {
-                    consumed_tokens: HASH_BLOCK_TOKENS as u64,
-                    digest: b0_digest,
-                });
-            }
-            let already_hashed = out.len() - 1;
-            if num_blocks > already_hashed {
-                append_hashed_blocks(
-                    self.identity,
-                    &self.tokens,
-                    &self.events,
-                    &self.block0,
-                    #[cfg(test)]
-                    &self.block_hash_count,
-                    &mut out,
-                    already_hashed,
-                    num_blocks,
-                );
-            }
+            self.extend_boundaries(&mut out, num_blocks);
             out
         })
     }

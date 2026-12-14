@@ -255,6 +255,10 @@ pub struct PrefixCheckpointCache {
     tail_pages: usize,
     ready_tail_pages: usize,
     direct_pinned_checkpoints: usize,
+    /// Secondary O(1) refcount indexes over GPU-ready checkpoints so `ready_for_history`
+    /// never scans `nodes` on the per-step scheduler commit path.
+    ready_by_len: HashMap<u64, usize>,
+    ready_by_block0_len: HashMap<([u8; 16], u64), usize>,
     /// Monotonic GDSF inflation clock (ns per freed VRAM page) advanced on leaf
     /// evictions so recomputation value and recency unify without turnover cliffs.
     inflation_l: u128,
@@ -288,8 +292,48 @@ impl PrefixCheckpointCache {
             tail_pages: 0,
             ready_tail_pages: 0,
             direct_pinned_checkpoints: 0,
+            ready_by_len: HashMap::new(),
+            ready_by_block0_len: HashMap::new(),
             inflation_l: 0,
         })
+    }
+
+    fn index_ready_fields(
+        ready_by_len: &mut HashMap<u64, usize>,
+        ready_by_block0_len: &mut HashMap<([u8; 16], u64), usize>,
+        node: &Checkpoint,
+    ) {
+        let len = node.prefix.consumed_tokens;
+        *ready_by_len.entry(len).or_insert(0) += 1;
+        if let Some(b0) = node.block0 {
+            *ready_by_block0_len.entry((b0, len)).or_insert(0) += 1;
+        }
+    }
+
+    fn unindex_ready_fields(
+        ready_by_len: &mut HashMap<u64, usize>,
+        ready_by_block0_len: &mut HashMap<([u8; 16], u64), usize>,
+        node: &Checkpoint,
+    ) {
+        let len = node.prefix.consumed_tokens;
+        if let Some(count) = ready_by_len.get_mut(&len) {
+            *count -= 1;
+            if *count == 0 {
+                ready_by_len.remove(&len);
+            }
+        } else {
+            debug_assert!(false, "ready_by_len missing entry for len={len}");
+        }
+        if let Some(b0) = node.block0 {
+            if let Some(count) = ready_by_block0_len.get_mut(&(b0, len)) {
+                *count -= 1;
+                if *count == 0 {
+                    ready_by_block0_len.remove(&(b0, len));
+                }
+            } else {
+                debug_assert!(false, "ready_by_block0_len missing entry for len={len}");
+            }
+        }
     }
 
     /// Add a checkpoint entering `nodes` to the counts `stats` reports.
@@ -297,6 +341,11 @@ impl PrefixCheckpointCache {
         if node.ready {
             self.ready_checkpoints += 1;
             self.ready_tail_pages += node.tail_pages.len();
+            Self::index_ready_fields(
+                &mut self.ready_by_len,
+                &mut self.ready_by_block0_len,
+                node,
+            );
         } else {
             self.unready_checkpoints += 1;
         }
@@ -309,6 +358,11 @@ impl PrefixCheckpointCache {
         if node.ready {
             self.ready_checkpoints -= 1;
             self.ready_tail_pages -= node.tail_pages.len();
+            Self::unindex_ready_fields(
+                &mut self.ready_by_len,
+                &mut self.ready_by_block0_len,
+                node,
+            );
         } else {
             self.unready_checkpoints -= 1;
         }
@@ -355,8 +409,8 @@ impl PrefixCheckpointCache {
 
     /// The GPU-ready checkpoint matching `history` at `consumed_tokens`, if any.
     ///
-    /// Fast-paths empty/unready caches and prefilters by length and block-0 digest so
-    /// cold misses never materialize blocks beyond block 0.
+    /// Fast-paths empty/unready caches and prefilters in O(1) by length and block-0 digest so
+    /// length-mismatched or block-0-divergent misses never materialize blocks beyond block 0.
     pub fn ready_for_history(
         &self,
         history: &PrefixHistory,
@@ -368,21 +422,14 @@ impl PrefixCheckpointCache {
         {
             return None;
         }
-        let check_block0 = consumed_tokens >= HASH_BLOCK_TOKENS as u64;
-        let mut history_block0: Option<Option<[u8; 16]>> = None;
-        let has_candidate = self.nodes.values().any(|node| {
-            if !node.ready || node.prefix.consumed_tokens != consumed_tokens {
-                return false;
-            }
-            if check_block0 {
-                let b0 = *history_block0.get_or_insert_with(|| history.block0_digest());
-                node.block0 == b0
-            } else {
-                true
-            }
-        });
-        if !has_candidate {
+        if !self.ready_by_len.contains_key(&consumed_tokens) {
             return None;
+        }
+        if consumed_tokens >= HASH_BLOCK_TOKENS as u64 {
+            let b0 = history.block0_digest()?;
+            if !self.ready_by_block0_len.contains_key(&(b0, consumed_tokens)) {
+                return None;
+            }
         }
         let key = history.key_at(consumed_tokens)?;
         self.ready_by_prefix(&key)
@@ -1519,6 +1566,11 @@ impl PrefixCheckpointCache {
             if !node.ready && node.ready_after <= completed {
                 node.ready = true;
                 self.ready_tail_pages += node.tail_pages.len();
+                Self::index_ready_fields(
+                    &mut self.ready_by_len,
+                    &mut self.ready_by_block0_len,
+                    node,
+                );
                 update.published.push(node.id);
             }
         }
@@ -1572,6 +1624,26 @@ impl PrefixCheckpointCache {
             ),
             "cache counts drifted from the checkpoints they count"
         );
+        #[cfg(test)]
+        {
+            let mut expected_by_len: HashMap<u64, usize> = HashMap::new();
+            let mut expected_by_block0_len: HashMap<([u8; 16], u64), usize> = HashMap::new();
+            for node in self.nodes.values().filter(|node| node.ready) {
+                let len = node.prefix.consumed_tokens;
+                *expected_by_len.entry(len).or_insert(0) += 1;
+                if let Some(b0) = node.block0 {
+                    *expected_by_block0_len.entry((b0, len)).or_insert(0) += 1;
+                }
+            }
+            assert_eq!(
+                self.ready_by_len, expected_by_len,
+                "ready_by_len drifted from ready checkpoints"
+            );
+            assert_eq!(
+                self.ready_by_block0_len, expected_by_block0_len,
+                "ready_by_block0_len drifted from ready checkpoints"
+            );
+        }
         #[cfg(test)]
         for node in self.nodes.values() {
             let expected = (node.child_count == 1).then(|| {

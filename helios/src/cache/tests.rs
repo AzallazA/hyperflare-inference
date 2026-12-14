@@ -2197,3 +2197,62 @@ fn lookup_and_ready_for_history_skip_hashing_when_unready_or_short_only() {
     assert_eq!(matching.materialized_blocks(), 4);
     assert_eq!(matching.block_hash_count(), 4);
 }
+
+#[test]
+fn ready_for_history_refcounts_shared_block0_same_length_across_eviction() {
+    let mut cache = cache();
+
+    // Two distinct 256-token histories that share block 0 (0..64) and diverge on blocks 1..4.
+    let mut tokens_a: Vec<u32> = (0..64).collect();
+    tokens_a.extend((64..256).map(|t| t + 10_000));
+    let mut hist_a = PrefixHistory::new([7; 32]);
+    hist_a.append(&tokens_a, &[]).unwrap();
+
+    let mut tokens_b: Vec<u32> = (0..64).collect();
+    tokens_b.extend((64..256).map(|t| t + 20_000));
+    let mut hist_b = PrefixHistory::new([7; 32]);
+    hist_b.append(&tokens_b, &[]).unwrap();
+
+    assert_eq!(hist_a.block0_digest(), hist_b.block0_digest());
+    assert_ne!(hist_a.key_at(256), hist_b.key_at(256));
+
+    let cp_a = created(&mut cache, &hist_a, &proposal(None, 256, &[0, 1, 2, 3], 0, 0));
+    let cp_b = created(&mut cache, &hist_b, &proposal(None, 256, &[4, 5, 6, 7], 1, 0));
+    let _ = cache.stats();
+
+    assert_eq!(cache.ready_for_history(&hist_a, 256), Some(cp_a));
+    assert_eq!(cache.ready_for_history(&hist_b, 256), Some(cp_b));
+
+    // Evict one of the two colliding (block0, 256) checkpoints.
+    let first_evict = cache.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    assert_eq!(first_evict.retired.len(), 1);
+    let evicted_first = first_evict.retired[0].checkpoint;
+    let _ = cache.stats();
+
+    let (gone_hist, survivor_cp, survivor_hist) = if evicted_first == cp_a {
+        (&hist_a, cp_b, &hist_b)
+    } else {
+        assert_eq!(evicted_first, cp_b);
+        (&hist_b, cp_a, &hist_a)
+    };
+    assert_eq!(cache.ready_for_history(gone_hist, 256), None);
+    assert_eq!(cache.ready_for_history(survivor_hist, 256), Some(survivor_cp));
+
+    // Evict the second colliding checkpoint; refcount must drop to zero and remove the keys.
+    let second_evict = cache.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    assert_eq!(second_evict.retired.len(), 1);
+    assert_eq!(second_evict.retired[0].checkpoint, survivor_cp);
+    let _ = cache.stats();
+
+    // A fresh probe sharing block 0 at length 256 must now miss with 0 block hashes.
+    let mut fresh_probe = PrefixHistory::new([7; 32]);
+    fresh_probe.append(&tokens_a, &[]).unwrap();
+    assert_eq!(cache.ready_for_history(&fresh_probe, 256), None);
+    assert_eq!(fresh_probe.block_hash_count(), 0);
+}

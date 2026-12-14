@@ -100,6 +100,8 @@ impl Fixture {
                 tail_pages: cache.tail_pages,
                 ready_tail_pages: cache.ready_tail_pages,
                 direct_pinned_checkpoints: cache.direct_pinned_checkpoints,
+                ready_by_len: cache.ready_by_len.clone(),
+                ready_by_block0_len: cache.ready_by_block0_len.clone(),
                 inflation_l: cache.inflation_l,
             },
             ids: self.ids,
