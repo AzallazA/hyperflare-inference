@@ -2544,6 +2544,8 @@ fn rank_plan_with_atoms(
             functions: graph.functions.clone(),
             min_compute_sms: graph.min_compute_sms,
             max_cluster_size: graph.max_cluster_size,
+            allocations: graph.allocations.clone(),
+            high_water_granules: graph.high_water_granules.clone(),
         });
     }
 

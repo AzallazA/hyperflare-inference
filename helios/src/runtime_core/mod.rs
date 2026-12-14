@@ -1666,21 +1666,21 @@ impl NativeResources {
     ) -> Result<()> {
         let driver = self.driver.clone();
         unsafe {
-            // Read and decompress each non-skipped cubin once so static ELF64 stack-limit
-            // analysis and cuModuleLoadData share the in-memory bytes without a second read.
-            let mut loaded_images: Vec<(&format::Module, Vec<u8>)> =
-                Vec::with_capacity(core.modules.len());
+            // Read, decompress, and statically inspect each non-skipped cubin in parallel
+            // across CPU threads so zstd decompression, SHA-256 verification, and ELF64
+            // stack-limit parsing overlap before serial cuModuleLoadData calls.
             for module in &core.modules {
                 if skip_module == Some(module.name.as_str()) {
                     phase.advance(1);
-                    continue;
                 }
-                let image = files.read(core, &module.file)?;
-                if !image.starts_with(b"\x7fELF") {
-                    return Err(invalid("module image is not a compiled cubin"));
-                }
-                loaded_images.push((module, image));
             }
+            let (loaded_images, kernel_stack) = load_and_analyze_cubins(
+                files,
+                core,
+                skip_module,
+                reserve_codec_partition,
+                codec_cubin,
+            )?;
             // Configure recorded limits and Green Context partitions after VA
             // reservations and mappings so cuCtxSetLimit cannot claim core VA.
             let worker = core
@@ -1696,25 +1696,6 @@ impl NativeResources {
                     "green context partitioning requires primary-context initialization",
                 ));
             }
-            // CUDA Green Contexts derived via `cuCtxFromGreenCtx` share `CU_LIMIT_STACK_SIZE`
-            // with the underlying primary context and sibling Green Contexts. Always include
-            // `codec_cubin` in the static stack analysis whenever supplied, and fail closed if
-            // any kernel is unbounded or if a codec partition is requested without supplying
-            // the codec cubin so `codec_context` is never under-sized and never clobbers
-            // serving contexts. Cores without a recorded `CU_LIMIT_STACK_SIZE` entry return
-            // `StackNeed::Empty` immediately without walking ELF sections.
-            // A larger batch can add entry points to an already resident module. Size the
-            // stack for every kernel in the selected catalog before loading the new graphs.
-            let by_name: HashMap<&str, &[u8]> = loaded_images
-                .iter()
-                .map(|(module, image)| (module.name.as_str(), image.as_slice()))
-                .collect();
-            let kernel_stack = stack_limit::analyze_core_stack_need_from_images(
-                core,
-                &by_name,
-                reserve_codec_partition,
-                codec_cubin,
-            );
             let memory_budget = if let Some(recorded) =
                 stack_limit::recorded_stack_limit(&core.context.limits)
                 && let stack_limit::StackNeed::Bounded { bytes, .. } = &kernel_stack
@@ -1985,6 +1966,7 @@ impl NativeResources {
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
             let uploaded: HashSet<_> = self.names.iter().cloned().collect();
+            let mut pending_upload_streams: Vec<(Handle, Handle)> = Vec::new();
             for graph in &core.graphs {
                 if uploaded.contains(&graph.name) {
                     phase.advance(graph.node_count as u64 + 1);
@@ -2660,14 +2642,20 @@ impl NativeResources {
                     "cuGraphUpload",
                     (driver.graph_upload)(executable, upload_stream),
                 )?;
-                if upload_stream.is_null() {
-                    driver.check("cuCtxSynchronize", (driver.context_sync)())?;
-                } else {
-                    driver.check("cuStreamSynchronize", (driver.stream_sync)(upload_stream))?;
+                if !upload_stream.is_null()
+                    && !pending_upload_streams
+                        .iter()
+                        .any(|&(ctx, stream)| ctx == graph_context && stream == upload_stream)
+                {
+                    pending_upload_streams.push((graph_context, upload_stream));
                 }
                 driver.check("cuGraphDestroy", (driver.graph_destroy)(handle))?;
                 self.templates.pop();
                 phase.advance(1);
+            }
+            for (ctx, stream) in pending_upload_streams {
+                driver.check("cuCtxSetCurrent", (driver.context_set)(ctx))?;
+                driver.check("cuStreamSynchronize", (driver.stream_sync)(stream))?;
             }
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
             driver.check("cuCtxSynchronize", (driver.context_sync)())?;
@@ -4036,6 +4024,96 @@ fn apply_count_split_kernel_node_attributes(
     }
 
     Ok(confirmed_max_cluster)
+}
+
+/// Decompress, validate, and ELF64-analyze all non-skipped module cubins in parallel across
+/// bounded CPU worker threads while preserving deterministic module order and error reporting.
+fn load_and_analyze_cubins<'a, F: payload::Files>(
+    files: &F,
+    core: &'a Core,
+    skip_module: Option<&str>,
+    reserve_codec_partition: bool,
+    codec_cubin: Option<&[u8]>,
+) -> Result<(Vec<(&'a format::Module, Vec<u8>)>, stack_limit::StackNeed)> {
+    let modules: Vec<&format::Module> = core
+        .modules
+        .iter()
+        .filter(|module| skip_module != Some(module.name.as_str()))
+        .collect();
+    let analyze_stack = stack_limit::recorded_stack_limit(&core.context.limits).is_some();
+    let used_modules: HashSet<&str> = if analyze_stack {
+        core.functions
+            .iter()
+            .map(|function| function.module.as_str())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    type PrepSlot<'m> =
+        Result<(&'m format::Module, Vec<u8>, Option<std::result::Result<stack_limit::StackNeeds, String>>)>;
+
+    let process_one = |module: &'a format::Module| -> PrepSlot<'a> {
+        let image = files.read(core, &module.file)?;
+        if !image.starts_with(b"\x7fELF") {
+            return Err(invalid("module image is not a compiled cubin"));
+        }
+        let parsed = if analyze_stack && used_modules.contains(module.name.as_str()) {
+            Some(stack_limit::kernel_stack_needs(&image))
+        } else {
+            None
+        };
+        Ok((module, image, parsed))
+    };
+
+    let worker_count = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, 4)
+        .min(modules.len().max(1));
+
+    let raw_results: Vec<PrepSlot<'a>> = if worker_count <= 1 || modules.len() <= 2 {
+        modules.iter().copied().map(process_one).collect()
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<PrepSlot<'a>>>> = (0..modules.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= modules.len() {
+                        break;
+                    }
+                    let outcome = process_one(modules[idx]);
+                    *slots[idx].lock().unwrap() = Some(outcome);
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|slot| slot.into_inner().unwrap().unwrap())
+            .collect()
+    };
+
+    let mut loaded_images = Vec::with_capacity(modules.len());
+    let mut stack_needs: HashMap<&str, std::result::Result<stack_limit::StackNeeds, String>> =
+        HashMap::with_capacity(used_modules.len());
+    for outcome in raw_results {
+        let (module, image, parsed) = outcome?;
+        if let Some(parsed) = parsed {
+            stack_needs.insert(module.name.as_str(), parsed);
+        }
+        loaded_images.push((module, image));
+    }
+    let kernel_stack = stack_limit::analyze_core_stack_need_from_parsed(
+        core,
+        &stack_needs,
+        reserve_codec_partition,
+        codec_cubin,
+    );
+    Ok((loaded_images, kernel_stack))
 }
 
 /// Resolve `(min_compute_sms, max_cluster_size)` across all non-worker graphs.
@@ -5637,6 +5715,8 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 32,
                 max_cluster_size: 0,
+                allocations: vec![],
+                high_water_granules: vec![],
             },
             format::Graph {
                 name: "packed-speculative32x8-drafts7-tokens46".into(),
@@ -5647,6 +5727,8 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
+                high_water_granules: vec![],
             },
             format::Graph {
                 name: "decode_b1".into(),
@@ -5657,6 +5739,8 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 16,
                 max_cluster_size: 2,
+                allocations: vec![],
+                high_water_granules: vec![],
             },
         ]);
         assert_eq!(
@@ -5674,6 +5758,8 @@ mod peer_usage_tests {
             functions: vec![0],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
+            high_water_granules: vec![],
         }]);
         assert!(resolve_compute_graph_bounds(&files, &reloc_core, None).is_err());
 
@@ -5686,6 +5772,8 @@ mod peer_usage_tests {
             functions: vec![0],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
+            high_water_granules: vec![],
         }]);
         assert!(resolve_compute_graph_bounds(&files, &trunc_core, None).is_err());
     }
@@ -6112,6 +6200,8 @@ mod peer_usage_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
+                high_water_granules: vec![],
             }],
             context: format::Context {
                 flags: 0,
@@ -8326,6 +8416,8 @@ mod startup_overlap_tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
+                high_water_granules: vec![],
             }],
             reservations: vec![],
             execution: None,
@@ -8519,6 +8611,8 @@ mod persisting_l2_limit_tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
+                high_water_granules: vec![],
             }],
             reservations: vec![],
             execution: None,
@@ -8577,5 +8671,99 @@ mod persisting_l2_limit_tests {
                 libc::munmap(addr as Handle, bytes);
             }
         }
+    }
+
+    #[test]
+    fn parallel_load_and_analyze_cubins_preserves_order_and_matches_serial_errors() {
+        use super::*;
+        use super::format::{Context, Module};
+        struct MemFiles(HashMap<String, Vec<u8>>);
+        impl payload::Files for MemFiles {
+            fn span<'a>(&self, core: &'a Core, key: &str) -> Result<&'a protobuf::wire::Span> {
+                core.resources.get(key).ok_or_else(|| invalid("missing span"))
+            }
+            fn source(&self, _span: &protobuf::wire::Span) -> Result<(&super::archive::PayloadFile, u64)> {
+                Err(invalid("unused"))
+            }
+            fn read(&self, _core: &Core, key: &str) -> Result<Vec<u8>> {
+                self.0
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| invalid(format!("missing resource {key}")))
+            }
+            fn records<'a>(&'a self, _core: &Core, _key: &str) -> Result<payload::RecordReader<'a>> {
+                Err(invalid("unused"))
+            }
+            fn path(&self) -> &std::path::Path {
+                std::path::Path::new("")
+            }
+            fn source_index(&self, _span: &protobuf::wire::Span) -> Result<usize> {
+                Ok(0)
+            }
+            fn asset_path(&self, _span: &protobuf::wire::Span) -> Result<std::path::PathBuf> {
+                Ok(std::path::PathBuf::new())
+            }
+            fn release_page_cache(&self) {}
+            fn retained_files(&self) -> Result<Vec<std::sync::Arc<std::fs::File>>> {
+                Ok(vec![])
+            }
+            fn direct_files(
+                &self,
+            ) -> Box<dyn Iterator<Item = Result<std::sync::Arc<std::fs::File>>> + '_> {
+                Box::new(std::iter::empty())
+            }
+            fn validate(&self, _core: &Core) -> Result<()> {
+                Ok(())
+            }
+            fn resource_reader<'a>(
+                &'a self,
+                _core: &Core,
+                _key: &str,
+            ) -> Result<Box<dyn std::io::Read + 'a>> {
+                Err(invalid("unused"))
+            }
+        }
+
+        let mut files_map = HashMap::new();
+        let mut modules = Vec::new();
+        for idx in 0..8 {
+            let name = format!("m{idx}");
+            let file = format!("m{idx}.cubin");
+            let mut img = b"\x7fELF".to_vec();
+            img.extend_from_slice(&(idx as u32).to_le_bytes());
+            files_map.insert(file.clone(), img);
+            modules.push(Module {
+                name,
+                file,
+                globals: vec![],
+            });
+        }
+        let core = Core {
+            resources: HashMap::new(),
+            architecture: [12, 0],
+            allocations: vec![],
+            modules,
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            events: vec![],
+            external_extents: vec![],
+            strided_initializers: vec![],
+        };
+        let files = MemFiles(files_map);
+        let (loaded, stack) =
+            load_and_analyze_cubins(&files, &core, Some("m3"), false, None).unwrap();
+        let names: Vec<&str> = loaded.iter().map(|(m, _)| m.name.as_str()).collect();
+        assert_eq!(names, vec!["m0", "m1", "m2", "m4", "m5", "m6", "m7"]);
+        assert!(matches!(stack, stack_limit::StackNeed::Empty));
+
+        // Invalid non-ELF image fails deterministically.
+        let mut bad_files = files.0;
+        bad_files.insert("m5.cubin".into(), b"NOTELF".to_vec());
+        let err = load_and_analyze_cubins(&MemFiles(bad_files), &core, None, false, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("not a compiled cubin"));
     }
 }

@@ -470,6 +470,34 @@ total tokens across all requests. Whole logical pages, the prepared extents,
 and the available budget bound the allocation. The [runtime memory limits](cli-design.md#runtime-memory-limits)
 specify how explicit pool limits interact with the target.
 
+**Graph reachability and allocation pruning.** Each exported `GraphIndex`
+lists in `allocations` every allocation reachable from that graph: allocations
+touched by graph nodes, reached through kernel pointer arguments and
+relocations, reached transitively through pointer tables and module globals,
+and explicit export roots. `high_water_granules` records, per allocation, the
+number of 2 MiB granules the graph touches; Helios decodes this field but does
+not use it. Cores exported without reachability data leave `allocations`
+empty. When `--no-vision` or `--max-prefill-chunk` drops at least one graph,
+Helios omits device allocations that no retained graph reaches. Pruning
+applies only when every retained graph on every rank carries reachability
+data; otherwise all allocations are kept and the core loads without the memory
+saving. Narrowing by `--max-concurrency`, `--mtp-draft-tokens`, or
+verification budgets alone never prunes allocations. Pruning always keeps:
+
+- allocations referenced by execution buffers, persistent-worker stop flags
+  and metrics, async transfer pools, control blocks, and completions;
+- module global relocation targets, `strided_initializers` destinations,
+  runtime-sized (`sizing`) allocations, mapped-host allocations, and
+  allocations backing RoCE regions or counters;
+- when a host loads one rank of a multi-host core, every peer allocation and
+  every device allocation exported to peers;
+- relocation targets of kept allocations, transitively.
+
+On multi-rank loads, a device allocation owned by one rank is kept while any
+other rank keeps a peer import of it; when such an allocation carries
+initialized data, its owner rank keeps all of its allocations. `peer_memory`
+entries whose owner allocation was pruned are removed.
+
 Automatic concurrency uses the ordinary KV minimum on resident-only deployments
 and with explicit device-pool limits in named KV modes. For automatic device
 pools or an explicit numeric KV limit, it aims for the shared KV target. A

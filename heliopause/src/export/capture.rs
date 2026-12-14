@@ -4112,6 +4112,8 @@ pub(crate) fn capture_rank(
             functions: functions.into_iter().collect(),
             min_compute_sms,
             max_cluster_size,
+            allocations: Vec::new(),
+            high_water_granules: Vec::new(),
         });
         let source = file_source(path)?;
         graph_bytes += source.nbytes;
@@ -4247,7 +4249,7 @@ pub(crate) fn capture_rank(
                 } else {
                     bytes
                 };
-                reach.opaque_contents(&global.name, offset, data)?;
+                reach.opaque_module_contents(&name, &global.name, offset, data)?;
                 writer.write_all(data)?;
                 module_bytes += data.len() as u64;
                 module_phase.advance_bytes(data.len() as u64);
@@ -4418,6 +4420,25 @@ pub(crate) fn capture_rank(
             Ok(())
         },
     )?;
+    // Populate per-graph transitive allocation reachability and 2 MiB high-water granules
+    // now that all graph nodes, module globals, and allocation contents have been scanned.
+    {
+        let rank_bundle = &mut output.index.ranks[0];
+        let function_modules: Vec<&str> = rank_bundle
+            .functions
+            .iter()
+            .map(|f| f.module.as_str())
+            .collect();
+        for graph in &mut rank_bundle.graphs {
+            let graph_modules: HashSet<&str> = graph
+                .functions
+                .iter()
+                .filter_map(|&idx| function_modules.get(idx as usize).copied())
+                .collect();
+            graph.allocations = reach.graph_allocations(&graph.name, &graph_modules, &request.roots);
+            graph.high_water_granules = reach.graph_high_water_granules(&graph.name, &graph_modules);
+        }
+    }
     if !request.strided_initializers.is_empty() {
         output.strided_initializers =
             resolve_strided_initializers(&output.allocations, &request.strided_initializers)?;

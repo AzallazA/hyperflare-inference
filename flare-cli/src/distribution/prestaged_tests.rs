@@ -431,6 +431,7 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
                 } else {
                     None
                 };
+                let (graphs, execution) = crate::hub::tests::text_serving_catalog(1, execution);
                 publish::PublishRank {
                     body: wire::RankBody {
                         rank,
@@ -449,13 +450,8 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
                                 role: wire::PayloadRole::Weights as i32,
                             }),
                         }],
-                        execution,
-                        graphs: vec![wire::Graph {
-                            name: "decode".into(),
-                            resource: 0,
-                            node_count: 1,
-                            ..Default::default()
-                        }],
+                        execution: Some(execution),
+                        graphs,
                         ..Default::default()
                     },
                     payloads: vec![publish::PublishPayload {

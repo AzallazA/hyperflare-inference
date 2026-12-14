@@ -532,6 +532,10 @@ pub(super) struct Graph {
     pub functions: Vec<usize>,
     pub min_compute_sms: u32,
     pub max_cluster_size: u32,
+    /// Allocations reachable from this graph; empty on legacy cores (retain all).
+    pub allocations: Vec<String>,
+    /// Per-allocation 2 MiB VMM high-water granules touched by this graph.
+    pub high_water_granules: Vec<(String, u64)>,
 }
 
 /// `CU_LAUNCH_ATTRIBUTE_COOPERATIVE`: nonzero `u32` enables cooperative grid launch.
@@ -1130,6 +1134,8 @@ mod tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
+                high_water_granules: vec![],
             }],
         }
     }

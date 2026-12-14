@@ -3173,6 +3173,8 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     functions: vec![0],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
+                    high_water_granules: vec![],
                 },
                 Graph {
                     name: "coop_step".into(),
@@ -3183,6 +3185,8 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     functions: vec![1],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
+                    high_water_granules: vec![],
                 },
                 Graph {
                     name: "cluster_step".into(),
@@ -3193,6 +3197,8 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     functions: vec![2],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
+                    high_water_granules: vec![],
                 },
             ],
             reservations: vec![Reservation {
@@ -3632,9 +3638,9 @@ extern "C" __global__ void step_emit_completion(
                 Function { id: 2, module: "exec_mod".into(), symbol: "step_emit_completion".into(), parameter_sizes: vec![8, 8, 8, 8], attributes: vec![] },
             ],
             graphs: vec![
-                Graph { name: "worker_spin".into(), flags: 0, resource: "g_worker".into(), node_count: 1, edge_count: 0, functions: vec![0], min_compute_sms: 0, max_cluster_size: 0 },
-                Graph { name: "startup_tune".into(), flags: 0, resource: "g_tune".into(), node_count: 1, edge_count: 0, functions: vec![1], min_compute_sms: 0, max_cluster_size: 0 },
-                Graph { name: "decode_b1".into(), flags: 0, resource: "g_decode".into(), node_count: 1, edge_count: 0, functions: vec![2], min_compute_sms: 0, max_cluster_size: 0 },
+                Graph { name: "worker_spin".into(), flags: 0, resource: "g_worker".into(), node_count: 1, edge_count: 0, functions: vec![0], min_compute_sms: 0, max_cluster_size: 0, allocations: vec![], high_water_granules: vec![] },
+                Graph { name: "startup_tune".into(), flags: 0, resource: "g_tune".into(), node_count: 1, edge_count: 0, functions: vec![1], min_compute_sms: 0, max_cluster_size: 0, allocations: vec![], high_water_granules: vec![] },
+                Graph { name: "decode_b1".into(), flags: 0, resource: "g_decode".into(), node_count: 1, edge_count: 0, functions: vec![2], min_compute_sms: 0, max_cluster_size: 0, allocations: vec![], high_water_granules: vec![] },
             ],
             reservations: vec![Reservation { address: device_va, nbytes: 64 << 20 }],
             execution: Some(wire::Execution {
@@ -3934,6 +3940,8 @@ extern "C" __global__ void worker_ignore_stop(
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
+                high_water_granules: vec![],
             }],
             reservations: vec![Reservation {
                 address: device_va,
@@ -4336,6 +4344,8 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     functions: [0].into_iter().collect(),
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
+                    high_water_granules: vec![],
                 },
                 Graph {
                     name: "coop_step".into(),
@@ -4346,6 +4356,8 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     functions: [1].into_iter().collect(),
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
+                    high_water_granules: vec![],
                 },
             ],
             context: Context {
@@ -4908,6 +4920,8 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                 functions: vec![0],
                 min_compute_sms,
                 max_cluster_size,
+                allocations: vec![],
+                high_water_granules: vec![],
             }],
             context: Context {
                 flags: 0x08,
@@ -5569,6 +5583,8 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
                         functions: vec![0],
                         min_compute_sms: min_sms,
                         max_cluster_size: max_cluster,
+                        allocations: vec![],
+                        high_water_granules: vec![],
                     }],
                     context: Context {
                         flags: 0x08,

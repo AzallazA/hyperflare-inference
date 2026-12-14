@@ -2014,6 +2014,8 @@ mod tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
+                high_water_granules: vec![],
             }],
             ..Default::default()
         };

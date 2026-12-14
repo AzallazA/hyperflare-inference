@@ -5,7 +5,7 @@
 
 //! Conservative retention of graph-reachable allocations with typed numeric leaves.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::{Allocation, ExportResult, Kernel, invalid, wire};
 
@@ -75,6 +75,23 @@ pub(crate) struct Site<'a> {
 /// retain the first call site for each address in graph and node order.
 const UNRESOLVED_EXAMPLES: usize = 10;
 
+/// VMM granule size (2 MiB) used for per-graph allocation high-water metadata.
+pub(crate) const HIGH_WATER_GRANULE_BYTES: u64 = 2 << 20;
+
+#[derive(Clone, Debug, Default)]
+enum ScanOwner {
+    #[default]
+    None,
+    Graph(String),
+    Allocation(String),
+    Module(String),
+}
+
+struct CachedBlobScan {
+    misses: Vec<(usize, u64)>,
+    hits: Vec<(String, u64)>,
+}
+
 pub(crate) struct Reachability {
     allocations: HashMap<String, Allocation>,
     intervals: Vec<(u64, u64, String)>,
@@ -82,9 +99,14 @@ pub(crate) struct Reachability {
     inactive: Vec<(u64, u64)>,
     pub(crate) reached: HashSet<String>,
     pending: VecDeque<String>,
-    blobs: HashMap<(Vec<u8>, Vec<(usize, usize)>), Vec<(usize, u64)>>,
+    blobs: HashMap<(Vec<u8>, Vec<(usize, usize)>), CachedBlobScan>,
     unresolved: HashMap<u64, UnresolvedEntry>,
     tail: Option<(String, u64, Vec<u8>)>,
+    owner: ScanOwner,
+    graph_direct: HashMap<String, BTreeSet<String>>,
+    graph_high_water: HashMap<String, BTreeMap<String, u64>>,
+    allocation_edges: HashMap<String, HashSet<String>>,
+    module_edges: HashMap<String, HashSet<String>>,
 }
 
 impl Reachability {
@@ -111,6 +133,11 @@ impl Reachability {
             blobs: HashMap::new(),
             unresolved: HashMap::new(),
             tail: None,
+            owner: ScanOwner::None,
+            graph_direct: HashMap::new(),
+            graph_high_water: HashMap::new(),
+            allocation_edges: HashMap::new(),
+            module_edges: HashMap::new(),
         };
         this.intervals.sort_unstable();
         for name in roots {
@@ -161,33 +188,78 @@ impl Reachability {
         Ok(())
     }
 
+    fn record_owner_touch(&mut self, target: &str, touched_end: Option<u64>) {
+        match &self.owner {
+            ScanOwner::None => {}
+            ScanOwner::Graph(graph) => {
+                self.graph_direct
+                    .entry(graph.clone())
+                    .or_default()
+                    .insert(target.to_owned());
+                if let Some(end) = touched_end {
+                    let alloc_bytes = self.allocations.get(target).map_or(end, |a| a.nbytes);
+                    let clamped = end.min(alloc_bytes);
+                    let entry = self
+                        .graph_high_water
+                        .entry(graph.clone())
+                        .or_default()
+                        .entry(target.to_owned())
+                        .or_insert(0);
+                    *entry = (*entry).max(clamped);
+                }
+            }
+            ScanOwner::Allocation(source) => {
+                if source != target {
+                    self.allocation_edges
+                        .entry(source.clone())
+                        .or_default()
+                        .insert(target.to_owned());
+                }
+            }
+            ScanOwner::Module(module) => {
+                self.module_edges
+                    .entry(module.clone())
+                    .or_default()
+                    .insert(target.to_owned());
+            }
+        }
+    }
+
     pub(crate) fn reference(&mut self, name: &str) -> ExportResult<()> {
+        self.reference_extent(name, None)
+    }
+
+    fn reference_extent(&mut self, name: &str, touched_end: Option<u64>) -> ExportResult<()> {
         if !self.allocations.contains_key(name) {
             return Err(invalid(format!("unregistered graph allocation: {name}")));
         }
         if self.reached.insert(name.to_owned()) {
             self.pending.push_back(name.to_owned());
         }
+        self.record_owner_touch(name, touched_end);
         Ok(())
     }
 
-    /// Retains the live recorded allocation containing `value`. Returns `true`
-    /// only when `value` resolves to a live allocation; inactive ranges and
-    /// gaps between allocations both return `false` without retaining storage.
-    fn candidate(&mut self, value: u64) -> ExportResult<bool> {
+    /// Retains the live recorded allocation containing `value`. Returns `Some((name, end))`
+    /// when `value` resolves to a live allocation; inactive ranges and gaps return `None`.
+    fn candidate(&mut self, value: u64) -> ExportResult<Option<(String, u64)>> {
         let inactive = self.inactive.partition_point(|&(start, _)| start <= value);
         if inactive > 0 && value < self.inactive[inactive - 1].1 {
-            return Ok(false);
+            return Ok(None);
         }
         let index = self
             .intervals
             .partition_point(|&(start, _, _)| start <= value);
         if index > 0 && value < self.intervals[index - 1].1 {
-            let name = self.intervals[index - 1].2.clone();
-            self.reference(&name)?;
-            return Ok(true);
+            let (start, end, ref name) = self.intervals[index - 1];
+            let name = name.clone();
+            // A kernel receiving a base or interior pointer may access up to the full
+            // allocation extent, so conservatively record the full allocation length.
+            let full_extent = end.saturating_sub(start);
+            self.reference_extent(&name, Some(full_extent))?;
+            return Ok(Some((name, full_extent)));
         }
-        Ok(false)
+        Ok(None)
     }
 
     #[cfg(test)]
@@ -221,8 +293,12 @@ impl Reachability {
 
     fn blob(&mut self, data: &[u8], numeric: &[(usize, usize)], site: &Site) -> ExportResult<()> {
         let key = (data.to_vec(), numeric.to_vec());
-        if let Some(misses) = self.blobs.get(&key) {
-            Self::record_unresolved(&mut self.unresolved, misses, site);
+        if let Some(cached) = self.blobs.get(&key) {
+            let hits = cached.hits.clone();
+            Self::record_unresolved(&mut self.unresolved, &cached.misses, site);
+            for (name, touched_end) in hits {
+                self.record_owner_touch(&name, Some(touched_end));
+            }
             return Ok(());
         }
         let excluded = merge_ranges(
@@ -232,15 +308,18 @@ impl Reachability {
                 .collect(),
         );
         let mut misses = Vec::new();
+        let mut hits: HashMap<String, u64> = HashMap::new();
         for (start, end) in subtract_ranges(0, data.len() as u64, &excluded) {
             self.scan(
                 &data[start as usize..end as usize],
                 start as usize,
                 Some(&mut misses),
+                Some(&mut hits),
             )?;
         }
         Self::record_unresolved(&mut self.unresolved, &misses, site);
-        self.blobs.insert(key, misses);
+        let hits: Vec<(String, u64)> = hits.into_iter().collect();
+        self.blobs.insert(key, CachedBlobScan { misses, hits });
         Ok(())
     }
 
@@ -345,6 +424,7 @@ impl Reachability {
         data: &[u8],
         base: usize,
         mut misses: Option<&mut Vec<(usize, u64)>>,
+        mut hits: Option<&mut HashMap<String, u64>>,
     ) -> ExportResult<()> {
         if self.intervals.is_empty() {
             return Ok(());
@@ -353,19 +433,36 @@ impl Reachability {
         let ceiling = self.intervals.last().unwrap().1;
         for (offset, bytes) in data.windows(8).enumerate() {
             let pointer = u64::from_le_bytes(bytes.try_into().unwrap());
-            if pointer >= floor
-                && pointer < ceiling
-                && !self.candidate(pointer)?
-                && let Some(misses) = misses.as_deref_mut()
-                && (base + offset).is_multiple_of(8)
-            {
-                misses.push((base + offset, pointer));
+            if pointer >= floor && pointer < ceiling {
+                if let Some((name, touched_end)) = self.candidate(pointer)? {
+                    if let Some(hits) = hits.as_deref_mut() {
+                        let entry = hits.entry(name).or_insert(0);
+                        *entry = (*entry).max(touched_end);
+                    }
+                } else if let Some(misses) = misses.as_deref_mut()
+                    && (base + offset).is_multiple_of(8)
+                {
+                    misses.push((base + offset, pointer));
+                }
             }
         }
         Ok(())
     }
 
     pub(crate) fn graph(
+        &mut self,
+        name: &str,
+        nodes: &[wire::Node],
+        kernels: &[Kernel],
+    ) -> ExportResult<()> {
+        self.graph_direct.entry(name.to_owned()).or_default();
+        self.owner = ScanOwner::Graph(name.to_owned());
+        let result = self.scan_graph_nodes(name, nodes, kernels);
+        self.owner = ScanOwner::None;
+        result
+    }
+
+    fn scan_graph_nodes(
         &mut self,
         name: &str,
         nodes: &[wire::Node],
@@ -389,13 +486,15 @@ impl Reachability {
                         node.arguments.iter().zip(&kernel.arguments).enumerate()
                     {
                         for relocation in &blob.relocations {
-                            self.reference(
-                                &relocation
-                                    .target
-                                    .as_ref()
-                                    .ok_or_else(|| invalid("relocation lacks target"))?
-                                    .allocation,
-                            )?;
+                            let target = relocation
+                                .target
+                                .as_ref()
+                                .ok_or_else(|| invalid("relocation lacks target"))?;
+                            let full = self
+                                .allocations
+                                .get(&target.allocation)
+                                .map(|a| a.nbytes);
+                            self.reference_extent(&target.allocation, full)?;
                         }
                         self.blob(
                             &blob.data,
@@ -411,42 +510,54 @@ impl Reachability {
                     for attribute in &node.attributes {
                         if let Some(value) = &attribute.value {
                             for relocation in &value.relocations {
-                                self.reference(
-                                    &relocation
-                                        .target
-                                        .as_ref()
-                                        .ok_or_else(|| {
-                                            invalid("attribute relocation lacks target")
-                                        })?
-                                        .allocation,
-                                )?;
+                                let target = relocation
+                                    .target
+                                    .as_ref()
+                                    .ok_or_else(|| {
+                                        invalid("attribute relocation lacks target")
+                                    })?;
+                                let full = self
+                                    .allocations
+                                    .get(&target.allocation)
+                                    .map(|a| a.nbytes);
+                                self.reference_extent(&target.allocation, full)?;
                             }
                         }
                     }
                 }
                 Operation::Copy(copy) => {
-                    self.reference(
-                        &copy
-                            .source
-                            .as_ref()
-                            .ok_or_else(|| invalid("copy lacks source"))?
-                            .allocation,
-                    )?;
-                    self.reference(
-                        &copy
-                            .destination
-                            .as_ref()
-                            .ok_or_else(|| invalid("copy lacks destination"))?
-                            .allocation,
-                    )?;
-                }
-                Operation::Memset(memset) => self.reference(
-                    &memset
+                    let source = copy
+                        .source
+                        .as_ref()
+                        .ok_or_else(|| invalid("copy lacks source"))?;
+                    let destination = copy
                         .destination
                         .as_ref()
-                        .ok_or_else(|| invalid("memset lacks destination"))?
-                        .allocation,
-                )?,
+                        .ok_or_else(|| invalid("copy lacks destination"))?;
+                    self.reference_extent(
+                        &source.allocation,
+                        Some(source.offset.saturating_add(copy.nbytes.max(1))),
+                    )?;
+                    self.reference_extent(
+                        &destination.allocation,
+                        Some(destination.offset.saturating_add(copy.nbytes.max(1))),
+                    )?;
+                }
+                Operation::Memset(memset) => {
+                    let destination = memset
+                        .destination
+                        .as_ref()
+                        .ok_or_else(|| invalid("memset lacks destination"))?;
+                    let extent = memset
+                        .height
+                        .saturating_sub(1)
+                        .saturating_mul(memset.pitch)
+                        .saturating_add(memset.width.saturating_mul(u64::from(memset.element_size)));
+                    self.reference_extent(
+                        &destination.allocation,
+                        Some(destination.offset.saturating_add(extent.max(1))),
+                    )?;
+                }
                 Operation::Empty(_) | Operation::EventWait(_) => {}
                 Operation::BatchMemOp(batch) => {
                     helios_core::runtime_core::validate_batch_mem_op_header(
@@ -463,7 +574,14 @@ impl Reachability {
                         )
                         .map_err(|error| invalid(error.to_string()))?;
                         if let Some(target) = validated.address() {
-                            self.reference(&target.allocation)?;
+                            let width = match op.operation {
+                                1 | 2 => 4u64,
+                                _ => 8u64,
+                            };
+                            self.reference_extent(
+                                &target.allocation,
+                                Some(target.offset.saturating_add(width)),
+                            )?;
                         }
                     }
                 }
@@ -482,11 +600,12 @@ impl Reachability {
                     &data[(start - address) as usize..(stop - address) as usize],
                     0,
                     None,
+                    None,
                 )?;
             }
             Ok(())
         } else {
-            self.scan(data, 0, None)
+            self.scan(data, 0, None, None)
         }
     }
 
@@ -539,7 +658,10 @@ impl Reachability {
             .address
             .checked_add(offset)
             .ok_or_else(|| invalid("allocation scan address overflow"))?;
-        self.scan_contents(&allocation.name, address, data, true)
+        self.owner = ScanOwner::Allocation(allocation.name.clone());
+        let result = self.scan_contents(&allocation.name, address, data, true);
+        self.owner = ScanOwner::None;
+        result
     }
 
     pub(crate) fn opaque_contents(
@@ -551,15 +673,146 @@ impl Reachability {
         self.scan_contents(name, offset, data, false)
     }
 
+    pub(crate) fn opaque_module_contents(
+        &mut self,
+        module: &str,
+        name: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> ExportResult<()> {
+        self.owner = ScanOwner::Module(module.to_owned());
+        let result = self.scan_contents(name, offset, data, false);
+        self.owner = ScanOwner::None;
+        result
+    }
+
     pub(crate) fn take(&mut self) -> ExportResult<Option<Allocation>> {
         let Some(name) = self.pending.pop_front() else {
             return Ok(None);
         };
         let allocation = self.allocations[&name].clone();
-        for relocation in &allocation.relocations {
-            self.reference(&relocation.target.allocation)?;
-        }
+        self.owner = ScanOwner::Allocation(name);
+        let result: ExportResult<()> = (|| {
+            for relocation in &allocation.relocations {
+                self.reference(&relocation.target.allocation)?;
+            }
+            Ok(())
+        })();
+        self.owner = ScanOwner::None;
+        result?;
         Ok(Some(allocation))
+    }
+
+    /// Return the sorted transitive closure of allocations reachable from `graph`,
+    /// including any allocations referenced by globals of `graph_modules`.
+    pub(crate) fn graph_allocations(
+        &self,
+        graph: &str,
+        graph_modules: &HashSet<&str>,
+        explicit_roots: &[String],
+    ) -> Vec<String> {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if let Some(direct) = self.graph_direct.get(graph) {
+            for name in direct {
+                if self.reached.contains(name) && visited.insert(name.clone()) {
+                    queue.push_back(name.clone());
+                }
+            }
+        }
+        for root in explicit_roots {
+            if self.reached.contains(root) && visited.insert(root.clone()) {
+                queue.push_back(root.clone());
+            }
+        }
+        for module in graph_modules {
+            if let Some(targets) = self.module_edges.get(*module) {
+                for name in targets {
+                    if self.reached.contains(name) && visited.insert(name.clone()) {
+                        queue.push_back(name.clone());
+                    }
+                }
+            }
+        }
+        while let Some(current) = queue.pop_front() {
+            if let Some(nexts) = self.allocation_edges.get(&current) {
+                for next in nexts {
+                    if self.reached.contains(next) && visited.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        visited.into_iter().collect()
+    }
+
+    /// Return sorted per-allocation 2 MiB VMM high-water granules touched by `graph`
+    /// for multi-granule allocations. Direct Copy/Memset/BatchMemOp touches keep their bounded
+    /// byte extent; any allocation reached transitively via `allocation_edges` (pointer tables)
+    /// or `module_edges` (module globals) conservatively records full `alloc.nbytes`.
+    pub(crate) fn graph_high_water_granules(
+        &self,
+        graph: &str,
+        graph_modules: &HashSet<&str>,
+    ) -> Vec<wire::AllocationHighWater> {
+        let mut max_ends: BTreeMap<String, u64> = self
+            .graph_high_water
+            .get(graph)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut queue = VecDeque::new();
+        let mut transitive_visited = BTreeSet::new();
+        if let Some(direct) = self.graph_direct.get(graph) {
+            for name in direct {
+                if self.reached.contains(name) {
+                    queue.push_back(name.clone());
+                }
+            }
+        }
+        for module in graph_modules {
+            if let Some(targets) = self.module_edges.get(*module) {
+                for name in targets {
+                    if self.reached.contains(name) && transitive_visited.insert(name.clone()) {
+                        if let Some(alloc) = self.allocations.get(name) {
+                            max_ends.insert(name.clone(), alloc.nbytes);
+                        }
+                        queue.push_back(name.clone());
+                    }
+                }
+            }
+        }
+        while let Some(current) = queue.pop_front() {
+            if let Some(nexts) = self.allocation_edges.get(&current) {
+                for next in nexts {
+                    if self.reached.contains(next) && transitive_visited.insert(next.clone()) {
+                        if let Some(alloc) = self.allocations.get(next) {
+                            max_ends.insert(next.clone(), alloc.nbytes);
+                        }
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for (name, max_end) in max_ends {
+            let Some(alloc) = self.allocations.get(&name) else {
+                continue;
+            };
+            if !self.reached.contains(&name) || alloc.nbytes <= HIGH_WATER_GRANULE_BYTES {
+                continue;
+            }
+            let total_granules = alloc.nbytes.div_ceil(HIGH_WATER_GRANULE_BYTES);
+            let granules = max_end
+                .div_ceil(HIGH_WATER_GRANULE_BYTES)
+                .clamp(1, total_granules);
+            out.push(wire::AllocationHighWater {
+                allocation: name,
+                granules,
+            });
+        }
+        out
     }
 }
 
@@ -597,6 +850,152 @@ mod tests {
         reach.contents(&allocations[0], 0, &bytes[..9]).unwrap();
         reach.contents(&allocations[0], 9, &bytes[9..]).unwrap();
         assert!(reach.reached.contains("target"));
+    }
+
+    #[test]
+    fn per_graph_reachability_tracks_cached_blobs_transitive_edges_and_high_water_granules() {
+        let mut scratch = allocation("graph_pool", 0x1000_0000);
+        scratch.nbytes = 16 << 20;
+        let vision_w = allocation("vision_weights", 0x2000_0000);
+        let vision_leaf = allocation("vision_leaf", 0x2100_0000);
+        let shared_w = allocation("shared_weights", 0x3000_0000);
+        let mod_target = allocation("module_target", 0x4000_0000);
+        let allocations = [
+            scratch.clone(),
+            vision_w.clone(),
+            vision_leaf.clone(),
+            shared_w.clone(),
+            mod_target.clone(),
+        ];
+
+        let kernels = vec![Kernel {
+            function: 1,
+            module: "mod_a".into(),
+            arguments: vec![super::super::Argument {
+                size: 8,
+                relocations: vec![],
+                numeric: vec![],
+            }],
+        }];
+        let shared_blob = wire::Blob {
+            data: shared_w.address.to_le_bytes().to_vec(),
+            relocations: vec![],
+        };
+        let vision_blob = wire::Blob {
+            data: vision_w.address.to_le_bytes().to_vec(),
+            relocations: vec![],
+        };
+        let node_kernel = |blob: wire::Blob| wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                grid: vec![1, 1, 1],
+                block: vec![1, 1, 1],
+                shared: 0,
+                arguments: vec![blob],
+                attributes: vec![],
+                cooperative_grid_policy: 0,
+            })),
+        };
+        let node_copy = |alloc: &str, offset: u64, nbytes: u64| wire::Node {
+            operation: Some(wire::node::Operation::Copy(wire::Copy {
+                source: Some(wire::Reference {
+                    allocation: alloc.into(),
+                    offset,
+                }),
+                destination: Some(wire::Reference {
+                    allocation: alloc.into(),
+                    offset,
+                }),
+                nbytes,
+            })),
+        };
+
+        let mut reach = Reachability::new(&allocations, &[], &[], &[]).unwrap();
+        // Graph 1 (vision): shared_blob + vision_blob + touches 4 MiB of graph_pool.
+        reach
+            .graph(
+                "vision_0",
+                &[
+                    node_kernel(shared_blob.clone()),
+                    node_kernel(vision_blob),
+                    node_copy("graph_pool", 0, 4 << 20),
+                ],
+                &kernels,
+            )
+            .unwrap();
+        // Graph 2 (prefill): reuses identical shared_blob (cache hit!) + touches 10 MiB of graph_pool.
+        reach
+            .graph(
+                "prefill_16k",
+                &[
+                    node_kernel(shared_blob),
+                    node_copy("graph_pool", 8 << 20, 2 << 20),
+                ],
+                &kernels,
+            )
+            .unwrap();
+
+        // Simulate module global pointing to mod_target.
+        reach
+            .opaque_module_contents("mod_a", "module-global:mod_a.tbl", 0, &mod_target.address.to_le_bytes())
+            .unwrap();
+
+        // Simulate vision_weights pointing transitively to vision_leaf.
+        reach
+            .contents(&vision_w, 0, &vision_leaf.address.to_le_bytes())
+            .unwrap();
+
+        let no_mods: HashSet<&str> = HashSet::new();
+        let with_mod_a: HashSet<&str> = ["mod_a"].into_iter().collect();
+
+        assert_eq!(
+            reach.graph_allocations("vision_0", &no_mods, &[]),
+            vec!["graph_pool", "shared_weights", "vision_leaf", "vision_weights"]
+        );
+        // Cached shared_blob must still be attributed to prefill_16k, without leaking vision_*!
+        assert_eq!(
+            reach.graph_allocations("prefill_16k", &no_mods, &[]),
+            vec!["graph_pool", "shared_weights"]
+        );
+        assert_eq!(
+            reach.graph_allocations("prefill_16k", &with_mod_a, &[]),
+            vec!["graph_pool", "module_target", "shared_weights"]
+        );
+
+        let hw_vis = reach.graph_high_water_granules("vision_0", &no_mods);
+        assert_eq!(hw_vis.len(), 1);
+        assert_eq!(hw_vis[0].allocation, "graph_pool");
+        assert_eq!(hw_vis[0].granules, 2);
+
+        let hw_pre = reach.graph_high_water_granules("prefill_16k", &no_mods);
+        assert_eq!(hw_pre.len(), 1);
+        assert_eq!(hw_pre[0].allocation, "graph_pool");
+        assert_eq!(hw_pre[0].granules, 5);
+
+        // A kernel receiving a base pointer into a 16 MiB slab must conservatively record
+        // all 8 granules (never 1 granule = 2 MiB).
+        let scratch_blob = wire::Blob {
+            data: scratch.address.to_le_bytes().to_vec(),
+            relocations: vec![],
+        };
+        reach
+            .graph("kernel_touch", &[node_kernel(scratch_blob)], &kernels)
+            .unwrap();
+        let hw_kern = reach.graph_high_water_granules("kernel_touch", &no_mods);
+        assert_eq!(hw_kern.len(), 1);
+        assert_eq!(hw_kern[0].allocation, "graph_pool");
+        assert_eq!(hw_kern[0].granules, 8);
+
+        // Indirect pointer-table reachability to an allocation that also had a bounded Copy
+        // must conservatively upgrade high_water_granules to full alloc.nbytes (8 granules).
+        reach.allocation_edges
+            .entry("shared_weights".into())
+            .or_default()
+            .insert("graph_pool".into());
+        let hw_indirect = reach.graph_high_water_granules("vision_0", &no_mods);
+        assert_eq!(hw_indirect.len(), 1);
+        assert_eq!(hw_indirect[0].allocation, "graph_pool");
+        assert_eq!(hw_indirect[0].granules, 8);
     }
     #[test]
     fn arbitrary_chunk_widths_preserve_pointer_hits_across_numeric_ranges_and_gaps() {

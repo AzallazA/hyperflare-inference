@@ -788,6 +788,15 @@ message RoceTransport {
   // Per-rank capacity of the variable-length all-gather area; 0 without one (proxy ABI 7).
   uint64 varlen_bytes = 16;
 }
+message AllocationHighWater {
+  string allocation = 1;
+  // Conservative 2 MiB VMM high-water granule count touched by this graph,
+  // between 1 and the allocation's granule count (exact bounded extent for
+  // Copy/Memset/BatchMemOp nodes; full allocation extent whenever any kernel
+  // pointer or relocation touches the allocation). Allocations of at most one
+  // granule have no entry and count as fully touched.
+  uint64 granules = 2;
+}
 message GraphIndex {
   string name = 1;
   uint64 flags = 2;
@@ -799,6 +808,10 @@ message GraphIndex {
   uint32 min_compute_sms = 7;
   // Maximum CTA cluster size declared by kernel nodes in this graph; 0 means unspecified.
   uint32 max_cluster_size = 8;
+  // Allocations reachable from this graph; empty on legacy cores (loader retains all).
+  repeated string allocations = 9;
+  // Per-allocation 2 MiB high-water granules touched by this graph for phase-elastic tracking.
+  repeated AllocationHighWater high_water_granules = 10;
 }
 
 

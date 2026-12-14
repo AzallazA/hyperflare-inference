@@ -299,6 +299,10 @@ message Graph {
   uint32 min_compute_sms = 7;
   // Maximum CTA cluster size declared by kernel nodes in this graph; 0 means unspecified.
   uint32 max_cluster_size = 8;
+  // Allocations reachable from this graph; empty on legacy cores (loader retains all).
+  repeated string allocations = 9;
+  // Per-allocation 2 MiB high-water granules touched by this graph for phase-elastic tracking.
+  repeated flare.runtime.AllocationHighWater high_water_granules = 10;
 }
 
 // ---------------------------------------------------------------- engine tables

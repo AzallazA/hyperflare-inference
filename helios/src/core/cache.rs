@@ -10126,6 +10126,8 @@ mod selection_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
+                high_water_granules: vec![],
             }],
             ..Default::default()
         };
