@@ -112,11 +112,14 @@ Temporary preparation PyTorch pools release free segments before forward
 compilation. Within preparation pools (including retired pools with surviving
 tensors), address candidates must fall within requested sizes; inactive blocks
 and allocator rounding padding are cleared and excluded from payload reads and
-address scanning. Before export reachability scanning, Ignition also inspects
-retained CUDA graph templates via the driver API to exclude unreferenced active
-blocks in `CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()`
-and mark their segments disposable (`zero_ranges`), conservatively keeping all
-blocks whenever any graph lacks a live template or cannot be inspected. The
+address scanning. Before export reachability scanning, Ignition unconditionally marks
+`CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
+disposable (`zero_ranges`) as cuBLAS scratch and inspects retained CUDA graph
+templates via the driver API (including kernel, memset, memcpy, child-graph,
+and `BatchMemOp` target addresses) to exclude only unreferenced active blocks
+from reachability scanning (`inactive`), keeping graph-referenced blocks mapped
+(zero-initialized) and conservatively retaining all blocks whenever any graph
+lacks a live template or cannot be inspected. The
 private graph pool is excluded from that filter because its intermediates stay
 live across replay after Python tensors drop.
 Argument-relative 8-byte-aligned values inside the recorded address envelope

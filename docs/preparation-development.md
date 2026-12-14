@@ -72,12 +72,15 @@ capture- and side-stream cuBLAS workspaces are routed into
 `graph_pool` whose inactive tails are emitted by `unused_ranges()` for
 granule trimming and whose active workspace scratch is marked `zero_ranges`
 so export never archives scratch bytes as `"snapshot"` data). During
-`export_model()`, Ignition walks retained CUDA graph templates via the driver
-API to exclude unreferenced active blocks in both `CoreStorage.warmup_pool()`
-and `CoreStorage.cublas_workspace_pool()` from reachability scanning and mark
-their segments disposable (`zero_ranges`), preserving any block referenced by a
-captured graph and falling back conservatively if any graph lacks a live
-template or cannot be inspected. Inductor's
+`export_model()`, Ignition unconditionally marks both `CoreStorage.warmup_pool()`
+and `CoreStorage.cublas_workspace_pool()` segments disposable (`zero_ranges`) as
+cuBLAS scratch so export never archives scratch bytes as `"snapshot"` data, and
+walks retained CUDA graph templates via the driver API (including kernel,
+memset, memcpy, child-graph, and `BatchMemOp` target addresses) to exclude only
+unreferenced active blocks from reachability scanning (`inactive`) — keeping
+graph-referenced blocks mapped (zero-initialized) and falling back conservatively
+to retaining all blocks if any graph lacks a live template or cannot be
+inspected. Inductor's
 `"combined"` memory pool uses deterministic flat 1D offset packing with
 multi-stage strip-packing compaction (`ignition/runtime_patches/memory_planning.py`)
 for large pools (`>= 64 MiB`), eliminating guillotine fragmentation while

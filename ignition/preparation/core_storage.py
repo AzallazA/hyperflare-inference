@@ -453,7 +453,7 @@ class CoreStorage:
 
         pool = torch.cuda.MemPool(self._allocator.allocator())
         self._preparation_pools.add(pool.id)
-        self.__dict__.setdefault("_trial_graph_pools", set()).add(tuple(pool.id))
+        self._trial_graph_pools.add(tuple(pool.id))
         return pool
 
     def warmup_pool(self):

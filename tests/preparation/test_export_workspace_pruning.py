@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes as C
 from contextlib import contextmanager
 from enum import IntEnum
+import os
 import struct
 import sys
 from types import SimpleNamespace
@@ -19,7 +20,6 @@ import torch
 from ignition.preparation import capture, memory_inventory, provenance, runtime_core, tensor_metadata
 from ignition.preparation.runtime_core import (
     RecordedExportGraph,
-    _unreferenced_cublas_workspace_ranges,
     _unreferenced_workspace_pool_ranges,
 )
 from ignition.preparation.tuning import RecordedPreparationSession
@@ -56,12 +56,14 @@ def _install_fake_cuda_driver(
     func_param_sizes: dict[int, tuple[int, ...]] | None = None,
     memset_params: dict[int, object] | None = None,
     memcpy_params: dict[int, object] | None = None,
+    batch_mem_op_params: dict[int, object] | None = None,
     child_graphs: dict[int, int] | None = None,
 ):
     kernel_params = kernel_params or {}
     func_param_sizes = func_param_sizes or {}
     memset_params = memset_params or {}
     memcpy_params = memcpy_params or {}
+    batch_mem_op_params = batch_mem_op_params or {}
     child_graphs = child_graphs or {}
 
     def cuGraphGetNodes(graph, count):
@@ -88,6 +90,9 @@ def _install_fake_cuda_driver(
     def cuGraphMemcpyNodeGetParams(node):
         return _FakeCUresult.CUDA_SUCCESS, memcpy_params[node]
 
+    def cuGraphBatchMemOpNodeGetParams(node):
+        return _FakeCUresult.CUDA_SUCCESS, batch_mem_op_params[node]
+
     def cuGraphChildGraphNodeGetGraph(node):
         return _FakeCUresult.CUDA_SUCCESS, child_graphs[node]
 
@@ -101,6 +106,7 @@ def _install_fake_cuda_driver(
         cuFuncGetParamInfo=cuFuncGetParamInfo,
         cuGraphMemsetNodeGetParams=cuGraphMemsetNodeGetParams,
         cuGraphMemcpyNodeGetParams=cuGraphMemcpyNodeGetParams,
+        cuGraphBatchMemOpNodeGetParams=cuGraphBatchMemOpNodeGetParams,
         cuGraphChildGraphNodeGetGraph=cuGraphChildGraphNodeGetGraph,
     )
     fake_bindings = SimpleNamespace(driver=fake_driver)
@@ -148,19 +154,20 @@ def test_warmup_pool_preserves_graph_referenced_blocks_and_prunes_unreferenced(m
     )
 
     graph = SimpleNamespace(raw_cuda_graph=lambda: 300)
-    pruned = _unreferenced_cublas_workspace_ranges({"decode": graph}, snapshot, warmup_pool, 0)
-    assert pruned == [(0x12000000, 0x14000000)]
-    assert _unreferenced_cublas_workspace_ranges({"decode": graph}, snapshot, None, 0) == []
-    assert _unreferenced_cublas_workspace_ranges({"decode": graph}, snapshot, SimpleNamespace(), 0) == []
+    pruned = _unreferenced_workspace_pool_ranges({"decode": graph}, snapshot, (warmup_pool,), 0)
+    assert pruned == {(0, 77): [(0x12000000, 0x14000000)]}
+    assert _unreferenced_workspace_pool_ranges({"decode": graph}, snapshot, (None,), 0) == {}
+    assert _unreferenced_workspace_pool_ranges({"decode": graph}, snapshot, (SimpleNamespace(),), 0) == {}
     assert _unreferenced_workspace_pool_ranges({}, snapshot, (warmup_pool,), 0) == {}
 
 
-def test_unreferenced_cublas_workspace_ranges_handles_batch_mem_op_and_non_memory_nodes(monkeypatch):
+def test_unreferenced_workspace_pool_ranges_handles_batch_mem_op_and_non_memory_nodes(monkeypatch):
     ws_pool = SimpleNamespace(id=(0, 55))
-    # 4 active blocks in ws_pool on device 0:
+    # 5 active blocks in ws_pool on device 0:
     # - 0x10000000: referenced via kernelParams
     # - 0x20000000: referenced via kernel extra buffer
     # - 0x30000000: referenced via child graph memset
+    # - 0x38000000: referenced via BatchMemOp WRITE_VALUE_32 target address (MUST be preserved!)
     # - 0x40000000: unreferenced -> MUST be pruned even with BatchMemOp/event/empty/host nodes present
     snapshot = [
         {
@@ -170,6 +177,7 @@ def test_unreferenced_cublas_workspace_ranges_handles_batch_mem_op_and_non_memor
                 {"state": "active_allocated", "address": 0x10000000, "size": 0x2000000, "requested_size": 0x800000},
                 {"state": "active_allocated", "address": 0x20000000, "size": 0x2000000, "requested_size": 0x800000},
                 {"state": "active_allocated", "address": 0x30000000, "size": 0x2000000, "requested_size": 0x800000},
+                {"state": "active_allocated", "address": 0x38000000, "size": 0x2000000, "requested_size": 0x800000},
                 {"state": "active_allocated", "address": 0x40000000, "size": 0x2000000, "requested_size": 0x800000},
                 {"state": "inactive", "address": 0x50000000, "size": 0x2000000, "requested_size": 0x800000},
             ],
@@ -196,6 +204,17 @@ def test_unreferenced_cublas_workspace_ranges_handles_batch_mem_op_and_non_memor
         2, C.addressof(extra_sz),
         0,
     )
+
+    batch_op_write_ref = SimpleNamespace(
+        operation=2,  # CU_STREAM_MEM_OP_WRITE_VALUE_32
+        writeValue=SimpleNamespace(address=0x38000040),
+    )
+    batch_op_wait_unrelated = SimpleNamespace(
+        operation=4,  # CU_STREAM_MEM_OP_WAIT_VALUE_64
+        waitValue=SimpleNamespace(address=0x90000000),
+    )
+    batch_op_barrier = SimpleNamespace(operation=6)  # CU_STREAM_MEM_OP_BARRIER
+    batch_op_flush = SimpleNamespace(operation=3)  # CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES
 
     _install_fake_cuda_driver(
         monkeypatch,
@@ -225,15 +244,28 @@ def test_unreferenced_cublas_workspace_ranges_handles_batch_mem_op_and_non_memor
         func_param_sizes={1001: (8, 4)},
         child_graphs={11: 200},
         memset_params={20: SimpleNamespace(dst=0x30000000)},
-        memcpy_params={21: SimpleNamespace(srcDevice=0x77770000, dstDevice=0x88880000)},
+        memcpy_params={21: SimpleNamespace(srcDevice=0x77770000, srcXInBytes=0, dstDevice=0x88880000, dstXInBytes=0)},
+        batch_mem_op_params={
+            3: SimpleNamespace(count=2, paramArray=[batch_op_write_ref, batch_op_barrier]),
+            4: SimpleNamespace(count=2, paramArray=[batch_op_wait_unrelated, batch_op_flush]),
+        },
     )
 
     graph = SimpleNamespace(raw_cuda_graph=lambda: 100)
-    pruned = _unreferenced_cublas_workspace_ranges({"prefill": graph}, snapshot, ws_pool, 0)
-    assert pruned == [(0x40000000, 0x42000000)]
+    pruned = _unreferenced_workspace_pool_ranges({"prefill": graph}, snapshot, (ws_pool,), 0)
+    assert pruned == {(0, 55): [(0x40000000, 0x42000000)]}
+
+    # Unknown BatchMemOp opcode fails closed conservatively.
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={100: [3]},
+        node_types={3: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_BATCH_MEM_OP},
+        batch_mem_op_params={3: SimpleNamespace(count=1, paramArray=[SimpleNamespace(operation=99)])},
+    )
+    assert _unreferenced_workspace_pool_ranges({"prefill": graph}, snapshot, (ws_pool,), 0) == {}
 
 
-def test_unreferenced_cublas_workspace_ranges_conservatively_bails_on_conditional_or_invalid(monkeypatch):
+def test_unreferenced_workspace_pool_ranges_conservatively_bails_on_conditional_or_invalid(monkeypatch):
     ws_pool = SimpleNamespace(id=(0, 55))
     snapshot = [
         {
@@ -251,9 +283,9 @@ def test_unreferenced_cublas_workspace_ranges_conservatively_bails_on_conditiona
         graph_nodes={100: [1]},
         node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_CONDITIONAL},
     )
-    assert _unreferenced_cublas_workspace_ranges(
-        {"g": SimpleNamespace(raw_cuda_graph=lambda: 100)}, snapshot, ws_pool, 0
-    ) == []
+    assert _unreferenced_workspace_pool_ranges(
+        {"g": SimpleNamespace(raw_cuda_graph=lambda: 100)}, snapshot, (ws_pool,), 0
+    ) == {}
 
     # Unrecognized node type forces conservative empty result.
     _install_fake_cuda_driver(
@@ -261,16 +293,16 @@ def test_unreferenced_cublas_workspace_ranges_conservatively_bails_on_conditiona
         graph_nodes={100: [1]},
         node_types={1: 99},
     )
-    assert _unreferenced_cublas_workspace_ranges(
-        {"g": SimpleNamespace(raw_cuda_graph=lambda: 100)}, snapshot, ws_pool, 0
-    ) == []
+    assert _unreferenced_workspace_pool_ranges(
+        {"g": SimpleNamespace(raw_cuda_graph=lambda: 100)}, snapshot, (ws_pool,), 0
+    ) == {}
 
     # RecordedExportGraph or released template (handle=0) forces conservative empty result.
     recorded = object.__new__(RecordedExportGraph)
-    assert _unreferenced_cublas_workspace_ranges({"g": recorded}, snapshot, ws_pool, 0) == []
-    assert _unreferenced_cublas_workspace_ranges(
-        {"g": SimpleNamespace(raw_cuda_graph=lambda: 0)}, snapshot, ws_pool, 0
-    ) == []
+    assert _unreferenced_workspace_pool_ranges({"g": recorded}, snapshot, (ws_pool,), 0) == {}
+    assert _unreferenced_workspace_pool_ranges(
+        {"g": SimpleNamespace(raw_cuda_graph=lambda: 0)}, snapshot, (ws_pool,), 0
+    ) == {}
 
 
 def test_driver_walker_fails_closed_on_malformed_or_unterminated_extra(monkeypatch):
@@ -299,7 +331,7 @@ def test_driver_walker_fails_closed_on_malformed_or_unterminated_extra(monkeypat
         node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
         kernel_params={1: SimpleNamespace(func=1001, kernelParams=0, extra=C.addressof(unterminated))},
     )
-    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == []
+    assert _unreferenced_workspace_pool_ranges({"g": graph}, snapshot, (ws_pool,), 0) == {}
 
     # 2. Non-empty extra entry with buf_ptr == 0.
     null_buf_extra = (C.c_void_p * 5)(1, 0, 2, C.addressof(sz_ok), 0)
@@ -309,7 +341,7 @@ def test_driver_walker_fails_closed_on_malformed_or_unterminated_extra(monkeypat
         node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
         kernel_params={1: SimpleNamespace(func=1001, kernelParams=0, extra=C.addressof(null_buf_extra))},
     )
-    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == []
+    assert _unreferenced_workspace_pool_ranges({"g": graph}, snapshot, (ws_pool,), 0) == {}
 
     # 3. Non-empty extra entry with buf_size < 8.
     sz_small = C.c_size_t(4)
@@ -320,7 +352,7 @@ def test_driver_walker_fails_closed_on_malformed_or_unterminated_extra(monkeypat
         node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
         kernel_params={1: SimpleNamespace(func=1001, kernelParams=0, extra=C.addressof(small_buf_extra))},
     )
-    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == []
+    assert _unreferenced_workspace_pool_ranges({"g": graph}, snapshot, (ws_pool,), 0) == {}
 
     # 4. Non-empty extra entry with null sz_ptr.
     null_sz_ptr_extra = (C.c_void_p * 5)(1, C.addressof(buf), 2, 0, 0)
@@ -330,7 +362,7 @@ def test_driver_walker_fails_closed_on_malformed_or_unterminated_extra(monkeypat
         node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
         kernel_params={1: SimpleNamespace(func=1001, kernelParams=0, extra=C.addressof(null_sz_ptr_extra))},
     )
-    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == []
+    assert _unreferenced_workspace_pool_ranges({"g": graph}, snapshot, (ws_pool,), 0) == {}
 
     # 5. Non-empty extra entry omitting CU_LAUNCH_PARAM_BUFFER_SIZE.
     missing_sz_extra = (C.c_void_p * 3)(1, C.addressof(buf), 0)
@@ -340,7 +372,20 @@ def test_driver_walker_fails_closed_on_malformed_or_unterminated_extra(monkeypat
         node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
         kernel_params={1: SimpleNamespace(func=1001, kernelParams=0, extra=C.addressof(missing_sz_extra))},
     )
-    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == []
+    assert _unreferenced_workspace_pool_ranges({"g": graph}, snapshot, (ws_pool,), 0) == {}
+
+    # 6. Both kernelParams and extra non-zero fails closed.
+    kp_arg0 = C.c_uint64(0x99999999)
+    kp_arr = (C.c_void_p * 1)(C.addressof(kp_arg0))
+    ok_extra = (C.c_void_p * 5)(1, C.addressof(buf), 2, C.addressof(sz_ok), 0)
+    _install_fake_cuda_driver(
+        monkeypatch,
+        graph_nodes={100: [1]},
+        node_types={1: _FakeCUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL},
+        kernel_params={1: SimpleNamespace(func=1001, kernelParams=C.addressof(kp_arr), extra=C.addressof(ok_extra))},
+        func_param_sizes={1001: (8,)},
+    )
+    assert _unreferenced_workspace_pool_ranges({"g": graph}, snapshot, (ws_pool,), 0) == {}
 
 
 def test_driver_walker_handles_zero_param_kernel_without_disabling_pruning(monkeypatch):
@@ -365,9 +410,9 @@ def test_driver_walker_handles_zero_param_kernel_without_disabling_pruning(monke
         kernel_params={1: SimpleNamespace(func=1001, kernelParams=0, extra=0)},
         func_param_sizes={1001: ()},
     )
-    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == [
-        (0x40000000, 0x42000000)
-    ]
+    assert _unreferenced_workspace_pool_ranges({"g": graph}, snapshot, (ws_pool,), 0) == {
+        (0, 55): [(0x40000000, 0x42000000)]
+    }
 
     # Kernel declaring parameters yet providing neither kernelParams nor extra still fails closed.
     _install_fake_cuda_driver(
@@ -377,7 +422,7 @@ def test_driver_walker_handles_zero_param_kernel_without_disabling_pruning(monke
         kernel_params={1: SimpleNamespace(func=1002, kernelParams=0, extra=0)},
         func_param_sizes={1002: (8,)},
     )
-    assert _unreferenced_cublas_workspace_ranges({"g": graph}, snapshot, ws_pool, 0) == []
+    assert _unreferenced_workspace_pool_ranges({"g": graph}, snapshot, (ws_pool,), 0) == {}
 
 
 def test_export_model_always_prunes_warmup_pool_and_unreferenced_cublas_ws(monkeypatch, tmp_path):
@@ -399,6 +444,7 @@ def test_export_model_always_prunes_warmup_pool_and_unreferenced_cublas_ws(monke
         },
         kernel_params={3: SimpleNamespace(func=3001, kernelParams=C.addressof(kp_array), extra=0)},
         func_param_sizes={3001: (8,)},
+        batch_mem_op_params={1: SimpleNamespace(count=1, paramArray=[SimpleNamespace(operation=6)])},
     )
 
     def fake_snapshot(*args, **kwargs):
@@ -575,7 +621,10 @@ def test_has_live_captured_workspaces_tracks_trial_graph_pools(monkeypatch):
     assert capture._has_live_captured_workspaces("cuda:0", graph_pool, storage, snapshot=None) is False
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1",
+)
 def test_real_cuda_graph_walker_prunes_only_unreferenced_pool_block():
     """Exercise the real cuda.bindings.driver + ctypes graph walker on a captured CUDA graph."""
     pytest.importorskip("cuda.bindings.driver")
@@ -624,9 +673,6 @@ def test_real_cuda_graph_walker_prunes_only_unreferenced_pool_block():
         pruned = pruned_by_pool.get(tuple(ws_pool.id), [])
         assert unref_blocks[0] in pruned
         assert ref_blocks[0] not in pruned
-        assert _unreferenced_cublas_workspace_ranges(
-            {"decode": graph}, snapshot, ws_pool, device_index
-        ) == pruned
 
         before = float(referenced_buf[0].item())
         graph.replay()

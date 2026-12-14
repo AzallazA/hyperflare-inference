@@ -463,12 +463,12 @@ def _unreferenced_workspace_pool_ranges(
 ) -> dict[tuple[int, ...], list[tuple[int, int]]]:
     """Return unreferenced active block ``(start, end)`` ranges per workspace pool on ``device``.
 
-    Inspects 8-byte-aligned pointer words across every captured kernel/memset/memcpy node (recursing
-    into child graphs) so genuinely bound cuBLAS workspaces in either ``_warmup_pool`` or
+    Inspects 8-byte-aligned pointer words across every captured kernel/memset/memcpy/batch-mem-op node
+    (recursing into child graphs) so genuinely bound workspaces in either ``_warmup_pool`` or
     ``_cublas_workspace_pool`` stay retained while dead pre-seeded workspaces cannot be falsely
     retained by an unaligned 8-byte reachability coincidence.
-    Non-workspace synchronization nodes (including ``CU_GRAPH_NODE_TYPE_BATCH_MEM_OP``, events,
-    empty, host, and external semaphore nodes) are skipped cleanly without aborting inspection.
+    Address-free synchronization nodes (events, empty, host, and external semaphore nodes) are skipped
+    cleanly without aborting inspection.
     Conservatively returns ``{}`` if any graph lacks a live CUDA template or inspection fails.
     """
     if not graphs:
@@ -557,7 +557,6 @@ def _unreferenced_workspace_pool_ranges(
         int(getattr(cuda.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_EVENT_RECORD", 7)),
         int(getattr(cuda.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL", 8)),
         int(getattr(cuda.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT", 9)),
-        nt_batch_mem_op,
     })
 
     def _func_param_sizes(func_handle) -> tuple[int, ...] | None:
@@ -567,7 +566,7 @@ def _unreferenced_workspace_pool_ranges(
             return cached
         sizes: list[int] = []
         idx = 0
-        while True:
+        while idx < 4096:
             st, _off, sz = cuda.cuFuncGetParamInfo(func_handle, idx)
             if st == invalid_val:
                 break
@@ -575,6 +574,8 @@ def _unreferenced_workspace_pool_ranges(
                 return None
             sizes.append(int(sz))
             idx += 1
+        else:
+            return None
         result = tuple(sizes)
         param_sizes_cache[key] = result
         return result
@@ -610,6 +611,8 @@ def _unreferenced_workspace_pool_ranges(
                         return False
                 kp_ptr = int(params.kernelParams) if params.kernelParams else 0
                 extra_ptr = int(params.extra) if params.extra else 0
+                if kp_ptr and extra_ptr:
+                    return False
                 if kp_ptr:
                     sizes = _func_param_sizes(func)
                     if sizes is None:
@@ -672,8 +675,30 @@ def _unreferenced_workspace_pool_ranges(
                 st, cparams = cuda.cuGraphMemcpyNodeGetParams(node)
                 if st != ok:
                     return False
-                _mark_addr(int(cparams.srcDevice))
-                _mark_addr(int(cparams.dstDevice))
+                src_dev = int(cparams.srcDevice)
+                if src_dev:
+                    _mark_addr(src_dev + int(getattr(cparams, "srcXInBytes", 0)))
+                dst_dev = int(cparams.dstDevice)
+                if dst_dev:
+                    _mark_addr(dst_dev + int(getattr(cparams, "dstXInBytes", 0)))
+            elif ntype_val == nt_batch_mem_op:
+                st, bparams = cuda.cuGraphBatchMemOpNodeGetParams(node)
+                if st != ok:
+                    return False
+                op_count = int(bparams.count)
+                op_array = bparams.paramArray
+                if op_count < 0 or (op_count > 0 and (op_array is None or len(op_array) < op_count)):
+                    return False
+                for op in op_array[:op_count]:
+                    op_type = int(op.operation)
+                    if op_type in (1, 4):  # WAIT_VALUE_32 / WAIT_VALUE_64
+                        _mark_addr(int(op.waitValue.address))
+                    elif op_type in (2, 5):  # WRITE_VALUE_32 / WRITE_VALUE_64
+                        _mark_addr(int(op.writeValue.address))
+                    elif op_type in (3, 6):  # FLUSH_REMOTE_WRITES / BARRIER
+                        continue
+                    else:
+                        return False
             elif ntype_val == nt_graph:
                 st, child = cuda.cuGraphChildGraphNodeGetGraph(node)
                 if st != ok or not int(child):
@@ -699,17 +724,6 @@ def _unreferenced_workspace_pool_ranges(
         if addr not in referenced:
             result.setdefault(seg_pool_id, []).append((addr, end))
     return result
-
-
-def _unreferenced_cublas_workspace_ranges(graphs, snapshot, ws_pool, device) -> list[tuple[int, int]]:
-    """Return ``(start, end)`` ranges for active workspace-pool blocks not referenced by any graph."""
-    if ws_pool is None:
-        return []
-    pool_id = getattr(ws_pool, "id", None)
-    if pool_id is None:
-        return []
-    target_id = tuple(pool_id)
-    return _unreferenced_workspace_pool_ranges(graphs, snapshot, (ws_pool,), device).get(target_id, [])
 
 
 def export_model(prepared, images, storage, path, *, options, progress=None, publisher=None, bundle_only=False,
@@ -762,28 +776,26 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         if ws_pool is None or getattr(ws_pool, "id", None) is None
         else tuple(ws_pool.id)
     )
-    warmup_inactive = [] if warmup_pool_id is None else unreferenced_by_pool.get(warmup_pool_id, [])
-    if warmup_inactive:
+    def _report_unreferenced(label: str, ranges: list[tuple[int, int]]) -> None:
+        if not ranges:
+            return
         import sys
+
         print(
-            f"rank {storage.rank}: unreferenced warmup pool workspaces excluded from export reachability: "
-            + ", ".join(f"{(end - start) / (1 << 20):.0f} MiB at {start:#x}" for start, end in warmup_inactive),
+            f"rank {storage.rank}: unreferenced {label} excluded from export reachability: "
+            + ", ".join(f"{(end - start) / (1 << 20):.0f} MiB at {start:#x}" for start, end in ranges),
             file=sys.stderr,
             flush=True,
         )
+
+    warmup_inactive = [] if warmup_pool_id is None else unreferenced_by_pool.get(warmup_pool_id, [])
+    _report_unreferenced("warmup pool workspaces", warmup_inactive)
     unused_ws = (
         []
         if ws_pool_id is None or ws_pool_id == warmup_pool_id
         else unreferenced_by_pool.get(ws_pool_id, [])
     )
-    if unused_ws:
-        import sys
-        print(
-            f"rank {storage.rank}: unreferenced cuBLAS workspaces excluded from export reachability: "
-            + ", ".join(f"{(end - start) / (1 << 20):.0f} MiB at {start:#x}" for start, end in unused_ws),
-            file=sys.stderr,
-            flush=True,
-        )
+    _report_unreferenced("cuBLAS workspaces", unused_ws)
     inactive = [*inactive, *warmup_inactive, *unused_ws]
     zero_ranges.extend((start, end - start) for start, end in inactive)
     transports = [runtime.native_description() for runtime in storage.transports]
