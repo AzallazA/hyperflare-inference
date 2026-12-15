@@ -530,7 +530,9 @@ pub fn engram_encoding_has_scales(encoding: i32) -> Result<bool> {
     match wire::engram_table::Encoding::try_from(encoding) {
         Ok(
             wire::engram_table::Encoding::Fp8E4m3E8m0
-            | wire::engram_table::Encoding::Nvfp4E4m3Global,
+            | wire::engram_table::Encoding::Nvfp4E4m3Global
+            | wire::engram_table::Encoding::Mxfp4E2m1E8m0
+            | wire::engram_table::Encoding::Int4Fp16Block32,
         ) => Ok(true),
         Ok(
             wire::engram_table::Encoding::Bf16
@@ -586,7 +588,9 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
         bounded_name(&table.weight_buffer, 64, "engram weight buffer")?;
         let single_plane_row_bytes = match encoding {
             wire::engram_table::Encoding::Fp8E4m3E8m0
-            | wire::engram_table::Encoding::Nvfp4E4m3Global => {
+            | wire::engram_table::Encoding::Nvfp4E4m3Global
+            | wire::engram_table::Encoding::Mxfp4E2m1E8m0
+            | wire::engram_table::Encoding::Int4Fp16Block32 => {
                 bounded_name(&table.scale_buffer, 64, "engram scale buffer")?;
                 None
             }

@@ -161,6 +161,10 @@ pub(super) fn table_row_bytes(encoding: i32, embedding_width: u32) -> Result<(u6
     };
     match resolved {
         wire::engram_table::Encoding::Fp8E4m3E8m0 => Ok((256, Some(8))),
+        // DS41 EXL3 Engram rows as packed MXFP4 (E2M1 pairs) with E8M0 scales per 32 columns.
+        wire::engram_table::Encoding::Mxfp4E2m1E8m0 => Ok((128, Some(8))),
+        // DS41 EXL3 Engram rows as int4 nibble pairs (q + 8) with eight FP16 scales per row.
+        wire::engram_table::Encoding::Int4Fp16Block32 => Ok((128, Some(16))),
         wire::engram_table::Encoding::Nvfp4E4m3Global
             if embedding_width > 0 && embedding_width % 16 == 0 =>
         {
@@ -211,6 +215,10 @@ pub(super) fn decode<F: super::payload::Files>(
             .map_err(|_| invalid("unknown n-gram encoding"))?;
         let (width, block, row_bytes, scale_bytes) = match encoding {
             wire::engram_table::Encoding::Fp8E4m3E8m0 => (256, 32, 256usize, Some(8usize)),
+            // DS41 EXL3 Engram rows as packed MXFP4 (E2M1 pairs) with E8M0 scales per 32 columns.
+            wire::engram_table::Encoding::Mxfp4E2m1E8m0 => (256, 32, 128usize, Some(8usize)),
+            // DS41 EXL3 Engram rows as int4 nibble pairs (q + 8) with eight FP16 scales per row.
+            wire::engram_table::Encoding::Int4Fp16Block32 => (256, 32, 128usize, Some(16usize)),
             wire::engram_table::Encoding::Nvfp4E4m3Global
                 if table.global_scale.is_finite()
                     && table.global_scale > 0.0
@@ -1449,5 +1457,18 @@ mod tests {
         partial_missing.tables[0].shards[3].weights = None;
         partial_missing.tables[0].shards[3].scales = None;
         assert!(validate_shards(&partial_missing.tables[0], 2, true).is_err());
+    }
+
+    #[test]
+    fn int4_fp16_block32_and_mxfp4_engram_encodings_match_row_geometry() {
+        let int4 = wire::engram_table::Encoding::Int4Fp16Block32 as i32;
+        assert_eq!(int4, 16);
+        assert_eq!(table_row_bytes(int4, 256).unwrap(), (128, Some(16)));
+        assert_eq!(crate::core::engram_encoding_has_scales(int4).unwrap(), true);
+
+        let mxfp4 = wire::engram_table::Encoding::Mxfp4E2m1E8m0 as i32;
+        assert_eq!(mxfp4, 15);
+        assert_eq!(table_row_bytes(mxfp4, 256).unwrap(), (128, Some(8)));
+        assert_eq!(crate::core::engram_encoding_has_scales(mxfp4).unwrap(), true);
     }
 }
