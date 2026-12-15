@@ -110,6 +110,7 @@ class CoreStorage:
         self.host_regions = []
         self.dynamic_regions = []
         self.persistent_regions = []
+        self._unbacked_spans = set()
         self._persistent_arenas = []
         self._persistent_arena = None
         self._persistent_closed = False
@@ -435,6 +436,22 @@ class CoreStorage:
                     torch.cuda.empty_cache()
                     # Returned segments may reopen low addresses that later library allocations would take.
                     self.seal_low_window()
+
+    def has_backed_span(self, lo: int, hi: int) -> bool:
+        """Return True iff device byte range ``[lo, hi)`` does not overlap an unbacked pool or dynamic region."""
+        if hi <= lo:
+            return True
+        for u_lo, u_hi in self._unbacked_spans:
+            if lo < u_hi and hi > u_lo:
+                return False
+        for region in self.dynamic_regions:
+            r_lo = region.address
+            r_mapped_hi = r_lo + region.nbytes
+            r_cap_hi = r_lo + getattr(region, "capacity", region.nbytes)
+            if lo < r_cap_hi and hi > r_lo:
+                if region.closed or hi > r_mapped_hi:
+                    return False
+        return True
 
     def scratch_pool(self):
         """Own zero-initialized scratch whose physical backing can be released during compilation."""
@@ -901,6 +918,8 @@ class ScratchPool:
             if live_bytes:
                 self.materialize()
             else:
+                for address, size in self.unbacked:
+                    self.storage._unbacked_spans.discard((address, address + size))
                 self.unbacked.clear()
         self.pool = None
         torch.cuda.empty_cache()
@@ -921,6 +940,7 @@ class ScratchPool:
                 size = mappings[address].nbytes
                 self.storage.cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
                 self.unbacked.append((address, size))
+                self.storage._unbacked_spans.add((address, address + size))
         except BaseException:
             self.materialize()
             raise
@@ -945,6 +965,7 @@ class ScratchPool:
                 mapping = mappings.get(address)
                 if address not in owned_segments or mapping is None or mapping.nbytes != size:
                     self.unbacked.pop()
+                    self.storage._unbacked_spans.discard((address, address + size))
                     continue
                 DeviceRegion(
                     self.storage.cuda,
@@ -954,6 +975,7 @@ class ScratchPool:
                     gpudirect=self.storage.gpudirect,
                 )
                 self.unbacked.pop()
+                self.storage._unbacked_spans.discard((address, address + size))
                 remapped = True
         finally:
             if remapped:
