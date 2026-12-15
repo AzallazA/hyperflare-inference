@@ -518,6 +518,8 @@ mod tests {
                     node_count,
                     edge_count: node_count.saturating_sub(1),
                     functions: vec![],
+                    allocations: vec![],
+                    high_water_granules: vec![],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
                 })
@@ -550,6 +552,7 @@ mod tests {
                         unit_bytes: row_bytes,
                         minimum: 0,
                         maximum: 4096,
+                        pin_in_device: false,
                     }),
                 ),
                 allocation(
@@ -561,6 +564,7 @@ mod tests {
                         unit_bytes: page_bytes,
                         minimum: 0,
                         maximum: 100_000,
+                        pin_in_device: false,
                     }),
                 ),
             ],
@@ -873,6 +877,7 @@ mod tests {
                 unit_bytes: 1 << 20,
                 minimum: 16,
                 maximum: 1024,
+                pin_in_device: false,
             }),
         ));
         let err = plan_ranks(
