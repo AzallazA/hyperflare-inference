@@ -1682,6 +1682,52 @@ fn storage_ranges(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
     Ok(merge_ranges(intervals))
 }
 
+fn allocation_boundaries(
+    declared: &[Allocation],
+    prepared: &[Allocation],
+    external: &[(u64, u64)],
+) -> Vec<u64> {
+    let mut boundaries: Vec<u64> = declared
+        .iter()
+        .chain(prepared.iter())
+        .flat_map(|a| [a.address, a.address.saturating_add(a.nbytes)])
+        .chain(
+            external
+                .iter()
+                .flat_map(|&(address, nbytes)| [address, address.saturating_add(nbytes)]),
+        )
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+}
+
+/// Split merged `[start, end)` ranges at explicit allocation boundaries so a single
+/// `cuMemsetD8_v2` never spans two adjacent CUDA allocations (for example, consecutive
+/// `cuMemHostRegister_v2` mapped-host regions or adjacent external device allocations,
+/// where CUDA rejects cross-allocation memsets with `CUDA_ERROR_INVALID_VALUE`).
+fn split_ranges_at_boundaries(ranges: &[(u64, u64)], boundaries: &[u64]) -> Vec<(u64, u64)> {
+    if boundaries.is_empty() {
+        return ranges.to_vec();
+    }
+    let mut split = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        let mut cursor = start;
+        let idx = boundaries.partition_point(|&b| b <= cursor);
+        for &boundary in &boundaries[idx..] {
+            if boundary >= end {
+                break;
+            }
+            split.push((cursor, boundary));
+            cursor = boundary;
+        }
+        if cursor < end {
+            split.push((cursor, end));
+        }
+    }
+    split
+}
+
 fn strided_initializer_destination_ranges(
     strided_initializers: &[super::StridedInitializerInput],
 ) -> ExportResult<Vec<(u64, u64)>> {
@@ -3754,7 +3800,9 @@ pub(crate) fn capture_rank(
         })
         .collect();
     let zero = storage_ranges(&clear_ranges)?;
-    for &(start, end) in &zero {
+    let boundaries = allocation_boundaries(&request.allocations, &allocations, &external);
+    let memset_ranges = split_ranges_at_boundaries(&zero, &boundaries);
+    for &(start, end) in &memset_ranges {
         cu!(
             &cuda,
             "cuMemsetD8_v2",
@@ -7607,5 +7655,157 @@ mod tests {
         assert!(validate_graph_grammar_event_wait("speculative1x8", &other_wait, &execution).is_err());
         assert!(validate_graph_grammar_event_wait("mixed1x1p64", &wait_nodes, &execution).is_err());
         assert!(validate_graph_grammar_event_wait("init4", &wait_nodes, &execution).is_err());
+    }
+
+    #[test]
+    fn split_ranges_at_boundaries_separates_adjacent_allocations() {
+        let merged = storage_ranges(&[
+            (0x5000_0000_0000, 0x1000),
+            (0x5000_0000_1000, 0x2000),
+            (0x5000_0000_4000, 0x1000),
+        ])
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                (0x5000_0000_0000, 0x5000_0000_3000),
+                (0x5000_0000_4000, 0x5000_0000_5000),
+            ]
+        );
+        let boundaries = vec![
+            0x5000_0000_0000,
+            0x5000_0000_1000,
+            0x5000_0000_3000,
+            0x5000_0000_4000,
+            0x5000_0000_5000,
+        ];
+        let split = split_ranges_at_boundaries(&merged, &boundaries);
+        assert_eq!(
+            split,
+            vec![
+                (0x5000_0000_0000, 0x5000_0000_1000),
+                (0x5000_0000_1000, 0x5000_0000_3000),
+                (0x5000_0000_4000, 0x5000_0000_5000),
+            ]
+        );
+    }
+
+    #[test]
+    fn allocation_boundaries_includes_external_allocations_inside_merged_granule() {
+        // Two adjacent external CUDA allocations grouped into a single granule-sized Allocation
+        // must still contribute their individual [address, address + nbytes) boundaries so a
+        // merged disposable zero range never spans across the external boundary.
+        let allocations = vec![Allocation {
+            name: "external-0".into(),
+            address: 0x6000_0000_0000,
+            nbytes: 0x0020_0000,
+            alignment: 0x0020_0000,
+            initialize: "snapshot".into(),
+            relocations: vec![],
+            preserve_address: true,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        }];
+        let external = vec![
+            (0x6000_0000_0000, 0x0008_0000),
+            (0x6000_0008_0000, 0x0018_0000),
+        ];
+        let boundaries = allocation_boundaries(&[], &allocations, &external);
+        assert_eq!(
+            boundaries,
+            vec![0x6000_0000_0000, 0x6000_0008_0000, 0x6000_0020_0000]
+        );
+        let merged = storage_ranges(&[
+            (0x6000_0000_0000, 0x0008_0000),
+            (0x6000_0008_0000, 0x0018_0000),
+        ])
+        .unwrap();
+        assert_eq!(merged, vec![(0x6000_0000_0000, 0x6000_0020_0000)]);
+        assert_eq!(
+            split_ranges_at_boundaries(&merged, &boundaries),
+            vec![
+                (0x6000_0000_0000, 0x6000_0008_0000),
+                (0x6000_0008_0000, 0x6000_0020_0000),
+            ]
+        );
+    }
+
+    #[test]
+    fn allocation_boundaries_preserves_trimmed_and_dropped_declared_allocations() {
+        // prepare_allocations() passes device allocations through live_pieces(&a, &inactive),
+        // which can trim adjacent inactive tails/heads (dropping the original boundary between two
+        // neighboring CUDA allocations) and omit inactive regions from `prepared`. Including
+        // request.allocations in allocation_boundaries() preserves the separating boundary so
+        // cuMemsetD8_v2 never spans across adjacent CUDA allocations.
+        let declared = vec![
+            Allocation {
+                name: "device-0".into(),
+                address: 0x7000_0000_0000,
+                nbytes: 0x0040_0000,
+                alignment: 0x0020_0000,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: None,
+            },
+            Allocation {
+                name: "device-1".into(),
+                address: 0x7000_0040_0000,
+                nbytes: 0x0040_0000,
+                alignment: 0x0020_0000,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: None,
+            },
+        ];
+        // Inactive tail of device-0 meets inactive head of device-1 at 0x7000_0040_0000.
+        let inactive = vec![(0x7000_0020_0000, 0x7000_0060_0000)];
+        let prepared: Vec<Allocation> = declared
+            .iter()
+            .flat_map(|a| live_pieces(a, &inactive))
+            .collect();
+        // Prepared allocations only retain the live prefix of device-0 and live suffix of device-1,
+        // so the separating boundary 0x7000_0040_0000 is absent from `prepared` alone.
+        let prepared_only = allocation_boundaries(&[], &prepared, &[]);
+        assert!(!prepared_only.contains(&0x7000_0040_0000));
+
+        let merged = storage_ranges(&[
+            (0x7000_0020_0000, 0x0020_0000),
+            (0x7000_0040_0000, 0x0020_0000),
+        ])
+        .unwrap();
+        assert_eq!(merged, vec![(0x7000_0020_0000, 0x7000_0060_0000)]);
+
+        let boundaries = allocation_boundaries(&declared, &prepared, &[]);
+        assert!(boundaries.contains(&0x7000_0040_0000));
+        assert_eq!(
+            split_ranges_at_boundaries(&merged, &boundaries),
+            vec![
+                (0x7000_0020_0000, 0x7000_0040_0000),
+                (0x7000_0040_0000, 0x7000_0060_0000),
+            ]
+        );
+
+        // Even when both adjacent allocations are completely absent from `prepared`, declared
+        // boundaries still split a merged full-span zero range at 0x7000_0040_0000.
+        let full_merged = storage_ranges(&[
+            (0x7000_0000_0000, 0x0040_0000),
+            (0x7000_0040_0000, 0x0040_0000),
+        ])
+        .unwrap();
+        let declared_only = allocation_boundaries(&declared, &[], &[]);
+        assert_eq!(
+            split_ranges_at_boundaries(&full_merged, &declared_only),
+            vec![
+                (0x7000_0000_0000, 0x7000_0040_0000),
+                (0x7000_0040_0000, 0x7000_0080_0000),
+            ]
+        );
     }
 }

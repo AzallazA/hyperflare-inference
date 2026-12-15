@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -571,3 +572,206 @@ def test_session_auxiliary_streams_and_multi_stream_seeding(monkeypatch):
     assert pool_entries == 3
     assert stream_entries == [101, 202, 303]
     assert synced == [101, 202, 303]
+
+
+def test_set_skip_arena_aux_cublas_seed_skips_arena_aux_only(monkeypatch):
+    session = object.__new__(RecordedPreparationSession)
+    synced: list[int] = []
+
+    class _FakeStream:
+        def __init__(self, handle: int):
+            self.cuda_stream = handle
+
+        def synchronize(self):
+            synced.append(self.cuda_stream)
+
+    s_arena = _FakeStream(101)
+    s_extra = _FakeStream(202)
+    session._scratch_arena = SimpleNamespace(_auxiliary_stream=s_arena)
+    session._extra_auxiliary_streams = []
+    session._skip_arena_aux_cublas_seed = False
+    session.add_auxiliary_streams((s_extra,))
+
+    for bad in (1, 0, "true", None):
+        with pytest.raises(TypeError, match="bool"):
+            session.set_skip_arena_aux_cublas_seed(bad)  # type: ignore[arg-type]
+
+    assert capture._explicit_side_stream_handles(session) == (101, 202)
+    session.set_skip_arena_aux_cublas_seed(True)
+    assert session._skip_arena_aux_cublas_seed is True
+    assert capture._explicit_side_stream_handles(session) == (202,)
+
+    stream_entries: list[int] = []
+
+    @contextmanager
+    def _noop_ctx(*args, **kwargs):
+        yield
+
+    @contextmanager
+    def _fake_stream_ctx(s):
+        stream_entries.append(s.cuda_stream)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", _noop_ctx)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", _noop_ctx)
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, dtype=None, device=None: torch.zeros((4, 4) if len(shape) == 2 else (4,), dtype=torch.float32),
+    )
+    monkeypatch.setattr(torch, "empty_like", lambda t: torch.zeros_like(t))
+    monkeypatch.setattr(torch, "mm", lambda a, b, out=None: out)
+    monkeypatch.setattr(torch, "addmm", lambda bias, a, b, out=None: out)
+    monkeypatch.setattr(torch, "bmm", lambda a, b, out=None: out)
+    monkeypatch.setattr(torch.Tensor, "view", lambda self, *s: self)
+
+    capture._seed_auxiliary_workspaces(session, "cpu", warmup_storage=SimpleNamespace(graph_pool=object()))
+    assert stream_entries == [202]
+    assert synced == [202]
+
+    session.set_skip_arena_aux_cublas_seed(False)
+    assert capture._explicit_side_stream_handles(session) == (101, 202)
+
+
+def test_trial_graph_pool_registers_and_blocks_premature_workspace_clear(monkeypatch):
+    monkeypatch.setattr(capture, "_captured_cublas_pools", {})
+
+    class _FakeMemPool:
+        def __init__(self, allocator):
+            self.allocator = allocator
+            self.id = (0, 99)
+
+    allocator_token = object()
+    monkeypatch.setattr(torch.cuda, "MemPool", _FakeMemPool)
+
+    storage = object.__new__(core_storage.CoreStorage)
+    storage._allocator = SimpleNamespace(allocator=lambda: allocator_token)
+    storage._preparation_pools = set()
+    storage._trial_graph_pools = set()
+    storage.graph_pool = SimpleNamespace(id=(0, 10))
+    storage._cublas_workspace_pool = None
+
+    trial_pool = storage.trial_graph_pool()
+    assert trial_pool.allocator is allocator_token
+    assert trial_pool.id in storage._preparation_pools
+    assert tuple(trial_pool.id) in storage._trial_graph_pools
+
+    live_snapshot = [{"device": 0, "segment_pool_id": trial_pool.id, "address": 0x1000, "total_size": 0x2000}]
+    assert capture._has_live_captured_workspaces("cuda:0", storage.graph_pool, storage, snapshot=live_snapshot) is True
+
+    empty_snapshot = [{"device": 0, "segment_pool_id": (0, 777), "address": 0x3000, "total_size": 0x2000}]
+    assert capture._has_live_captured_workspaces("cuda:0", storage.graph_pool, storage, snapshot=empty_snapshot) is False
+
+    monkeypatch.setattr(capture, "_cuda_memory_snapshot", lambda dev: live_snapshot)
+    assert capture._has_live_captured_workspaces("cuda:0", storage.graph_pool, storage, snapshot=None) is True
+    monkeypatch.setattr(capture, "_cuda_memory_snapshot", lambda dev: empty_snapshot)
+    assert capture._has_live_captured_workspaces("cuda:0", storage.graph_pool, storage, snapshot=None) is False
+
+
+def test_export_model_marks_warmup_pool_zero_and_reuses_memory_snapshot(monkeypatch, tmp_path):
+    from ignition.preparation import memory_inventory, provenance, tensor_metadata
+
+    graph_pool = SimpleNamespace(id=(0, 1))
+    ws_pool = SimpleNamespace(id=(0, 2))
+    warmup_pool = SimpleNamespace(id=(0, 3))
+    prep_pool = SimpleNamespace(id=(0, 4))
+
+    snapshot_data = [
+        {"device": 0, "segment_pool_id": graph_pool.id, "address": 0x100000, "total_size": 0x20000, "blocks": []},
+        {"device": 0, "segment_pool_id": ws_pool.id, "address": 0x200000, "total_size": 0x30000, "blocks": []},
+        {"device": 0, "segment_pool_id": warmup_pool.id, "address": 0x300000, "total_size": 0x40000, "blocks": []},
+        {
+            "device": 0,
+            "segment_pool_id": prep_pool.id,
+            "address": 0x400000,
+            "total_size": 0x20000,
+            "blocks": [
+                {"state": "active_allocated", "address": 0x400000, "size": 0x10000, "requested_size": 0x8000},
+                {"state": "inactive", "address": 0x410000, "size": 0x10000, "requested_size": 0},
+            ],
+        },
+        {"device": 1, "segment_pool_id": warmup_pool.id, "address": 0x500000, "total_size": 0x40000, "blocks": []},
+    ]
+    snapshot_calls: list[dict[str, object]] = []
+
+    def _fake_snapshot(**kwargs):
+        snapshot_calls.append(kwargs)
+        return snapshot_data
+
+    captured_requests: list[dict] = []
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", _fake_snapshot)
+    monkeypatch.setitem(
+        sys.modules,
+        "flare_heliopause",
+        SimpleNamespace(
+            current_context=lambda: (123, 0),
+            export_synchronize=lambda ctx, owners: None,
+        ),
+    )
+    monkeypatch.setattr(provenance, "flush_finalizers", lambda: None)
+    monkeypatch.setattr(tensor_metadata, "live_metadata", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(memory_inventory, "collect_inventory", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        runtime_core.RuntimeCore,
+        "_capture",
+        lambda self, request, owners, native: (
+            captured_requests.append(request),
+            setattr(self, "external", ()),
+        ),
+    )
+
+    storage = object.__new__(core_storage.CoreStorage)
+    storage.library = SimpleNamespace(flare_core_error=lambda: None)
+    storage.device = 0
+    storage.rank = 0
+    storage.world = 1
+    storage.local_ranks = [0]
+    storage.granularity = 2 << 20
+    storage.integrated = False
+    storage.EXTERNAL_FLOOR = 0
+    storage.graph_pool = graph_pool
+    storage._cublas_workspace_pool = ws_pool
+    storage._warmup_pool = warmup_pool
+    storage._preparation_pools = {prep_pool.id}
+    storage._weight_arenas = []
+    storage._persistent_arenas = []
+    storage._persistent_arena = None
+    storage.dynamic_regions = ()
+    storage.transports = ()
+    storage._snapshot = lambda: {"mappings": {}}
+    storage.persistent_regions = ()
+    storage.peer_storage = None
+    storage.host_regions = ()
+    storage.numeric_storage = {}
+
+    prepared = SimpleNamespace(
+        _consumed=False,
+        export_zero_ranges=(),
+        buffers={},
+        server_config={},
+        graphs={},
+        export_events={},
+        export_manifest=lambda: {},
+        core_data=None,
+        async_transfers=(),
+        strided_initializers=(),
+    )
+    images = SimpleNamespace(allocations={}, native=None)
+
+    runtime_core.export_model(prepared, images, storage, str(tmp_path / "unused"), options={}, bundle_only=True)
+    assert snapshot_calls == [{"include_traces": False}]
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert req["inactive"] == [(0x408000, 0x410000), (0x410000, 0x420000)]
+    assert (0x100000, 0x20000) in req["zero_ranges"]
+    assert (0x200000, 0x30000) in req["zero_ranges"]
+    assert (0x300000, 0x40000) in req["zero_ranges"]
+    assert (0x408000, 0x8000) in req["zero_ranges"]
+    assert (0x410000, 0x10000) in req["zero_ranges"]
+    assert (0x500000, 0x40000) not in req["zero_ranges"]
+
+    # Standalone CoreStorage.unused_ranges() without snapshot falls back to querying memory_snapshot.
+    assert storage.unused_ranges() == [(0x408000, 0x410000), (0x410000, 0x420000)]
+    assert len(snapshot_calls) == 2
