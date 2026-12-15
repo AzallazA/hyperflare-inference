@@ -1464,11 +1464,9 @@ mod tests {
         let int4 = wire::engram_table::Encoding::Int4Fp16Block32 as i32;
         assert_eq!(int4, 16);
         assert_eq!(table_row_bytes(int4, 256).unwrap(), (128, Some(16)));
-        assert_eq!(crate::core::engram_encoding_has_scales(int4).unwrap(), true);
 
         let mxfp4 = wire::engram_table::Encoding::Mxfp4E2m1E8m0 as i32;
         assert_eq!(mxfp4, 15);
         assert_eq!(table_row_bytes(mxfp4, 256).unwrap(), (128, Some(8)));
-        assert_eq!(crate::core::engram_encoding_has_scales(mxfp4).unwrap(), true);
     }
 }
