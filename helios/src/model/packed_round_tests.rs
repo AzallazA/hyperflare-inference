@@ -244,3 +244,33 @@ fn loaded_round_row_budget_can_be_smaller_than_verification_width() {
         assert!(catalog::validate(&config, &manifest).is_err());
     }
 }
+
+#[test]
+fn dcp3_superpage_384_context_alignment_validation() {
+    // DCP=3 requires context (prepared_sequence_tokens & max_sequence_tokens) to be a multiple
+    // of logical page_tokens = 384 (3 * 128). Powers of two like 262144 and 1048576 fail.
+    for aligned_context in [261_888usize, 1_048_320usize] {
+        assert_eq!(aligned_context % 384, 0);
+        let mut cfg = config();
+        cfg.contract.cache.page_tokens = 384;
+        cfg.prepared_sequence_tokens = aligned_context;
+        cfg.limits.max_sequence_tokens = aligned_context;
+        cfg.limits.pages = (aligned_context / 384 + 64) as u32;
+        let value = packed_round_manifest(&mut cfg);
+        catalog::validate(&cfg, &value).unwrap();
+    }
+
+    for unaligned_context in [131_072usize, 262_144usize, 1_048_576usize] {
+        assert_ne!(unaligned_context % 384, 0);
+        let mut cfg = config();
+        cfg.contract.cache.page_tokens = 384;
+        cfg.prepared_sequence_tokens = unaligned_context;
+        cfg.limits.max_sequence_tokens = unaligned_context;
+        cfg.limits.pages = (unaligned_context / 384 + 64) as u32;
+        let value = packed_round_manifest(&mut cfg);
+        assert!(
+            catalog::validate(&cfg, &value).is_err(),
+            "unaligned context {unaligned_context} must be rejected for page_tokens=384"
+        );
+    }
+}

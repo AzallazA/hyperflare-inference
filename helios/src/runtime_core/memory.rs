@@ -7079,4 +7079,72 @@ SwapTotal:              0 kB
             "unexpected u64::MAX subtraction artifact in error: {err}"
         );
     }
+
+    #[test]
+    fn dcp3_superpage_384_geometry_and_context_limits() {
+        // DCP=3 superpage geometry: 3 ranks * 128 local page tokens = 384 logical page tokens.
+        let physical_page_tokens = 128u64;
+        let logical_page_tokens = 384u64;
+        let active = 16u64;
+        let draft_offset = 1u64;
+
+        for (context, expected_seq_pages) in [(261_888u64, 682u64), (1_048_320u64, 2_730u64)] {
+            assert_eq!(context % logical_page_tokens, 0);
+            let ctx_nz = std::num::NonZeroU64::new(context).unwrap();
+            assert_eq!(
+                max_sequence_pages(ctx_nz, logical_page_tokens as usize)
+                    .unwrap()
+                    .get(),
+                expected_seq_pages
+            );
+            assert_eq!(
+                expected_seq_pages * logical_page_tokens,
+                context,
+                "384-aligned context must divide cleanly into superpages"
+            );
+
+            // Online L0 reserve uses logical_page_tokens=384 (not physical 128) for context pages,
+            // floored by minimum_kv_pages(active, physical_page_tokens=128) = active * 64.
+            for act in [1u64, active] {
+                let min_pages = minimum_kv_pages(act, physical_page_tokens, None).unwrap();
+                let expected_ctx_pages = expected_seq_pages + act * draft_offset;
+                let reserved = online_l0_reserve_pages(OnlineL0Reserve {
+                    extend: KvCacheExtend::Auto,
+                    eligible: true,
+                    context,
+                    active: act,
+                    physical_page_tokens,
+                    logical_page_tokens,
+                    draft_page_offset: draft_offset,
+                    virtual_pages: expected_seq_pages * 4,
+                    ceiling: None,
+                })
+                .unwrap();
+                assert_eq!(reserved, min_pages.max(expected_ctx_pages));
+            }
+
+            // Page ceiling uses logical_page_tokens=384 superpages.
+            let ceiling_mem = page_ceiling_for_draft(
+                KvCacheLimit::Memory,
+                context,
+                active,
+                logical_page_tokens,
+                draft_offset,
+            )
+            .unwrap();
+            assert!(ceiling_mem.is_none());
+            let ceiling_ctx = page_ceiling_for_draft(
+                KvCacheLimit::Context,
+                context,
+                active,
+                logical_page_tokens,
+                draft_offset,
+            )
+            .unwrap();
+            assert_eq!(
+                ceiling_ctx.unwrap().maximum,
+                expected_seq_pages + active * draft_offset
+            );
+        }
+    }
 }
