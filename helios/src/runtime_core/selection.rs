@@ -25,6 +25,9 @@ pub struct LoadOptions {
     pub pool_ram_limit: Option<super::PoolMemoryLimit>,
     /// Auxiliary embedding-table storage; defaults to disk when absent.
     pub embedding_table_storage: Option<crate::engram::Storage>,
+    /// Per-table storage overrides, resolved once by [`LoadOptions::embedding_table_storage`]
+    /// ahead of the global setting. Absent means the global setting decides every table.
+    pub embedding_table_storage_per_table: Option<EmbeddingTableStorageSpec>,
     /// Per-host RAM bytes for disk-backed embedding rows; zero disables, absent selects by memory topology.
     pub embedding_table_cache_bytes: Option<u64>,
     /// Keep original scale-plane bytes in host RAM while embedding weights remain on disk.
@@ -62,6 +65,201 @@ pub struct LoadOptions {
     pub elastic_scratch_slack_bytes: Option<u64>,
 }
 
+/// Which embedding tables one storage entry selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableSelector {
+    /// Every table of one table group (one Engram table set).
+    Group(usize),
+    /// One table ordinal within every group.
+    Table(usize),
+    /// One table of one group.
+    Cell(usize, usize),
+}
+
+/// Explicit per-table embedding storage, before resolution against the core's table geometry.
+///
+/// Spec grammar: comma-separated entries `G`, `G.T` or `*.T`, each optionally suffixed `=ram` or
+/// `=disk` (default `ram`). `G` is a table group (Engram table set) index, `T` a table index within
+/// a group. Entries apply in order; a later entry overrides an earlier one for the same table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmbeddingTableStorageSpec {
+    pub entries: Vec<(TableSelector, crate::engram::Storage)>,
+}
+
+/// Storage of every embedding table, indexed `[group][table]`.
+pub type EmbeddingTableStorage = Vec<Vec<crate::engram::Storage>>;
+
+impl EmbeddingTableStorageSpec {
+    /// Parse the spec grammar; every token must parse, range checks happen at resolution.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let mut entries = Vec::new();
+        for item in spec.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+            let (selector, storage) = match item.split_once('=') {
+                Some((selector, storage)) => (selector.trim(), parse_storage(storage.trim())?),
+                None => (item, crate::engram::Storage::Ram),
+            };
+            let selector = match selector.split_once('.') {
+                None => TableSelector::Group(parse_index(selector)?),
+                Some(("*", table)) => TableSelector::Table(parse_index(table)?),
+                Some((group, table)) => {
+                    TableSelector::Cell(parse_index(group)?, parse_index(table)?)
+                }
+            };
+            entries.push((selector, storage));
+        }
+        Ok(Self { entries })
+    }
+
+    /// Legacy pair of comma-separated index lists: RAM table groups, then RAM table ordinals
+    /// within every group. Groups apply first, so a table ordinal entry also covers RAM groups.
+    pub fn from_legacy_lists(ram_groups: &str, ram_tables: &str) -> Result<Self> {
+        let mut entries = Vec::new();
+        for group in ram_groups
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+        {
+            entries.push((
+                TableSelector::Group(parse_index(group)?),
+                crate::engram::Storage::Ram,
+            ));
+        }
+        for table in ram_tables
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+        {
+            entries.push((
+                TableSelector::Table(parse_index(table)?),
+                crate::engram::Storage::Ram,
+            ));
+        }
+        Ok(Self { entries })
+    }
+
+    /// Compatibility shim for the `FLARE_ENGRAM_RAM_TABLES` (groups) and `FLARE_ENGRAM_RAM_LAYERS`
+    /// (tables within every group) environment switches. Returns `None` when neither variable is
+    /// set; parse errors are reported by the caller only for cores with embedding tables.
+    pub fn from_legacy_env() -> Result<Option<Self>> {
+        let read = |name: &str| -> Result<Option<String>> {
+            match std::env::var_os(name) {
+                None => Ok(None),
+                Some(value) => value
+                    .into_string()
+                    .map(Some)
+                    .map_err(|_| invalid(format!("{name} is not valid UTF-8"))),
+            }
+        };
+        let groups = read("FLARE_ENGRAM_RAM_TABLES")?;
+        let tables = read("FLARE_ENGRAM_RAM_LAYERS")?;
+        if groups.is_none() && tables.is_none() {
+            return Ok(None);
+        }
+        Self::from_legacy_lists(
+            groups.as_deref().unwrap_or(""),
+            tables.as_deref().unwrap_or(""),
+        )
+        .map(Some)
+        .map_err(|error| {
+            invalid(format!(
+                "FLARE_ENGRAM_RAM_TABLES/FLARE_ENGRAM_RAM_LAYERS: {error}"
+            ))
+        })
+    }
+
+    /// Apply the entries over `default`, for `tables_per_group[g]` tables in group `g`.
+    /// Every selector must address existing tables; a `*.T` ordinal must exist in every group.
+    pub fn resolve(
+        &self,
+        tables_per_group: &[usize],
+        default: crate::engram::Storage,
+    ) -> Result<EmbeddingTableStorage> {
+        let mut resolved: EmbeddingTableStorage = tables_per_group
+            .iter()
+            .map(|&tables| vec![default; tables])
+            .collect();
+        let groups = tables_per_group.len();
+        for &(selector, storage) in &self.entries {
+            match selector {
+                TableSelector::Group(group) => {
+                    let row = resolved.get_mut(group).ok_or_else(|| {
+                        invalid(format!(
+                            "embedding table group {group} does not exist ({groups} groups)"
+                        ))
+                    })?;
+                    row.fill(storage);
+                }
+                TableSelector::Table(table) => {
+                    for (group, row) in resolved.iter_mut().enumerate() {
+                        let count = row.len();
+                        *row.get_mut(table).ok_or_else(|| {
+                            invalid(format!(
+                                "embedding table {table} does not exist in group {group} ({count} tables)"
+                            ))
+                        })? = storage;
+                    }
+                }
+                TableSelector::Cell(group, table) => {
+                    let row = resolved.get_mut(group).ok_or_else(|| {
+                        invalid(format!(
+                            "embedding table group {group} does not exist ({groups} groups)"
+                        ))
+                    })?;
+                    let count = row.len();
+                    *row.get_mut(table).ok_or_else(|| {
+                        invalid(format!(
+                            "embedding table {table} does not exist in group {group} ({count} tables)"
+                        ))
+                    })? = storage;
+                }
+            }
+        }
+        Ok(resolved)
+    }
+}
+
+fn parse_index(text: &str) -> Result<usize> {
+    text.parse::<usize>()
+        .map_err(|_| invalid(format!("invalid embedding table index {text:?}")))
+}
+
+fn parse_storage(text: &str) -> Result<crate::engram::Storage> {
+    match text {
+        "ram" => Ok(crate::engram::Storage::Ram),
+        "disk" => Ok(crate::engram::Storage::Disk),
+        other => Err(invalid(format!(
+            "invalid embedding table storage {other:?}; expected ram or disk"
+        ))),
+    }
+}
+
+/// Whether any table of the resolved layout reads from disk.
+pub(super) fn any_disk_table(storage: &EmbeddingTableStorage) -> bool {
+    storage
+        .iter()
+        .flatten()
+        .any(|s| *s == crate::engram::Storage::Disk)
+}
+
+/// Resolve table storage for a core of `tables_per_group` geometry, honoring the legacy
+/// environment outcome `legacy` (from [`EmbeddingTableStorageSpec::from_legacy_env`]).
+/// A core without embedding tables ignores the legacy environment entirely (including parse
+/// errors); cores with tables report those errors. An explicit per-table option stays strict.
+pub(super) fn resolve_embedding_table_storage(
+    options: &LoadOptions,
+    tables_per_group: &[usize],
+    legacy: &Result<Option<EmbeddingTableStorageSpec>>,
+) -> Result<EmbeddingTableStorage> {
+    let legacy_set = !matches!(legacy, Ok(None));
+    if tables_per_group.is_empty() && legacy_set {
+        return Ok(Vec::new());
+    }
+    if let Err(error) = legacy {
+        return Err(invalid(error.to_string()));
+    }
+    options.embedding_table_storage(tables_per_group)
+}
+
 impl LoadOptions {
     /// Effective tail safety slack (bytes) for elastic scratch VMM watermark scanning.
     pub fn elastic_scratch_slack(&self) -> u64 {
@@ -73,6 +271,39 @@ impl LoadOptions {
     pub fn embedding_workers(&self) -> usize {
         self.embedding_table_workers
             .unwrap_or(if cfg!(windows) { 4 } else { 1 })
+    }
+
+    /// The one resolution of embedding table storage, `[group][table]`: the per-table spec first,
+    /// then the global `embedding_table_storage`, then disk.
+    pub fn embedding_table_storage(
+        &self,
+        tables_per_group: &[usize],
+    ) -> Result<EmbeddingTableStorage> {
+        let default = self.embedding_table_storage.unwrap_or_default();
+        match &self.embedding_table_storage_per_table {
+            Some(spec) => spec.resolve(tables_per_group, default),
+            None => EmbeddingTableStorageSpec::default().resolve(tables_per_group, default),
+        }
+    }
+
+    /// Options that only make sense with at least one disk-backed table, checked against the
+    /// resolved layout (`has_disk_tables`), not the global flag alone.
+    pub(super) fn validate_embedding_storage(&self, has_disk_tables: bool) -> Result<()> {
+        if has_disk_tables {
+            return Ok(());
+        }
+        if self.embedding_table_workers.is_some() {
+            return Err(invalid("embedding table workers require disk storage"));
+        }
+        if self.embedding_table_cache_bytes.is_some_and(|bytes| bytes != 0) {
+            return Err(invalid("embedding row cache requires disk table storage"));
+        }
+        if self.embedding_table_resident_scales == Some(true) {
+            return Err(invalid(
+                "resident embedding scales require disk table storage; RAM storage already retains all planes",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn validate_embedding_resident_scales(
@@ -95,28 +326,61 @@ impl LoadOptions {
         Ok(())
     }
 
-    pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
-        has_scale_planes
-            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
+    pub(super) fn embedding_resident_scales_for_disk(
+        &self,
+        has_disk_tables: bool,
+        has_disk_scale_planes: bool,
+        integrated: bool,
+    ) -> bool {
+        has_disk_tables
+            && has_disk_scale_planes
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
 
-    pub(super) fn embedding_prefetch(&self, cache_bytes: u64) -> bool {
-        cache_bytes != 0
-            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
-            && !self.no_embedding_table_prefetch
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
+        self.embedding_resident_scales_for_disk(
+            self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk,
+            has_scale_planes,
+            integrated,
+        )
     }
 
-    pub(super) fn embedding_cache_bytes(&self, has_tables: bool, integrated: bool) -> u64 {
+    pub(super) fn embedding_prefetch_for_disk(
+        &self,
+        has_disk_tables: bool,
+        cache_bytes: u64,
+    ) -> bool {
+        cache_bytes != 0 && has_disk_tables && !self.no_embedding_table_prefetch
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn embedding_prefetch(&self, cache_bytes: u64) -> bool {
+        self.embedding_prefetch_for_disk(
+            self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk,
+            cache_bytes,
+        )
+    }
+
+    pub(super) fn embedding_cache_bytes_for_disk(
+        &self,
+        has_disk_tables: bool,
+        integrated: bool,
+    ) -> u64 {
         self.embedding_table_cache_bytes.unwrap_or_else(|| {
-            if has_tables
-                && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
-            {
+            if has_disk_tables {
                 if integrated { 1 << 30 } else { 4 << 30 }
             } else {
                 0
             }
         })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn embedding_cache_bytes(&self, has_tables: bool, integrated: bool) -> u64 {
+        let has_disk_tables = has_tables
+            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk;
+        self.embedding_cache_bytes_for_disk(has_disk_tables, integrated)
     }
 
     #[cfg(test)]
@@ -144,27 +408,18 @@ impl LoadOptions {
         if let Some(limit) = self.pool_ram_limit {
             limit.validate()?;
         }
-        if let Some(workers) = self.embedding_table_workers {
-            if !matches!(workers, 1 | 2 | 4 | 8) {
-                return Err(invalid("embedding table workers must be 1, 2, 4, or 8"));
-            }
-            if self.embedding_table_storage == Some(crate::engram::Storage::Ram) {
-                return Err(invalid("embedding table workers require disk storage"));
-            }
-        }
-        if self
-            .embedding_table_cache_bytes
-            .is_some_and(|bytes| bytes != 0)
-            && self.embedding_table_storage == Some(crate::engram::Storage::Ram)
+        if let Some(workers) = self.embedding_table_workers
+            && !matches!(workers, 1 | 2 | 4 | 8)
         {
-            return Err(invalid("embedding row cache requires disk table storage"));
+            return Err(invalid("embedding table workers must be 1, 2, 4, or 8"));
         }
-        if self.embedding_table_resident_scales == Some(true)
-            && self.embedding_table_storage == Some(crate::engram::Storage::Ram)
-        {
-            return Err(invalid(
-                "resident embedding scales require disk table storage; RAM storage already retains all planes",
-            ));
+        // Without per-table overrides the global setting fixes the layout, so disk-only options
+        // can be rejected before any core is read; with overrides the resolved layout decides
+        // (`validate_embedding_storage` runs again in `LoadCatalog::stage` against it).
+        if self.embedding_table_storage_per_table.is_none() {
+            self.validate_embedding_storage(
+                self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk,
+            )?;
         }
         let zero_kv = config.get("page_tokens").and_then(Value::as_u64) == Some(0);
         if zero_kv
@@ -4699,5 +4954,59 @@ mod codec_configuration_tests {
                 "{mode}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn embedding_table_storage_spec_parses_and_resolves_per_table_ram_disk_split() {
+        use crate::engram::Storage::{Disk, Ram};
+
+        // `ENGRAM=one` style split: put table 0 in RAM across every group while table 1 stays on disk.
+        let spec = EmbeddingTableStorageSpec::from_legacy_lists("", "0").unwrap();
+        let resolved = spec.resolve(&[2], Disk).unwrap();
+        assert_eq!(resolved, vec![vec![Ram, Disk]]);
+        assert!(any_disk_table(&resolved));
+
+        // Explicit spec grammar supports groups, cells, wildcards, and later-entry overrides.
+        let parsed = EmbeddingTableStorageSpec::parse("0, 0.1=disk, *.0=ram").unwrap();
+        assert_eq!(
+            parsed.resolve(&[2, 2], Disk).unwrap(),
+            vec![vec![Ram, Disk], vec![Ram, Disk]]
+        );
+
+        // Putting every table into RAM yields !any_disk_table and rejects disk-only options.
+        let all_ram = EmbeddingTableStorageSpec::parse("0=ram").unwrap();
+        let layout = all_ram.resolve(&[2], Disk).unwrap();
+        assert!(!any_disk_table(&layout));
+        let mut opts = LoadOptions {
+            embedding_table_storage: Some(Disk),
+            embedding_table_storage_per_table: Some(all_ram),
+            embedding_table_workers: Some(2),
+            ..Default::default()
+        };
+        assert!(opts.validate_embedding_storage(false).is_err());
+        assert!(opts.validate_embedding_storage(true).is_ok());
+
+        // Global RAM with per-table override to Disk allows disk-only options once resolved.
+        opts.embedding_table_storage = Some(Ram);
+        opts.embedding_table_storage_per_table =
+            Some(EmbeddingTableStorageSpec::parse("0.1=disk").unwrap());
+        let mixed = opts.embedding_table_storage(&[2]).unwrap();
+        assert_eq!(mixed, vec![vec![Ram, Disk]]);
+        assert!(any_disk_table(&mixed));
+        assert!(opts.validate_embedding_storage(any_disk_table(&mixed)).is_ok());
+
+        // Out-of-range group/table indices fail clearly.
+        assert!(EmbeddingTableStorageSpec::parse("1").unwrap().resolve(&[2], Disk).is_err());
+        assert!(EmbeddingTableStorageSpec::parse("*.2").unwrap().resolve(&[2], Disk).is_err());
+        assert!(EmbeddingTableStorageSpec::parse("0.0=tape").is_err());
+
+        // Legacy env parse errors are ignored when core has no embedding tables, reported otherwise.
+        let bad_legacy: Result<Option<EmbeddingTableStorageSpec>> =
+            Err(invalid("bad FLARE_ENGRAM_RAM_LAYERS"));
+        assert_eq!(
+            resolve_embedding_table_storage(&LoadOptions::default(), &[], &bad_legacy).unwrap(),
+            Vec::<Vec<crate::engram::Storage>>::new()
+        );
+        assert!(resolve_embedding_table_storage(&LoadOptions::default(), &[2], &bad_legacy).is_err());
     }
 }

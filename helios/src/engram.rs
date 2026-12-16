@@ -2307,27 +2307,71 @@ impl Shared {
         progress_bytes: Option<&AtomicU64>,
         cancel: Option<&AtomicBool>,
     ) -> Result<PreparedReaders> {
-        let ram = storage == Storage::Ram;
-        if cache_bytes != 0 && ram {
+        let table_storage = vec![storage; index.tables.len()];
+        Self::load_readers_with_storage_layout(
+            index,
+            files,
+            max_tokens,
+            &table_storage,
+            cache_bytes,
+            defer_row_cache,
+            workers,
+            gather_threads,
+            resident_scales,
+            thp,
+            load_readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_readers_with_storage_layout(
+        index: Index,
+        files: &[Arc<std::fs::File>],
+        max_tokens: usize,
+        table_storage: &[Storage],
+        cache_bytes: u64,
+        defer_row_cache: bool,
+        workers: usize,
+        gather_threads: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&reader::LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&AtomicU64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<PreparedReaders> {
+        if table_storage.len() != index.tables.len() {
+            return Err("embedding table storage layout count does not match table count".into());
+        }
+        let has_disk = table_storage.iter().any(|&s| s == Storage::Disk);
+        if cache_bytes != 0 && !has_disk {
             return Err("embedding row cache requires disk table storage".into());
         }
         let index = Arc::new(index);
         let stats = Arc::new(Stats::default());
-        let total_bytes: u128 = index
+        let disk_bytes: u128 = index
             .tables
             .iter()
-            .map(|table| table.planes.total_nbytes())
+            .zip(table_storage)
+            .filter(|&(_, &storage)| storage == Storage::Disk)
+            .map(|(table, _)| table.planes.total_nbytes())
             .sum::<u128>()
             .max(1);
         let table_readers = (load_readers / index.tables.len().max(1)).max(1);
         let mut table_plans = Vec::with_capacity(index.tables.len());
         let mut deferred_caches = Vec::with_capacity(index.tables.len());
-        for table in &index.tables {
+        for (table, &storage) in index.tables.iter().zip(table_storage) {
+            let ram = storage == Storage::Ram;
             let bytes = table.planes.total_nbytes();
             let budget_bytes = if ram {
                 0
             } else {
-                usize::try_from(cache_bytes as u128 * bytes / total_bytes)
+                usize::try_from(cache_bytes as u128 * bytes / disk_bytes)
                     .map_err(|_| "embedding row cache exceeds host address range")?
             };
             let rows = max_tokens
@@ -2346,7 +2390,7 @@ impl Shared {
             } else {
                 (reader::RowCacheInit::Immediate(budget_bytes), None)
             };
-            table_plans.push((row_cache, rows));
+            table_plans.push((ram, row_cache, rows));
             deferred_caches.push(deferred);
         }
         let readers = if index.tables.len() > 1 {
@@ -2355,7 +2399,7 @@ impl Shared {
                 .iter()
                 .zip(&table_plans)
                 .enumerate()
-                .map(|(table_idx, (table, &(row_cache, rows)))| {
+                .map(|(table_idx, (table, &(ram, row_cache, rows)))| {
                     let stats = stats.clone();
                     let work: Box<dyn FnOnce() -> Result<reader::Reader> + Send + '_> =
                         Box::new(move || {
@@ -2389,7 +2433,7 @@ impl Shared {
                 .tables
                 .iter()
                 .zip(&table_plans)
-                .map(|(table, &(row_cache, rows))| {
+                .map(|(table, &(ram, row_cache, rows))| {
                     reader::Reader::from_files_with_progress_cancel(
                         files,
                         &table.planes,

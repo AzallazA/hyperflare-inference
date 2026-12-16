@@ -1921,13 +1921,15 @@ impl EngramHostPlan {
     }
 }
 
-/// Compute total host memory required by Engram embedding tables on one host under `options`.
+/// Compute total host memory required by Engram embedding tables for an already-resolved
+/// per-table RAM/disk layout under `options`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn plan_engram_host_memory(
+pub(super) fn plan_engram_host_memory_for_layout(
     has_tables: bool,
-    has_scale_planes: bool,
-    weight_bytes: u64,
-    scale_bytes: u64,
+    has_disk_tables: bool,
+    has_disk_scale_planes: bool,
+    ram_resident_bytes: u64,
+    disk_scale_bytes: u64,
     staging_bytes: u64,
     prefetch_queue_bytes: u64,
     integrated: bool,
@@ -1936,19 +1938,20 @@ pub(super) fn plan_engram_host_memory(
     if !has_tables {
         return Ok(EngramHostPlan::default());
     }
-    let ram = options.embedding_table_storage == Some(crate::engram::Storage::Ram);
-    let resident_scales = options.embedding_resident_scales(has_scale_planes, integrated);
-    let resident_bytes = if ram {
-        weight_bytes
-            .checked_add(scale_bytes)
+    let resident_scales = options.embedding_resident_scales_for_disk(
+        has_disk_tables,
+        has_disk_scale_planes,
+        integrated,
+    );
+    let resident_bytes = if resident_scales {
+        ram_resident_bytes
+            .checked_add(disk_scale_bytes)
             .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?
-    } else if resident_scales {
-        scale_bytes
     } else {
-        0
+        ram_resident_bytes
     };
-    let cache_bytes = options.embedding_cache_bytes(true, integrated);
-    let prefetch_enabled = options.embedding_prefetch(cache_bytes);
+    let cache_bytes = options.embedding_cache_bytes_for_disk(has_disk_tables, integrated);
+    let prefetch_enabled = options.embedding_prefetch_for_disk(has_disk_tables, cache_bytes);
     let prefetch_queue_bytes = if prefetch_enabled {
         prefetch_queue_bytes
     } else {
@@ -1970,6 +1973,41 @@ pub(super) fn plan_engram_host_memory(
         prefetch_queue_bytes,
         total_bytes,
     })
+}
+
+/// Compute total host memory required by Engram embedding tables on one host under uniform `options`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_engram_host_memory(
+    has_tables: bool,
+    has_scale_planes: bool,
+    weight_bytes: u64,
+    scale_bytes: u64,
+    staging_bytes: u64,
+    prefetch_queue_bytes: u64,
+    integrated: bool,
+    options: &LoadOptions,
+) -> Result<EngramHostPlan> {
+    let ram = options.embedding_table_storage == Some(crate::engram::Storage::Ram);
+    let has_disk_tables = has_tables && !ram;
+    let ram_resident_bytes = if ram {
+        weight_bytes
+            .checked_add(scale_bytes)
+            .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?
+    } else {
+        0
+    };
+    let disk_scale_bytes = if has_disk_tables { scale_bytes } else { 0 };
+    plan_engram_host_memory_for_layout(
+        has_tables,
+        has_disk_tables,
+        has_disk_tables && has_scale_planes,
+        ram_resident_bytes,
+        disk_scale_bytes,
+        staging_bytes,
+        prefetch_queue_bytes,
+        integrated,
+        options,
+    )
 }
 
 /// Pre-KV device and host memory reservations planned for prefix-cache offload, checkpoint

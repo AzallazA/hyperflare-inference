@@ -215,36 +215,20 @@ pub fn plan_memory(
             "memory planning (--plan-memory) plans a single-host core; multi-host ranks agree on capacity at rendezvous",
         ));
     }
-    let engram_weight_bytes = staged
-        .engram
-        .iter()
-        .flat_map(|(index, _)| &index.tables)
-        .try_fold(0u64, |bytes, table| {
-            bytes
-                .checked_add(table.planes.weights.resident_bytes()? as u64)
-                .ok_or_else(|| invalid("embedding table weight size overflow"))
-        })?;
-    let engram_scale_bytes = staged
-        .engram
-        .iter()
-        .flat_map(|(index, _)| &index.tables)
-        .filter_map(|table| table.planes.scales.as_ref())
-        .try_fold(0u64, |bytes, plane| {
-            bytes
-                .checked_add(plane.resident_bytes()? as u64)
-                .ok_or_else(|| invalid("embedding table scale size overflow"))
-        })?;
+    let (engram_ram_resident_bytes, engram_disk_scale_bytes) =
+        super::model::engram_resident_bytes_for_layout(&staged.engram, &staged.table_storage)?;
     let engram_prefetch_queue_bytes =
         staged.engram.iter().try_fold(0u64, |total, (index, ranks)| {
             total
                 .checked_add(crate::engram::prefetch_queue_bytes(index, ranks.len())?)
                 .ok_or_else(|| invalid("Engram prefetch queue size overflow"))
         })?;
-    let engram_plan = memory::plan_engram_host_memory(
+    let engram_plan = memory::plan_engram_host_memory_for_layout(
         !staged.engram.is_empty(),
-        staged.has_scale_planes,
-        engram_weight_bytes,
-        engram_scale_bytes,
+        staged.has_disk_tables,
+        staged.has_disk_scale_planes,
+        engram_ram_resident_bytes,
+        engram_disk_scale_bytes,
         staged.staging_bytes,
         engram_prefetch_queue_bytes,
         false,

@@ -1294,11 +1294,40 @@ fn open_directory(path: &Path) -> Result<std::os::fd::OwnedFd> {
 }
 
 #[cfg(unix)]
-fn open_relative_impl(root: &Path, relative: &str) -> Result<(PathBuf, Arc<File>)> {
+const ENGRAM_TABLES_DIR_ENV: &str = "FLARE_ENGRAM_TABLES_DIR";
+
+/// Optional Dual-NVMe split: when `FLARE_ENGRAM_TABLES_DIR` is explicitly configured,
+/// redirect `weights/engram-*.safetensors` directly into that directory so the caller opens
+/// the redirected file through the exact same `openat(O_NOFOLLOW | O_CLOEXEC)` path.
+#[cfg(unix)]
+fn resolve_engram_tables_dir<'a>(
+    root: &Path,
+    relative: &'a str,
+    override_dir: Option<&str>,
+) -> (PathBuf, &'a str) {
+    if let Some(fname) = relative
+        .strip_prefix("weights/")
+        .filter(|name| {
+            !name.contains('/') && name.starts_with("engram-") && name.ends_with(".safetensors")
+        })
+        && let Some(trimmed) = override_dir.map(str::trim).filter(|dir| !dir.is_empty())
+    {
+        return (PathBuf::from(trimmed), fname);
+    }
+    (root.to_path_buf(), relative)
+}
+
+#[cfg(unix)]
+fn open_relative_impl_with_override(
+    root: &Path,
+    relative: &str,
+    engram_tables_dir: Option<&str>,
+) -> Result<(PathBuf, Arc<File>)> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    let segments: Vec<&str> = relative.split('/').collect();
-    let mut directory = open_directory(root)?;
+    let (eff_root, eff_relative) = resolve_engram_tables_dir(root, relative, engram_tables_dir);
+    let segments: Vec<&str> = eff_relative.split('/').collect();
+    let mut directory = open_directory(&eff_root)?;
     for (index, segment) in segments.iter().enumerate() {
         let name = std::ffi::CString::new(segment.as_bytes())
             .map_err(|_| invalid("core path contains a zero byte"))?;
@@ -1320,10 +1349,16 @@ fn open_relative_impl(root: &Path, relative: &str) -> Result<(PathBuf, Arc<File>
         if intermediate {
             directory = opened;
         } else {
-            return Ok((root.join(relative), Arc::new(File::from(opened))));
+            return Ok((eff_root.join(eff_relative), Arc::new(File::from(opened))));
         }
     }
     Err(invalid("core path must name a file"))
+}
+
+#[cfg(unix)]
+fn open_relative_impl(root: &Path, relative: &str) -> Result<(PathBuf, Arc<File>)> {
+    let override_dir = std::env::var(ENGRAM_TABLES_DIR_ENV).ok();
+    open_relative_impl_with_override(root, relative, override_dir.as_deref())
 }
 
 #[cfg(not(unix))]
@@ -2200,6 +2235,77 @@ mod tests {
             container
                 .tensor_names()
                 .any(|name| name.starts_with(ALIGNMENT_PREFIX))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engram_tables_dir_redirects_only_engram_weights_with_nofollow() {
+        use std::io::Read;
+
+        let root = Scratch::new("engram-split-root");
+        let alt = Scratch::new("engram-split-nvme2");
+        fs::create_dir_all(root.join("weights")).unwrap();
+        fs::write(root.join("weights/engram-0.safetensors"), b"primary-engram").unwrap();
+        fs::write(root.join("weights/model.safetensors"), b"primary-model").unwrap();
+        fs::write(alt.join("engram-0.safetensors"), b"nvme2-engram").unwrap();
+
+        let alt_str = alt.0.to_str().unwrap();
+
+        // Unset or whitespace-only override keeps the primary core root.
+        let (path, mut file) =
+            open_relative_impl_with_override(&root.0, "weights/engram-0.safetensors", None)
+                .unwrap();
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).unwrap();
+        assert_eq!(path, root.join("weights/engram-0.safetensors"));
+        assert_eq!(buf, b"primary-engram");
+
+        let (path_ws, _) =
+            open_relative_impl_with_override(&root.0, "weights/engram-0.safetensors", Some("   "))
+                .unwrap();
+        assert_eq!(path_ws, root.join("weights/engram-0.safetensors"));
+
+        // Configured override redirects weights/engram-*.safetensors to the alternate NVMe dir.
+        let (path_alt, mut file_alt) = open_relative_impl_with_override(
+            &root.0,
+            "weights/engram-0.safetensors",
+            Some(alt_str),
+        )
+        .unwrap();
+        buf.clear();
+        file_alt.read_to_end(&mut buf).unwrap();
+        assert_eq!(path_alt, alt.join("engram-0.safetensors"));
+        assert_eq!(buf, b"nvme2-engram");
+
+        // Non-engram weights and nested paths never redirect.
+        assert_eq!(
+            resolve_engram_tables_dir(&root.0, "weights/model.safetensors", Some(alt_str)),
+            (root.0.clone(), "weights/model.safetensors")
+        );
+        assert_eq!(
+            resolve_engram_tables_dir(&root.0, "weights/sub/engram-0.safetensors", Some(alt_str)),
+            (root.0.clone(), "weights/sub/engram-0.safetensors")
+        );
+        assert_eq!(
+            resolve_engram_tables_dir(&root.0, "engram-0.safetensors", Some(alt_str)),
+            (root.0.clone(), "engram-0.safetensors")
+        );
+
+        // Redirected path still enforces O_NOFOLLOW and rejects symlinks.
+        std::os::unix::fs::symlink(
+            root.join("weights/engram-0.safetensors"),
+            alt.join("engram-sym.safetensors"),
+        )
+        .unwrap();
+        assert!(
+            open_relative_impl_with_override(
+                &root.0,
+                "weights/engram-sym.safetensors",
+                Some(alt_str),
+            )
+            .is_err(),
+            "redirected FLARE_ENGRAM_TABLES_DIR open must reject symlinks via O_NOFOLLOW"
         );
     }
 }
