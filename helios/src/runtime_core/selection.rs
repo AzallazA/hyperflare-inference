@@ -233,12 +233,9 @@ fn parse_storage(text: &str) -> Result<crate::engram::Storage> {
     }
 }
 
-/// Whether any table of the resolved layout reads from disk.
+/// Whether any table of the resolved layout reads from disk (including `Storage::Hybrid`).
 pub(super) fn any_disk_table(storage: &EmbeddingTableStorage) -> bool {
-    storage
-        .iter()
-        .flatten()
-        .any(|s| *s == crate::engram::Storage::Disk)
+    storage.iter().flatten().any(|s| s.uses_disk_cache())
 }
 
 /// Resolve table storage for a core of `tables_per_group` geometry, honoring the legacy
@@ -337,10 +334,9 @@ impl LoadOptions {
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
         self.embedding_resident_scales_for_disk(
-            self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk,
+            self.embedding_table_storage.unwrap_or_default().uses_disk_cache(),
             has_scale_planes,
             integrated,
         )
@@ -354,10 +350,9 @@ impl LoadOptions {
         cache_bytes != 0 && has_disk_tables && !self.no_embedding_table_prefetch
     }
 
-    #[allow(dead_code)]
     pub(super) fn embedding_prefetch(&self, cache_bytes: u64) -> bool {
         self.embedding_prefetch_for_disk(
-            self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk,
+            self.embedding_table_storage.unwrap_or_default().uses_disk_cache(),
             cache_bytes,
         )
     }
@@ -376,10 +371,9 @@ impl LoadOptions {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn embedding_cache_bytes(&self, has_tables: bool, integrated: bool) -> u64 {
-        let has_disk_tables = has_tables
-            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk;
+        let has_disk_tables =
+            has_tables && self.embedding_table_storage.unwrap_or_default().uses_disk_cache();
         self.embedding_cache_bytes_for_disk(has_disk_tables, integrated)
     }
 
@@ -418,7 +412,7 @@ impl LoadOptions {
         // (`validate_embedding_storage` runs again in `LoadCatalog::stage` against it).
         if self.embedding_table_storage_per_table.is_none() {
             self.validate_embedding_storage(
-                self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk,
+                self.embedding_table_storage.unwrap_or_default().uses_disk_cache(),
             )?;
         }
         let zero_kv = config.get("page_tokens").and_then(Value::as_u64) == Some(0);
