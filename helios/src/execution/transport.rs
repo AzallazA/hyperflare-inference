@@ -400,6 +400,23 @@ pub(crate) mod host_wait {
         )
     }
 
+    /// Whether hardware user-space cache-line monitoring (`MWAITX` or `WAITPKG`) is active.
+    pub(crate) fn has_hw_wait() -> bool {
+        active_mode() != WaitMode::Pause
+    }
+
+    /// Wait up to `limit_us` microseconds for an `AtomicU32` to differ from `old`.
+    /// Uses `UMONITOR`/`UMWAIT` (Intel WAITPKG) or `MONITORX`/`MWAITX` (AMD) when available.
+    pub(crate) fn wait_u32_atomic_change(word: &AtomicU32, old: u32, limit_us: u64) -> bool {
+        wait_change(
+            || word.load(Ordering::Acquire),
+            old,
+            limit_us,
+            |deadline| unsafe { umwait_u32(word.as_ptr() as *const u32, old, deadline) },
+            |cycles| unsafe { mwaitx_u32(word.as_ptr() as *const u32, old, cycles) },
+        )
+    }
+
     /// Wait up to `limit_us` microseconds for `word` to differ from `old`.
     /// Returns `true` if `word` changed, `false` on timeout.
     pub(crate) fn wait_u64_change(word: &AtomicU64, old: u64, limit_us: u64) -> bool {

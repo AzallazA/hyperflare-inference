@@ -282,6 +282,7 @@ struct DispatchRing {
     prewarm_epoch: CacheAligned<AtomicU64>,
     prewarm_graph: CacheAligned<AtomicUsize>,
     prewarm_ack: [CacheAligned<AtomicU64>; MAX_RANKS],
+    wake_seq: CacheAligned<AtomicU64>,
     idle_lock: Mutex<()>,
     idle_wake: Condvar,
 }
@@ -318,6 +319,7 @@ impl DispatchRing {
             prewarm_epoch: CacheAligned(AtomicU64::new(0)),
             prewarm_graph: CacheAligned(AtomicUsize::new(0)),
             prewarm_ack: std::array::from_fn(|_| CacheAligned(AtomicU64::new(0))),
+            wake_seq: CacheAligned(AtomicU64::new(0)),
             idle_lock: Mutex::new(()),
             idle_wake: Condvar::new(),
         }
@@ -355,6 +357,7 @@ impl DispatchRing {
             (*self.slots[slot].0.get()).write(fence, graph, requires_empty_queue, grammar, uploads)
         };
         self.prepare_epoch.0.store(epoch, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
         if self.parked.0.load(Ordering::SeqCst) != 0 {
             let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.idle_wake.notify_all();
@@ -375,10 +378,12 @@ impl DispatchRing {
 
     fn commit(&self, epoch: u64) {
         self.decision.0.store((epoch << 1) | 1, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
     }
 
     fn cancel(&self, epoch: u64) {
         self.decision.0.store(epoch << 1, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
     }
 
     fn poll_peer_acks(&self, peer_count: usize, target: u64) -> Option<std::result::Result<(), WaitPeersError>> {
@@ -450,9 +455,13 @@ impl DispatchRing {
             timeout,
             || self.poll_decision(epoch),
             || {
-                let seen = self.decision.0.load(Ordering::Acquire);
-                ((seen >> 1) < epoch && !self.drain.0.load(Ordering::Acquire))
-                    .then_some((&self.decision.0, seen))
+                // Capture `wake_seq` BEFORE re-polling `decision`/`drain` so any producer
+                // updating either field (then incrementing `wake_seq` with SeqCst) cannot be
+                // missed by MONITORX/MWAITX or UMONITOR/UMWAIT.
+                let seen = self.wake_seq.0.load(Ordering::Acquire);
+                self.poll_decision(epoch)
+                    .is_none()
+                    .then_some((&self.wake_seq.0, seen))
             },
         )
         .ok_or_else(|| invalid("rank step decision deadline expired"))
@@ -460,6 +469,7 @@ impl DispatchRing {
 
     fn request_drain(&self) {
         self.drain.0.store(true, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
         let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.idle_wake.notify_all();
     }
@@ -488,6 +498,7 @@ impl DispatchRing {
     fn request_prewarm(&self, prewarm_epoch: u64, graph_index: usize) {
         self.prewarm_graph.0.store(graph_index, Ordering::Relaxed);
         self.prewarm_epoch.0.store(prewarm_epoch, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
         if self.parked.0.load(Ordering::SeqCst) != 0 {
             let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.idle_wake.notify_all();
@@ -555,6 +566,7 @@ impl DispatchRing {
             slot.extend_from_slice(pairs);
         }
         self.migration_epoch.0.fetch_add(1, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
         if self.parked.0.load(Ordering::SeqCst) != 0 {
             let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.idle_wake.notify_all();
@@ -571,6 +583,7 @@ impl DispatchRing {
     fn publish_elastic_kv(&self, target_k: usize) {
         self.elastic_target.0.store(target_k, Ordering::Relaxed);
         self.elastic_epoch.0.fetch_add(1, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
         if self.parked.0.load(Ordering::SeqCst) != 0 {
             let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.idle_wake.notify_all();
@@ -636,9 +649,18 @@ impl DispatchRing {
                 )
             },
             || {
-                let seen = self.prepare_epoch.0.load(Ordering::Acquire);
-                (seen < next_epoch && !self.drain.0.load(Ordering::Acquire))
-                    .then_some((&self.prepare_epoch.0, seen))
+                // Capture `wake_seq` BEFORE re-polling all wake sources so any producer updating
+                // prepare/prewarm/migration/elastic/drain (and then incrementing `wake_seq`)
+                // wakes MONITORX/MWAITX or UMONITOR/UMWAIT immediately without 25us blind spots.
+                let seen = self.wake_seq.0.load(Ordering::Acquire);
+                self.poll_loop_event_with_elastic(
+                    next_epoch,
+                    next_prewarm_epoch,
+                    next_migration,
+                    next_elastic,
+                )
+                .is_none()
+                .then_some((&self.wake_seq.0, seen))
             },
         ) {
             return event;
@@ -696,9 +718,10 @@ impl DispatchRing {
             HANDOFF_POLL,
             || self.poll_next(next_epoch),
             || {
-                let seen = self.prepare_epoch.0.load(Ordering::Acquire);
-                (seen < next_epoch && !self.drain.0.load(Ordering::Acquire))
-                    .then_some((&self.prepare_epoch.0, seen))
+                let seen = self.wake_seq.0.load(Ordering::Acquire);
+                self.poll_next(next_epoch)
+                    .is_none()
+                    .then_some((&self.wake_seq.0, seen))
             },
         ) {
             return event;

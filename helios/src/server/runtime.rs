@@ -6099,7 +6099,28 @@ impl<'a> Worker<'a> {
         for active in self.active.iter().flatten() {
             if let Ok(live) = self.scheduler.request(active.request) {
                 match live.phase {
-                    RequestPhase::Vision => has_vision = true,
+                    RequestPhase::Vision => {
+                        has_vision = true;
+                        let rem = live
+                            .tokens()
+                            .len()
+                            .saturating_sub(live.consumed_tokens as usize);
+                        if rem > 0 {
+                            max_prefill_remaining = max_prefill_remaining.max(rem);
+                        }
+                    }
+                    RequestPhase::Initialize | RequestPhase::Restore => {
+                        if !active.incoming.prompt.conditioned_inputs.is_empty() {
+                            has_vision = true;
+                        }
+                        let rem = live
+                            .tokens()
+                            .len()
+                            .saturating_sub(live.consumed_tokens as usize);
+                        if rem > 0 {
+                            max_prefill_remaining = max_prefill_remaining.max(rem);
+                        }
+                    }
                     RequestPhase::Prefill => {
                         let rem = live
                             .tokens()

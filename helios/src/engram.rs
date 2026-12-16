@@ -590,13 +590,17 @@ impl Requests {
     }
 }
 
-/// Bounded MWAITX timer (microseconds) for single-lane mailbox and mapped-host free-word waits.
+/// Bounded hardware-wait timer (microseconds) for single-lane mailbox and mapped-host waits.
 #[cfg(target_arch = "x86_64")]
 const ENGRAM_MWAITX_LIMIT_US: u64 = 100;
-/// Bounded MWAITX timer (microseconds) for coalesced multi-lane mailbox waits so sibling lanes
-/// and cancellation are observed promptly even if the earliest lane arrives slightly later.
+/// Short spin rounds before entering hardware `MWAITX`/`UMWAIT` so sub-microsecond publishes
+/// return without arming a monitor while still avoiding 4096-round spin heat.
 #[cfg(target_arch = "x86_64")]
-const MULTI_LANE_MWAITX_LIMIT_US: u64 = 25;
+const ENGRAM_HW_WAIT_SPIN_ROUNDS: u32 = 32;
+/// Bounded hardware-wait timer (microseconds) for coalesced multi-lane mailbox waits so sibling
+/// lanes and cancellation are observed promptly even if the earliest lane arrives slightly later.
+#[cfg(target_arch = "x86_64")]
+const MULTI_LANE_MWAITX_LIMIT_US: u64 = 5;
 
 /// Coalesce spin window (microseconds) for multi-lane disk Engram batching.
 /// Sibling TP GPUs publish their mailbox flags within ~0.5 us of each other; 5 us captures
@@ -697,18 +701,22 @@ fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
 /// caller reloads the word with Acquire and rechecks cancellation after every step.
 #[inline]
 fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
-    // On AMD CPUs with MONITORX/MWAITX (CPUID 0x80000001 ECX bit 29), arm MWAITX on the
-    // coherent mailbox flag so the reader wakes in < 1 us on the PCIe write without memory-bus
-    // spin contention. A bounded timer ensures prompt observation of cancellation on another
-    // cache line.
+    // On x86_64 CPUs with AMD MONITORX/MWAITX or Intel WAITPKG (UMONITOR/UMWAIT), do a brief
+    // spin fast-path and then park on the coherent mailbox word so the reader wakes in < 1 us
+    // on the PCIe write without memory-bus spin contention.
     #[cfg(target_arch = "x86_64")]
-    if crate::execution::host_wait::mwaitx_available() {
+    if crate::execution::host_wait::has_hw_wait() {
+        if *spins < ENGRAM_HW_WAIT_SPIN_ROUNDS {
+            std::hint::spin_loop();
+            *spins += 1;
+            return;
+        }
         #[cfg(test)]
         probe_published(|probe| {
             probe.steps.fetch_add(1, Ordering::Relaxed);
             probe.parks.fetch_add(1, Ordering::Relaxed)
         });
-        let _ = crate::execution::host_wait::wait_u64_mwaitx(word, seen, ENGRAM_MWAITX_LIMIT_US);
+        let _ = crate::execution::host_wait::wait_u64_change(word, seen, ENGRAM_MWAITX_LIMIT_US);
         return;
     }
     published_wait_step(spins, |deadline| {
@@ -729,13 +737,22 @@ fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
 #[inline]
 fn wait_published_u32(word: &AtomicU32, seen: u32, spins: &mut u32) {
     #[cfg(target_arch = "x86_64")]
-    if crate::execution::host_wait::mwaitx_available() {
+    if crate::execution::host_wait::has_hw_wait() {
+        if *spins < ENGRAM_HW_WAIT_SPIN_ROUNDS {
+            std::hint::spin_loop();
+            *spins += 1;
+            return;
+        }
         #[cfg(test)]
         probe_published(|probe| {
             probe.steps.fetch_add(1, Ordering::Relaxed);
             probe.parks.fetch_add(1, Ordering::Relaxed)
         });
-        let _ = crate::execution::host_wait::wait_u32_mwaitx(word, seen, ENGRAM_MWAITX_LIMIT_US);
+        let _ = crate::execution::host_wait::wait_u32_atomic_change(
+            word,
+            seen,
+            ENGRAM_MWAITX_LIMIT_US,
+        );
         return;
     }
     published_wait_step(spins, |deadline| {
@@ -2111,7 +2128,12 @@ fn run_multi_lane_worker<S: StagingSlot>(
             }
             Some(Err(())) => {
                 #[cfg(target_arch = "x86_64")]
-                if crate::execution::host_wait::mwaitx_available() {
+                if crate::execution::host_wait::has_hw_wait() {
+                    if multi_lane_spins < ENGRAM_HW_WAIT_SPIN_ROUNDS {
+                        std::hint::spin_loop();
+                        multi_lane_spins += 1;
+                        continue;
+                    }
                     if let Some(flag_ptr) = held
                         .iter()
                         .min_by_key(|job| (job.sequence, job.lane))
@@ -2122,7 +2144,7 @@ fn run_multi_lane_worker<S: StagingSlot>(
                         if !stop.load(Ordering::Acquire)
                             && !held.iter().any(|job| job.requests.is_ready(stop))
                         {
-                            let _ = crate::execution::host_wait::wait_u64_mwaitx(
+                            let _ = crate::execution::host_wait::wait_u64_change(
                                 flag,
                                 seen,
                                 MULTI_LANE_MWAITX_LIMIT_US,

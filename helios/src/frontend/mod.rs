@@ -1773,6 +1773,7 @@ fn find_parallel_chunks_ds41(
         }
         // 3. Rare fallback (e.g. giant CJK or hex blob): fast DS4.1 straddle-window verification.
         if chosen.is_none() {
+            let mut probes = 0usize;
             for pos in lo..hi {
                 if bytes[pos] == b' '
                     && text.is_char_boundary(pos)
@@ -1787,8 +1788,12 @@ fn find_parallel_chunks_ds41(
                             || left_ws_start.saturating_sub(straddle_half) >= prev_cut)
                     {
                         chosen = Some(pos);
+                        break;
                     }
-                    break;
+                    probes += 1;
+                    if probes >= 8 {
+                        break;
+                    }
                 }
             }
         }
