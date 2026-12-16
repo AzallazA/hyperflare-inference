@@ -348,6 +348,7 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         async_transfers: None,
         engram: crate::embedding_tables::binding(value)?,
         cache: None,
+        elastic_vmm: None,
         offload: None,
         abi_version: field!(value, "abi_version", u32),
         completion_token_capacity: helios_core::execution::resolve_completion_token_capacity(match value.get_item("completion_token_capacity") {
