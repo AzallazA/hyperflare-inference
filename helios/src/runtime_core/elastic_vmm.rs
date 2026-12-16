@@ -36,12 +36,15 @@ use crate::{
 pub const VMM_GRANULE_BYTES: u64 = 2 << 20;
 
 /// Conservative tail safety slack added to scanned kernel/copy/memset pointer offsets on
-/// decode/speculative/lifecycle graphs (4 MiB = 2g).
-pub const DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES: u64 = 4 << 20;
+/// decode/speculative/lifecycle graphs (16 MiB = 8g), safely covering the widest M<=96 decode
+/// scratch tensor beyond its scanned base VA.
+pub const DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES: u64 = 16 << 20;
 
-/// Conservative tail safety slack floor for fallback prefill/vision/mixed/diffusion graphs whose
-/// exported `high_water_granules` is full-allocation or absent (32 MiB = 16g), protecting against
-/// large intermediate tensors beyond the highest scanned base VA.
+/// Deprecated fallback constant retained only for call-site clarity: prefill/vision/mixed/diffusion
+/// graphs can allocate 100-256 MiB tensors beyond a scanned base VA, so whenever their exported
+/// `high_water_granules` is absent or full-allocation they conservatively require the full
+/// allocation (`alloc.granules`, i.e., `graph_max_kv_granules = 0`) before launching.
+#[allow(dead_code)]
 pub const PREFILL_VISION_FALLBACK_SLACK_BYTES: u64 = 32 << 20;
 
 /// Default lazy-grow quantum (16 granules = 32 MiB) to amortize VMM remaps during decode growth.
@@ -333,15 +336,19 @@ impl GraphWatermarkScanner {
 /// - If a CUDA module global used by `graph` targets `alloc`, conservatively returns `alloc.granules`.
 /// - If exported `graph.high_water_granules` gives `hwg < alloc.granules` (e.g. `0` on
 ///   `init*/restore*/snapshot*` or `dev27`/`dev31`), trusts `hwg` directly.
-/// - Otherwise (`hwg == alloc.granules` or absent), uses the decoded `WireNode` watermark plus
-///   `slack_bytes`, clamped to `alloc.granules`. If the node scan found `0` bytes even though
-///   exported reachability claimed `alloc` was reachable, falls back conservatively to `alloc.granules`.
+/// - For small static-floor graphs (`allow_scanned_partial = true`: decode/speculative/lifecycle),
+///   uses the decoded `WireNode` base-pointer watermark plus `slack_bytes`, clamped to `alloc.granules`.
+/// - For large dynamic graphs (`allow_scanned_partial = false`: prefill/vision/mixed/diffusion),
+///   a single tensor (e.g. `dcp_recon_kv` 144 MiB or `18432x7168` BF16 252 MiB) can extend hundreds
+///   of MiB past its scanned base VA, so ANY touch (`scanned > 0` or `declared_reachable`) requires
+///   the full `alloc.granules` (forcing a full elastic shrink to `0` before launching that graph).
 pub(crate) fn effective_graph_high_water_granules(
     graph: &Graph,
     scanned_max_bytes: Option<&HashMap<String, u64>>,
     module_global_allocs: &HashSet<String>,
     alloc: &EligibleScratch,
     slack_bytes: u64,
+    allow_scanned_partial: bool,
 ) -> u64 {
     if module_global_allocs.contains(&alloc.name) {
         return alloc.granules;
@@ -360,10 +367,13 @@ pub(crate) fn effective_graph_high_water_granules(
         .and_then(|map| map.get(&alloc.name).copied())
         .unwrap_or(0);
     if scanned > 0 {
-        return scanned
-            .saturating_add(slack_bytes)
-            .div_ceil(VMM_GRANULE_BYTES)
-            .min(alloc.granules);
+        if allow_scanned_partial {
+            return scanned
+                .saturating_add(slack_bytes)
+                .div_ceil(VMM_GRANULE_BYTES)
+                .min(alloc.granules);
+        }
+        return alloc.granules;
     }
     // Zero direct node references found. If exported metadata explicitly declared this allocation
     // reachable (or full-granule), stay conservative in case of an indirect pointer table.
@@ -465,11 +475,7 @@ pub(crate) fn plan_elastic_scratch(
         };
         let mod_globals = graph_module_global_allocations(core, graph);
         let scanned = scanned_by_graph.get(&eg.name);
-        let effective_slack = if is_static_floor_graph_kind(&eg.kind) {
-            slack_bytes
-        } else {
-            slack_bytes.max(PREFILL_VISION_FALLBACK_SLACK_BYTES)
-        };
+        let allow_partial = is_static_floor_graph_kind(&eg.kind);
         let row: Vec<u64> = eligible
             .iter()
             .map(|alloc| {
@@ -478,7 +484,8 @@ pub(crate) fn plan_elastic_scratch(
                     scanned,
                     &mod_globals,
                     alloc,
-                    effective_slack,
+                    slack_bytes,
+                    allow_partial,
                 )
             })
             .collect();
@@ -502,6 +509,7 @@ pub(crate) fn plan_elastic_scratch(
                     &mod_globals,
                     alloc,
                     slack_bytes,
+                    true,
                 );
                 static_floor[alloc_idx] = static_floor[alloc_idx].max(hwg);
             }
@@ -1364,6 +1372,8 @@ impl<O: VmmOps> ElasticVmmEngine<O> {
         }
         self.ops.set_current()?;
         let result = (|| -> Result<()> {
+            // Drain any asynchronous copy/auxiliary stream on this context before unmapping VAs.
+            self.ops.synchronize()?;
             if target_k > cur_k {
                 // Grow: scratch -> KV. Unmap ALL scratch VAs first, then map + set_access KV VAs.
                 for idx in cur_k..target_k {
@@ -1383,7 +1393,8 @@ impl<O: VmmOps> ElasticVmmEngine<O> {
                     }
                 }
             } else {
-                // Shrink: KV -> scratch. Unmap ALL KV VAs first, then map + set_access scratch VAs.
+                // Shrink: KV -> scratch. Unmap ALL KV VAs first, then map + set_access + zero
+                // scratch VAs so restored pool0 matches its boot-time zero-initialized contract.
                 for idx in (target_k..cur_k).rev() {
                     if let Some(kv_va) = self.bindings[idx].kv_va {
                         self.ops.unmap(kv_va, VMM_GRANULE_BYTES)?;
@@ -1395,9 +1406,11 @@ impl<O: VmmOps> ElasticVmmEngine<O> {
                         self.ops
                             .map(scratch_va, VMM_GRANULE_BYTES, self.handles[idx])?;
                         self.ops.set_scratch_access(scratch_va, VMM_GRANULE_BYTES)?;
+                        self.ops.zero(scratch_va, VMM_GRANULE_BYTES)?;
                     }
                 }
             }
+            self.ops.synchronize()?;
             Ok(())
         })();
         if let Err(err) = result {
@@ -2088,36 +2101,30 @@ mod tests {
             &scanned_by_graph,
             DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES,
         );
-        // Exact DeepSeek-V4.1-Flash numbers:
-        // pool0 static floor = 88g (176 MiB), reclaimable = 571 - 88 = 483g.
-        // dev27 = 4g, dev31 = 4g -> total = 491 granules = 982 MiB!
-        assert_eq!(plan.static_granules["device-42"], 88);
+        // Exact DeepSeek-V4.1-Flash numbers (16 MiB decode slack):
+        // pool0 static floor = 94g (188 MiB), reclaimable = 571 - 94 = 477g.
+        // dev27 = 4g, dev31 = 4g -> total = 485 granules = 970 MiB!
+        assert_eq!(plan.static_granules["device-42"], 94);
         assert_eq!(plan.static_granules["device-27"], 0);
         assert_eq!(plan.static_granules["device-31"], 0);
-        assert_eq!(plan.slots.len(), 491);
+        assert_eq!(plan.slots.len(), 485);
 
         // Verify top-down ordering:
-        // 1. pool0 high->low above vision (vision fallback uses 32 MiB slack -> 265g!)
-        let vis_hwg = (496u64 * (1 << 20) + 1 + PREFILL_VISION_FALLBACK_SLACK_BYTES)
-            .div_ceil(VMM_GRANULE_BYTES);
-        assert_eq!(vis_hwg, 265);
-        let above_vis = (571 - vis_hwg) as usize;
-        for i in 0..above_vis {
-            assert_eq!(plan.slots[i].alloc_name, "device-42");
-            assert_eq!(plan.slots[i].granule_index, 570 - i as u64);
-        }
-        // 2. dev31 and dev27 come next (8 granules total).
-        let mid_names: BTreeSet<&str> = plan.slots[above_vis..above_vis + 8]
+        // Vision/prefill graphs without an explicit partial exported HWG conservatively require
+        // the full allocation (`alloc.granules`) when scanned > 0, so both `vision_enc` and
+        // `prefill18432` require full `pool0` (`graph_max_kv_granules == 0` when pool0 is touched).
+        // 1. dev31 and dev27 (needed by vision only, not prefill) come first (8 granules total).
+        let first_names: BTreeSet<&str> = plan.slots[..8]
             .iter()
             .map(|s| s.alloc_name.as_str())
             .collect();
-        assert_eq!(mid_names, BTreeSet::from(["device-27", "device-31"]));
-        // 3. pool0 below vision down to static floor (vis_hwg - 1 down to 88).
-        for (offset, slot) in plan.slots[above_vis + 8..].iter().enumerate() {
+        assert_eq!(first_names, BTreeSet::from(["device-27", "device-31"]));
+        // 2. pool0 high->low down to static floor (570 down to 94).
+        for (offset, slot) in plan.slots[8..].iter().enumerate() {
             assert_eq!(slot.alloc_name, "device-42");
-            assert_eq!(slot.granule_index, vis_hwg - 1 - offset as u64);
+            assert_eq!(slot.granule_index, 570 - offset as u64);
         }
-        // 4. Verify [0..mapped) of EVERY allocation is strictly contiguous for EVERY k in 0..=491!
+        // 3. Verify [0..mapped) of EVERY allocation is strictly contiguous for EVERY k in 0..=485!
         for k in 0..=plan.slots.len() {
             let mut unmapped_pool0: Vec<u64> = plan.slots[..k]
                 .iter()
@@ -2132,9 +2139,10 @@ mod tests {
         }
 
         // Verify per-graph max_kv_granules:
-        // init = 491, decode_b1 = 491, vision_enc = above_vis, prefill18432 = 0,
-        // prefill_global (module global touches pool0) = 0!
-        assert_eq!(plan.graph_max_kv_granules, vec![491, 491, above_vis, 0, 0]);
+        // init = 485, decode_b1 = 485, vision_enc = 0 (touches dev27/dev31 + pool0),
+        // prefill18432 = 8 (dev27/dev31 not needed by prefill; pool0 required in full!),
+        // prefill_global (module global touches pool0) = 8!
+        assert_eq!(plan.graph_max_kv_granules, vec![485, 485, 0, 8, 8]);
 
         // Verify cluster agreement clamp_min + encode/decode round-trip.
         let a0 = ElasticClusterAgreement {
@@ -2690,12 +2698,13 @@ mod tests {
             &scanned_by_graph,
             DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES,
         );
-        // Decode static floor: ceil((100 MiB + 1 + 4 MiB) / 2 MiB) = 53g.
-        assert_eq!(plan.static_granules["device-42"], 53);
-        assert_eq!(plan.slots.len(), (256 - 53) as usize);
-        // Decode can reclaim all 203g; prefill fallback slack (32 MiB) keeps 67g mapped -> max_k = 256 - 67 = 189.
-        assert_eq!(plan.graph_max_kv_granules[0], 203);
-        assert_eq!(plan.graph_max_kv_granules[1], 256 - 67);
+        // Decode static floor: ceil((100 MiB + 1 + 16 MiB) / 2 MiB) = 59g.
+        assert_eq!(plan.static_granules["device-42"], 59);
+        assert_eq!(plan.slots.len(), (256 - 59) as usize);
+        // Decode can reclaim all 197g; prefill without an explicit partial exported HWG
+        // conservatively requires full pool0 (`max_k = 0`) so wide tail tensors can never Xid 31.
+        assert_eq!(plan.graph_max_kv_granules[0], 197);
+        assert_eq!(plan.graph_max_kv_granules[1], 0);
     }
 
     #[test]
