@@ -63,9 +63,10 @@ pub(crate) fn lazy_prefill_cache_slots() -> usize {
 }
 
 /// Per-slot VRAM safety cap (MiB) for lazy prefill/vision graphs.
-/// Calibrated to measured SM120 / CUDA 13.2 prefill graph footprints (7.4 MiB average,
-/// 8.0 MiB peak per uploaded prefill executable; 16 slots * 9 MiB = 144 MiB default ceiling).
-pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 9;
+/// Allows larger DCP / row-sharded prefill graphs (`> 7K` nodes) to reserve proportional
+/// driver VRAM (`2.5 KiB/node + 1 MiB/slot`) without clamping below `cuGraphInstantiateWithFlags`
+/// footprints while keeping the 256 MiB global prefill ceiling.
+pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 13;
 
 /// Base non-terminal `prefill` graphs at or below this token capacity (e.g. `prefill16`,
 /// `prefill32`, `prefill64`) are pinned eager alongside the largest base prefill graph.
@@ -78,8 +79,9 @@ pub const COMPACT_LAZY_SPEC_CACHE_SLOTS: usize = 10;
 pub const COMPACT_LAZY_SPEC_GRAPH_THRESHOLD: usize = 30;
 
 /// Per-slot VRAM safety cap (MiB) for lazy speculative graphs (3.1 MiB measured average
-/// on SM120; 24 slots * 4 MiB = 96 MiB ceiling).
-pub const DEFAULT_LAZY_SPEC_SLOT_CAP_MIB: u64 = 4;
+/// on non-DCP SM120; raised to 8 MiB/slot so denser DCP speculative graphs reserve full
+/// node-proportional driver VRAM without hitting `cuGraphInstantiateWithFlags` OOM at `-16M`).
+pub const DEFAULT_LAZY_SPEC_SLOT_CAP_MIB: u64 = 8;
 
 /// Minimum speculative graph count before `HotOnly` starts deferring cold buckets.
 /// Small or non-packed catalogs (`<= 16` graphs) stay fully eager with negligible VRAM cost.
@@ -1046,36 +1048,36 @@ mod tests {
             DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
         );
         assert_eq!(small, (10 << 20) + (512 << 10));
-        // 16 default slots * 9 MiB caps at 144 MiB; explicit 28-slot override caps at 252 MiB
-        // (still below the 256 MiB global prefill ceiling).
+        // 16 default slots * 13 MiB caps at 208 MiB; explicit 28-slot override hits the
+        // 256 MiB global prefill ceiling.
         let huge16 = lazy_graph_reserve_bytes_with_cap(
             &[100_000; 32],
             DEFAULT_LAZY_PREFILL_CACHE_SLOTS,
             DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
         );
-        assert_eq!(huge16, 144 << 20);
+        assert_eq!(huge16, 208 << 20);
         let huge28 = lazy_graph_reserve_bytes_with_cap(
             &[100_000; 32],
             28,
             DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
         );
-        assert_eq!(huge28, 252 << 20);
+        assert_eq!(huge28, 256 << 20);
         let huge20 = lazy_graph_reserve_bytes_with_cap(
             &[100_000; 20],
             28,
             DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
         );
-        assert_eq!(huge20, 180 << 20);
+        assert_eq!(huge20, 256 << 20);
         // Global prefill ceiling caps extreme slot counts at 256 MiB.
         assert_eq!(
             lazy_graph_reserve_bytes_with_cap(&[100_000; 40], 40, DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB),
             256 << 20
         );
-        // Fewer than 16 active slots stays bound by per-slot cap (`slots * 9 MiB`), both when
+        // Fewer than 16 active slots stays bound by per-slot cap (`slots * 13 MiB`), both when
         // `cache_slots < 16` and when fewer than 16 deferred graphs exist.
         assert_eq!(
             lazy_graph_reserve_bytes_with_cap(&[100_000; 20], 10, DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB),
-            90 << 20
+            130 << 20
         );
         assert_eq!(
             lazy_graph_reserve_bytes_with_cap(
@@ -1083,19 +1085,19 @@ mod tests {
                 DEFAULT_LAZY_PREFILL_CACHE_SLOTS,
                 DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
             ),
-            72 << 20
+            104 << 20
         );
-        // Speculative per-slot cap (`10 * 4 MiB = 40 MiB < 256 MiB`) vs global ceiling (`256 MiB`).
+        // Speculative per-slot cap (`10 * 8 MiB = 80 MiB < 256 MiB`) vs global ceiling (`256 MiB`).
         assert_eq!(
             lazy_spec_reserve_bytes_with_cap(&[100_000; 20], 10, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB),
-            40 << 20
+            80 << 20
         );
         assert_eq!(
             lazy_spec_reserve_bytes_with_cap(&[100_000; 64], 64, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB),
             256 << 20
         );
-        // Row-sharded DS41 TP3 prefill catalog (16 active slots cap at 144 MiB) + 24 spec slots
-        // (~650 nodes -> 83.7 MiB, ~570 nodes -> ~78 MiB, total ~222–228 MiB).
+        // Row-sharded DS41 TP3 prefill catalog (16 active slots, proportional below 208 MiB cap) +
+        // 24 spec slots (~650 nodes -> 83.7 MiB).
         let ds41_tp3_nodes = [
             7048, 7006, 6930, 6924, 6890, 6844, 6696, 6536, 6364, 6354, 6354, 2475, 2459, 2026,
             1869, 748,
@@ -1105,7 +1107,9 @@ mod tests {
             DEFAULT_LAZY_PREFILL_CACHE_SLOTS,
             DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
         );
-        assert_eq!(ds41_tp3_prefill, 144 << 20);
+        let expected_prefill =
+            ds41_tp3_nodes.iter().map(|&n| n as u64).sum::<u64>() * 2560 + (16 << 20) + (6 << 20);
+        assert_eq!(ds41_tp3_prefill, expected_prefill.min(208 << 20));
         let spec24_ds41 = lazy_spec_reserve_bytes_with_cap(
             &[650; 63],
             DEFAULT_LAZY_SPEC_CACHE_SLOTS,
@@ -1114,7 +1118,7 @@ mod tests {
         let expected_spec = (24 * 650u64) * 3072 + 24 * (1280 << 10) + (8 << 20);
         assert_eq!(spec24_ds41, expected_spec);
         assert_eq!(spec24_ds41, 87_769_088);
-        assert_eq!(ds41_tp3_prefill + spec24_ds41, (144 << 20) + 87_769_088);
+        assert_eq!(ds41_tp3_prefill + spec24_ds41, expected_prefill.min(208 << 20) + 87_769_088);
     }
 
     #[test]
