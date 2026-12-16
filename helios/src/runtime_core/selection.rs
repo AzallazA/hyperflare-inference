@@ -500,9 +500,11 @@ impl LoadOptions {
                     }
                     || (kind == GraphKind::Speculative && graph.token_capacity > 1 && graph.packed_token_capacity > token_capacity)
                     || !names.insert(graph.name.clone())
+                    // A context variant (`<base>-split-ctx<N>`) shares its base's shape by
+                    // design; include its minimum start position in the uniqueness key.
                     || !variants.insert((graph.kind.clone(), graph.sampling_mode.clone(), graph.batch_capacity,
                         graph.token_capacity, graph.prefill_capacity, graph.packed_token_capacity, graph.draft_tokens, graph.draft_source, graph.speculation_enabled,
-                        output_key)) {
+                        output_key, crate::model::catalog::context_variant(&graph.name).map(|(_, min)| min))) {
                     return Err(invalid("invalid or duplicate serving graph variant"));
                 }
             }

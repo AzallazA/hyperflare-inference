@@ -1782,6 +1782,9 @@ impl ModelRuntime {
                         let mut prefill = Vec::new();
                         let mut packed = Vec::new();
                         for graph in &executor.manifest().graphs {
+                            if crate::model::catalog::is_context_variant(&graph.name) {
+                                continue;
+                            }
                             match (graph.kind, graph.batch_capacity) {
                                 (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
                                 (GraphKind::TerminalPrefill, 1) => {
@@ -5515,7 +5518,7 @@ impl<'a> Worker<'a> {
         self.check_async_transfers()?;
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
-        let graph = crate::model::catalog::select_shape_with_drafts(
+        let base_graph = crate::model::catalog::select_shape_with_drafts(
             self.config,
             executor.manifest(),
             step.kind,
@@ -5526,6 +5529,19 @@ impl<'a> Worker<'a> {
             step.draft_tokens,
             SamplingMode::General,
         )?;
+        let (graph, variant_tokens) = match (step.kind, step.lanes.as_slice()) {
+            (GraphKind::Prefill | GraphKind::TerminalPrefill, [lane])
+                if step.mixed.is_none() && step.batch_capacity == 1 =>
+            {
+                let variant = crate::model::catalog::select_context_variant(
+                    executor.manifest(),
+                    base_graph,
+                    lane.start_position,
+                );
+                (variant, (variant != base_graph).then_some(lane.tokens))
+            }
+            _ => (base_graph, None),
+        };
         let empty_queue = self.scheduler.plan_requires_empty_queue(step);
         let feedback = self.scheduler.plan_requires_feedback(step);
         if !executor.can_submit_step(graph, empty_queue, feedback)
@@ -5538,6 +5554,9 @@ impl<'a> Worker<'a> {
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
         self.reserve_and_pack(step, fence)?;
+        if let Some(tokens) = variant_tokens {
+            self.scheduler.record_context_variant(tokens);
+        }
         debug_assert_eq!(
             self.scheduler
                 .submitted_step(fence)

@@ -197,6 +197,8 @@ pub struct SchedulerStats {
     pub checkpoint_skip_storage: u64,
     pub checkpoint_extra_work_ns: u64,
     pub checkpoint_anchor_guards: usize,
+    pub context_variant_chunks: u64,
+    pub context_variant_tokens: u64,
 }
 
 #[derive(Clone)]
@@ -1015,6 +1017,12 @@ impl RequestScheduler {
         self.capabilities
             .state_rows_per_request
             .unwrap_or_else(|| self.execution_width())
+    }
+
+    /// The runtime ran a prefill chunk of `tokens` prompt tokens on a long-context variant.
+    pub fn record_context_variant(&mut self, tokens: usize) {
+        self.stats.context_variant_chunks += 1;
+        self.stats.context_variant_tokens += tokens as u64;
     }
 
     pub fn prefill_graphs(&mut self, capacities: &[usize]) -> Result<()> {

@@ -1118,7 +1118,7 @@ impl ActionCosts {
         let mut entries = Vec::with_capacity(graphs.len());
         let mut index = std::collections::HashMap::with_capacity(graphs.len());
         for graph in graphs {
-            if graph.kind.is_diffusion() {
+            if graph.kind.is_diffusion() || crate::model::catalog::is_context_variant(&graph.name) {
                 continue;
             }
             let key = Key {
