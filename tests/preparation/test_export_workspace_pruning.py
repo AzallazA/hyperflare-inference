@@ -508,7 +508,7 @@ def test_export_model_always_prunes_warmup_pool_and_unreferenced_cublas_ws(monke
         _cublas_workspace_pool=ws_pool,
         _warmup_pool=warmup_pool,
         dynamic_regions=(),
-        unused_ranges=lambda: [(0x9000000, 0x9100000)],
+        unused_ranges=lambda *, snapshot=None: [(0x9000000, 0x9100000)],
         transports=(),
         mappings={},
         peer_storage=None,
