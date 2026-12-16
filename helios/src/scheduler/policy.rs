@@ -4341,6 +4341,35 @@ impl RequestScheduler {
         self.select_plan_with_values_and_curves(&values, age_price, log_scale, false, &mut curves)
     }
 
+    /// Plan a runnable `GraphKind::Snapshot` step directly when an elastic KV shrink is blocked
+    /// by a `RequestPhase::Snapshot` request holding pages in `[p_safe .. old_limit)` while a
+    /// higher-priority prefill/diffusion plan keeps outranking `Snapshot`.
+    pub fn plan_snapshot_for_elastic_drain(&self) -> Option<ScheduledPlan> {
+        if !self.text_enabled || !self.submissions.is_empty() {
+            return None;
+        }
+        let _checkpoint_selections = self.checkpoint_planning_scope();
+        let window = self.window_remaining()?;
+        let mut curves = CurveCache::new(false);
+        let (values, age_price, log_scale) = self.lane_values_with_curves(window, &mut curves);
+        let mut candidates = self.candidates.borrow_mut();
+        self.candidates_with_curves(&mut candidates, &values, age_price, &mut curves);
+        let candidate = *candidates
+            .iter()
+            .filter(|c| c.kind == GraphKind::Snapshot)
+            .max_by(|a, b| self.compare_candidates(a, b))?;
+        drop(candidates);
+        self.available_plan_inner(
+            candidate,
+            &values,
+            age_price,
+            log_scale,
+            PlanOrigin::Ordinary,
+            false,
+            None,
+        )
+    }
+
     pub(super) fn select_plan_with_values(
         &self,
         values: &[LaneValue; REQUEST_LANES],

@@ -2053,24 +2053,44 @@ impl RequestScheduler {
         needed.saturating_sub(self.free_device_page_count())
     }
 
-    /// Return any unused `reserved_pages` in `[start .. end)` back to `free_pages` (for growable
-    /// decoders or before falling back to preemption during elastic shrink).
+    /// Return strictly excess `reserved_pages` in `[start .. end)` back to `free_pages` for
+    /// growable `Decode` requests while strictly preserving `fits_next_rounds` (`min_keep =
+    /// pages_through(req, scheduled_consumed + decode_horizon())`). Never strips prompt or
+    /// required reserved pages from `Prefill`, `Init`, `Vision`, `Restore`, `Resume`, or
+    /// non-growable requests.
     pub fn strip_reserved_pages_in_range(&mut self, start: u32, end: u32) -> usize {
         if start >= end {
             return 0;
         }
+        let horizon = self.decode_horizon();
         let mut stripped = Vec::new();
-        for slot in &mut self.slots {
-            let Some(req) = slot.request.as_mut() else {
-                continue;
+        for slot in 0..self.slots.len() {
+            let (min_keep, can_strip) = match self.slots[slot].request.as_ref() {
+                Some(req)
+                    if req.pending == 0
+                        && req.phase == RequestPhase::Decode
+                        && req.growable_output =>
+                {
+                    (
+                        self.pages_through(req, req.scheduled_consumed + horizon),
+                        true,
+                    )
+                }
+                _ => (0, false),
             };
-            if req.pending != 0 {
+            if !can_strip {
+                continue;
+            }
+            let req = self.slots[slot].request.as_mut().unwrap();
+            let mut removable = req.reserved_pages.len().saturating_sub(min_keep);
+            if removable == 0 {
                 continue;
             }
             let mut keep = Vec::with_capacity(req.reserved_pages.len());
             for page in req.reserved_pages.drain(..) {
-                if page.0 >= start && page.0 < end {
+                if removable > 0 && page.0 >= start && page.0 < end {
                     stripped.push(page);
+                    removable -= 1;
                 } else {
                     keep.push(page);
                 }
@@ -2080,6 +2100,77 @@ impl RequestScheduler {
         let count = stripped.len();
         self.extend_free_pages(stripped);
         count
+    }
+
+    /// Count distinct pages in `[start .. end)` currently held by live requests (`reserved_pages`,
+    /// `private_pages`, `shared_pages`) so elastic shrink knows how many cold base prefix-cache
+    /// pages in `[0 .. p_safe)` to evict before compacting live requests down into `< p_safe`.
+    pub fn count_live_pages_in_range(&self, start: u32, end: u32) -> usize {
+        if start >= end {
+            return 0;
+        }
+        let mut distinct = BTreeSet::new();
+        for slot in &self.slots {
+            let Some(req) = slot.request.as_ref() else {
+                continue;
+            };
+            for &p in req
+                .reserved_pages
+                .iter()
+                .chain(&req.private_pages)
+                .chain(&req.shared_pages)
+            {
+                if p.0 >= start && p.0 < end {
+                    distinct.insert(p);
+                }
+            }
+        }
+        distinct.len()
+    }
+
+    /// Evict cold unpinned prefix-cache checkpoints via standard GDSF eviction to open at least
+    /// `need_pages` free unaliased base pages strictly below `p_safe`, allowing live requests'
+    /// elastic `reserved_pages`/`private_pages` to compact into `[0 .. p_safe)` without preemption.
+    pub fn evict_base_for_elastic_compaction(
+        &mut self,
+        p_safe: u32,
+        need_pages: usize,
+    ) -> Result<usize> {
+        if need_pages == 0 || p_safe == 0 {
+            return Ok(0);
+        }
+        let free_below = |s: &Self| {
+            s.free_pages
+                .range(..PageId(p_safe))
+                .filter(|p| s.page_snapshot_refs[p.0 as usize] == 0)
+                .count()
+        };
+        let mut total_evicted = 0usize;
+        let mut prefix_state: Option<bool> = None;
+        loop {
+            let have = free_below(self);
+            if have >= need_pages {
+                break;
+            }
+            if self.revoke_unused_anchor_guards() {
+                prefix_state = None;
+                continue;
+            }
+            let shortfall = need_pages - have;
+            let evicted =
+                self.evict_for_pressure_cached(shortfall, 0, true, &mut prefix_state);
+            self.stats.snapshot_evictions += evicted.retired.len() as u64;
+            let update = self.cache.advance_completed(self.completed)?;
+            if !update.published.is_empty() {
+                prefix_state = None;
+            }
+            self.apply_completion(update);
+            if evicted.retired.is_empty() {
+                break;
+            }
+            total_evicted = total_evicted.saturating_add(evicted.pages_scheduled);
+        }
+        Ok(total_evicted)
     }
 
     /// Step (a) of elastic shrink vacation: move pages in `[page_floor .. page_ceiling)` into
@@ -2371,6 +2462,26 @@ impl RequestScheduler {
                 .map(|req| req.handle)
         };
         pick(false).or_else(|| pick(true))
+    }
+
+    /// True if any quiescent request in `RequestPhase::Snapshot` holds pages in `[start .. end)`.
+    /// Used by `shrink_elastic_kv_to` to avoid livelock when an overdue prefill/diffusion plan
+    /// outranks a pending `Snapshot` step that must execute on GPU before releasing elastic pages.
+    pub fn has_snapshot_request_touching_range(&self, start: u32, end: u32) -> bool {
+        if start >= end {
+            return false;
+        }
+        let in_range = |p: PageId| p.0 >= start && p.0 < end;
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.request.as_ref())
+            .any(|req| {
+                req.pending == 0
+                    && req.phase == RequestPhase::Snapshot
+                    && (req.shared_pages.iter().copied().any(in_range)
+                        || req.private_pages.iter().copied().any(in_range)
+                        || req.reserved_pages.iter().copied().any(in_range))
+            })
     }
     pub fn free_device_page_count(&self) -> usize {
         if self.device_pages >= self.limits.pages {
@@ -2967,7 +3078,7 @@ impl RequestScheduler {
                 <= request.reserved_pages.len()
     }
 
-    fn has_starved_request(&self) -> bool {
+    pub fn has_starved_request(&self) -> bool {
         self.slots
             .iter()
             .filter_map(|slot| slot.request.as_ref())

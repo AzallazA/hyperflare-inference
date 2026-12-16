@@ -1513,6 +1513,9 @@ enum ElasticShrinkOutcome {
     /// An in-flight host-store export, inbound transfer, or retiring/finishing page still
     /// references `>= P_safe`; retry on the next tick.
     WaitingForStore,
+    /// A `RequestPhase::Snapshot` request still holds pages in `[P_safe .. old_limit)` with no
+    /// blocking store transfers; run its `GraphKind::Snapshot` step first to avoid livelock.
+    NeedsSnapshotDrain,
     /// Elastic KV shrunk cleanly without parking any live request; caller may submit immediately.
     ShrunkReady,
     /// Elastic KV shrunk after parking at least one live request; caller should re-plan fresh.
@@ -1525,6 +1528,8 @@ enum ElasticSubmitGate {
     Ready,
     /// Caller must wait (`outstanding() > 0` or `WaitingForStore`) without claiming progress.
     DeferNoProgress,
+    /// Yield one tick to submit the runnable `GraphKind::Snapshot` step so it clears elastic pages.
+    NeedsSnapshotDrain,
     /// Elastic KV shrunk after parking a request; caller should return `Ok(true)` to re-plan.
     DeferWithProgress,
 }
@@ -5822,6 +5827,12 @@ impl<'a> Worker<'a> {
         match self.ensure_elastic_ready_for_graph(executor, plan.step.graph_index, &[])? {
             ElasticSubmitGate::Ready => {}
             ElasticSubmitGate::DeferNoProgress => return Ok(false),
+            ElasticSubmitGate::NeedsSnapshotDrain => {
+                if let Some(snap_plan) = self.scheduler.plan_snapshot_for_elastic_drain() {
+                    return self.submit(executor, &snap_plan);
+                }
+                return Ok(false);
+            }
             ElasticSubmitGate::DeferWithProgress => return Ok(true),
         }
         let omni = self
@@ -5935,6 +5946,14 @@ impl<'a> Worker<'a> {
         match self.ensure_elastic_ready_for_graph(executor, graph, &step.lanes)? {
             ElasticSubmitGate::Ready => {}
             ElasticSubmitGate::DeferNoProgress => return Ok(false),
+            ElasticSubmitGate::NeedsSnapshotDrain => {
+                if step.kind != GraphKind::Snapshot
+                    && let Some(snap_plan) = self.scheduler.plan_snapshot_for_elastic_drain()
+                {
+                    return self.submit(executor, &snap_plan);
+                }
+                return Ok(false);
+            }
             ElasticSubmitGate::DeferWithProgress => return Ok(true),
         }
         let empty_queue = self.scheduler.plan_requires_empty_queue(step);
@@ -6058,6 +6077,7 @@ impl<'a> Worker<'a> {
         }
         match self.shrink_elastic_kv_to(executor, max_k, step_lanes)? {
             ElasticShrinkOutcome::WaitingForStore => Ok(ElasticSubmitGate::DeferNoProgress),
+            ElasticShrinkOutcome::NeedsSnapshotDrain => Ok(ElasticSubmitGate::NeedsSnapshotDrain),
             ElasticShrinkOutcome::ShrunkAndParked => Ok(ElasticSubmitGate::DeferWithProgress),
             ElasticShrinkOutcome::ShrunkReady => Ok(ElasticSubmitGate::Ready),
         }
@@ -6195,6 +6215,9 @@ impl<'a> Worker<'a> {
             .copied()
             .unwrap_or_else(|| self.scheduler.elastic_active_limit());
         self.scheduler.set_elastic_growable_limit(max_pages);
+        if self.scheduler.can_grow_elastic_pages() == 0 && self.scheduler.has_starved_request() {
+            let _ = self.scheduler.refill_elastic_reservations();
+        }
     }
 
     /// Estimate additional device-VRAM pages needed by ready `parked` / `pending` requests that
@@ -6371,7 +6394,7 @@ impl<'a> Worker<'a> {
             .clone();
         let p_safe = cfg.safe_page_floor_from[target_k];
         let old_limit = self.scheduler.elastic_active_limit();
-        let mut parked_any = false;
+        let mut needs_replan = false;
 
         if p_safe < old_limit {
             // Flush any `Finishing` requests / retired pages before scanning `[p_safe .. old_limit)`.
@@ -6413,6 +6436,9 @@ impl<'a> Worker<'a> {
                     let _ = self.scheduler.abort_elastic_compaction(batch, false);
                     return Err(err);
                 }
+                if !batch.live_private_plans.is_empty() || !batch.checkpoint_plans.is_empty() {
+                    needs_replan = true;
+                }
                 self.scheduler.commit_elastic_compaction(batch)?;
             }
 
@@ -6431,6 +6457,9 @@ impl<'a> Worker<'a> {
                     let _ = self.scheduler.abort_elastic_compaction(batch, false);
                     return Err(err);
                 }
+                if !batch.live_private_plans.is_empty() || !batch.checkpoint_plans.is_empty() {
+                    needs_replan = true;
+                }
                 self.scheduler.commit_elastic_compaction(batch)?;
             }
 
@@ -6440,11 +6469,45 @@ impl<'a> Worker<'a> {
                 self.flush_store_evictions();
             }
 
-            // (d) Last-resort preemption of newest pre-terminal request touching `[p_safe .. old_limit)`.
+            // (c2) Strip strictly excess decode reserved pages (preserving `fits_next_rounds` and
+            //      all prompt reservations!), then if live requests still hold pages in
+            //      `[p_safe .. old_limit)`, evict cold unpinned prefix-cache pages in `[0 .. p_safe)`
+            //      and compact live requests down into `< p_safe` before resorting to preemption.
             if self.scheduler.has_pages_in_range(p_safe, old_limit) {
                 self.scheduler
                     .strip_reserved_pages_in_range(p_safe, old_limit);
             }
+            if self.scheduler.has_pages_in_range(p_safe, old_limit) {
+                let live_need = self.scheduler.count_live_pages_in_range(p_safe, old_limit);
+                if live_need > 0 {
+                    let evicted = self
+                        .scheduler
+                        .evict_base_for_elastic_compaction(p_safe, live_need)?;
+                    if evicted > 0 {
+                        self.flush_store_evictions();
+                    }
+                    if let Some(batch) = self.scheduler.begin_elastic_compaction_to_base(
+                        p_safe,
+                        old_limit,
+                        &export_pinned,
+                    )? {
+                        if !batch.pairs.is_empty()
+                            && let Err(err) = executor.migrate_kv_pages(&batch.pairs)
+                        {
+                            let _ = self.scheduler.abort_elastic_compaction(batch, false);
+                            return Err(err);
+                        }
+                        if !batch.live_private_plans.is_empty()
+                            || !batch.checkpoint_plans.is_empty()
+                        {
+                            needs_replan = true;
+                        }
+                        self.scheduler.commit_elastic_compaction(batch)?;
+                    }
+                }
+            }
+
+            // (d) Last-resort preemption of newest pre-terminal request touching `[p_safe .. old_limit)`.
             let preferred_keep: Vec<RequestHandle> =
                 step_lanes.iter().map(|lane| lane.request).collect();
             while self.scheduler.has_pages_in_range(p_safe, old_limit) {
@@ -6456,7 +6519,7 @@ impl<'a> Worker<'a> {
                     break;
                 };
                 self.park_for_elastic_shrink(victim)?;
-                parked_any = true;
+                needs_replan = true;
                 self.scheduler.evict_pages_at_or_above(p_safe, old_limit)?;
                 self.flush_store_evictions();
                 if self.scheduler.has_pages_in_range(p_safe, old_limit)
@@ -6485,6 +6548,12 @@ impl<'a> Worker<'a> {
                     .advance_to(super::observation::monotonic_ns())?;
                 let _ = self.service_store()?;
                 if self.scheduler.has_pages_in_range(p_safe, old_limit) {
+                    if self
+                        .scheduler
+                        .has_snapshot_request_touching_range(p_safe, old_limit)
+                    {
+                        return Ok(ElasticShrinkOutcome::NeedsSnapshotDrain);
+                    }
                     return Ok(ElasticShrinkOutcome::WaitingForStore);
                 }
             }
@@ -6497,7 +6566,7 @@ impl<'a> Worker<'a> {
         self.elastic_cooldown_until_ns =
             super::observation::monotonic_ns().saturating_add(ELASTIC_SHRINK_COOLDOWN_NS);
         self.sync_elastic_growable_limit(executor);
-        Ok(if parked_any {
+        Ok(if needs_replan {
             ElasticShrinkOutcome::ShrunkAndParked
         } else {
             ElasticShrinkOutcome::ShrunkReady

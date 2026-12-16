@@ -18916,6 +18916,14 @@ fn b2_b4_h5_worker_elastic_grow_cap_diffusion_gate_and_finishing_wait_nonfatal()
 
     let (_sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
+    worker
+        .scheduler
+        .configure_policy(crate::scheduler::PolicyConfig {
+            ttft_target_ms: 1.0,
+            ttft_decode_interleave: 0,
+            ..Default::default()
+        })
+        .unwrap();
     worker.scheduler.set_device_pages(16);
     worker.scheduler.configure_elastic_pages(6, 16).unwrap();
 
@@ -18975,14 +18983,501 @@ fn b2_b4_h5_worker_elastic_grow_cap_diffusion_gate_and_finishing_wait_nonfatal()
         worker.complete(step.kind, frame).unwrap();
     }
     // Confirm h_fin is in Snapshot/Finishing and still holds pages >= 6.
-    assert!(matches!(
-        worker.scheduler.request(h_fin).unwrap().phase,
-        RequestPhase::Snapshot | RequestPhase::Finishing
-    ));
+    let phase = worker.scheduler.request(h_fin).unwrap().phase;
+    assert!(matches!(phase, RequestPhase::Snapshot | RequestPhase::Finishing));
     assert!(worker.scheduler.has_pages_in_range(6, 16));
-    // Now shrink to diff_idx (max_k = 0 -> p_safe = 6): MUST return DeferNoProgress (non-fatal)!
+    // Now shrink to diff_idx (max_k = 0 -> p_safe = 6): MUST return NeedsSnapshotDrain when
+    // Snapshot holds pages (preventing livelock) or DeferNoProgress if Finishing (non-fatal)!
     let gate_fin = worker
         .ensure_elastic_ready_for_graph(&mut executor, diff_idx, &[])
         .unwrap();
-    assert_eq!(gate_fin, ElasticSubmitGate::DeferNoProgress);
+    if phase == RequestPhase::Snapshot {
+        assert_eq!(gate_fin, ElasticSubmitGate::NeedsSnapshotDrain);
+    } else {
+        assert_eq!(gate_fin, ElasticSubmitGate::DeferNoProgress);
+    }
+}
+
+#[test]
+fn h5_snapshot_vs_overdue_prefill_elastic_shrink_terminates_without_livelock() {
+    use crate::execution::{ElasticKvConfig, ElasticVmmControl};
+    use std::collections::VecDeque;
+
+    struct MockElastic {
+        cfg: ElasticKvConfig,
+        cur: std::sync::atomic::AtomicUsize,
+    }
+    impl ElasticVmmControl for MockElastic {
+        fn config(&self) -> &ElasticKvConfig {
+            &self.cfg
+        }
+        fn current_kv_granules(&self) -> usize {
+            self.cur.load(Ordering::Acquire)
+        }
+        fn set_kv_granules(&self, target_k: usize) -> Result<bool> {
+            let prev = self.cur.swap(target_k, Ordering::AcqRel);
+            Ok(prev != target_k)
+        }
+    }
+
+    struct LivelockProbeExecutor {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        submitted_steps: Vec<(Fence, GraphKind)>,
+        in_flight: VecDeque<(Fence, GraphKind)>,
+        elastic: Arc<MockElastic>,
+    }
+    impl RuntimeExecutor for LivelockProbeExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+            true
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.next_fence))
+        }
+        fn submit_step(
+            &mut self,
+            graph: usize,
+            _uploads: &[crate::execution::Upload<'_>],
+            _empty: bool,
+            _feedback: bool,
+        ) -> Result<Option<Fence>> {
+            let fence = Fence(self.next_fence);
+            self.next_fence += 1;
+            let kind = self.manifest.graphs[graph].kind;
+            self.submitted_steps.push((fence, kind));
+            self.in_flight.push_back((fence, kind));
+            Ok(Some(fence))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.in_flight.len()
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+        fn elastic_kv_granules(&self) -> usize {
+            self.elastic.current_kv_granules()
+        }
+        fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+            self.elastic.set_kv_granules(target_k)
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.prepared_sequence_tokens = 1024;
+    let page_tokens = fixture.config.contract.cache.page_tokens;
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    // Simulate Prefill18432 requiring full scratch (`max_k = 0`), while `Snapshot` / `Init` /
+    // `Decode` are static-floor lifecycle graphs (`max_k = 10`).
+    let graph_max_k: Vec<usize> = manifest
+        .graphs
+        .iter()
+        .map(|g| match g.kind {
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Mixed => 0,
+            _ => 10,
+        })
+        .collect();
+    let elastic = Arc::new(MockElastic {
+        cfg: ElasticKvConfig {
+            base_device_pages: 6,
+            elastic_pages: 10,
+            max_granules: 10,
+            pages_at_granules: (0..=10).map(|k| 6 + k as u32).collect(),
+            safe_page_floor_from: (0..=10).map(|k| 6 + k as u32).collect(),
+            graph_max_kv_granules: graph_max_k,
+        },
+        cur: std::sync::atomic::AtomicUsize::new(10),
+    });
+    manifest.elastic_vmm = Some(crate::execution::ElasticVmmHandle(elastic.clone()));
+    let mut executor = LivelockProbeExecutor {
+        manifest,
+        next_fence: 1,
+        submitted_steps: Vec::new(),
+        in_flight: VecDeque::new(),
+        elastic: elastic.clone(),
+    };
+
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker
+        .scheduler
+        .configure_policy(crate::scheduler::PolicyConfig {
+            ttft_target_ms: 1.0,
+            ttft_decode_interleave: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    worker.scheduler.set_device_pages(16);
+    worker.scheduler.configure_elastic_pages(6, 16).unwrap();
+    worker.scheduler.grow_elastic_pages(16).unwrap();
+
+    // 1. Measure `Init`, `Prefill`, and `Snapshot` costs cleanly on a 1-page warm-up request
+    //    (takes pages [0..2) and publishes a base checkpoint), so `Discovery` does not outrank
+    //    `ttft_overdue()`.
+    let (inc_warm, _gen_warm) = fixture.incoming(vec![9; page_tokens], 1);
+    worker.pending.push_back(inc_warm);
+    worker.admit_waiting::<LivelockProbeExecutor>(None).unwrap();
+    for _ in 0..8 {
+        let Some(step) = worker.plan().unwrap().0 else {
+            break;
+        };
+        let f = executor.next_fence().unwrap();
+        worker.reserve_and_pack(&step, f).unwrap();
+        executor.next_fence += 1;
+        let sampled = step.kind.is_text_forward().then_some(7);
+        let mut frame = completion(&worker, &step, f.0, sampled);
+        frame.timing.gpu_ns[0] = Some(1_000_000);
+        frame.timing.wall_ns = 1_000_000;
+        worker.complete(step.kind, frame).unwrap();
+        let _ = worker.publish().unwrap();
+    }
+
+    // Evict `inc_warm`'s base checkpoint so all 6 base pages [0..6) are occupied by LIVE
+    // `h_overdue` (`5 * page_tokens` + 1 output = 6 pages, non-evictable!), forcing `h_snap`'s
+    // pages in [6..16) to be uncompactable so `NeedsSnapshotDrain` MUST fire to prevent livelock!
+    worker.scheduler.evict_pages_at_or_above(0, 6).unwrap();
+
+    // 2. Fill ALL 6 base VRAM pages [0..6) with LIVE `h_overdue` (5 prompt + 1 output = 6 pages,
+    //    `arrival_ns = 2`) and admit `h_snap` into elastic [6..16) (`arrival_ns = 1`, 2 pages
+    //    `[6, 7]`). Because `h_snap` has an earlier arrival, it prefills first into
+    //    `RequestPhase::Snapshot` (emitting its first token so it is no longer TTFT-overdue),
+    //    leaving `h_overdue` as the strictly TTFT-overdue `Prefill` request!
+    let (mut inc_overdue, _gen_overdue) = fixture.incoming(vec![3; 5 * page_tokens], 4);
+    inc_overdue.arrival_ns = 2;
+    worker.pending.push_back(inc_overdue);
+    let (mut inc_snap, _gen_snap) = fixture.incoming(vec![2; page_tokens], 1);
+    inc_snap.arrival_ns = 1;
+    worker.pending.push_back(inc_snap);
+    worker.admit_waiting::<LivelockProbeExecutor>(None).unwrap();
+    let handles: Vec<RequestHandle> = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|a| a.request)
+        .collect();
+    assert_eq!(handles.len(), 2);
+    let h_overdue = handles
+        .iter()
+        .copied()
+        .find(|&h| worker.scheduler.request(h).unwrap().tokens().len() == 5 * page_tokens)
+        .unwrap();
+    let h_snap = handles
+        .iter()
+        .copied()
+        .find(|&h| h != h_overdue)
+        .unwrap();
+
+    // Advance `Init` (both requests) and `h_snap`'s single-chunk `Prefill` directly so `h_snap`
+    // enters `RequestPhase::Snapshot` holding elastic pages [6, 7] while `h_overdue` stays in
+    // `RequestPhase::Prefill` and is strictly TTFT-overdue!
+    for _ in 0..8 {
+        if worker.scheduler.request(h_snap).unwrap().phase == RequestPhase::Snapshot
+            && worker.scheduler.request(h_overdue).unwrap().phase == RequestPhase::Prefill
+        {
+            break;
+        }
+        let step = worker.plan().unwrap().0.expect("step to reach Snapshot + Prefill");
+        let f = executor.next_fence().unwrap();
+        worker.reserve_and_pack(&step, f).unwrap();
+        executor.next_fence += 1;
+        let sampled = step.kind.is_text_forward().then_some(7);
+        let mut frame = completion(&worker, &step, f.0, sampled);
+        frame.timing.gpu_ns[0] = Some(1_000_000);
+        frame.timing.wall_ns = 1_000_000;
+        worker.complete(step.kind, frame).unwrap();
+    }
+    assert_eq!(
+        worker.scheduler.request(h_snap).unwrap().phase,
+        RequestPhase::Snapshot
+    );
+    assert_eq!(
+        worker.scheduler.request(h_overdue).unwrap().phase,
+        RequestPhase::Prefill
+    );
+    assert!(worker.scheduler.has_pages_in_range(6, 16));
+
+    // Confirm the exact livelock precondition: `plan_unified()` picks `Prefill`/`TerminalPrefill`
+    // for the overdue request ahead of `h_snap`'s `Snapshot`, while `k_kv == 10 > 0`!
+    let (first_plan, _) = worker.plan_unified().unwrap();
+    let first_text = match first_plan.expect("overdue prefill planned") {
+        crate::scheduler::UnifiedPlan::Text(p) => p,
+        _ => panic!("expected text plan"),
+    };
+    assert!(matches!(
+        first_text.kind,
+        GraphKind::Prefill | GraphKind::TerminalPrefill
+    ));
+
+    // 3. Drive real `plan_unified() -> submit() -> complete() -> publish()` loop:
+    //    MUST drain `h_snap`'s `Snapshot` first, shrink `k_kv` to `0`, and submit+complete
+    //    `h_overdue`'s `Prefill` within bounded ticks (ZERO livelock!).
+    let mut saw_snapshot = false;
+    let mut saw_prefill = false;
+    for tick in 0..12 {
+        let (plan, _) = worker.plan_unified().unwrap();
+        let Some(crate::scheduler::UnifiedPlan::Text(step)) = plan else {
+            break;
+        };
+        let submitted = worker.submit(&mut executor, &step).unwrap();
+        assert!(
+            submitted,
+            "tick {tick}: submit must make forward progress (no livelock)"
+        );
+        while let Some((fence, kind)) = executor.in_flight.pop_front() {
+            if kind == GraphKind::Snapshot {
+                saw_snapshot = true;
+            }
+            if matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill) {
+                saw_prefill = true;
+            }
+            let submitted_step = worker.scheduler.submitted_step(fence).unwrap().clone();
+            let emits_token = match kind {
+                GraphKind::Decode | GraphKind::TerminalPrefill | GraphKind::Resume => true,
+                GraphKind::Prefill => submitted_step.lanes.iter().any(|lane| {
+                    let live = worker.scheduler.request(lane.request).unwrap();
+                    lane.start_position + lane.tokens as u64 >= live.tokens().len() as u64
+                }),
+                _ => false,
+            };
+            let sampled = emits_token.then_some(7);
+            let frame = completion(&worker, &submitted_step, fence.0, sampled);
+            worker.complete(kind, frame).unwrap();
+            let _ = worker.publish().unwrap();
+        }
+        if saw_prefill {
+            break;
+        }
+    }
+    assert!(
+        saw_snapshot,
+        "Snapshot step must be drained to unblock elastic shrink"
+    );
+    assert!(
+        saw_prefill,
+        "Overdue Prefill must shrink elastic KV and execute cleanly without livelock"
+    );
+    assert_eq!(executor.elastic_kv_granules(), 0);
+    assert_eq!(worker.scheduler.elastic_active_limit(), 6);
+}
+
+#[test]
+fn elastic_shrink_preserves_prefill_reserved_pages_and_evicts_base_cache_before_preemption() {
+    use crate::execution::{ElasticKvConfig, ElasticVmmControl};
+    use std::collections::VecDeque;
+
+    struct MockElastic {
+        cfg: ElasticKvConfig,
+        cur: std::sync::atomic::AtomicUsize,
+    }
+    impl ElasticVmmControl for MockElastic {
+        fn config(&self) -> &ElasticKvConfig {
+            &self.cfg
+        }
+        fn current_kv_granules(&self) -> usize {
+            self.cur.load(Ordering::Acquire)
+        }
+        fn set_kv_granules(&self, target_k: usize) -> Result<bool> {
+            let prev = self.cur.swap(target_k, Ordering::AcqRel);
+            Ok(prev != target_k)
+        }
+    }
+
+    struct ShrinkProbeExecutor {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        in_flight: VecDeque<(Fence, GraphKind)>,
+        elastic: Arc<MockElastic>,
+    }
+    impl RuntimeExecutor for ShrinkProbeExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+            true
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.next_fence))
+        }
+        fn submit_step(
+            &mut self,
+            graph: usize,
+            _uploads: &[crate::execution::Upload<'_>],
+            _empty: bool,
+            _feedback: bool,
+        ) -> Result<Option<Fence>> {
+            let fence = Fence(self.next_fence);
+            self.next_fence += 1;
+            let kind = self.manifest.graphs[graph].kind;
+            self.in_flight.push_back((fence, kind));
+            Ok(Some(fence))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.in_flight.len()
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+        fn elastic_kv_granules(&self) -> usize {
+            self.elastic.current_kv_granules()
+        }
+        fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+            self.elastic.set_kv_granules(target_k)
+        }
+    }
+
+    // Reproduces the exact live GPU 128K C=1 failure after 32K + prefix-cache sweeps:
+    // Base VRAM [0..6) is 100% filled with idle prefix-cache checkpoints, elastic KV [6..16) is
+    // active (k_kv = 10), a fresh multi-page prefill request is admitted with `reserved_pages`
+    // in [6..16), and its `Prefill` graph requires `max_k = 0` (`p_safe = 6`).
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.prepared_sequence_tokens = 1024;
+    let page_tokens = fixture.config.contract.cache.page_tokens;
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let graph_max_k: Vec<usize> = manifest
+        .graphs
+        .iter()
+        .map(|g| match g.kind {
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Mixed => 0,
+            _ => 10,
+        })
+        .collect();
+    let elastic = Arc::new(MockElastic {
+        cfg: ElasticKvConfig {
+            base_device_pages: 6,
+            elastic_pages: 10,
+            max_granules: 10,
+            pages_at_granules: (0..=10).map(|k| 6 + k as u32).collect(),
+            safe_page_floor_from: (0..=10).map(|k| 6 + k as u32).collect(),
+            graph_max_kv_granules: graph_max_k,
+        },
+        cur: std::sync::atomic::AtomicUsize::new(10),
+    });
+    manifest.elastic_vmm = Some(crate::execution::ElasticVmmHandle(elastic.clone()));
+    let mut executor = ShrinkProbeExecutor {
+        manifest,
+        next_fence: 1,
+        in_flight: VecDeque::new(),
+        elastic: elastic.clone(),
+    };
+
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(16);
+    worker.scheduler.configure_elastic_pages(6, 16).unwrap();
+    worker.scheduler.grow_elastic_pages(16).unwrap();
+
+    // 1. Fill ALL 6 base VRAM pages [0..6) with two idle prefix-cache checkpoints (3 pages each).
+    for seed in [11u32, 22u32] {
+        let (inc, _gen) = fixture.incoming(vec![seed; 3 * page_tokens], 1);
+        worker.pending.push_back(inc);
+        worker.admit_waiting::<ShrinkProbeExecutor>(None).unwrap();
+        for _ in 0..16 {
+            let Some(step) = worker.plan().unwrap().0 else {
+                break;
+            };
+            let f = executor.next_fence().unwrap();
+            worker.reserve_and_pack(&step, f).unwrap();
+            executor.next_fence += 1;
+            let emits_token = match step.kind {
+                GraphKind::Decode | GraphKind::TerminalPrefill | GraphKind::Resume => true,
+                GraphKind::Prefill => step.lanes.iter().any(|lane| {
+                    let live = worker.scheduler.request(lane.request).unwrap();
+                    lane.start_position + lane.tokens as u64 >= live.tokens().len() as u64
+                }),
+                _ => false,
+            };
+            let sampled = emits_token.then_some(7);
+            let frame = completion(&worker, &step, f.0, sampled);
+            worker.complete(step.kind, frame).unwrap();
+            let _ = worker.publish().unwrap();
+        }
+    }
+    assert_eq!(worker.scheduler.stats().cached_pages, 6);
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+
+    // 2. Admit a fresh 4-page prompt request (4 prompt + 1 output = 5 pages -> lands entirely in
+    //    elastic `reserved_pages` [6..11)!).
+    let (inc_big, _gen_big) = fixture.incoming(vec![33; 4 * page_tokens], 4);
+    worker.pending.push_back(inc_big);
+    worker.admit_waiting::<ShrinkProbeExecutor>(None).unwrap();
+    let h_big = worker.active.iter().flatten().next().unwrap().request;
+    assert!(worker.scheduler.has_pages_in_range(6, 16));
+
+    // 3. Drive real `plan_unified() -> submit() -> complete() -> publish()` through Init + ALL
+    //    Prefill chunks + Decode:
+    //    - `strip_reserved_pages_in_range` MUST NOT strip `h_big`'s prompt `reserved_pages`,
+    //    - Step (c2) MUST evict cold base checkpoints in [0..6) and swap `h_big`'s 5 `reserved_pages`
+    //      into [0..6) without preempting `h_big`,
+    //    - `submit()` MUST NOT fail with `"scheduled step exceeds the request's reserved page budget"`!
+    let mut prefill_chunks_completed = 0usize;
+    let mut reached_decode = false;
+    for _ in 0..24 {
+        let (plan, _) = worker.plan_unified().unwrap();
+        let Some(crate::scheduler::UnifiedPlan::Text(step)) = plan else {
+            break;
+        };
+        assert!(worker.submit(&mut executor, &step).unwrap());
+        while let Some((fence, kind)) = executor.in_flight.pop_front() {
+            if matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill) {
+                prefill_chunks_completed += 1;
+            }
+            if kind == GraphKind::Decode {
+                reached_decode = true;
+            }
+            let submitted_step = worker.scheduler.submitted_step(fence).unwrap().clone();
+            let emits_token = match kind {
+                GraphKind::Decode | GraphKind::TerminalPrefill | GraphKind::Resume => true,
+                GraphKind::Prefill => submitted_step.lanes.iter().any(|lane| {
+                    let live = worker.scheduler.request(lane.request).unwrap();
+                    lane.start_position + lane.tokens as u64 >= live.tokens().len() as u64
+                }),
+                _ => false,
+            };
+            let sampled = emits_token.then_some(7);
+            let frame = completion(&worker, &submitted_step, fence.0, sampled);
+            worker.complete(kind, frame).unwrap();
+            let _ = worker.publish().unwrap();
+        }
+        if reached_decode {
+            break;
+        }
+    }
+    assert!(prefill_chunks_completed >= 1);
+    assert!(reached_decode);
+    assert_eq!(executor.elastic_kv_granules(), 0);
+    assert_eq!(worker.scheduler.elastic_active_limit(), 6);
+    assert_eq!(worker.scheduler.stats().preemptions, 0);
+    assert!(worker.scheduler.request(h_big).is_ok());
 }
