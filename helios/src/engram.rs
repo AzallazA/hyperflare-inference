@@ -535,6 +535,13 @@ impl Requests {
         }
         self.ready()
     }
+    #[cfg(target_arch = "x86_64")]
+    fn device_flag_ptr(&self) -> Option<usize> {
+        match self {
+            Self::Host(_) => None,
+            Self::Device { flag, .. } => Some(*flag),
+        }
+    }
     #[cfg(test)]
     fn read(self, cancelled: &AtomicBool) -> Result<Vec<i64>> {
         let mut out = Vec::new();
@@ -582,6 +589,14 @@ impl Requests {
         }
     }
 }
+
+/// Bounded MWAITX timer (microseconds) for single-lane mailbox and mapped-host free-word waits.
+#[cfg(target_arch = "x86_64")]
+const ENGRAM_MWAITX_LIMIT_US: u64 = 100;
+/// Bounded MWAITX timer (microseconds) for coalesced multi-lane mailbox waits so sibling lanes
+/// and cancellation are observed promptly even if the earliest lane arrives slightly later.
+#[cfg(target_arch = "x86_64")]
+const MULTI_LANE_MWAITX_LIMIT_US: u64 = 25;
 
 /// Coalesce spin window (microseconds) for multi-lane disk Engram batching.
 /// Sibling TP GPUs publish their mailbox flags within ~0.5 us of each other; 5 us captures
@@ -682,6 +697,20 @@ fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
 /// caller reloads the word with Acquire and rechecks cancellation after every step.
 #[inline]
 fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
+    // On AMD CPUs with MONITORX/MWAITX (CPUID 0x80000001 ECX bit 29), arm MWAITX on the
+    // coherent mailbox flag so the reader wakes in < 1 us on the PCIe write without memory-bus
+    // spin contention. A bounded timer ensures prompt observation of cancellation on another
+    // cache line.
+    #[cfg(target_arch = "x86_64")]
+    if crate::execution::host_wait::mwaitx_available() {
+        #[cfg(test)]
+        probe_published(|probe| {
+            probe.steps.fetch_add(1, Ordering::Relaxed);
+            probe.parks.fetch_add(1, Ordering::Relaxed)
+        });
+        let _ = crate::execution::host_wait::wait_u64_mwaitx(word, seen, ENGRAM_MWAITX_LIMIT_US);
+        return;
+    }
     published_wait_step(spins, |deadline| {
         // SAFETY: `word` borrows a live AtomicU64, so it stays allocated for the call and is
         // naturally aligned; the callers document why it is Normal, CPU-coherent memory. The
@@ -699,6 +728,16 @@ fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
 /// `wait_published_u64` for a 32-bit word.
 #[inline]
 fn wait_published_u32(word: &AtomicU32, seen: u32, spins: &mut u32) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::execution::host_wait::mwaitx_available() {
+        #[cfg(test)]
+        probe_published(|probe| {
+            probe.steps.fetch_add(1, Ordering::Relaxed);
+            probe.parks.fetch_add(1, Ordering::Relaxed)
+        });
+        let _ = crate::execution::host_wait::wait_u32_mwaitx(word, seen, ENGRAM_MWAITX_LIMIT_US);
+        return;
+    }
     published_wait_step(spins, |deadline| {
         // SAFETY: as in `wait_published_u64`, for a live, naturally aligned AtomicU32.
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -2071,6 +2110,27 @@ fn run_multi_lane_worker<S: StagingSlot>(
                 }
             }
             Some(Err(())) => {
+                #[cfg(target_arch = "x86_64")]
+                if crate::execution::host_wait::mwaitx_available() {
+                    if let Some(flag_ptr) = held
+                        .iter()
+                        .min_by_key(|job| (job.sequence, job.lane))
+                        .and_then(|job| job.requests.device_flag_ptr())
+                    {
+                        let flag = unsafe { &*(flag_ptr as *const AtomicU64) };
+                        let seen = flag.load(Ordering::Acquire);
+                        if !stop.load(Ordering::Acquire)
+                            && !held.iter().any(|job| job.requests.is_ready(stop))
+                        {
+                            let _ = crate::execution::host_wait::wait_u64_mwaitx(
+                                flag,
+                                seen,
+                                MULTI_LANE_MWAITX_LIMIT_US,
+                            );
+                        }
+                        continue;
+                    }
+                }
                 wait_backoff(&mut multi_lane_spins);
             }
         }

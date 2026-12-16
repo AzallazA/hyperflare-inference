@@ -72,7 +72,12 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Worker, message)
 }
 
-fn spin_wait_until<T>(timeout: Duration, mut poll: impl FnMut() -> Option<T>) -> Option<T> {
+fn spin_wait_until_with_yield<'a, T>(
+    timeout: Duration,
+    mut poll: impl FnMut() -> Option<T>,
+    mut wait_target: impl FnMut() -> Option<(&'a AtomicU64, u64)>,
+    mut on_yield: impl FnMut(),
+) -> Option<T> {
     // Fast spin before reading the monotonic clock so back-to-back handoffs incur zero vDSO reads.
     for _ in 0..32 {
         if let Some(value) = poll() {
@@ -89,12 +94,30 @@ fn spin_wait_until<T>(timeout: Duration, mut poll: impl FnMut() -> Option<T>) ->
         if elapsed >= timeout {
             return None;
         }
-        if elapsed < HANDOFF_POLL {
-            std::hint::spin_loop();
+        if elapsed >= HANDOFF_POLL {
+            on_yield();
         } else {
-            thread::yield_now();
+            #[cfg(target_arch = "x86_64")]
+            {
+                if let Some((word, expected)) = wait_target() {
+                    let _ = super::transport::host_wait::wait_u64_change(word, expected, 25);
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = &mut wait_target;
+                std::hint::spin_loop();
+            }
         }
     }
+}
+
+fn spin_wait_until<'a, T>(
+    timeout: Duration,
+    poll: impl FnMut() -> Option<T>,
+    wait_target: impl FnMut() -> Option<(&'a AtomicU64, u64)>,
+) -> Option<T> {
+    spin_wait_until_with_yield(timeout, poll, wait_target, thread::yield_now)
 }
 
 #[derive(Clone, Copy)]
@@ -380,8 +403,18 @@ impl DispatchRing {
         target: u64,
         timeout: Duration,
     ) -> std::result::Result<(), WaitPeersError> {
-        spin_wait_until(timeout, || self.poll_peer_acks(peer_count, target))
-            .unwrap_or(Err(WaitPeersError::Timeout))
+        spin_wait_until(
+            timeout,
+            || self.poll_peer_acks(peer_count, target),
+            || {
+                let pending_peer = (0..peer_count)
+                    .find(|&index| self.peer_ack[index].0.load(Ordering::Acquire) < target)?;
+                let seen = self.peer_ack[pending_peer].0.load(Ordering::Acquire);
+                (seen < target && !self.peer_exited())
+                    .then_some((&self.peer_ack[pending_peer].0, seen))
+            },
+        )
+        .unwrap_or(Err(WaitPeersError::Timeout))
     }
 
     fn poll_decision(&self, epoch: u64) -> Option<DecisionEvent> {
@@ -413,8 +446,16 @@ impl DispatchRing {
     }
 
     fn wait_decision(&self, epoch: u64, timeout: Duration) -> Result<DecisionEvent> {
-        spin_wait_until(timeout, || self.poll_decision(epoch))
-            .ok_or_else(|| invalid("rank step decision deadline expired"))
+        spin_wait_until(
+            timeout,
+            || self.poll_decision(epoch),
+            || {
+                let seen = self.decision.0.load(Ordering::Acquire);
+                ((seen >> 1) < epoch && !self.drain.0.load(Ordering::Acquire))
+                    .then_some((&self.decision.0, seen))
+            },
+        )
+        .ok_or_else(|| invalid("rank step decision deadline expired"))
     }
 
     fn request_drain(&self) {
@@ -489,8 +530,19 @@ impl DispatchRing {
         target_epoch: u64,
         timeout: Duration,
     ) -> std::result::Result<(), WaitPeersError> {
-        spin_wait_until(timeout, || self.poll_prewarm_acks(peer_count, target_epoch))
-            .unwrap_or(Err(WaitPeersError::Timeout))
+        spin_wait_until(
+            timeout,
+            || self.poll_prewarm_acks(peer_count, target_epoch),
+            || {
+                let pending_peer = (0..peer_count).find(|&index| {
+                    self.prewarm_ack[index].0.load(Ordering::Acquire) < target_epoch
+                })?;
+                let seen = self.prewarm_ack[pending_peer].0.load(Ordering::Acquire);
+                (seen < target_epoch && !self.peer_exited())
+                    .then_some((&self.prewarm_ack[pending_peer].0, seen))
+            },
+        )
+        .unwrap_or(Err(WaitPeersError::Timeout))
     }
 
     fn publish_migration(&self, pairs: &[(crate::cache::PageId, crate::cache::PageId)]) {
@@ -573,14 +625,22 @@ impl DispatchRing {
         next_migration: u64,
         next_elastic: u64,
     ) -> LoopEvent {
-        if let Some(event) = spin_wait_until(HANDOFF_POLL, || {
-            self.poll_loop_event_with_elastic(
-                next_epoch,
-                next_prewarm_epoch,
-                next_migration,
-                next_elastic,
-            )
-        }) {
+        if let Some(event) = spin_wait_until(
+            HANDOFF_POLL,
+            || {
+                self.poll_loop_event_with_elastic(
+                    next_epoch,
+                    next_prewarm_epoch,
+                    next_migration,
+                    next_elastic,
+                )
+            },
+            || {
+                let seen = self.prepare_epoch.0.load(Ordering::Acquire);
+                (seen < next_epoch && !self.drain.0.load(Ordering::Acquire))
+                    .then_some((&self.prepare_epoch.0, seen))
+            },
+        ) {
             return event;
         }
         let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -632,7 +692,15 @@ impl DispatchRing {
 
     #[cfg(test)]
     fn wait_next(&self, next_epoch: u64) -> DispatchEvent {
-        if let Some(event) = spin_wait_until(HANDOFF_POLL, || self.poll_next(next_epoch)) {
+        if let Some(event) = spin_wait_until(
+            HANDOFF_POLL,
+            || self.poll_next(next_epoch),
+            || {
+                let seen = self.prepare_epoch.0.load(Ordering::Acquire);
+                (seen < next_epoch && !self.drain.0.load(Ordering::Acquire))
+                    .then_some((&self.prepare_epoch.0, seen))
+            },
+        ) {
             return event;
         }
         let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -5327,6 +5395,72 @@ mod tests {
             cv.notify_all();
         }
         let _ = peers[0].thread.take().unwrap().join();
+    }
+
+    #[test]
+    fn spin_wait_until_uses_hot_wait_before_handoff_poll_and_yields_after() {
+        // 1. Immediate completion incurs zero yields and zero host waits.
+        let word = AtomicU64::new(1);
+        let mut yields = 0usize;
+        let mut host_waits = 0usize;
+        let got = spin_wait_until_with_yield(
+            Duration::from_secs(1),
+            || Some(7usize),
+            || {
+                host_waits += 1;
+                Some((&word, 0))
+            },
+            || yields += 1,
+        );
+        assert_eq!(got, Some(7));
+        assert_eq!(yields, 0);
+        assert_eq!(host_waits, 0);
+
+        // 2. Waiting past HANDOFF_POLL yields and stops invoking hot wait_target.
+        let signal = Arc::new(AtomicU64::new(0));
+        let writer_signal = Arc::clone(&signal);
+        let writer = thread::spawn(move || {
+            thread::sleep(HANDOFF_POLL * 4);
+            writer_signal.store(1, Ordering::Release);
+        });
+        let yields = std::cell::Cell::new(0usize);
+        let mut host_waits_after_yield = 0usize;
+        let got = spin_wait_until_with_yield(
+            Duration::from_secs(2),
+            || (signal.load(Ordering::Acquire) != 0).then_some(()),
+            || {
+                if yields.get() > 0 {
+                    host_waits_after_yield += 1;
+                }
+                Some((&*signal, 0))
+            },
+            || {
+                yields.set(yields.get() + 1);
+                thread::yield_now();
+            },
+        );
+        writer.join().unwrap();
+        assert_eq!(got, Some(()));
+        assert!(yields.get() > 0, "expected yields after HANDOFF_POLL");
+        assert_eq!(
+            host_waits_after_yield, 0,
+            "must not fall back to unyielding wait_target after HANDOFF_POLL"
+        );
+
+        // 3. Unsatisfied wait expires cleanly at timeout after yielding.
+        let never = AtomicU64::new(0);
+        let mut timeout_yields = 0usize;
+        let expired: Option<()> = spin_wait_until_with_yield(
+            HANDOFF_POLL * 3,
+            || None,
+            || Some((&never, 0)),
+            || {
+                timeout_yields += 1;
+                thread::yield_now();
+            },
+        );
+        assert!(expired.is_none());
+        assert!(timeout_yields > 0, "expected yields before timeout");
     }
 }
 
