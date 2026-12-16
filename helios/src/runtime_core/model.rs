@@ -1040,12 +1040,12 @@ impl NativeModel {
                 vec![None; self.ranks.len()]
             };
         let elastic_ref = &elastic_eligible;
-        self.parallel(cores, files, |rank, core, files| unsafe {
+        self.parallel_indexed(cores, files, |idx, rank, core, files| unsafe {
             rank.prepare_graphs_with_elastic(
                 files,
                 core,
                 &phase,
-                elastic_ref.get(rank.rank).and_then(Option::as_deref),
+                elastic_ref.get(idx).and_then(Option::as_deref),
             )
         })?;
         let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
@@ -2760,6 +2760,17 @@ impl NativeModel {
         archive: &F,
         operation: impl Fn(&mut NativeResources, &Core, &F) -> Result<()> + Sync,
     ) -> Result<()> {
+        self.parallel_indexed(cores, archive, |_, rank, core, archive| {
+            operation(rank, core, archive)
+        })
+    }
+
+    fn parallel_indexed<F: super::payload::Files>(
+        &mut self,
+        cores: &[Core],
+        archive: &F,
+        operation: impl Fn(usize, &mut NativeResources, &Core, &F) -> Result<()> + Sync,
+    ) -> Result<()> {
         thread::scope(|scope| {
             let mut workers = Vec::new();
             for (index, (rank, core)) in self.ranks.iter_mut().zip(cores).enumerate() {
@@ -2768,7 +2779,7 @@ impl NativeModel {
                     thread::Builder::new()
                         .name(format!("flare-load-{index}"))
                         .spawn_scoped(scope, move || {
-                            operation(rank, core, archive)
+                            operation(index, rank, core, archive)
                                 .map_err(|error| match error {
                                     crate::Error::Execution(crate::ExecutionError::Driver(mut cuda)) => {
                                         cuda.operation = format!("rank {index}: {}", cuda.operation);

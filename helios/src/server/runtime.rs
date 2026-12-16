@@ -1510,12 +1510,23 @@ const ELASTIC_SHRINK_COOLDOWN_NS: u64 = 500_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ElasticShrinkOutcome {
-    /// An in-flight host-store export or inbound transfer still references `>= P_safe`; wait.
+    /// An in-flight host-store export, inbound transfer, or retiring/finishing page still
+    /// references `>= P_safe`; retry on the next tick.
     WaitingForStore,
     /// Elastic KV shrunk cleanly without parking any live request; caller may submit immediately.
     ShrunkReady,
     /// Elastic KV shrunk after parking at least one live request; caller should re-plan fresh.
     ShrunkAndParked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElasticSubmitGate {
+    /// Elastic KV state is compatible with `graph`; caller may submit immediately.
+    Ready,
+    /// Caller must wait (`outstanding() > 0` or `WaitingForStore`) without claiming progress.
+    DeferNoProgress,
+    /// Elastic KV shrunk after parking a request; caller should return `Ok(true)` to re-plan.
+    DeferWithProgress,
 }
 
 pub struct ModelRuntime {
@@ -2995,6 +3006,7 @@ impl<'a> Worker<'a> {
             let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
                 return Ok(());
             };
+            self.sync_elastic_growable_limit(executor);
             while let Some(completion) = executor.poll()? {
                 if self.scheduler.is_diffusion_submission(completion.fence) {
                     self.complete_diffusion(completion)?;
@@ -3009,13 +3021,20 @@ impl<'a> Worker<'a> {
             if self.store.is_some() && !defer_store {
                 progress |= self.service_store()?;
             }
+            self.sync_elastic_growable_limit(executor);
             progress |= self.maybe_grow_elastic_kv(executor)?;
             progress |= self.admit_waiting(Some(executor))?;
             if self.maybe_grow_elastic_kv(executor)? {
                 progress = true;
                 progress |= self.admit_waiting(Some(executor))?;
             }
-            let (step, planned) = self.plan_unified()?;
+            let (step, planned) = if executor.outstanding() > 0
+                && self.elastic_needs_quiesce_to_grow(executor)
+            {
+                (None, false)
+            } else {
+                self.plan_unified()?
+            };
             progress |= planned;
             if progress {
                 self.update_offload_gate_urgency(executor);
@@ -5800,6 +5819,11 @@ impl<'a> Worker<'a> {
         self.check_async_transfers()?;
         let now_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(now_ns)?;
+        match self.ensure_elastic_ready_for_graph(executor, plan.step.graph_index, &[])? {
+            ElasticSubmitGate::Ready => {}
+            ElasticSubmitGate::DeferNoProgress => return Ok(false),
+            ElasticSubmitGate::DeferWithProgress => return Ok(true),
+        }
         let omni = self
             .omni
             .as_mut()
@@ -5908,23 +5932,10 @@ impl<'a> Worker<'a> {
             }
             _ => (base_graph, None),
         };
-        if let Some(elastic) = executor.manifest().elastic_vmm.as_ref() {
-            let max_k = elastic
-                .config()
-                .graph_max_kv_granules
-                .get(graph)
-                .copied()
-                .unwrap_or(0);
-            if executor.elastic_kv_granules() > max_k {
-                if executor.outstanding() > 0 {
-                    return Ok(false);
-                }
-                match self.shrink_elastic_kv_to(executor, max_k, &step.lanes)? {
-                    ElasticShrinkOutcome::WaitingForStore => return Ok(false),
-                    ElasticShrinkOutcome::ShrunkAndParked => return Ok(true),
-                    ElasticShrinkOutcome::ShrunkReady => {}
-                }
-            }
+        match self.ensure_elastic_ready_for_graph(executor, graph, &step.lanes)? {
+            ElasticSubmitGate::Ready => {}
+            ElasticSubmitGate::DeferNoProgress => return Ok(false),
+            ElasticSubmitGate::DeferWithProgress => return Ok(true),
         }
         let empty_queue = self.scheduler.plan_requires_empty_queue(step);
         let feedback = self.scheduler.plan_requires_feedback(step);
@@ -6021,20 +6032,243 @@ impl<'a> Worker<'a> {
         Ok(true)
     }
 
-    /// True when any live request is currently in `Prefill` or `Vision` phase and still has
-    /// chunks remaining that may require scratch granules.
-    fn has_active_prefill_or_vision_chunks(&self) -> bool {
-        self.active.iter().flatten().any(|active| {
-            self.scheduler.request(active.request).is_ok_and(|live| {
-                matches!(live.phase, RequestPhase::Prefill | RequestPhase::Vision)
-            })
-        })
+    /// Ensure elastic scratch VMM is compatible with launching `graph` (`k_kv <= max_k`),
+    /// waiting for in-flight work to quiesce or shrinking elastic KV cleanly first. Shared by
+    /// both `submit()` and `submit_diffusion()`.
+    fn ensure_elastic_ready_for_graph<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        graph: usize,
+        step_lanes: &[crate::scheduler::ScheduledLane],
+    ) -> Result<ElasticSubmitGate> {
+        let Some(elastic) = executor.manifest().elastic_vmm.as_ref() else {
+            return Ok(ElasticSubmitGate::Ready);
+        };
+        let max_k = elastic
+            .config()
+            .graph_max_kv_granules
+            .get(graph)
+            .copied()
+            .unwrap_or(0);
+        if executor.elastic_kv_granules() <= max_k {
+            return Ok(ElasticSubmitGate::Ready);
+        }
+        if executor.outstanding() > 0 {
+            return Ok(ElasticSubmitGate::DeferNoProgress);
+        }
+        match self.shrink_elastic_kv_to(executor, max_k, step_lanes)? {
+            ElasticShrinkOutcome::WaitingForStore => Ok(ElasticSubmitGate::DeferNoProgress),
+            ElasticShrinkOutcome::ShrunkAndParked => Ok(ElasticSubmitGate::DeferWithProgress),
+            ElasticShrinkOutcome::ShrunkReady => Ok(ElasticSubmitGate::Ready),
+        }
+    }
+
+    /// Maximum elastic KV granule count `k` compatible with all currently active or immediately
+    /// admissible prefill, vision, and diffusion work. Small prefills (e.g., `prefill64` /
+    /// `prefill256`) only cap growth down to their own `graph_max_kv_granules[g]` so concurrent
+    /// decoders can keep expanding without starving or thrashing.
+    fn elastic_grow_cap_k<E: RuntimeExecutor>(&self, executor: &E) -> usize {
+        let Some(elastic) = executor.manifest().elastic_vmm.as_ref() else {
+            return 0;
+        };
+        let cfg = elastic.config();
+        let graphs = &executor.manifest().graphs;
+        let mut cap = cfg.max_granules;
+        let mut max_prefill_remaining = 0usize;
+        let mut has_vision = false;
+
+        for active in self.active.iter().flatten() {
+            if let Ok(live) = self.scheduler.request(active.request) {
+                match live.phase {
+                    RequestPhase::Vision => has_vision = true,
+                    RequestPhase::Prefill => {
+                        let rem = live
+                            .tokens()
+                            .len()
+                            .saturating_sub(live.consumed_tokens as usize);
+                        max_prefill_remaining = max_prefill_remaining.max(rem.max(1));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if self.scheduler.has_available_slot() {
+            let now = std::time::Instant::now();
+            for incoming in self
+                .parked
+                .iter()
+                .map(|(inc, _)| inc)
+                .chain(self.pending.iter())
+                .filter(|inc| !inc.cancelled.load(Ordering::Acquire) && !inc.awaits_pool(now))
+                .take(self.scheduler.free_slot_count())
+            {
+                if !incoming.prompt.conditioned_inputs.is_empty() {
+                    has_vision = true;
+                }
+                if !incoming.prompt.tokens.is_empty() {
+                    max_prefill_remaining =
+                        max_prefill_remaining.max(incoming.prompt.tokens.len());
+                }
+            }
+        }
+
+        if has_vision {
+            for (idx, g) in graphs.iter().enumerate() {
+                if g.kind == GraphKind::Vision
+                    && let Some(&k) = cfg.graph_max_kv_granules.get(idx)
+                {
+                    cap = cap.min(k);
+                }
+            }
+        }
+        if max_prefill_remaining > 0 {
+            let mut min_chunk_cap = usize::MAX;
+            let mut matched_any = false;
+            for (idx, g) in graphs.iter().enumerate() {
+                let chunk_cap = match g.kind {
+                    GraphKind::Prefill | GraphKind::TerminalPrefill => g.token_capacity,
+                    GraphKind::Mixed => g.prefill_capacity,
+                    _ => continue,
+                };
+                if chunk_cap == 0 {
+                    continue;
+                }
+                min_chunk_cap = min_chunk_cap.min(chunk_cap);
+                if chunk_cap <= max_prefill_remaining
+                    && let Some(&k) = cfg.graph_max_kv_granules.get(idx)
+                {
+                    cap = cap.min(k);
+                    matched_any = true;
+                }
+            }
+            if !matched_any && min_chunk_cap < usize::MAX {
+                for (idx, g) in graphs.iter().enumerate() {
+                    let chunk_cap = match g.kind {
+                        GraphKind::Prefill | GraphKind::TerminalPrefill => g.token_capacity,
+                        GraphKind::Mixed => g.prefill_capacity,
+                        _ => continue,
+                    };
+                    if chunk_cap == min_chunk_cap
+                        && let Some(&k) = cfg.graph_max_kv_granules.get(idx)
+                    {
+                        cap = cap.min(k);
+                    }
+                }
+            }
+        }
+        if let Some(omni) = self.omni.as_ref()
+            && (!omni.active.is_empty() || !omni.waiting.is_empty())
+        {
+            for (idx, g) in graphs.iter().enumerate() {
+                if matches!(
+                    g.kind,
+                    GraphKind::DiffusionEncode
+                        | GraphKind::DiffusionDenoise
+                        | GraphKind::DiffusionDecode
+                ) && let Some(&k) = cfg.graph_max_kv_granules.get(idx)
+                {
+                    cap = cap.min(k);
+                }
+            }
+        }
+        cap
+    }
+
+    /// Keep `scheduler.elastic_growable_limit` synchronized with the current cooldown and active
+    /// graph cap so `refill_reservations` / `ensure_resources` defer eviction, Host-RAM spills,
+    /// and preemption ONLY when elastic GPU VRAM can actually expand.
+    fn sync_elastic_growable_limit<E: RuntimeExecutor>(&mut self, executor: &E) {
+        let Some(elastic) = executor.manifest().elastic_vmm.as_ref() else {
+            return;
+        };
+        let cfg = elastic.config();
+        let cur_k = executor.elastic_kv_granules();
+        let now_ns = super::observation::monotonic_ns();
+        let cap_k = if now_ns < self.elastic_cooldown_until_ns {
+            cur_k
+        } else {
+            self.elastic_grow_cap_k(executor).max(cur_k)
+        };
+        let max_pages = cfg
+            .pages_at_granules
+            .get(cap_k)
+            .copied()
+            .unwrap_or_else(|| self.scheduler.elastic_active_limit());
+        self.scheduler.set_elastic_growable_limit(max_pages);
+    }
+
+    /// Estimate additional device-VRAM pages needed by ready `parked` / `pending` requests that
+    /// can fit into currently free scheduler slots beyond `free_device_page_count()`.
+    fn pending_elastic_admission_demand(&self) -> usize {
+        let free_slots = self.scheduler.free_slot_count();
+        if free_slots == 0 || self.scheduler.quarantined_elastic_page_count() == 0 {
+            return 0;
+        }
+        let now = std::time::Instant::now();
+        let mut needed = 0usize;
+        for incoming in self
+            .parked
+            .iter()
+            .map(|(inc, _)| inc)
+            .chain(self.pending.iter())
+            .filter(|inc| !inc.cancelled.load(Ordering::Acquire) && !inc.awaits_pool(now))
+            .take(free_slots)
+        {
+            if incoming.prompt.tokens.is_empty() {
+                continue;
+            }
+            needed = needed.saturating_add(self.scheduler.estimate_admission_pages(
+                incoming.prompt.tokens.len(),
+                incoming.prompt.max_new_tokens,
+                true,
+            ));
+        }
+        needed.saturating_sub(self.scheduler.free_device_page_count())
+    }
+
+    fn elastic_growth_demand(&self) -> (usize, bool) {
+        let decode_shortfall = self.scheduler.decode_elastic_page_shortfall();
+        let pending_shortfall = self.pending_elastic_admission_demand();
+        let has_capacity_blocked = self
+            .pending
+            .iter()
+            .any(|incoming| matches!(incoming.blocked, Some(AdmissionBlock::Capacity(_))))
+            || self
+                .parked
+                .iter()
+                .any(|(incoming, _)| matches!(incoming.blocked, Some(AdmissionBlock::Capacity(_))));
+        (
+            decode_shortfall.saturating_add(pending_shortfall),
+            has_capacity_blocked,
+        )
+    }
+
+    /// True when elastic GPU KV can grow right now to satisfy real demand, so pipelined
+    /// submission should quiesce for one frame to let `outstanding()` reach `0`.
+    fn elastic_needs_quiesce_to_grow<E: RuntimeExecutor>(&self, executor: &E) -> bool {
+        let Some(elastic) = executor.manifest().elastic_vmm.as_ref() else {
+            return false;
+        };
+        let cfg = elastic.config();
+        let cur_k = executor.elastic_kv_granules();
+        if cur_k >= cfg.max_granules || self.scheduler.quarantined_elastic_page_count() == 0 {
+            return false;
+        }
+        if super::observation::monotonic_ns() < self.elastic_cooldown_until_ns {
+            return false;
+        }
+        let cap_k = self.elastic_grow_cap_k(executor);
+        if cur_k >= cap_k {
+            return false;
+        }
+        let (shortfall, has_capacity_blocked) = self.elastic_growth_demand();
+        shortfall > 0 || has_capacity_blocked
     }
 
     /// Lazy-grow elastic GPU KV pages in `ELASTIC_GROW_QUANTUM_GRANULES` (16g = 32 MiB) steps
-    /// when decode page growth or capacity-blocked admissions need pages beyond currently mapped
-    /// `free_pages`. Runs with 0 syscalls when disabled, already maxed, in cooldown, or when
-    /// mapped free pages already satisfy demand.
+    /// when decode page growth or pending/parked admissions need device VRAM beyond currently
+    /// mapped `free_device_page_count()`. Runs with 0 syscalls when disabled, already at cap,
+    /// in cooldown, or when mapped device pages already satisfy demand.
     fn maybe_grow_elastic_kv<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
         let Some(cfg) = executor
             .manifest()
@@ -6049,33 +6283,29 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         let now_ns = super::observation::monotonic_ns();
-        if now_ns < self.elastic_cooldown_until_ns || self.has_active_prefill_or_vision_chunks() {
+        if now_ns < self.elastic_cooldown_until_ns {
             return Ok(false);
         }
-        let decode_shortfall = self.scheduler.decode_elastic_page_shortfall();
-        let has_capacity_blocked = self
-            .pending
-            .iter()
-            .any(|incoming| matches!(incoming.blocked, Some(AdmissionBlock::Capacity(_))))
-            || self
-                .parked
-                .iter()
-                .any(|(incoming, _)| matches!(incoming.blocked, Some(AdmissionBlock::Capacity(_))));
-        if decode_shortfall == 0 && !has_capacity_blocked {
+        let cap_k = self.elastic_grow_cap_k(executor);
+        if cur_k >= cap_k {
+            return Ok(false);
+        }
+        let (shortfall, has_capacity_blocked) = self.elastic_growth_demand();
+        if shortfall == 0 && !has_capacity_blocked {
             return Ok(false);
         }
         if executor.outstanding() > 0 {
             return Ok(false);
         }
         let cur_limit = self.scheduler.elastic_active_limit();
-        let min_target_limit = cur_limit.saturating_add(decode_shortfall.max(1) as u32);
+        let min_target_limit = cur_limit.saturating_add(shortfall.max(1) as u32);
         let mut next_k = ((cur_k / ELASTIC_GROW_QUANTUM_GRANULES) + 1)
             .saturating_mul(ELASTIC_GROW_QUANTUM_GRANULES)
-            .min(cfg.max_granules);
-        while next_k < cfg.max_granules && cfg.pages_at_granules[next_k] < min_target_limit {
+            .min(cap_k);
+        while next_k < cap_k && cfg.pages_at_granules[next_k] < min_target_limit {
             next_k = next_k
                 .saturating_add(ELASTIC_GROW_QUANTUM_GRANULES)
-                .min(cfg.max_granules);
+                .min(cap_k);
         }
         if next_k <= cur_k {
             return Ok(false);
@@ -6085,6 +6315,8 @@ impl<'a> Worker<'a> {
         if new_limit > cur_limit {
             self.scheduler.grow_elastic_pages(new_limit)?;
         }
+        self.sync_elastic_growable_limit(executor);
+        self.scheduler.refill_elastic_reservations()?;
         for incoming in &mut self.pending {
             if matches!(incoming.blocked, Some(AdmissionBlock::Capacity(_))) {
                 incoming.blocked = None;
@@ -6142,6 +6374,11 @@ impl<'a> Worker<'a> {
         let mut parked_any = false;
 
         if p_safe < old_limit {
+            // Flush any `Finishing` requests / retired pages before scanning `[p_safe .. old_limit)`.
+            let _ = self.publish()?;
+            self.scheduler
+                .advance_to(super::observation::monotonic_ns())?;
+
             // Drain Selene export pins and inbound restore tickets touching `[p_safe .. old_limit)`.
             let mut export_pinned = std::collections::HashSet::new();
             for &ckpt in self.exports.values() {
@@ -6179,7 +6416,8 @@ impl<'a> Worker<'a> {
                 self.scheduler.commit_elastic_compaction(batch)?;
             }
 
-            // (b) Host-VMM demotion if `H > 0`.
+            // (b) Host-VMM demotion if `H > 0` (relocates live `reserved_pages`, `private_pages`,
+            //     and quiescent checkpoints into Host VMM before resorting to eviction/preemption).
             if self.scheduler.has_pages_in_range(p_safe, old_limit)
                 && let Some(batch) = self.scheduler.begin_elastic_demotion_to_host(
                     p_safe,
@@ -6187,11 +6425,13 @@ impl<'a> Worker<'a> {
                     &export_pinned,
                 )?
             {
-                if let Err(err) = executor.migrate_kv_pages(&batch.pairs) {
-                    let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                if !batch.pairs.is_empty()
+                    && let Err(err) = executor.migrate_kv_pages(&batch.pairs)
+                {
+                    let _ = self.scheduler.abort_elastic_compaction(batch, false);
                     return Err(err);
                 }
-                self.scheduler.commit_device_demotion_batch(batch)?;
+                self.scheduler.commit_elastic_compaction(batch)?;
             }
 
             // (c) Range-targeted prefix-cache eviction strictly inside `[p_safe .. old_limit)`.
@@ -6200,7 +6440,7 @@ impl<'a> Worker<'a> {
                 self.flush_store_evictions();
             }
 
-            // (d) Last-resort preemption of newest request touching `[p_safe .. old_limit)`.
+            // (d) Last-resort preemption of newest pre-terminal request touching `[p_safe .. old_limit)`.
             if self.scheduler.has_pages_in_range(p_safe, old_limit) {
                 self.scheduler
                     .strip_reserved_pages_in_range(p_safe, old_limit);
@@ -6236,6 +6476,19 @@ impl<'a> Worker<'a> {
                 }
             }
 
+            // Flush terminal `Finishing` / `Snapshot` retirement once more; if any page in
+            // `[p_safe .. old_limit)` is still awaiting terminal publication or store completion,
+            // defer cleanly instead of failing `submit()`.
+            if self.scheduler.has_pages_in_range(p_safe, old_limit) {
+                let _ = self.publish()?;
+                self.scheduler
+                    .advance_to(super::observation::monotonic_ns())?;
+                let _ = self.service_store()?;
+                if self.scheduler.has_pages_in_range(p_safe, old_limit) {
+                    return Ok(ElasticShrinkOutcome::WaitingForStore);
+                }
+            }
+
             self.scheduler.quarantine_elastic_pages(p_safe)?;
         }
 
@@ -6243,6 +6496,7 @@ impl<'a> Worker<'a> {
         executor.set_elastic_kv_granules(target_k)?;
         self.elastic_cooldown_until_ns =
             super::observation::monotonic_ns().saturating_add(ELASTIC_SHRINK_COOLDOWN_NS);
+        self.sync_elastic_growable_limit(executor);
         Ok(if parked_any {
             ElasticShrinkOutcome::ShrunkAndParked
         } else {
@@ -7117,7 +7371,7 @@ fn prepare_device_kv_for_planned_admission<'m>(
     let target_device = demand
         .tail_pages
         .saturating_add(demand.promotable_host_pages)
-        .min(scheduler.device_page_capacity() as usize);
+        .min(scheduler.effective_device_page_capacity() as usize);
     let demote_need = target_device.saturating_sub(scheduler.free_device_page_count());
     if demote_need > 0
         && let Some(batch) =

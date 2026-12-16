@@ -154,6 +154,10 @@ pub struct Snapshot {
     pub cached_pages: u64,
     /// KV pages reusable after completed GPU fences.
     pub free_pages: u64,
+    /// Mapped elastic GPU-VRAM KV pages currently active in `[B .. active_kv_limit)`.
+    pub elastic_active_kv_pages: u64,
+    /// Unmapped elastic GPU-VRAM KV pages currently quarantined in `[active_kv_limit .. B + E)`.
+    pub elastic_quarantined_kv_pages: u64,
     /// Pages in the per-rank KV pool.
     pub total_pages: u64,
     /// Logical history tokens per KV page.
@@ -316,6 +320,8 @@ pub(super) struct Metrics {
     free_pages: AtomicU64,
     free_device_pages: AtomicU64,
     free_host_pages: AtomicU64,
+    elastic_active_kv_pages: AtomicU64,
+    elastic_quarantined_kv_pages: AtomicU64,
     device_pages_demoted: AtomicU64,
     device_pages_promoted: AtomicU64,
     free_snapshots: AtomicU64,
@@ -484,6 +490,10 @@ impl Metrics {
             reused_tokens: self.reused_tokens.load(Ordering::Relaxed),
             cached_pages: self.cached_pages.load(Ordering::Relaxed),
             free_pages: self.free_pages.load(Ordering::Relaxed),
+            elastic_active_kv_pages: self.elastic_active_kv_pages.load(Ordering::Relaxed),
+            elastic_quarantined_kv_pages: self
+                .elastic_quarantined_kv_pages
+                .load(Ordering::Relaxed),
             total_pages: self.total_pages,
             page_tokens: self.page_tokens,
             host_hits: self.host_hits.load(Ordering::Relaxed),
@@ -632,6 +642,14 @@ impl Metrics {
             (&self.free_pages, stats.free_pages as u64),
             (&self.free_device_pages, stats.free_device_pages as u64),
             (&self.free_host_pages, stats.free_host_pages as u64),
+            (
+                &self.elastic_active_kv_pages,
+                stats.elastic_active_pages as u64,
+            ),
+            (
+                &self.elastic_quarantined_kv_pages,
+                stats.elastic_quarantined_pages as u64,
+            ),
             (&self.device_pages_demoted, stats.device_pages_demoted),
             (&self.device_pages_promoted, stats.device_pages_promoted),
             (&self.free_snapshots, stats.free_snapshots as u64),
@@ -1519,6 +1537,16 @@ impl Metrics {
                 &self.free_host_pages,
             ),
             (
+                "elastic_active_kv_pages",
+                "Elastic GPU-VRAM KV pages currently mapped from scratch into [B..active_kv_limit).",
+                &self.elastic_active_kv_pages,
+            ),
+            (
+                "elastic_quarantined_kv_pages",
+                "Elastic GPU-VRAM KV pages currently parked in scratch VA and quarantined from KV allocation.",
+                &self.elastic_quarantined_kv_pages,
+            ),
+            (
                 "snapshot_capacity",
                 "Prepared snapshot slot capacity.",
                 &self.snapshot_capacity,
@@ -2086,6 +2114,8 @@ mod tests {
             free_pages: 10,
             free_device_pages: 4,
             free_host_pages: 6,
+            elastic_active_pages: 3,
+            elastic_quarantined_pages: 5,
             device_pages_demoted: 12,
             device_pages_promoted: 8,
             cached_pages: 3,
@@ -2097,7 +2127,14 @@ mod tests {
         assert_eq!(json["verification_drafts"], 5);
         assert_eq!(json["verification_rounds"], 2);
         assert_eq!(json["free_pages"], 10);
+        assert_eq!(json["elastic_active_kv_pages"], 3);
+        assert_eq!(json["elastic_quarantined_kv_pages"], 5);
         assert_eq!(json["learned_drafter"], true);
+        let text = metrics.render();
+        assert!(text.contains("flare_elastic_active_kv_pages 3"));
+        assert!(text.contains("flare_elastic_quarantined_kv_pages 5"));
+        assert!(text.contains("flare_total_kv_pages 100"));
+        assert!(text.contains("flare_total_kv_tokens 12800"));
         assert_eq!(serde_json::from_value::<Snapshot>(json).unwrap(), snapshot);
         assert_eq!(
             serde_json::from_str::<Snapshot>(r#"{"generated_tokens":5}"#).unwrap(),

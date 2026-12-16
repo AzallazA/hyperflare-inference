@@ -5144,7 +5144,13 @@ fn elastic_quarantine_compaction_host_demotion_range_eviction_and_preemption() {
     assert_eq!(s.elastic_active_limit(), 4);
     assert_eq!(s.quarantined_elastic_page_count(), 6);
     assert_eq!(s.free_page_count(), 10); // [0..4) + [10..16)
-    assert_eq!(s.stats().free_pages, 16); // includes quarantined for accurate idle utilization
+    assert_eq!(s.effective_device_page_capacity(), 4);
+    let st = s.stats();
+    assert_eq!(st.free_pages, 10); // mapped free pages only
+    assert_eq!(st.free_device_pages, 4);
+    assert_eq!(st.free_host_pages, 6);
+    assert_eq!(st.elastic_active_pages, 0);
+    assert_eq!(st.elastic_quarantined_pages, 6);
 
     let publish = |s: &mut RequestScheduler, mut request: RequestSpec, fence_base: u64| {
         request.growable_output = false;
@@ -5238,7 +5244,7 @@ fn elastic_quarantine_compaction_host_demotion_range_eviction_and_preemption() {
         .expect("elastic checkpoint in [7..10) should demote to host VMM");
     assert_eq!(demote.pairs.len(), 2);
     assert!(demote.pairs.iter().all(|&(src, dst)| src.0 >= 7 && dst.0 >= 10));
-    assert_eq!(s.commit_device_demotion_batch(demote).unwrap(), 2);
+    assert_eq!(s.commit_elastic_compaction(demote).unwrap(), 2);
     assert!(!s.has_pages_in_range(7, 10));
     assert_eq!(s.quarantine_elastic_pages(7).unwrap(), 3);
     assert_eq!(s.elastic_active_limit(), 7);
@@ -5268,7 +5274,7 @@ fn elastic_quarantine_compaction_host_demotion_range_eviction_and_preemption() {
     s.commit(&init1, Fence(40)).unwrap();
     s.complete(Fence(40), &state_records(&s, &init1, 40), Default::default())
         .unwrap();
-    // Prefill h1 so its prompt pages move into private_pages.
+    // Prefill h1 (and complete any prompt snapshot) so h1 enters Decode with private_pages in [4..10).
     let pf1 = s.plan().unwrap();
     s.commit(&pf1, Fence(41)).unwrap();
     for out in s
@@ -5277,6 +5283,13 @@ fn elastic_quarantine_compaction_host_demotion_range_eviction_and_preemption() {
     {
         s.published_output(out.request, Fence(41)).unwrap();
     }
+    if s.request(h1).unwrap().phase == RequestPhase::Snapshot {
+        let snap1 = s.plan().unwrap();
+        s.commit(&snap1, Fence(42)).unwrap();
+        s.complete(Fence(42), &state_records(&s, &snap1, 42), Default::default())
+            .unwrap();
+    }
+    assert_eq!(s.request(h1).unwrap().phase, RequestPhase::Decode);
     assert!(s.has_pages_in_range(4, 10));
 
     // Free base pages [0, 1] by evicting ckpt_base, then run in-VRAM compaction into < 4!
@@ -5293,7 +5306,180 @@ fn elastic_quarantine_compaction_host_demotion_range_eviction_and_preemption() {
     assert!(s.has_pages_in_range(4, 10));
     assert_eq!(s.newest_request_touching_range(4, 10, &[]), Some(h1));
     s.cancel(h1).unwrap();
+    s.evict_pages_at_or_above(4, 10).unwrap();
     assert!(!s.has_pages_in_range(4, 10));
     assert_eq!(s.quarantine_elastic_pages(4).unwrap(), 6);
     assert_eq!(s.elastic_active_limit(), 4);
+}
+
+#[test]
+fn b1_b2_h5_elastic_host_tier_grow_before_evict_live_host_demotion_and_phase_filter() {
+    use std::collections::HashSet;
+
+    // 12 total pages: [0..4) base VRAM, [4..8) elastic VRAM, [8..12) Host VMM.
+    let mut s = scheduler(4, 12, 8);
+    s.set_device_pages(8);
+    s.configure_elastic_pages(4, 8).unwrap();
+    assert_eq!(s.device_page_capacity(), 8);
+    assert_eq!(s.effective_device_page_capacity(), 4);
+    assert_eq!(s.can_grow_elastic_pages(), 4);
+
+    // 1. Publish a 2-page warm checkpoint in base VRAM [0..2), leaving 2 base VRAM pages [2..4)
+    //    and 4 Host RAM pages [8..12) free.
+    let mut sp_warm = spec(128, 1);
+    sp_warm.prompt = vec![11; 128];
+    sp_warm.growable_output = false;
+    let h_warm = s.admit(sp_warm).unwrap();
+    let init = s.plan().unwrap();
+    s.commit(&init, Fence(1)).unwrap();
+    s.complete(Fence(1), &state_records(&s, &init, 1), Default::default())
+        .unwrap();
+    let pf = s.plan().unwrap();
+    s.commit(&pf, Fence(2)).unwrap();
+    for out in s
+        .complete(Fence(2), &records(h_warm, 2, 128, 1, 7, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap = s.plan().unwrap();
+    s.commit(&snap, Fence(3)).unwrap();
+    s.complete(Fence(3), &state_records(&s, &snap, 3), Default::default())
+        .unwrap();
+    let ckpt_warm = s.finish(h_warm).unwrap().unwrap();
+    assert_eq!(s.free_device_page_count(), 2);
+
+    // 2. [B1+B2] Admit a fresh 3-page request while elastic can grow (can_grow_elastic_pages == 4)
+    //    and Host RAM has 4 free pages: ensure_resources MUST return Capacity WITHOUT evicting
+    //    `ckpt_warm` and WITHOUT spilling into Host RAM [8..12)!
+    let mut sp_new = spec(128, 8); // 2 prompt + 1 output = 3 pages > 2 free device pages
+    sp_new.prompt = vec![22; 128];
+    sp_new.growable_output = true;
+    let err = s.admit(sp_new.clone()).unwrap_err();
+    assert!(matches!(
+        err,
+        crate::Error::Admission(crate::AdmissionError::Capacity(_))
+    ));
+    assert!(s.cache().checkpoint(ckpt_warm).is_ok());
+    assert_eq!(s.stats().snapshot_evictions, 0);
+    assert_eq!(s.stats().free_host_pages, 4);
+
+    // 3. Admit a 2-page growable decoder into remaining base VRAM [2..4), prefill it to Decode.
+    let mut sp_dec = spec(64, 128); // 1 prompt + 1 output = 2 pages -> takes [2, 3]; execution_limit=192 > 128
+    sp_dec.prompt = vec![33; 64];
+    sp_dec.growable_output = true;
+    let h_dec = s.admit(sp_dec).unwrap();
+    let init_d = s.plan().unwrap();
+    s.commit(&init_d, Fence(10)).unwrap();
+    s.complete(Fence(10), &state_records(&s, &init_d, 10), Default::default())
+        .unwrap();
+    let pf_d = s.plan().unwrap();
+    s.commit(&pf_d, Fence(11)).unwrap();
+    for out in s
+        .complete(Fence(11), &records(h_dec, 11, 64, 1, 9, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(11)).unwrap();
+    }
+    if s.request(h_dec).unwrap().phase == RequestPhase::Snapshot {
+        let snap_d = s.plan().unwrap();
+        s.commit(&snap_d, Fence(12)).unwrap();
+        s.complete(Fence(12), &state_records(&s, &snap_d, 12), Default::default())
+            .unwrap();
+    }
+    assert_eq!(s.request(h_dec).unwrap().phase, RequestPhase::Decode);
+    // Base VRAM is now 0 free, Host RAM has 4 free, elastic [4..8) is quarantined & growable.
+    // `refill_reservations` during `complete` MUST NOT have evicted `ckpt_warm`, popped Host RAM,
+    // or preempted `h_dec`! And `decode_elastic_page_shortfall()` MUST report > 0 despite 4 free Host pages!
+    assert_eq!(s.free_device_page_count(), 0);
+    assert_eq!(s.stats().free_host_pages, 4);
+    assert_eq!(s.stats().snapshot_evictions, 0);
+    assert_eq!(s.stats().preemptions, 0);
+    assert!(s.cache().checkpoint(ckpt_warm).is_ok());
+    assert!(s.decode_elastic_page_shortfall() > 0);
+
+    // 4. Grow elastic KV [4..8) and refill reservations: decoder receives elastic GPU pages (< 8),
+    //    Host RAM remains untouched, and `sp_new` now admits cleanly into GPU VRAM!
+    assert_eq!(s.grow_elastic_pages(8).unwrap(), 4);
+    assert_eq!(s.effective_device_page_capacity(), 8);
+    assert_eq!(s.stats().elastic_active_pages, 4);
+    assert_eq!(s.stats().elastic_quarantined_pages, 0);
+    s.refill_elastic_reservations().unwrap();
+    assert_eq!(s.stats().free_host_pages, 4);
+    assert_eq!(s.stats().snapshot_evictions, 0);
+
+    // Admit another live request using elastic pages [4..8) with a partial tail page (96 tokens =
+    // 1 full checkpoint page + 1 partial private page) so BOTH `checkpoint_plans` AND un-checkpointed
+    // `live_private_plans` occupy `[4..8)` after prompt snapshot + transition to Decode!
+    let mut sp_el = spec(96, 128);
+    sp_el.prompt = vec![44; 96];
+    sp_el.growable_output = true;
+    let h_el = s.admit(sp_el).unwrap();
+    let init_e = s.plan().unwrap();
+    s.commit(&init_e, Fence(20)).unwrap();
+    s.complete(Fence(20), &state_records(&s, &init_e, 20), Default::default())
+        .unwrap();
+    let pf_e = s.plan().unwrap();
+    s.commit(&pf_e, Fence(21)).unwrap();
+    for out in s
+        .complete(Fence(21), &records(h_el, 21, 96, 1, 9, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(21)).unwrap();
+    }
+    if s.request(h_el).unwrap().phase == RequestPhase::Snapshot {
+        let snap_e = s.plan().unwrap();
+        s.commit(&snap_e, Fence(22)).unwrap();
+        s.complete(Fence(22), &state_records(&s, &snap_e, 22), Default::default())
+            .unwrap();
+    }
+    assert_eq!(s.request(h_el).unwrap().phase, RequestPhase::Decode);
+    assert!(s.has_pages_in_range(4, 8));
+
+    // 5. [B1 Step (b)] Live request `private_pages` and `reserved_pages` in `[4..8)` MUST demote
+    //    to Host VMM `[8..12)` cleanly via `begin_elastic_demotion_to_host` + `commit_elastic_compaction`
+    //    WITHOUT preempting `h_el` or `h_dec`!
+    let empty_exports = HashSet::new();
+    let demote = s
+        .begin_elastic_demotion_to_host(4, 8, &empty_exports)
+        .unwrap()
+        .expect("live private/reserved pages in [4..8) must demote to Host VMM");
+    assert!(!demote.live_private_plans.is_empty());
+    assert!(demote.pairs.iter().all(|&(src, dst)| (4..8).contains(&src.0) && dst.0 >= 8));
+    s.commit_elastic_compaction(demote).unwrap();
+    assert!(!s.has_pages_in_range(4, 8));
+    assert_eq!(s.stats().preemptions, 0);
+    assert_eq!(s.quarantine_elastic_pages(4).unwrap(), 4);
+
+    // 6. [H5] Phase filter on `newest_request_touching_range`: grow [4..8), cancel prior decoders
+    //    so only `h_fin` is active, admit `h_fin` spanning into `[4..8)`, verify `Prefill` IS
+    //    eligible, then transition `h_fin` to `Snapshot`/`Finishing` and assert it is skipped!
+    s.cancel(h_dec).unwrap();
+    s.cancel(h_el).unwrap();
+    assert_eq!(s.grow_elastic_pages(8).unwrap(), 4);
+    let mut sp_fin = spec(256, 1); // 4 prompt + 1 output = 5 pages -> spans base [2,3] + elastic [4,5,6]
+    sp_fin.prompt = vec![55; 256];
+    sp_fin.growable_output = false;
+    let h_fin = s.admit(sp_fin).unwrap();
+    let init_f = s.plan().unwrap();
+    s.commit(&init_f, Fence(30)).unwrap();
+    s.complete(Fence(30), &state_records(&s, &init_f, 30), Default::default())
+        .unwrap();
+    // In pre-terminal `Prefill` phase, h_fin IS eligible as a victim.
+    assert_eq!(s.request(h_fin).unwrap().phase, RequestPhase::Prefill);
+    assert_eq!(s.newest_request_touching_range(4, 8, &[]), Some(h_fin));
+    // Complete prefill hitting max_new_tokens=1 -> enters Snapshot or Finishing phase.
+    let pf_f = s.plan().unwrap();
+    s.commit(&pf_f, Fence(31)).unwrap();
+    for out in s
+        .complete(Fence(31), &records(h_fin, 31, 256, 1, 9, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(31)).unwrap();
+    }
+    let phase = s.request(h_fin).unwrap().phase;
+    assert!(matches!(phase, RequestPhase::Snapshot | RequestPhase::Finishing));
+    assert!(s.has_pages_in_range(4, 8));
+    // Must NEVER select Snapshot/Finishing!
+    assert_eq!(s.newest_request_touching_range(4, 8, &[]), None);
 }

@@ -18784,3 +18784,205 @@ async fn http_sampling_clamps_record_only_after_admission_and_once_per_request()
         assert_eq!(clamp_counts(&state), vec![1, 0, 1, 0, 0, 0, 0], "path={path}");
     }
 }
+
+#[test]
+fn b2_b4_h5_worker_elastic_grow_cap_diffusion_gate_and_finishing_wait_nonfatal() {
+    use crate::execution::{ElasticKvConfig, ElasticVmmControl};
+
+    struct MockElastic {
+        cfg: ElasticKvConfig,
+        cur: std::sync::atomic::AtomicUsize,
+    }
+    impl ElasticVmmControl for MockElastic {
+        fn config(&self) -> &ElasticKvConfig {
+            &self.cfg
+        }
+        fn current_kv_granules(&self) -> usize {
+            self.cur.load(Ordering::Acquire)
+        }
+        fn set_kv_granules(&self, target_k: usize) -> Result<bool> {
+            let prev = self.cur.swap(target_k, Ordering::AcqRel);
+            Ok(prev != target_k)
+        }
+    }
+
+    struct ElasticStubExecutor {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        outstanding: usize,
+        elastic: Arc<MockElastic>,
+    }
+    impl RuntimeExecutor for ElasticStubExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+            true
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.next_fence))
+        }
+        fn submit_step(
+            &mut self,
+            _graph: usize,
+            _uploads: &[crate::execution::Upload<'_>],
+            _empty: bool,
+            _feedback: bool,
+        ) -> Result<Option<Fence>> {
+            let fence = Fence(self.next_fence);
+            self.next_fence += 1;
+            Ok(Some(fence))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.outstanding
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+        fn elastic_kv_granules(&self) -> usize {
+            self.elastic.current_kv_granules()
+        }
+        fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+            self.elastic.set_kv_granules(target_k)
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.prepared_sequence_tokens = 1024;
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let n_graphs = manifest.graphs.len();
+    // Base B = 6 pages, Elastic E = 10 pages (k = 0..=10, 1 page per granule).
+    // Give Prefill graphs max_k = 6 (so small prefills allow decoders to grow to k = 6 instead
+    // of blanket blocking at 0!), and a synthetic diffusion graph at index `diff_idx` max_k = 0.
+    let diff_idx = n_graphs;
+    manifest.graphs.push(crate::execution::GraphDescriptor {
+        confidence_width: 0,
+        draft_tokens: 0,
+        name: "diffusion_denoise".into(),
+        kind: GraphKind::DiffusionDenoise,
+        sampling_mode: SamplingMode::General,
+        handle: diff_idx,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        estimated_duration_ns: 0,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+        output_bindings: Vec::new(),
+    });
+    let mut graph_max_k = Vec::with_capacity(manifest.graphs.len());
+    for g in &manifest.graphs {
+        let max_k = match g.kind {
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Mixed => 6,
+            GraphKind::DiffusionDenoise => 0,
+            _ => 10,
+        };
+        graph_max_k.push(max_k);
+    }
+    let elastic = Arc::new(MockElastic {
+        cfg: ElasticKvConfig {
+            base_device_pages: 6,
+            elastic_pages: 10,
+            max_granules: 10,
+            pages_at_granules: (0..=10).map(|k| 6 + k as u32).collect(),
+            safe_page_floor_from: (0..=10).map(|k| 6 + k as u32).collect(),
+            graph_max_kv_granules: graph_max_k,
+        },
+        cur: std::sync::atomic::AtomicUsize::new(0),
+    });
+    manifest.elastic_vmm = Some(crate::execution::ElasticVmmHandle(elastic.clone()));
+    let mut executor = ElasticStubExecutor {
+        manifest,
+        next_fence: 1,
+        outstanding: 0,
+        elastic: elastic.clone(),
+    };
+
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.set_device_pages(16);
+    worker.scheduler.configure_elastic_pages(6, 16).unwrap();
+
+    // [B2] With an active Prefill request whose graph allows k <= 6, `elastic_grow_cap_k` MUST
+    //      return 6 (NOT 0!) so concurrent decoders can grow up to k = 6 without starving!
+    let (inc_pf, _gen_pf) = fixture.incoming(vec![1; 64], 4);
+    worker.pending.push_back(inc_pf);
+    assert_eq!(worker.elastic_grow_cap_k(&executor), 6);
+
+    // [B4] Grow to k = 6, then verify `ensure_elastic_ready_for_graph` for the diffusion graph
+    //      (`max_k = 0`) cleanly shrinks k = 6 -> 0 and returns `Ready`!
+    executor.set_elastic_kv_granules(6).unwrap();
+    worker.scheduler.grow_elastic_pages(12).unwrap();
+    let gate = worker
+        .ensure_elastic_ready_for_graph(&mut executor, diff_idx, &[])
+        .unwrap();
+    assert_eq!(gate, ElasticSubmitGate::Ready);
+    assert_eq!(executor.elastic_kv_granules(), 0);
+    assert_eq!(worker.scheduler.elastic_active_limit(), 6);
+
+    // [H5] Re-grow to k = 10 (limit 16), admit a request holding elastic pages >= 6, transition
+    //      it into `Snapshot` (terminal, non-evictable until published/finished), and assert
+    //      `ensure_elastic_ready_for_graph` returns `DeferNoProgress` (non-fatal `WaitingForStore`)
+    //      instead of crashing `submit()`!
+    worker.pending.clear();
+    executor.set_elastic_kv_granules(10).unwrap();
+    worker.scheduler.grow_elastic_pages(16).unwrap();
+    // Fill base [0..6) with a pinned request so the next request lands in elastic [6..16).
+    let page_tokens = fixture.config.contract.cache.page_tokens;
+    let (inc_base, _gen_base) = fixture.incoming(vec![2; 5 * page_tokens], 4); // 5 prompt + 1 output = 6 pages
+    worker.pending.push_back(inc_base);
+    worker.admit_waiting::<ElasticStubExecutor>(None).unwrap();
+    let (inc_fin, _gen_fin) = fixture.incoming(vec![3; page_tokens], 1); // lands in elastic >= 6
+    worker.pending.push_back(inc_fin);
+    worker.admit_waiting::<ElasticStubExecutor>(None).unwrap();
+    let h_fin = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|a| a.request)
+        .max_by_key(|h| h.slot)
+        .unwrap();
+    // Step through Init + Prefills until `h_fin` reaches terminal `Snapshot`/`Finishing` with pages >= 6.
+    for _ in 0..8 {
+        if matches!(
+            worker.scheduler.request(h_fin).unwrap().phase,
+            RequestPhase::Snapshot | RequestPhase::Finishing
+        ) {
+            break;
+        }
+        let step = worker.plan().unwrap().0.expect("step to advance h_fin");
+        let f = executor.next_fence().unwrap();
+        worker.reserve_and_pack(&step, f).unwrap();
+        executor.next_fence += 1;
+        let sampled = step.kind.is_text_forward().then_some(7);
+        let frame = completion(&worker, &step, f.0, sampled);
+        worker.complete(step.kind, frame).unwrap();
+    }
+    // Confirm h_fin is in Snapshot/Finishing and still holds pages >= 6.
+    assert!(matches!(
+        worker.scheduler.request(h_fin).unwrap().phase,
+        RequestPhase::Snapshot | RequestPhase::Finishing
+    ));
+    assert!(worker.scheduler.has_pages_in_range(6, 16));
+    // Now shrink to diff_idx (max_k = 0 -> p_safe = 6): MUST return DeferNoProgress (non-fatal)!
+    let gate_fin = worker
+        .ensure_elastic_ready_for_graph(&mut executor, diff_idx, &[])
+        .unwrap();
+    assert_eq!(gate_fin, ElasticSubmitGate::DeferNoProgress);
+}

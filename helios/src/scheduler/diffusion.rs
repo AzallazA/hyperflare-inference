@@ -800,6 +800,7 @@ impl RequestScheduler {
             elastic_base_pages: 0,
             elastic_end_pages: 0,
             active_kv_limit: 0,
+            elastic_growable_limit: 0,
             quarantined_elastic_pages: BTreeSet::new(),
             free_snapshots: BTreeSet::new(),
             snapshot_pages: Vec::new(),

@@ -3842,25 +3842,33 @@ impl NativeModel {
             } else {
                 None
             };
+        // Agree on the cluster-wide minimum permanent base device pages BEFORE constructing any
+        // per-host elastic KV plan so asymmetric startup VRAM across hosts never fails `clamp_min`.
+        let agreed_base_device_pages = if elastic_scratch_plans.is_some() {
+            agree.device_pages(base_device_pages)?
+        } else {
+            base_device_pages
+        };
         let mut local_elastic_pages = 0u64;
-        let mut local_elastic_agreement: Option<super::ElasticClusterAgreement> = None;
+        let mut rank_geoms: Vec<CacheGeometry> = Vec::new();
+        let mut rank_pins: Vec<Vec<bool>> = Vec::new();
         if let Some(scratch_plans) = elastic_scratch_plans.as_ref() {
             let logical_page_tokens = contract.cache.page_tokens as u64;
             let has_host_tier = host_kv_plan.host_pages > 0;
             let mut min_elastic = u64::MAX;
-            let mut rank_geoms = Vec::with_capacity(cores.len());
-            let mut rank_pins = Vec::with_capacity(cores.len());
+            rank_geoms = Vec::with_capacity(cores.len());
+            rank_pins = Vec::with_capacity(cores.len());
             for (core, scratch_plan) in cores.iter().zip(scratch_plans) {
                 let geom = cache_geometry(
                     core,
                     logical_page_tokens,
                     local_rows,
-                    base_device_pages.max(1),
+                    agreed_base_device_pages.max(1),
                     codec_layout,
                 )?;
                 let pins = super::cache_memory::pinned_kv_planes(core, &geom)?;
                 let rank_max = super::elastic_vmm::max_elastic_pages_for_budget(
-                    base_device_pages,
+                    agreed_base_device_pages,
                     max_total_pages,
                     has_host_tier,
                     &geom.planes,
@@ -3876,33 +3884,8 @@ impl NativeModel {
             } else {
                 min_elastic
             };
-            let local_host_pages = host_kv_plan
-                .host_pages
-                .min(max_total_pages.saturating_sub(base_device_pages + local_elastic_pages));
-            let mut clamped: Option<super::ElasticClusterAgreement> = None;
-            for ((geom, pins), scratch_plan) in
-                rank_geoms.iter().zip(&rank_pins).zip(scratch_plans)
-            {
-                let plan = super::elastic_vmm::build_elastic_kv_plan(
-                    base_device_pages,
-                    local_elastic_pages,
-                    local_host_pages,
-                    &geom.planes,
-                    pins,
-                    scratch_plan,
-                )?;
-                let rank_agree = super::ElasticClusterAgreement::from_plan(&plan);
-                clamped = Some(match clamped {
-                    None => rank_agree,
-                    Some(prev) => prev.clamp_min(&rank_agree)?,
-                });
-            }
-            if let Some(agreed) = clamped {
-                local_elastic_pages = u64::from(agreed.elastic_pages);
-                local_elastic_agreement = Some(agreed);
-            }
         }
-        let local_device_with_elastic = base_device_pages + local_elastic_pages;
+        let local_device_with_elastic = agreed_base_device_pages + local_elastic_pages;
         let local_host_pages = host_kv_plan
             .host_pages
             .min(max_total_pages.saturating_sub(local_device_with_elastic));
@@ -3912,32 +3895,64 @@ impl NativeModel {
         // dedicated backing; the alias layout below rejects rows the agreed pages cannot back.
         let (rows, pages) = agree.caches((local_rows, local_pages))?;
         let local_device_pages = local_device_with_elastic.min(pages);
-        let cluster_device_pages = agree.device_pages(local_device_pages)?.min(pages);
+        let raw_cluster_device_pages = agree.device_pages(local_device_pages)?.min(pages);
         let agreed_elastic: Option<super::ElasticClusterAgreement> =
-            if let Some(local_agree) = local_elastic_agreement.as_ref() {
-                let mut cluster_agree = agree.elastic_kv(local_agree)?;
-                // Clamp elastic pages if cluster capacity agreement shrank total pages below B + E.
-                let max_elastic = cluster_device_pages.saturating_sub(base_device_pages) as u32;
-                if cluster_agree.elastic_pages > max_elastic {
-                    cluster_agree.elastic_pages = max_elastic;
-                    let limit = cluster_agree.base_device_pages.saturating_add(max_elastic);
-                    for p in &mut cluster_agree.pages_at_granules {
-                        *p = (*p).min(limit);
-                    }
-                    for s in &mut cluster_agree.safe_page_floor_from {
-                        *s = (*s).min(limit);
-                    }
+            if let Some(scratch_plans) = elastic_scratch_plans.as_ref() {
+                let final_base = agreed_base_device_pages.min(raw_cluster_device_pages);
+                let max_elastic_for_cluster = raw_cluster_device_pages.saturating_sub(final_base);
+                let final_host_pages = pages.saturating_sub(raw_cluster_device_pages);
+                let mut local_clamped: Option<super::ElasticClusterAgreement> = None;
+                for ((geom, pins), scratch_plan) in
+                    rank_geoms.iter().zip(&rank_pins).zip(scratch_plans)
+                {
+                    let rank_max = super::elastic_vmm::max_elastic_pages_for_budget(
+                        final_base,
+                        final_base.saturating_add(max_elastic_for_cluster),
+                        final_host_pages > 0,
+                        &geom.planes,
+                        pins,
+                        scratch_plan.slots.len() as u64,
+                    );
+                    let rank_elastic = local_elastic_pages
+                        .min(max_elastic_for_cluster)
+                        .min(rank_max);
+                    let plan = super::elastic_vmm::build_elastic_kv_plan(
+                        final_base,
+                        rank_elastic,
+                        final_host_pages,
+                        &geom.planes,
+                        pins,
+                        scratch_plan,
+                    )?;
+                    let rank_agree = super::ElasticClusterAgreement::from_plan(&plan);
+                    local_clamped = Some(match local_clamped {
+                        None => rank_agree,
+                        Some(prev) => prev.clamp_min(&rank_agree)?,
+                    });
                 }
-                (cluster_agree.elastic_pages > 0 && cluster_agree.max_granules > 0)
-                    .then_some(cluster_agree)
+                if let Some(local_agree) = local_clamped.as_ref() {
+                    let mut cluster_agree = agree.elastic_kv(local_agree)?;
+                    let max_elastic =
+                        raw_cluster_device_pages.saturating_sub(u64::from(cluster_agree.base_device_pages)) as u32;
+                    cluster_agree.clamp_elastic_pages(max_elastic);
+                    (cluster_agree.elastic_pages > 0 && cluster_agree.max_granules > 0)
+                        .then_some(cluster_agree)
+                } else {
+                    None
+                }
             } else {
                 None
             };
         let elastic_pages = agreed_elastic
             .as_ref()
             .map_or(0u64, |a| u64::from(a.elastic_pages));
+        let cluster_device_pages = if let Some(agreed) = agreed_elastic.as_ref() {
+            u64::from(agreed.base_device_pages) + u64::from(agreed.elastic_pages)
+        } else {
+            raw_cluster_device_pages
+        };
         let effective_base_device_pages = if elastic_pages > 0 {
-            base_device_pages.min(cluster_device_pages.saturating_sub(elastic_pages))
+            u64::from(agreed_elastic.as_ref().unwrap().base_device_pages)
         } else {
             local_device_pages
         };

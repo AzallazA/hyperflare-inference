@@ -35,8 +35,14 @@ use crate::{
 /// CUDA VMM granule size used for all elastic scratch-to-KV handles (2 MiB).
 pub const VMM_GRANULE_BYTES: u64 = 2 << 20;
 
-/// Conservative tail safety slack added to scanned kernel/copy/memset pointer offsets (4 MiB = 2g).
+/// Conservative tail safety slack added to scanned kernel/copy/memset pointer offsets on
+/// decode/speculative/lifecycle graphs (4 MiB = 2g).
 pub const DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES: u64 = 4 << 20;
+
+/// Conservative tail safety slack floor for fallback prefill/vision/mixed/diffusion graphs whose
+/// exported `high_water_granules` is full-allocation or absent (32 MiB = 16g), protecting against
+/// large intermediate tensors beyond the highest scanned base VA.
+pub const PREFILL_VISION_FALLBACK_SLACK_BYTES: u64 = 32 << 20;
 
 /// Default lazy-grow quantum (16 granules = 32 MiB) to amortize VMM remaps during decode growth.
 pub const ELASTIC_GROW_QUANTUM_GRANULES: usize = 16;
@@ -227,10 +233,15 @@ impl GraphWatermarkScanner {
             let end_byte = (reloc.target.offset as u64).saturating_add(1);
             self.record_name_end(&reloc.target.allocation, end_byte);
         }
-        // Scan 8-byte aligned inline little-endian u64 words inside kernel argument / attribute blobs.
-        for chunk in blob.data.chunks_exact(8) {
-            let value = u64::from_le_bytes(chunk.try_into().unwrap());
-            self.record_inline_va(value);
+        // Scan 4-byte aligned 8-byte inline little-endian u64 windows inside kernel argument /
+        // attribute blobs so device pointers packed after an odd number of i32/f32 args are never
+        // missed.
+        if blob.data.len() >= 8 {
+            for offset in (0..=blob.data.len() - 8).step_by(4) {
+                let value =
+                    u64::from_le_bytes(blob.data[offset..offset + 8].try_into().unwrap());
+                self.record_inline_va(value);
+            }
         }
     }
 
@@ -454,6 +465,11 @@ pub(crate) fn plan_elastic_scratch(
         };
         let mod_globals = graph_module_global_allocations(core, graph);
         let scanned = scanned_by_graph.get(&eg.name);
+        let effective_slack = if is_static_floor_graph_kind(&eg.kind) {
+            slack_bytes
+        } else {
+            slack_bytes.max(PREFILL_VISION_FALLBACK_SLACK_BYTES)
+        };
         let row: Vec<u64> = eligible
             .iter()
             .map(|alloc| {
@@ -462,7 +478,7 @@ pub(crate) fn plan_elastic_scratch(
                     scanned,
                     &mod_globals,
                     alloc,
-                    slack_bytes,
+                    effective_slack,
                 )
             })
             .collect();
@@ -944,6 +960,51 @@ impl ElasticClusterAgreement {
             safe_page_floor_from,
             graph_max_kv_granules,
         })
+    }
+
+    /// Clamp elastic pages down to at most `max_elastic_pages`, cleanly truncating
+    /// `max_granules`, `pages_at_granules`, `safe_page_floor_from`, and `graph_max_kv_granules`
+    /// to the first granule count `new_max_k` reaching the highest backed page count
+    /// `<= base_device_pages + max_elastic_pages` so `max_granules <= plan.bindings.len()` always
+    /// holds when per-rank plans are materialized.
+    pub fn clamp_elastic_pages(&mut self, max_elastic_pages: u32) {
+        if self.elastic_pages <= max_elastic_pages {
+            return;
+        }
+        let limit = self.base_device_pages.saturating_add(max_elastic_pages);
+        let target_pages = self
+            .pages_at_granules
+            .iter()
+            .copied()
+            .filter(|&p| p <= limit)
+            .max()
+            .unwrap_or(self.base_device_pages);
+        let new_max_k = self
+            .pages_at_granules
+            .iter()
+            .position(|&p| p >= target_pages)
+            .unwrap_or(0)
+            .min(self.max_granules);
+        self.max_granules = new_max_k;
+        self.pages_at_granules.truncate(new_max_k + 1);
+        self.safe_page_floor_from.truncate(new_max_k + 1);
+        for (p, s) in self
+            .pages_at_granules
+            .iter_mut()
+            .zip(self.safe_page_floor_from.iter_mut())
+        {
+            *p = (*p).min(target_pages);
+            *s = (*s).min(*p);
+        }
+        for g in &mut self.graph_max_kv_granules {
+            *g = (*g).min(new_max_k);
+        }
+        self.elastic_pages = self
+            .pages_at_granules
+            .last()
+            .copied()
+            .unwrap_or(self.base_device_pages)
+            .saturating_sub(self.base_device_pages);
     }
 
     pub fn into_config(self) -> ElasticKvConfig {
@@ -1569,6 +1630,13 @@ impl super::NativeResources {
         if plan.bindings.is_empty() || agreed.elastic_pages == 0 {
             return Ok(());
         }
+        if agreed.max_granules > plan.bindings.len() {
+            return Err(invalid(format!(
+                "agreed elastic KV granules ({}) exceed local bindings ({})",
+                agreed.max_granules,
+                plan.bindings.len(),
+            )));
+        }
         let properties = AllocationProperties {
             kind: 1,
             handles: 0,
@@ -2029,10 +2097,10 @@ mod tests {
         assert_eq!(plan.slots.len(), 491);
 
         // Verify top-down ordering:
-        // 1. pool0 high->low above vision (570 down to 251 -> 320 granules, since 496 MiB + 4 MiB = 250g -> 251? Check: (496<<20 + 1 + 4<<20).div_ceil(2<<20) = 251!)
-        let vis_hwg = (496u64 * (1 << 20) + 1 + DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES)
+        // 1. pool0 high->low above vision (vision fallback uses 32 MiB slack -> 265g!)
+        let vis_hwg = (496u64 * (1 << 20) + 1 + PREFILL_VISION_FALLBACK_SLACK_BYTES)
             .div_ceil(VMM_GRANULE_BYTES);
-        assert_eq!(vis_hwg, 251);
+        assert_eq!(vis_hwg, 265);
         let above_vis = (571 - vis_hwg) as usize;
         for i in 0..above_vis {
             assert_eq!(plan.slots[i].alloc_name, "device-42");
@@ -2530,5 +2598,284 @@ mod tests {
         engine.destroy();
         assert!(engine.ops().live_handles.is_empty());
         assert!(engine.ops().mapped_vas.is_empty());
+    }
+
+    #[test]
+    fn m6_four_byte_aligned_va_scan_and_prefill_fallback_slack() {
+        let pool0_base = 0x10_0000_0000u64;
+        let pool0_granules = 256u64; // 512 MiB
+        let pool0 = device_alloc("device-42", pool0_base, pool0_granules);
+        let eligible = vec![EligibleScratch {
+            name: "device-42".into(),
+            address: pool0_base,
+            nbytes: pool0_granules * VMM_GRANULE_BYTES,
+            granules: pool0_granules,
+        }];
+
+        // Pack a 4-byte i32 followed immediately by a 64-bit pointer into `pool0` at offset
+        // 100 MiB (50g). Byte offset 4..12 is 4-byte aligned, NOT 8-byte aligned!
+        let mut blob_bytes = Vec::new();
+        blob_bytes.extend_from_slice(&42i32.to_le_bytes());
+        let inline_va = pool0_base + (100u64 << 20);
+        blob_bytes.extend_from_slice(&inline_va.to_le_bytes());
+        blob_bytes.extend_from_slice(&0u32.to_le_bytes());
+        let kernel = Node::Kernel {
+            function: 0,
+            grid: [1, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: vec![Blob {
+                data: blob_bytes,
+                relocations: Vec::new(),
+            }],
+            attributes: Vec::new(),
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+        };
+
+        let mut scanner = GraphWatermarkScanner::new(&eligible);
+        scanner.record_node(&kernel);
+        let scanned = scanner.finish();
+        assert_eq!(
+            scanned.get("device-42").copied(),
+            Some((100u64 << 20) + 1),
+            "4-byte-aligned 8-byte window must catch VA after odd i32 arg"
+        );
+
+        // Both decode and prefill have exported full-allocation HWG (fallback path).
+        // Decode uses `slack_bytes` (4 MiB -> ceil((100M+1+4M)/2M) = 53g);
+        // Prefill uses `max(slack_bytes, 32 MiB)` (32 MiB -> ceil((100M+1+32M)/2M) = 67g).
+        let decode_g = Graph {
+            name: "decode".into(),
+            flags: 0,
+            resource: "g_dec".into(),
+            node_count: 1,
+            edge_count: 0,
+            functions: Vec::new(),
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+            allocations: vec!["device-42".into()],
+            high_water_granules: vec![("device-42".into(), pool0_granules)],
+        };
+        let mut prefill_g = decode_g.clone();
+        prefill_g.name = "prefill256".into();
+
+        let core = Core {
+            resources: HashMap::new(),
+            architecture: [12, 0],
+            reservations: Vec::new(),
+            allocations: vec![pool0],
+            modules: Vec::new(),
+            functions: Vec::new(),
+            graphs: vec![decode_g, prefill_g],
+            execution: Some(wire::Execution {
+                graphs: vec![
+                    exec_graph("decode", "decode"),
+                    exec_graph("prefill256", "prefill"),
+                ],
+                ..Default::default()
+            }),
+            context: Context::default(),
+            events: Vec::new(),
+            external_extents: Vec::new(),
+            strided_initializers: Vec::new(),
+        };
+
+        let mut scanned_by_graph = HashMap::new();
+        scanned_by_graph.insert("decode".into(), scanned.clone());
+        scanned_by_graph.insert("prefill256".into(), scanned);
+
+        let plan = plan_elastic_scratch(
+            &core,
+            &eligible,
+            &scanned_by_graph,
+            DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES,
+        );
+        // Decode static floor: ceil((100 MiB + 1 + 4 MiB) / 2 MiB) = 53g.
+        assert_eq!(plan.static_granules["device-42"], 53);
+        assert_eq!(plan.slots.len(), (256 - 53) as usize);
+        // Decode can reclaim all 203g; prefill fallback slack (32 MiB) keeps 67g mapped -> max_k = 256 - 67 = 189.
+        assert_eq!(plan.graph_max_kv_granules[0], 203);
+        assert_eq!(plan.graph_max_kv_granules[1], 256 - 67);
+    }
+
+    #[test]
+    fn b3_cluster_agreement_asymmetric_base_and_clamped_bindings_invariant() {
+        let strides: [u64; 8] = [18_432, 4_352, 18_432, 4_352, 36_864, 8_704, 36_864, 8_704];
+        let planes: Vec<Plane> = strides
+            .iter()
+            .enumerate()
+            .map(|(i, &unit)| Plane {
+                name: format!("kv_plane_{i}"),
+                address: 0x20_0000_0000 + (i as u64) * 0x1000_0000,
+                unit_bytes: unit,
+            })
+            .collect();
+        let pinned = vec![false; 8];
+        let mk_scratch = |slot_count: usize| ElasticScratchPlan {
+            eligible: vec![EligibleScratch {
+                name: "device-42".into(),
+                address: 0x10_0000_0000,
+                nbytes: (slot_count as u64 + 88) * VMM_GRANULE_BYTES,
+                granules: slot_count as u64 + 88,
+            }],
+            static_granules: HashMap::from([("device-42".into(), 88)]),
+            slots: (0..slot_count)
+                .map(|i| {
+                    let g = (slot_count as u64 + 88 - 1) - i as u64;
+                    ElasticScratchSlot {
+                        alloc_name: "device-42".into(),
+                        alloc_base: 0x10_0000_0000,
+                        granule_index: g,
+                        scratch_va: 0x10_0000_0000 + g * VMM_GRANULE_BYTES,
+                    }
+                })
+                .collect(),
+            graph_max_kv_granules: vec![slot_count, slot_count / 2, 0],
+        };
+
+        // Asymmetric startup VRAM: host 0 has base=1600, host 1 has base=1200.
+        // Agreeing on cluster_base = min(1600, 1200) = 1200 BEFORE building local plans allows
+        // `clamp_min` to succeed cleanly even when scratch slot counts also differ (400 vs 320).
+        let agreed_base = 1600u64.min(1200u64);
+        for &host_pages in &[0u64, 1000u64] {
+            let s0 = mk_scratch(400);
+            let s1 = mk_scratch(320);
+            let e0 = max_elastic_pages_for_budget(
+                agreed_base,
+                agreed_base + 10_000,
+                host_pages > 0,
+                &planes,
+                &pinned,
+                s0.slots.len() as u64,
+            );
+            let e1 = max_elastic_pages_for_budget(
+                agreed_base,
+                agreed_base + 10_000,
+                host_pages > 0,
+                &planes,
+                &pinned,
+                s1.slots.len() as u64,
+            );
+            // Match `memory.rs`: agree on `raw_cluster_device_pages = min(B + e0, B + e1)` across
+            // hosts BEFORE materializing per-host plans for `agree.elastic_kv` so trailing Host-VMM
+            // boundary granules at `B + E` match across all hosts!
+            let cluster_elastic = e0.min(e1);
+            let p0 = build_elastic_kv_plan(
+                agreed_base,
+                cluster_elastic,
+                host_pages,
+                &planes,
+                &pinned,
+                &s0,
+            )
+            .unwrap();
+            let p1 = build_elastic_kv_plan(
+                agreed_base,
+                cluster_elastic,
+                host_pages,
+                &planes,
+                &pinned,
+                &s1,
+            )
+            .unwrap();
+            let a0 = ElasticClusterAgreement::from_plan(&p0);
+            let a1 = ElasticClusterAgreement::from_plan(&p1);
+            let cluster = a0.clamp_min(&a1).unwrap();
+            assert_eq!(cluster.base_device_pages, agreed_base as u32);
+            assert!(cluster.max_granules <= p0.bindings.len());
+            assert!(cluster.max_granules <= p1.bindings.len());
+
+            // Verify per-rank rebuild with the cluster-agreed elastic page count matches
+            // `cluster.max_granules <= rebuilt.bindings.len()` on BOTH hosts for both H == 0 and H > 0!
+            let agreed_rebuilt0 = build_elastic_kv_plan(
+                u64::from(cluster.base_device_pages),
+                u64::from(cluster.elastic_pages),
+                host_pages,
+                &planes,
+                &pinned,
+                &s0,
+            )
+            .unwrap();
+            let agreed_rebuilt1 = build_elastic_kv_plan(
+                u64::from(cluster.base_device_pages),
+                u64::from(cluster.elastic_pages),
+                host_pages,
+                &planes,
+                &pinned,
+                &s1,
+            )
+            .unwrap();
+            assert!(
+                cluster.max_granules <= agreed_rebuilt0.bindings.len(),
+                "host_pages={host_pages}: cluster.max_granules={} > agreed_rebuilt0.bindings={}",
+                cluster.max_granules,
+                agreed_rebuilt0.bindings.len()
+            );
+            assert!(
+                cluster.max_granules <= agreed_rebuilt1.bindings.len(),
+                "host_pages={host_pages}: cluster.max_granules={} > agreed_rebuilt1.bindings={}",
+                cluster.max_granules,
+                agreed_rebuilt1.bindings.len()
+            );
+
+            // Also verify `clamp_elastic_pages` truncation invariants directly AND when
+            // `max_elastic_for_cluster` caps elastic pages before `clamp_min` (matching `memory.rs`).
+            let cap_elastic = (cluster.elastic_pages / 2).max(1);
+            let mut clamped = cluster.clone();
+            clamped.clamp_elastic_pages(cap_elastic);
+            assert!(clamped.elastic_pages <= cap_elastic);
+            assert_eq!(clamped.pages_at_granules.len(), clamped.max_granules + 1);
+            assert_eq!(clamped.safe_page_floor_from.len(), clamped.max_granules + 1);
+            assert!(
+                clamped
+                    .graph_max_kv_granules
+                    .iter()
+                    .all(|&g| g <= clamped.max_granules)
+            );
+            for k in 1..=clamped.max_granules {
+                assert!(clamped.pages_at_granules[k] >= clamped.pages_at_granules[k - 1]);
+                assert!(clamped.safe_page_floor_from[k] >= clamped.safe_page_floor_from[k - 1]);
+                assert!(clamped.safe_page_floor_from[k] <= clamped.pages_at_granules[k]);
+            }
+            if host_pages == 0 {
+                let rebuilt0 = build_elastic_kv_plan(
+                    u64::from(clamped.base_device_pages),
+                    u64::from(clamped.elastic_pages),
+                    0,
+                    &planes,
+                    &pinned,
+                    &s0,
+                )
+                .unwrap();
+                assert!(clamped.max_granules <= rebuilt0.bindings.len());
+            } else {
+                // With H > 0, `memory.rs` caps `rank_elastic <= max_elastic_for_cluster` BEFORE
+                // `agree.elastic_kv` so trailing boundary granules at `B + cap_elastic` move to
+                // Host VMM consistently on every host.
+                let c0 = build_elastic_kv_plan(
+                    agreed_base,
+                    u64::from(cap_elastic),
+                    host_pages,
+                    &planes,
+                    &pinned,
+                    &s0,
+                )
+                .unwrap();
+                let c1 = build_elastic_kv_plan(
+                    agreed_base,
+                    u64::from(cap_elastic),
+                    host_pages,
+                    &planes,
+                    &pinned,
+                    &s1,
+                )
+                .unwrap();
+                let ca = ElasticClusterAgreement::from_plan(&c0)
+                    .clamp_min(&ElasticClusterAgreement::from_plan(&c1))
+                    .unwrap();
+                assert!(ca.max_granules <= c0.bindings.len());
+                assert!(ca.max_granules <= c1.bindings.len());
+            }
+        }
     }
 }
