@@ -1036,8 +1036,10 @@ class ScratchPool:
             if live_bytes:
                 self.materialize()
             else:
-                for address, size in self.unbacked:
-                    self.storage._unbacked_spans.discard((address, address + size))
+                unbacked_spans = getattr(self.storage, "_unbacked_spans", None)
+                if unbacked_spans is not None:
+                    for address, size in self.unbacked:
+                        unbacked_spans.discard((address, address + size))
                 self.unbacked.clear()
         self.pool = None
         torch.cuda.empty_cache()
@@ -1058,7 +1060,9 @@ class ScratchPool:
                 size = mappings[address].nbytes
                 self.storage.cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
                 self.unbacked.append((address, size))
-                self.storage._unbacked_spans.add((address, address + size))
+                unbacked_spans = getattr(self.storage, "_unbacked_spans", None)
+                if unbacked_spans is not None:
+                    unbacked_spans.add((address, address + size))
         except BaseException:
             self.materialize()
             raise
@@ -1083,7 +1087,9 @@ class ScratchPool:
                 mapping = mappings.get(address)
                 if address not in owned_segments or mapping is None or mapping.nbytes != size:
                     self.unbacked.pop()
-                    self.storage._unbacked_spans.discard((address, address + size))
+                    unbacked_spans = getattr(self.storage, "_unbacked_spans", None)
+                    if unbacked_spans is not None:
+                        unbacked_spans.discard((address, address + size))
                     continue
                 DeviceRegion(
                     self.storage.cuda,
@@ -1093,7 +1099,9 @@ class ScratchPool:
                     gpudirect=self.storage.gpudirect,
                 )
                 self.unbacked.pop()
-                self.storage._unbacked_spans.discard((address, address + size))
+                unbacked_spans = getattr(self.storage, "_unbacked_spans", None)
+                if unbacked_spans is not None:
+                    unbacked_spans.discard((address, address + size))
                 remapped = True
         finally:
             if remapped:
