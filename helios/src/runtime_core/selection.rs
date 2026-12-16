@@ -61,7 +61,7 @@ pub struct LoadOptions {
     /// cache pages via independent 1:1 CUDA VMM handles.
     pub elastic_scratch_vmm: bool,
     /// Optional tail safety slack (bytes) added to scanned `WireNode` pointer watermarks when
-    /// `--elastic-scratch-vmm` is enabled. Defaults to `DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES` (4 MiB).
+    /// `--elastic-scratch-vmm` is enabled. Defaults to `DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES` (48 MiB).
     pub elastic_scratch_slack_bytes: Option<u64>,
 }
 

@@ -458,7 +458,8 @@ impl DispatchRing {
                 // Capture `wake_seq` BEFORE re-polling `decision`/`drain` so any producer
                 // updating either field (then incrementing `wake_seq` with SeqCst) cannot be
                 // missed by MONITORX/MWAITX or UMONITOR/UMWAIT.
-                let seen = self.wake_seq.0.load(Ordering::Acquire);
+                let seen = self.wake_seq.0.load(Ordering::SeqCst);
+                std::sync::atomic::fence(Ordering::SeqCst);
                 self.poll_decision(epoch)
                     .is_none()
                     .then_some((&self.wake_seq.0, seen))
@@ -652,7 +653,8 @@ impl DispatchRing {
                 // Capture `wake_seq` BEFORE re-polling all wake sources so any producer updating
                 // prepare/prewarm/migration/elastic/drain (and then incrementing `wake_seq`)
                 // wakes MONITORX/MWAITX or UMONITOR/UMWAIT immediately without 25us blind spots.
-                let seen = self.wake_seq.0.load(Ordering::Acquire);
+                let seen = self.wake_seq.0.load(Ordering::SeqCst);
+                std::sync::atomic::fence(Ordering::SeqCst);
                 self.poll_loop_event_with_elastic(
                     next_epoch,
                     next_prewarm_epoch,
@@ -718,7 +720,8 @@ impl DispatchRing {
             HANDOFF_POLL,
             || self.poll_next(next_epoch),
             || {
-                let seen = self.wake_seq.0.load(Ordering::Acquire);
+                let seen = self.wake_seq.0.load(Ordering::SeqCst);
+                std::sync::atomic::fence(Ordering::SeqCst);
                 self.poll_next(next_epoch)
                     .is_none()
                     .then_some((&self.wake_seq.0, seen))

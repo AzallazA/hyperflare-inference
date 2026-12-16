@@ -2902,7 +2902,8 @@ impl RequestScheduler {
                     req.pending == 0
                         && matches!(
                             req.phase,
-                            RequestPhase::Prefill
+                            RequestPhase::Initialize
+                                | RequestPhase::Prefill
                                 | RequestPhase::Vision
                                 | RequestPhase::Decode
                                 | RequestPhase::Restore

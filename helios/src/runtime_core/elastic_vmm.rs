@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::ptr::null_mut;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use flare_selene::Plane;
@@ -36,9 +36,10 @@ use crate::{
 pub const VMM_GRANULE_BYTES: u64 = 2 << 20;
 
 /// Conservative tail safety slack added to scanned kernel/copy/memset pointer offsets on
-/// decode/speculative/lifecycle graphs (16 MiB = 8g), safely covering the widest M<=96 decode
-/// scratch tensor beyond its scanned base VA.
-pub const DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES: u64 = 16 << 20;
+/// decode/speculative/lifecycle graphs (48 MiB = 24g), safely covering the widest M<=96 decode
+/// scratch tensor beyond its scanned base VA across TP=1..4 with or without vocabulary-parallel
+/// sampling (up to 96 * 129,280 * f32 = 47.34 MiB).
+pub const DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES: u64 = 48 << 20;
 
 /// Deprecated fallback constant retained only for call-site clarity: prefill/vision/mixed/diffusion
 /// graphs can allocate 100-256 MiB tensors beyond a scanned base VA, so whenever their exported
@@ -1302,6 +1303,7 @@ impl<O: VmmOps> ElasticVmmEngine<O> {
             Ok(())
         })();
         if let Err(err) = init_res {
+            let _ = ops.synchronize();
             for (idx, handle) in handles.into_iter().enumerate().rev() {
                 let _ = ops.unmap(bindings[idx].scratch_va, VMM_GRANULE_BYTES);
                 let _ = ops.release_granule(handle);
@@ -1511,6 +1513,7 @@ impl<O: VmmOps> ElasticVmmEngine<O> {
         }
         let result = (|| -> Result<()> {
             self.ops.set_current()?;
+            let _ = self.ops.synchronize();
             for idx in (0..created.min(self.handles.len())).rev() {
                 let handle = self.handles[idx];
                 if handle == 0 {
@@ -1565,6 +1568,7 @@ impl<O: VmmOps> ElasticVmmEngine<O> {
 pub(crate) struct ElasticVmmController {
     config: ElasticKvConfig,
     current_k: AtomicUsize,
+    poisoned: AtomicBool,
     engine: Mutex<ElasticVmmEngine<CudaVmmOps>>,
 }
 
@@ -1574,26 +1578,40 @@ impl ElasticVmmController {
         engine: ElasticVmmEngine<CudaVmmOps>,
     ) -> Self {
         let current_k = AtomicUsize::new(engine.current_kv_granules());
+        let poisoned = AtomicBool::new(engine.poisoned);
         Self {
             config,
             current_k,
+            poisoned,
             engine: Mutex::new(engine),
         }
     }
 
     pub(crate) fn sleep_unmap(&self) -> Result<u64> {
         let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
-        engine.sleep_unmap()
+        let res = engine.sleep_unmap();
+        if engine.poisoned {
+            self.poisoned.store(true, Ordering::Release);
+        }
+        res
     }
 
     pub(crate) fn wake_remap_staged(&self) -> Result<(u64, usize)> {
         let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
-        engine.wake_remap_staged()
+        let res = engine.wake_remap_staged();
+        if engine.poisoned {
+            self.poisoned.store(true, Ordering::Release);
+        }
+        res
     }
 
     pub(crate) fn rollback_wake_staged(&self, created: usize) -> Result<()> {
         let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
-        engine.rollback_wake_staged(created)
+        let res = engine.rollback_wake_staged(created);
+        if engine.poisoned {
+            self.poisoned.store(true, Ordering::Release);
+        }
+        res
     }
 
     pub(crate) fn commit_wake(&self) {
@@ -1605,6 +1623,7 @@ impl ElasticVmmController {
     pub(crate) fn destroy(&self) {
         let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         engine.destroy();
+        self.poisoned.store(true, Ordering::Release);
     }
 }
 
@@ -1618,12 +1637,19 @@ impl ElasticVmmControl for ElasticVmmController {
     }
 
     fn set_kv_granules(&self, target_k: usize) -> Result<bool> {
-        // Zero-syscall, lock-free fast path when target already matches active state.
-        if target_k == self.current_k.load(Ordering::Acquire) {
+        // Zero-syscall, lock-free fast path when target already matches active state and
+        // the engine has not been poisoned by an earlier partial remap failure.
+        if !self.poisoned.load(Ordering::Acquire)
+            && target_k == self.current_k.load(Ordering::Acquire)
+        {
             return Ok(false);
         }
         let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = engine.set_kv_granules(target_k)?;
+        let res = engine.set_kv_granules(target_k);
+        if engine.poisoned {
+            self.poisoned.store(true, Ordering::Release);
+        }
+        let changed = res?;
         self.current_k
             .store(engine.current_kv_granules(), Ordering::Release);
         Ok(changed)
@@ -2101,13 +2127,13 @@ mod tests {
             &scanned_by_graph,
             DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES,
         );
-        // Exact DeepSeek-V4.1-Flash numbers (16 MiB decode slack):
-        // pool0 static floor = 94g (188 MiB), reclaimable = 571 - 94 = 477g.
-        // dev27 = 4g, dev31 = 4g -> total = 485 granules = 970 MiB!
-        assert_eq!(plan.static_granules["device-42"], 94);
+        // Exact DeepSeek-V4.1-Flash numbers (48 MiB decode slack):
+        // pool0 static floor = 110g (220 MiB), reclaimable = 571 - 110 = 461g.
+        // dev27 = 4g, dev31 = 4g -> total = 469 granules = 938 MiB!
+        assert_eq!(plan.static_granules["device-42"], 110);
         assert_eq!(plan.static_granules["device-27"], 0);
         assert_eq!(plan.static_granules["device-31"], 0);
-        assert_eq!(plan.slots.len(), 485);
+        assert_eq!(plan.slots.len(), 469);
 
         // Verify top-down ordering:
         // Vision/prefill graphs without an explicit partial exported HWG conservatively require
@@ -2119,12 +2145,12 @@ mod tests {
             .map(|s| s.alloc_name.as_str())
             .collect();
         assert_eq!(first_names, BTreeSet::from(["device-27", "device-31"]));
-        // 2. pool0 high->low down to static floor (570 down to 94).
+        // 2. pool0 high->low down to static floor (570 down to 110).
         for (offset, slot) in plan.slots[8..].iter().enumerate() {
             assert_eq!(slot.alloc_name, "device-42");
             assert_eq!(slot.granule_index, 570 - offset as u64);
         }
-        // 3. Verify [0..mapped) of EVERY allocation is strictly contiguous for EVERY k in 0..=485!
+        // 3. Verify [0..mapped) of EVERY allocation is strictly contiguous for EVERY k in 0..=469!
         for k in 0..=plan.slots.len() {
             let mut unmapped_pool0: Vec<u64> = plan.slots[..k]
                 .iter()
@@ -2139,10 +2165,10 @@ mod tests {
         }
 
         // Verify per-graph max_kv_granules:
-        // init = 485, decode_b1 = 485, vision_enc = 0 (touches dev27/dev31 + pool0),
+        // init = 469, decode_b1 = 469, vision_enc = 0 (touches dev27/dev31 + pool0),
         // prefill18432 = 8 (dev27/dev31 not needed by prefill; pool0 required in full!),
         // prefill_global (module global touches pool0) = 8!
-        assert_eq!(plan.graph_max_kv_granules, vec![485, 485, 0, 8, 8]);
+        assert_eq!(plan.graph_max_kv_granules, vec![469, 469, 0, 8, 8]);
 
         // Verify cluster agreement clamp_min + encode/decode round-trip.
         let a0 = ElasticClusterAgreement {
@@ -2698,12 +2724,12 @@ mod tests {
             &scanned_by_graph,
             DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES,
         );
-        // Decode static floor: ceil((100 MiB + 1 + 16 MiB) / 2 MiB) = 59g.
-        assert_eq!(plan.static_granules["device-42"], 59);
-        assert_eq!(plan.slots.len(), (256 - 59) as usize);
-        // Decode can reclaim all 197g; prefill without an explicit partial exported HWG
+        // Decode static floor: ceil((100 MiB + 1 + 48 MiB) / 2 MiB) = 75g.
+        assert_eq!(plan.static_granules["device-42"], 75);
+        assert_eq!(plan.slots.len(), (256 - 75) as usize);
+        // Decode can reclaim all 181g; prefill without an explicit partial exported HWG
         // conservatively requires full pool0 (`max_k = 0`) so wide tail tensors can never Xid 31.
-        assert_eq!(plan.graph_max_kv_granules[0], 197);
+        assert_eq!(plan.graph_max_kv_granules[0], 181);
         assert_eq!(plan.graph_max_kv_granules[1], 0);
     }
 

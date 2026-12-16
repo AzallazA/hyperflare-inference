@@ -505,6 +505,10 @@ impl Ds41FastTokenizer {
                 .get("byte_fallback")
                 .and_then(Json::as_bool)
                 .unwrap_or(false)
+            || model
+                .get("ignore_merges")
+                .and_then(Json::as_bool)
+                .unwrap_or(false)
         {
             return None;
         }
