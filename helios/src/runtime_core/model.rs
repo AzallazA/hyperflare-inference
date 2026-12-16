@@ -1009,7 +1009,36 @@ impl NativeModel {
             rank.prepare_graphs(files, core, &phase)
         })?;
         let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
-        phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
+        let lazy_prefill = self
+            .ranks
+            .first()
+            .map_or(0, NativeResources::lazy_prefill_graph_count);
+        let lazy_spec = self
+            .ranks
+            .first()
+            .map_or(0, NativeResources::lazy_spec_graph_count);
+        if lazy_prefill > 0 || lazy_spec > 0 {
+            let prefill_slots = crate::execution::lazy_prefill_cache_slots();
+            let spec_slots = crate::execution::lazy_spec_cache_slots_for(lazy_spec);
+            let reserve_mib = self
+                .ranks
+                .iter()
+                .map(NativeResources::lazy_graph_reserve_bytes)
+                .max()
+                .unwrap_or(0)
+                .div_ceil(1 << 20);
+            if lazy_spec > 0 {
+                phase.finish(format!(
+                    "concurrency {active} · {lazy_prefill} lazy prefill ({prefill_slots} slots) + {lazy_spec} lazy spec ({spec_slots} slots, {reserve_mib} MiB reserve)"
+                ));
+            } else {
+                phase.finish(format!(
+                    "concurrency {active} · {lazy_prefill} lazy prefill ({prefill_slots} slots, {reserve_mib} MiB reserve)"
+                ));
+            }
+        } else {
+            phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
+        }
         Ok(())
     }
 

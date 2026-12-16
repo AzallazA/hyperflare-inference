@@ -724,6 +724,7 @@ mod context_variant_tests {
             buffers: vec![],
             graphs,
             peer_copy_graphs: vec![],
+            lazy_graphs: vec![],
         }
     }
 

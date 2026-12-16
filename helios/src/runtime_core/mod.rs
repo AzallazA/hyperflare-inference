@@ -279,6 +279,8 @@ pub struct NativeResources {
     functions: HashMap<usize, Handle>,
     templates: Vec<Handle>,
     executables: Vec<Handle>,
+    lazy_templates: Vec<Option<crate::execution::LazyGraphTemplate>>,
+    lazy_is_spec: Vec<bool>,
     names: Vec<String>,
     /// Graphs containing at least one Copy Engine `Node::Copy` with a `Memory::Peer` endpoint.
     peer_copy_graphs: Vec<bool>,
@@ -993,6 +995,8 @@ impl NativeResources {
                 functions: HashMap::new(),
                 templates: vec![],
                 executables: vec![],
+                lazy_templates: vec![],
+                lazy_is_spec: vec![],
                 names: vec![],
                 peer_copy_graphs: vec![],
                 peer_access_graphs: vec![],
@@ -1967,6 +1971,43 @@ impl NativeResources {
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
             let uploaded: HashSet<_> = self.names.iter().cloned().collect();
+            let deferred = core
+                .execution
+                .as_ref()
+                .map(|execution| {
+                    let excluded: HashSet<&str> = execution
+                        .tuning_graphs
+                        .iter()
+                        .map(|g| g.name.as_str())
+                        .chain(
+                            execution
+                                .persistent_workers
+                                .iter()
+                                .map(|w| w.graph.as_str()),
+                        )
+                        .collect();
+                    let specs: Vec<crate::execution::LazyGraphSpec<'_>> = execution
+                        .graphs
+                        .iter()
+                        .map(|g| crate::execution::LazyGraphSpec {
+                            name: g.name.as_str(),
+                            kind: g.kind.as_str(),
+                            batch_capacity: g.batch_capacity as usize,
+                            token_capacity: g.token_capacity as usize,
+                            packed_token_capacity: g.packed_token_capacity as usize,
+                            draft_tokens: g.draft_tokens.unwrap_or(0) as usize,
+                        })
+                        .collect();
+                    crate::execution::select_deferred_graphs_with_variants(
+                        &specs,
+                        &excluded,
+                        true,
+                        true,
+                        crate::execution::LazySpecPolicy::HotOnly,
+                        true,
+                    )
+                })
+                .unwrap_or_default();
             let mut pending_upload_streams: Vec<(Handle, Handle)> = Vec::new();
             for graph in &core.graphs {
                 if uploaded.contains(&graph.name) {
@@ -2625,6 +2666,22 @@ impl NativeResources {
                 }
                 dependencies.finish()?;
                 records.finish()?;
+                if let Some(is_spec) = deferred.is_deferred(graph.name.as_str()) {
+                    // Retain the validated CUgraph template (already pushed to `self.templates`)
+                    // and defer instantiation + upload until first launch inside `GraphExecutor`.
+                    self.executables.push(null_mut());
+                    self.lazy_templates.push(Some(crate::execution::LazyGraphTemplate {
+                        template: handle as usize,
+                        flags: graph.flags,
+                        node_count: graph.node_count,
+                    }));
+                    self.lazy_is_spec.push(is_spec);
+                    self.names.push(graph.name.clone());
+                    self.peer_copy_graphs.push(has_peer_copies);
+                    self.peer_access_graphs.push(has_peer_access);
+                    phase.advance(1);
+                    continue;
+                }
                 let mut executable = null_mut();
                 let instantiate_status =
                     (driver.graph_instantiate)(&mut executable, handle, graph.flags);
@@ -2636,6 +2693,8 @@ impl NativeResources {
                     partition_cluster,
                 )?;
                 self.executables.push(executable);
+                self.lazy_templates.push(None);
+                self.lazy_is_spec.push(false);
                 self.names.push(graph.name.clone());
                 self.peer_copy_graphs.push(has_peer_copies);
                 self.peer_access_graphs.push(has_peer_access);
@@ -2769,6 +2828,47 @@ impl NativeResources {
     /// peer-access graphs (`peer_access_graphs`) rather than only `Node::Copy(Memory::Peer)`.
     pub(super) fn set_gate_peer_access(&mut self, gate: bool) {
         self.gate_peer_access = gate;
+    }
+
+    pub(super) fn lazy_prefill_graph_count(&self) -> usize {
+        self.lazy_templates
+            .iter()
+            .zip(&self.lazy_is_spec)
+            .filter(|(entry, is_spec)| entry.is_some() && !**is_spec)
+            .count()
+    }
+
+    pub(super) fn lazy_spec_graph_count(&self) -> usize {
+        self.lazy_templates
+            .iter()
+            .zip(&self.lazy_is_spec)
+            .filter(|(entry, is_spec)| entry.is_some() && **is_spec)
+            .count()
+    }
+
+    pub(super) fn lazy_graph_reserve_bytes(&self) -> u64 {
+        let mut prefill_nodes = Vec::new();
+        let mut spec_nodes = Vec::new();
+        for (entry, &is_spec) in self.lazy_templates.iter().zip(&self.lazy_is_spec) {
+            if let Some(tpl) = entry {
+                if is_spec {
+                    spec_nodes.push(tpl.node_count);
+                } else {
+                    prefill_nodes.push(tpl.node_count);
+                }
+            }
+        }
+        let prefill_reserve = crate::execution::lazy_graph_reserve_bytes_with_cap(
+            &prefill_nodes,
+            crate::execution::lazy_prefill_cache_slots(),
+            crate::execution::DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
+        );
+        let spec_reserve = crate::execution::lazy_spec_reserve_bytes_with_cap(
+            &spec_nodes,
+            crate::execution::lazy_spec_cache_slots_for(spec_nodes.len()),
+            crate::execution::DEFAULT_LAZY_SPEC_SLOT_CAP_MIB,
+        );
+        prefill_reserve.saturating_add(spec_reserve)
     }
 
     /// True when prepared graph `index` must acquire `CopyEngineGate` during serving.
@@ -3329,8 +3429,12 @@ impl NativeResources {
                 partition.destroy_streams(&self.driver);
             }
             for executable in self.executables.drain(..).rev() {
-                (self.driver.executable_destroy)(executable);
+                if !executable.is_null() {
+                    (self.driver.executable_destroy)(executable);
+                }
             }
+            self.lazy_templates.clear();
+            self.lazy_is_spec.clear();
             for graph in self.templates.drain(..).rev() {
                 (self.driver.graph_destroy)(graph);
             }

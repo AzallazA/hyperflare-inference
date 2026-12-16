@@ -196,9 +196,15 @@ enum DispatchEvent {
     Drain,
 }
 
+/// Sentinel graph index published via `DispatchRing::request_prewarm` when all ranks are idle
+/// (`outstanding == 0`) to proactively evict one deterministic LRU/aged-LFU lazy prefill victim
+/// (`max_slots -> max_slots - 1`) in lockstep across all local ranks.
+const PREWARM_IDLE_EVICT_SENTINEL: usize = usize::MAX;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LoopEvent {
     Step,
+    Prewarm(u64, usize),
     MigrateKvPages,
     Drain,
 }
@@ -247,6 +253,9 @@ struct DispatchRing {
     parked: CacheAligned<AtomicUsize>,
     migration_epoch: CacheAligned<AtomicU64>,
     migration_pairs: Mutex<Vec<(crate::cache::PageId, crate::cache::PageId)>>,
+    prewarm_epoch: CacheAligned<AtomicU64>,
+    prewarm_graph: CacheAligned<AtomicUsize>,
+    prewarm_ack: [CacheAligned<AtomicU64>; MAX_RANKS],
     idle_lock: Mutex<()>,
     idle_wake: Condvar,
 }
@@ -278,6 +287,9 @@ impl DispatchRing {
             parked: CacheAligned(AtomicUsize::new(0)),
             migration_epoch: CacheAligned(AtomicU64::new(0)),
             migration_pairs: Mutex::new(Vec::new()),
+            prewarm_epoch: CacheAligned(AtomicU64::new(0)),
+            prewarm_graph: CacheAligned(AtomicUsize::new(0)),
+            prewarm_ack: std::array::from_fn(|_| CacheAligned(AtomicU64::new(0))),
             idle_lock: Mutex::new(()),
             idle_wake: Condvar::new(),
         }
@@ -422,6 +434,60 @@ impl DispatchRing {
         self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch
     }
 
+    fn has_prewarm(&self, next_prewarm_epoch: u64) -> bool {
+        self.prewarm_epoch.0.load(Ordering::Acquire) >= next_prewarm_epoch
+    }
+
+    #[cfg(any(feature = "server", test))]
+    fn request_prewarm(&self, prewarm_epoch: u64, graph_index: usize) {
+        self.prewarm_graph.0.store(graph_index, Ordering::Relaxed);
+        self.prewarm_epoch.0.store(prewarm_epoch, Ordering::SeqCst);
+        if self.parked.0.load(Ordering::SeqCst) != 0 {
+            let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.idle_wake.notify_all();
+        }
+    }
+
+    fn mark_peer_prewarm_ack(&self, peer_index: usize, prewarm_epoch: u64) {
+        self.prewarm_ack[peer_index]
+            .0
+            .store(prewarm_epoch, Ordering::Release);
+    }
+
+    #[cfg(any(feature = "server", test))]
+    fn poll_prewarm_acks(
+        &self,
+        peer_count: usize,
+        target_epoch: u64,
+    ) -> Option<std::result::Result<(), WaitPeersError>> {
+        if self.peer_exited() {
+            return Some(Err(WaitPeersError::PeerExited));
+        }
+        if (0..peer_count)
+            .all(|index| self.prewarm_ack[index].0.load(Ordering::Acquire) >= target_epoch)
+        {
+            if self.peer_exited() {
+                return Some(Err(WaitPeersError::PeerExited));
+            }
+            return Some(Ok(()));
+        }
+        if self.peer_exited() {
+            return Some(Err(WaitPeersError::PeerExited));
+        }
+        None
+    }
+
+    #[cfg(any(feature = "server", test))]
+    fn wait_prewarm_acks(
+        &self,
+        peer_count: usize,
+        target_epoch: u64,
+        timeout: Duration,
+    ) -> std::result::Result<(), WaitPeersError> {
+        spin_wait_until(timeout, || self.poll_prewarm_acks(peer_count, target_epoch))
+            .unwrap_or(Err(WaitPeersError::Timeout))
+    }
+
     fn publish_migration(&self, pairs: &[(crate::cache::PageId, crate::cache::PageId)]) {
         {
             let mut slot = self
@@ -445,9 +511,21 @@ impl DispatchRing {
             .clone()
     }
 
-    fn poll_loop_event(&self, next_epoch: u64, next_migration: u64) -> Option<LoopEvent> {
+    fn poll_loop_event(
+        &self,
+        next_epoch: u64,
+        next_prewarm_epoch: u64,
+        next_migration: u64,
+    ) -> Option<LoopEvent> {
         if self.drain.0.load(Ordering::Acquire) {
             return Some(LoopEvent::Drain);
+        }
+        let prewarm = self.prewarm_epoch.0.load(Ordering::Acquire);
+        if prewarm >= next_prewarm_epoch {
+            return Some(LoopEvent::Prewarm(
+                prewarm,
+                self.prewarm_graph.0.load(Ordering::Relaxed),
+            ));
         }
         if self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch {
             return Some(LoopEvent::Step);
@@ -458,10 +536,15 @@ impl DispatchRing {
         None
     }
 
-    fn wait_loop_event(&self, next_epoch: u64, next_migration: u64) -> LoopEvent {
-        if let Some(event) =
-            spin_wait_until(HANDOFF_POLL, || self.poll_loop_event(next_epoch, next_migration))
-        {
+    fn wait_loop_event(
+        &self,
+        next_epoch: u64,
+        next_prewarm_epoch: u64,
+        next_migration: u64,
+    ) -> LoopEvent {
+        if let Some(event) = spin_wait_until(HANDOFF_POLL, || {
+            self.poll_loop_event(next_epoch, next_prewarm_epoch, next_migration)
+        }) {
             return event;
         }
         let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -470,6 +553,14 @@ impl DispatchRing {
             if self.drain.0.load(Ordering::SeqCst) {
                 self.parked.0.fetch_sub(1, Ordering::Release);
                 return LoopEvent::Drain;
+            }
+            let prewarm = self.prewarm_epoch.0.load(Ordering::SeqCst);
+            if prewarm >= next_prewarm_epoch {
+                self.parked.0.fetch_sub(1, Ordering::Release);
+                return LoopEvent::Prewarm(
+                    prewarm,
+                    self.prewarm_graph.0.load(Ordering::Relaxed),
+                );
             }
             if self.prepare_epoch.0.load(Ordering::SeqCst) >= next_epoch {
                 self.parked.0.fetch_sub(1, Ordering::Release);
@@ -827,6 +918,27 @@ trait ThreadedRankEngine {
     ) -> Result<()> {
         Ok(())
     }
+    #[cfg(any(feature = "server", test))]
+    fn can_prewarm_in_flight(&self) -> bool {
+        false
+    }
+    #[cfg(any(feature = "server", test))]
+    fn can_prewarm_lazy_graph(&self, _graph_index: usize) -> bool {
+        false
+    }
+    fn prewarm_lazy_graph(&mut self, _graph_index: usize) -> Result<bool> {
+        Ok(false)
+    }
+    fn is_graph_resident(&self, _graph_index: usize) -> bool {
+        true
+    }
+    #[cfg(any(feature = "server", test))]
+    fn can_evict_idle_prefill(&self) -> bool {
+        false
+    }
+    fn evict_idle_prefill(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -913,6 +1025,27 @@ impl ThreadedRankEngine for GraphExecutor {
     ) -> Result<()> {
         GraphExecutor::migrate_kv_pages(self, pairs)
     }
+    #[cfg(any(feature = "server", test))]
+    fn can_prewarm_in_flight(&self) -> bool {
+        GraphExecutor::can_prewarm_in_flight(self)
+    }
+    #[cfg(any(feature = "server", test))]
+    fn can_prewarm_lazy_graph(&self, graph_index: usize) -> bool {
+        GraphExecutor::can_prewarm_lazy_graph(self, graph_index)
+    }
+    fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        GraphExecutor::prewarm_lazy_graph(self, graph_index)
+    }
+    fn is_graph_resident(&self, graph_index: usize) -> bool {
+        GraphExecutor::is_graph_resident(self, graph_index)
+    }
+    #[cfg(any(feature = "server", test))]
+    fn can_evict_idle_prefill(&self) -> bool {
+        GraphExecutor::can_evict_idle_prefill(self)
+    }
+    fn evict_idle_prefill(&mut self) -> Result<bool> {
+        GraphExecutor::evict_idle_prefill(self)
+    }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
     }
@@ -929,6 +1062,8 @@ struct ThreadedCoordinator<E: ThreadedRankEngine> {
     watchdog: Option<RankWedgeWatchdog>,
     started: bool,
     next_epoch: u64,
+    #[cfg(any(feature = "server", test))]
+    next_prewarm_epoch: u64,
     pending: VecDeque<InFlightFrame>,
     poison: Option<Error>,
     shutdown: Option<Shutdown>,
@@ -976,6 +1111,8 @@ impl ThreadedExecutor {
             watchdog: None,
             started: false,
             next_epoch: 1,
+            #[cfg(any(feature = "server", test))]
+            next_prewarm_epoch: 1,
             pending: VecDeque::with_capacity(2),
             poison: None,
             shutdown: None,
@@ -1177,6 +1314,31 @@ impl ThreadedExecutor {
     ) -> Result<()> {
         self.0.migrate_kv_pages(pairs)
     }
+    #[cfg(feature = "server")]
+    #[inline]
+    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
+        self.0.local.is_graph_resident(graph_index)
+    }
+    #[cfg(feature = "server")]
+    #[inline]
+    pub(crate) fn can_prewarm_in_flight(&self) -> bool {
+        self.0.can_prewarm_in_flight()
+    }
+    #[cfg(feature = "server")]
+    #[inline]
+    pub(crate) fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        self.0.prewarm_lazy_graph(graph_index)
+    }
+    #[cfg(feature = "server")]
+    #[inline]
+    pub(crate) fn can_evict_idle_prefill(&self) -> bool {
+        self.0.can_evict_idle_prefill()
+    }
+    #[cfg(feature = "server")]
+    #[inline]
+    pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
+        self.0.evict_idle_prefill()
+    }
     #[inline]
     pub(crate) fn is_poisoned(&self) -> bool {
         self.0.is_poisoned()
@@ -1220,6 +1382,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> bool {
+        let requires_empty_queue = requires_empty_queue || !self.local.is_graph_resident(graph);
         self.poison.is_none()
             && self.shutdown.is_none()
             && protocol::can_submit_pending_step(
@@ -1312,6 +1475,150 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         }
         Ok(())
     }
+
+    /// Fast O(1) capability check for whether lockstep in-flight lazy prefill prewarming can
+    /// proceed across all local ranks.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn can_prewarm_in_flight(&self) -> bool {
+        if self.poison.is_some() || self.shutdown.is_some() {
+            return false;
+        }
+        if self.local.manifest().has_async_transfers() && self.outstanding() > 0 {
+            return false;
+        }
+        self.local.can_prewarm_in_flight()
+    }
+
+    /// Fast O(1) capability check for whether idle lockstep lazy prefill eviction is needed.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn can_evict_idle_prefill(&self) -> bool {
+        self.poison.is_none()
+            && self.shutdown.is_none()
+            && self.outstanding() == 0
+            && self.local.can_evict_idle_prefill()
+    }
+
+    /// Pre-instantiate and upload a deferred lazy graph in lockstep across all local ranks while
+    /// another frame (e.g. a long `Prefill` chunk) is running on the GPUs.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        if graph_index >= PREWARM_IDLE_EVICT_SENTINEL {
+            return Ok(false);
+        }
+        if self.local.manifest().has_async_transfers() && self.outstanding() > 0 {
+            return Ok(false);
+        }
+        if !self.local.can_prewarm_lazy_graph(graph_index) {
+            return Ok(false);
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
+        let prewarm_epoch = self.next_prewarm_epoch;
+        self.next_prewarm_epoch += 1;
+        self.ring.request_prewarm(prewarm_epoch, graph_index);
+        let local_result = self.local.prewarm_lazy_graph(graph_index);
+        let peer_result = match self
+            .ring
+            .wait_prewarm_acks(self.peers.len(), prewarm_epoch, self.timeout)
+        {
+            Ok(()) => Ok(()),
+            Err(WaitPeersError::PeerExited) => {
+                let mut err = None;
+                for peer in &self.peers {
+                    while let Ok(reply) = peer.receiver.try_recv() {
+                        if let Err(peer_err) = reply {
+                            err.get_or_insert(peer_err);
+                        }
+                    }
+                }
+                Err(err.unwrap_or_else(|| invalid("rank thread exited during lazy graph prewarm")))
+            }
+            Err(WaitPeersError::Timeout) => {
+                Err(invalid("rank lazy graph prewarm deadline expired"))
+            }
+        };
+        let combined = match (local_result, peer_result) {
+            (Ok(true), Ok(())) => Ok(true),
+            (Ok(false), Ok(())) => Err(invalid("rank 0 lazy graph prewarm state differs")),
+            (Err(err), _) | (_, Err(err)) => Err(err),
+        };
+        match combined {
+            Ok(warmed) => {
+                self.watchdog_state.record_progress();
+                Ok(warmed)
+            }
+            Err(error) => {
+                self.ring.request_drain();
+                self.poison = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// When all ranks are completely idle (`outstanding == 0`) and the lazy prefill cache is full,
+    /// proactively evict one deterministic LRU/aged-LFU victim across all local ranks in lockstep
+    /// (`max_slots -> max_slots - 1`) so the next in-flight `prewarm()` has a free slot.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        if self.outstanding() > 0 || !self.local.can_evict_idle_prefill() {
+            return Ok(false);
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
+        let prewarm_epoch = self.next_prewarm_epoch;
+        self.next_prewarm_epoch += 1;
+        self.ring
+            .request_prewarm(prewarm_epoch, PREWARM_IDLE_EVICT_SENTINEL);
+        let local_result = self.local.evict_idle_prefill();
+        let peer_result = match self
+            .ring
+            .wait_prewarm_acks(self.peers.len(), prewarm_epoch, self.timeout)
+        {
+            Ok(()) => Ok(()),
+            Err(WaitPeersError::PeerExited) => {
+                let mut err = None;
+                for peer in &self.peers {
+                    while let Ok(reply) = peer.receiver.try_recv() {
+                        if let Err(peer_err) = reply {
+                            err.get_or_insert(peer_err);
+                        }
+                    }
+                }
+                Err(err.unwrap_or_else(|| {
+                    invalid("rank thread exited during idle lazy prefill eviction")
+                }))
+            }
+            Err(WaitPeersError::Timeout) => {
+                Err(invalid("rank idle lazy prefill eviction deadline expired"))
+            }
+        };
+        let combined = match (local_result, peer_result) {
+            (Ok(true), Ok(())) => Ok(true),
+            (Ok(false), Ok(())) => Err(invalid("rank 0 idle lazy prefill eviction state differs")),
+            (Err(err), _) | (_, Err(err)) => Err(err),
+        };
+        match combined {
+            Ok(evicted) => {
+                self.watchdog_state.record_progress();
+                Ok(evicted)
+            }
+            Err(error) => {
+                self.ring.request_drain();
+                self.poison = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
     fn submit(
         &mut self,
         graph: usize,
@@ -1341,6 +1648,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         };
         let (requires_empty_queue, blocks_following) =
             protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
+        let requires_empty_queue = requires_empty_queue || !self.local.is_graph_resident(graph);
         if self.poison.is_some()
             || self.shutdown.is_some()
             || !protocol::can_submit_pending_step(
@@ -1846,14 +2154,51 @@ fn rank_loop<E: ThreadedRankEngine>(
     }
     // Serving phase: lock-free Prepare -> Ready -> Commit/Cancel step dispatch over DispatchRing.
     let mut next_epoch = 1u64;
+    let mut next_prewarm_epoch = 1u64;
     let mut next_migration = 1u64;
     loop {
         let event = if executor.outstanding() == 0 {
-            Some(ring.wait_loop_event(next_epoch, next_migration))
+            Some(ring.wait_loop_event(next_epoch, next_prewarm_epoch, next_migration))
         } else {
-            ring.poll_loop_event(next_epoch, next_migration)
+            ring.poll_loop_event(next_epoch, next_prewarm_epoch, next_migration)
         };
         match event {
+            Some(LoopEvent::Prewarm(prewarm_epoch, graph)) => {
+                let outcome = if graph == PREWARM_IDLE_EVICT_SENTINEL {
+                    executor.evict_idle_prefill().and_then(|evicted| {
+                        if evicted {
+                            Ok(())
+                        } else {
+                            Err(invalid("rank idle lazy prefill eviction state differs"))
+                        }
+                    })
+                } else {
+                    executor.prewarm_lazy_graph(graph).and_then(|warmed| {
+                        if warmed {
+                            Ok(())
+                        } else {
+                            Err(invalid("rank lazy graph prewarm state differs"))
+                        }
+                    })
+                };
+                if let Err(error) = outcome {
+                    let _ = replies.send(Err(error.clone()));
+                    ring.mark_peer_exited();
+                    let _ = drain_outstanding_frames(
+                        executor,
+                        |exec| exec.outstanding(),
+                        |exec| exec.poll(),
+                        &mut started,
+                        timeout,
+                        |completion| {
+                            let _ = send(Reply::Complete(completion));
+                        },
+                    );
+                    return Err(error);
+                }
+                ring.mark_peer_prewarm_ack(peer_index, prewarm_epoch);
+                next_prewarm_epoch = prewarm_epoch + 1;
+            }
             Some(LoopEvent::Step) => {
                 // SAFETY: `ring` published `prepare_epoch >= next_epoch`; this borrow ends
                 // before signalling readiness or advancing past `next_epoch`.
@@ -1957,7 +2302,10 @@ fn rank_loop<E: ThreadedRankEngine>(
         if started.front().is_some_and(|time| time.elapsed() > timeout) {
             return Err(invalid("rank graph completion deadline expired"));
         }
-        if executor.outstanding() != 0 && !ring.has_step(next_epoch) {
+        if executor.outstanding() != 0
+            && !ring.has_step(next_epoch)
+            && !ring.has_prewarm(next_prewarm_epoch)
+        {
             thread::yield_now();
         }
     }
@@ -2003,6 +2351,7 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
             a.name == b.name && a.outputs == b.outputs && a.status_buffer == b.status_buffer
         })
         && a.graphs.len() == b.graphs.len()
+        && (0..a.graphs.len()).all(|index| a.is_lazy_graph(index) == b.is_lazy_graph(index))
         && a.buffers.iter().zip(&b.buffers).all(|(a, b)| {
             a.name == b.name
                 && a.dtype == b.dtype
@@ -4213,7 +4562,8 @@ mod tests {
                 let migration = state.peer_migration[p];
                 match state.peer_phase[p] {
                     ModelPeerPhase::WaitingStep => {
-                        match ring_ro.poll_loop_event(epoch, migration) {
+                        match ring_ro.poll_loop_event(epoch, 1, migration) {
+                            Some(LoopEvent::Prewarm(..)) => unreachable!("no prewarm in model"),
                             Some(LoopEvent::Step) => {
                                 // 2. PeerObserveStep
                                 let mut after = state.clone();

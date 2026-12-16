@@ -372,11 +372,16 @@ pub struct ExecutionTiming {
     pub wall_ns: u64,
     /// Another frame was outstanding when this frame was dispatched.
     pub queued: bool,
+    /// At least one rank performed a cold lazy-graph instantiation/upload before launching this
+    /// frame. Cold graph builds inflate `wall_ns` and cross-rank GPU event skew and must not
+    /// poison steady-state cost models.
+    pub cold_graph_build: bool,
 }
 
 impl ExecutionTiming {
     pub(crate) fn merge_rank(&mut self, rank: usize, peer: Self) -> Result<()> {
         self.gpu_ns[rank] = peer.gpu_ns[0];
+        self.cold_graph_build |= peer.cold_graph_build;
         match (&mut self.readiness, peer.readiness) {
             (Some(local), Some(remote)) => local.merge(remote),
             (None, None) => Ok(()),
@@ -404,6 +409,7 @@ struct Pending {
     blocks_following: bool,
     dispatched: Instant,
     queued: bool,
+    cold_graph_build: bool,
 }
 
 struct Frame {
@@ -617,6 +623,8 @@ struct Resources {
     input_copies: InputCopyBatches,
     queued_copy: Option<crate::queued_copy::QueuedCopy>,
     park_mode: ParkMode,
+    lazy_graphs: super::LazyGraphCache<usize>,
+    lazy_spec_graphs: super::LazyGraphCache<usize>,
 }
 
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
@@ -830,6 +838,23 @@ impl GraphExecutor {
             .clone()
             .map(|binding| crate::engram::Transfers::new(binding, &manifest, queued_sm_uploads))
             .transpose()?;
+        let lazy_prefill_slots = if manifest
+            .graphs
+            .iter()
+            .zip(&manifest.lazy_graphs)
+            .any(|(g, lazy)| lazy.is_some() && g.kind != GraphKind::Speculative)
+        {
+            super::lazy_prefill_cache_slots()
+        } else {
+            0
+        };
+        let deferred_spec_count = manifest
+            .graphs
+            .iter()
+            .zip(&manifest.lazy_graphs)
+            .filter(|(g, lazy)| lazy.is_some() && g.kind == GraphKind::Speculative)
+            .count();
+        let lazy_spec_slots = super::lazy_spec_cache_slots_for(deferred_spec_count);
         Ok(Self {
             manifest,
             output_readbacks,
@@ -843,6 +868,8 @@ impl GraphExecutor {
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 queued_copy,
                 park_mode,
+                lazy_graphs: super::LazyGraphCache::with_smart_evict(lazy_prefill_slots, true),
+                lazy_spec_graphs: super::LazyGraphCache::with_smart_evict(lazy_spec_slots, true),
             }),
             resolved_uploads: Vec::with_capacity(upload_capacity),
             startup_next: 0,
@@ -1228,12 +1255,19 @@ impl GraphExecutor {
                 requires_empty_queue,
                 blocks_following,
             );
-        let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
-            graph.kind,
-            requires_empty_queue,
-            blocks_following,
-            self.pending_matches_predecessor(graph.kind),
-        );
+        // Cold lazy-graph instantiation (`cuGraphInstantiateWithFlags` / `cuGraphUpload` /
+        // `cuGraphExecDestroy`) acquires the `CUcontext` internal rwlock write lock while
+        // synchronizing device resources. Draining any in-flight frame first prevents an AB-BA
+        // deadlock with concurrent host-fed GPU transfers (e.g. `AsyncTransfer` workers calling
+        // `cuMemcpyHtoDAsync` while an in-flight GPU kernel spins waiting for completion).
+        let cold_lazy_graph = !self.is_graph_resident(graph_index);
+        let must_be_empty = cold_lazy_graph
+            || super::threaded::protocol::step_requires_empty_queue(
+                graph.kind,
+                requires_empty_queue,
+                blocks_following,
+                self.pending_matches_predecessor(graph.kind),
+            );
         Ok((must_be_empty, blocks_following))
     }
 
@@ -1421,9 +1455,58 @@ impl GraphExecutor {
             blocks_following,
             dispatched,
             queued,
+            cold_graph_build: false,
         });
         self.next_sequence += 1;
+        let lazy_template = self
+            .manifest
+            .lazy_graphs
+            .get(graph_index)
+            .copied()
+            .flatten();
+        let completed_fence = self.completed;
+        let mut cold_graph_build = false;
         let mut operation = || -> Result<()> {
+            // Resolve any deferred prefill/vision/speculative executable before recording
+            // `started` so one-time cold upload stays outside GPU graph duration timing and any
+            // instantiation error aborts before mutating cache pages or engram state.
+            let graph_handle = if let Some(template) = lazy_template {
+                let model = &resources.model;
+                let cache = if graph.kind == GraphKind::Speculative {
+                    &mut resources.lazy_spec_graphs
+                } else {
+                    &mut resources.lazy_graphs
+                };
+                let priority = if graph.kind == GraphKind::Speculative {
+                    super::spec_evict_priority_for_batch(graph.batch_capacity)
+                } else {
+                    super::prefill_evict_priority_for_batch(graph.batch_capacity)
+                };
+                cache.resolve_with_priority(
+                    graph_index,
+                    fence,
+                    completed_fence,
+                    priority,
+                    // SAFETY: The template handle is validated by the manifest and owned by
+                    // `NativeResources` for the entire lifetime of `GraphExecutor`.
+                    || {
+                        cold_graph_build = true;
+                        unsafe {
+                            model.instantiate_and_upload_graph(template.template, template.flags)
+                        }
+                    },
+                    || model.synchronize(),
+                    // SAFETY: `LazyGraphCache::resolve_with_priority` guarantees the evicted
+                    // executable's last fence is `<= completed_fence` (or synchronized `model`
+                    // above).
+                    |exec| unsafe { model.destroy_graph_exec(exec) },
+                )?
+            } else {
+                graph.handle
+            };
+            if let Some(pending) = frame.pending.as_mut() {
+                pending.cold_graph_build = cold_graph_build;
+            }
             // SAFETY: Upload validation bounds each range. The pinned frame stays
             // immutable until completion, including when enqueue fails partway.
             let compute = if queued { resources.queued_copy.as_ref() } else { None };
@@ -1451,7 +1534,7 @@ impl GraphExecutor {
                     engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
                 }
             }
-            resources.model.launch(graph.handle)?;
+            resources.model.launch(graph_handle)?;
             resources.model.record(&frame.produced)?;
             resources.copy.wait(&frame.produced)?;
             let address = self.manifest.buffer("completion_records")?.address
@@ -1759,6 +1842,7 @@ impl GraphExecutor {
                     .as_nanos()
                     .min(u64::MAX as u128) as u64,
                 queued: pending.queued,
+                cold_graph_build: pending.cold_graph_build,
             },
             records,
             logprobs,
@@ -1902,11 +1986,172 @@ impl GraphExecutor {
         Ok(())
     }
 
+    /// True when `graph_index` is either eagerly instantiated or currently cached in its
+    /// rank-local lazy executable cache (0 ms cold instantiation cost).
+    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
+        let Some(graph) = self.manifest.graphs.get(graph_index) else {
+            return true;
+        };
+        if self.manifest.lazy_graphs.get(graph_index).copied().flatten().is_none() {
+            return true;
+        }
+        let Some(resources) = self.resources.as_ref() else {
+            return false;
+        };
+        if graph.kind == GraphKind::Speculative {
+            resources.lazy_spec_graphs.contains(graph_index)
+        } else {
+            resources.lazy_graphs.contains(graph_index)
+        }
+    }
+
+    /// Fast O(1) capability check for whether in-flight lazy prefill prewarming can proceed on
+    /// this rank. Returns `false` if poisoned/closed, on `AsyncTransfer` cores while any frame
+    /// is outstanding, or when the lazy prefill cache has no free slot available.
+    pub(crate) fn can_prewarm_in_flight(&self) -> bool {
+        if self.poison.is_some() || self.shutdown.is_some() {
+            return false;
+        }
+        if self.manifest.has_async_transfers() && self.outstanding() > 0 {
+            return false;
+        }
+        self.resources
+            .as_ref()
+            .is_some_and(|resources| resources.lazy_graphs.has_free_slot())
+    }
+
+    /// True when `graph_index` is a deferred lazy graph whose executable is not yet cached and
+    /// a free cache slot exists so prewarming never destroys a live graph in flight.
+    ///
+    /// In-flight prewarming is limited to non-`AsyncTransfer` cores (single-rank and same-process
+    /// threaded TP). On `AsyncTransfer` cores, prewarming returns `false` while any frame is
+    /// outstanding and cold lazy graphs instead drain the queue before instantiation.
+    pub(crate) fn can_prewarm_lazy_graph(&self, graph_index: usize) -> bool {
+        if self.poison.is_some() || self.shutdown.is_some() {
+            return false;
+        }
+        // On cores with AsyncTransfer channels, never run `cuGraphInstantiateWithFlags` while a
+        // GPU graph is in flight: it acquires the CUcontext rwlock write lock while the in-flight
+        // GPU kernel can block waiting for the AsyncTransfer host worker's `cuMemcpyHtoDAsync`.
+        if self.manifest.has_async_transfers() && self.outstanding() > 0 {
+            return false;
+        }
+        let Some(resources) = self.resources.as_ref() else {
+            return false;
+        };
+        let Some(graph) = self.manifest.graphs.get(graph_index) else {
+            return false;
+        };
+        if self.manifest.lazy_graphs.get(graph_index).copied().flatten().is_none() {
+            return false;
+        }
+        let cache = if graph.kind == GraphKind::Speculative {
+            &resources.lazy_spec_graphs
+        } else {
+            &resources.lazy_graphs
+        };
+        cache.can_prewarm(graph_index)
+    }
+
+    /// Pre-instantiate and upload a deferred lazy graph on this rank's execution thread while
+    /// another frame is in flight on the GPU, avoiding cold instantiation stalls on the next chunk.
+    pub(crate) fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.manifest.has_async_transfers() && self.outstanding() > 0 {
+            return Ok(false);
+        }
+        let Some(resources) = self.resources.as_mut() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        let Some(graph) = self.manifest.graphs.get(graph_index) else {
+            return Ok(false);
+        };
+        let Some(template) = self.manifest.lazy_graphs.get(graph_index).copied().flatten() else {
+            return Ok(false);
+        };
+        let model = &resources.model;
+        let (cache, priority) = if graph.kind == GraphKind::Speculative {
+            (
+                &mut resources.lazy_spec_graphs,
+                super::spec_evict_priority_for_batch(graph.batch_capacity),
+            )
+        } else {
+            (
+                &mut resources.lazy_graphs,
+                super::prefill_evict_priority_for_batch(graph.batch_capacity),
+            )
+        };
+        let upload_fence = Fence(self.next_sequence);
+        let result = cache.prewarm_with_priority(
+            graph_index,
+            upload_fence,
+            priority,
+            // SAFETY: The template handle is validated by the manifest and owned by
+            // `NativeResources` for the entire lifetime of `GraphExecutor`.
+            || unsafe { model.instantiate_and_upload_graph(template.template, template.flags) },
+        );
+        if let Err(error) = &result {
+            self.poison = Some(error.clone());
+        }
+        result
+    }
+
+    /// True when the GPU is completely idle (`outstanding() == 0`) and the lazy prefill cache is
+    /// full (`len >= max_slots`) so one victim should be proactively evicted (`max_slots -> max_slots - 1`)
+    /// to keep a free slot ready for the next in-flight `prewarm()` without `cuGraphExecDestroy`.
+    pub(crate) fn can_evict_idle_prefill(&self) -> bool {
+        if self.poison.is_some() || self.shutdown.is_some() || self.outstanding() > 0 {
+            return false;
+        }
+        self.resources
+            .as_ref()
+            .is_some_and(|resources| resources.lazy_graphs.needs_idle_evict())
+    }
+
+    /// Proactively evict one LRU/aged-LFU lazy prefill victim while the GPU is idle
+    /// (`outstanding() == 0`). Deprioritizes freshly prewarmed uploads within the pipeline window
+    /// and synchronizes `resources.model` if the chosen victim has `busy_fence() > self.completed`.
+    /// Returns `Ok(true)` if a victim was destroyed, `Ok(false)` otherwise.
+    pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.outstanding() > 0 {
+            return Ok(false);
+        }
+        let Some(resources) = self.resources.as_mut() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        if !resources.lazy_graphs.needs_idle_evict() {
+            return Ok(false);
+        }
+        let model = &resources.model;
+        let completed = self.completed;
+        let current_fence = Some(Fence(self.next_sequence));
+        let result = resources.lazy_graphs.evict_one_idle(
+            completed,
+            current_fence,
+            || model.synchronize(),
+            |exec| {
+                // SAFETY: `outstanding() == 0` guarantees every prior frame on this rank has
+                // completed on the GPU, and `evict_one_idle` synchronizes `model` whenever
+                // `victim.busy_fence() > completed` (e.g. an async `cuGraphUpload`).
+                unsafe { model.destroy_graph_exec(exec) }
+            },
+        );
+        if let Err(error) = &result {
+            self.poison = Some(error.clone());
+        }
+        result
+    }
+
     pub fn close(&mut self) -> Shutdown {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();
         }
-        let resources = self.resources.take().unwrap();
+        let mut resources = self.resources.take().unwrap();
         if let Some(engram) = &resources.engram {
             engram.cancel();
         }
@@ -1932,6 +2177,17 @@ impl GraphExecutor {
             .or(worker.err())
             .or(self.poison.take());
         if drained {
+            let model = &resources.model;
+            resources.lazy_graphs.clear(|exec| {
+                // SAFETY: Both streams just synchronized (`drained == true`) and
+                // `NativeResources` outlives `GraphExecutor`.
+                let _ = unsafe { model.destroy_graph_exec(exec) };
+            });
+            resources.lazy_spec_graphs.clear(|exec| {
+                // SAFETY: Both streams just synchronized (`drained == true`) and
+                // `NativeResources` outlives `GraphExecutor`.
+                let _ = unsafe { model.destroy_graph_exec(exec) };
+            });
             drop(resources);
         } else {
             std::mem::forget(resources);
@@ -2693,7 +2949,7 @@ mod confidence_tests {
         let pending = Pending {
             logprobs: 0, logprob_width: 0, logprob_token_ids: vec![], prompt_rows: 0,
             fence: Fence(2), graph_index: 0, blocks_following: false,
-            dispatched: Instant::now(), queued: true,
+            dispatched: Instant::now(), queued: true, cold_graph_build: false,
         };
         let predictive = ParkMode::Predictive {
             #[cfg(target_arch = "aarch64")]
@@ -2913,6 +3169,7 @@ mod confidence_tests {
             input_frame_bytes,
             async_transfer_channels: 0,
             queued_upload_module: None,
+            lazy_graphs: vec![],
             cache: None,
             buffers: vec![
                 BufferDescriptor {

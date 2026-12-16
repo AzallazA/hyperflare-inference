@@ -208,6 +208,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         async_transfer_channels: 0,
         queued_upload_module: None,
         peer_copy_graphs: vec![],
+        lazy_graphs: vec![],
     }
 }
 

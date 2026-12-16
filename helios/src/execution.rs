@@ -8,6 +8,7 @@
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub(crate) mod host_wait;
+mod lazy_graphs;
 mod manifest;
 pub(crate) use manifest::{checked_output_readback_bytes, valid_packed_prefill_geometry};
 mod parallel;
@@ -42,6 +43,21 @@ pub use worker::{ExecutionWorker, OwnedUpload};
 
 #[cfg(test)]
 mod tests;
+
+pub use lazy_graphs::{
+    COMPACT_LAZY_SPEC_CACHE_SLOTS, COMPACT_LAZY_SPEC_GRAPH_THRESHOLD,
+    DEFAULT_LAZY_PREFILL_CACHE_SLOTS, DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
+    DEFAULT_LAZY_SPEC_CACHE_SLOTS, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB, HOT_ONLY_MIN_SPEC_GRAPHS,
+    LAZY_PREFILL_CACHE_SLOTS_ENV, LazyGraphTemplate, LazySpecPolicy, MAX_LAZY_PREFILL_CACHE_SLOTS,
+    MIN_LAZY_PREFILL_CACHE_SLOTS,
+};
+#[cfg_attr(not(feature = "runtime-core"), allow(unused_imports))]
+pub(crate) use lazy_graphs::{
+    LazyGraphCache, LazyGraphSpec, lazy_graph_reserve_bytes_with_cap, lazy_prefill_cache_slots,
+    lazy_spec_cache_slots_for, lazy_spec_reserve_bytes_with_cap, prefill_evict_priority_for_batch,
+    select_deferred_graphs_with_variants, select_idle_prefill_prewarm_order,
+    spec_evict_priority_for_batch,
+};
 
 pub use manifest::{
     ABI_VERSION, AsyncTransferHealth, BufferDescriptor, CollectiveHandle, CollectiveTransport,

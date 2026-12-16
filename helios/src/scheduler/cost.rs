@@ -19,13 +19,18 @@ thread_local! {
 }
 
 pub(crate) fn observed_duration_ns(timing: ExecutionTiming) -> Option<u64> {
-    timing
-        .gpu_ns
-        .into_iter()
-        .flatten()
-        .max()
-        .filter(|ns| *ns > 0)
-        .map(|ns| if timing.queued { ns } else { ns.max(timing.wall_ns) })
+    let gpu = if timing.cold_graph_build {
+        timing.gpu_ns.into_iter().flatten().filter(|ns| *ns > 0).min()
+    } else {
+        timing.gpu_ns.into_iter().flatten().max().filter(|ns| *ns > 0)
+    };
+    gpu.map(|ns| {
+        if timing.queued || timing.cold_graph_build {
+            ns
+        } else {
+            ns.max(timing.wall_ns)
+        }
+    })
 }
 
 pub(super) fn gpu_sample_ns(timing: ExecutionTiming) -> Option<u64> {
@@ -2324,7 +2329,11 @@ impl ActionCosts {
         prefill: Option<(usize, u64)>,
         spec_bin: usize,
     ) {
-        let raw_sample = timing.gpu_ns.into_iter().flatten().max().filter(|n| *n > 0);
+        let raw_sample = if timing.cold_graph_build {
+            timing.gpu_ns.into_iter().flatten().filter(|n| *n > 0).min()
+        } else {
+            timing.gpu_ns.into_iter().flatten().max().filter(|n| *n > 0)
+        };
         let Some(raw_sample) = raw_sample else {
             return;
         };
@@ -2341,6 +2350,14 @@ impl ActionCosts {
                 } else {
                     estimate.fresh(self.now_ns, self.ttl_ns)
                 };
+                let was_bin_measured = if key.kind == GraphKind::Speculative {
+                    estimate.spec_bin_nanos[spec_bin.min(1)] > 0
+                } else {
+                    was_measured
+                };
+                if timing.cold_graph_build && was_bin_measured && fresh {
+                    return;
+                }
                 let mut observed_deep_spec = false;
                 let mut spec_confirmed: Option<(usize, u64)> = None;
                 if let Some(model) = estimate.prefill.as_mut() {
@@ -2944,7 +2961,7 @@ mod tests {
         gpu_ns[0] = Some(550_000);
         costs.observe(
             &step_b1,
-            ExecutionTiming { gpu_ns, wall_ns: 550_000, queued: false, readiness: None },
+            ExecutionTiming { gpu_ns, wall_ns: 550_000, queued: false, cold_graph_build: false, readiness: None },
         );
         assert_eq!(
             costs.measured_duration(GraphKind::Snapshot, 1),
@@ -2993,6 +3010,7 @@ mod tests {
                 gpu_ns,
                 wall_ns: ns,
                 queued: false,
+                cold_graph_build: false,
                 readiness: None,
             }
         };
@@ -3098,6 +3116,7 @@ mod tests {
                 gpu_ns,
                 wall_ns: ns,
                 queued: false,
+                cold_graph_build: false,
                 readiness: None,
             }
         };
@@ -3184,7 +3203,7 @@ mod tests {
     fn make_test_timing(ns: u64) -> crate::execution::ExecutionTiming {
         let mut gpu_ns = [None; 16];
         gpu_ns[0] = Some(ns);
-        crate::execution::ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None }
+        crate::execution::ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, cold_graph_build: false, readiness: None }
     }
 
     #[test]
@@ -3908,6 +3927,7 @@ mod tests {
                 gpu_ns,
                 wall_ns: ns,
                 queued: false,
+                cold_graph_build: false,
                 readiness: None,
             }
         };

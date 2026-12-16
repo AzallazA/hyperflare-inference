@@ -2913,6 +2913,7 @@ mod tests {
             gpu_ns,
             wall_ns: ns,
             queued,
+            cold_graph_build: false,
             readiness: None,
         }
     }
@@ -3097,6 +3098,7 @@ mod tests {
             input_frame_bytes: 4096,
             async_transfer_channels: 0,
             queued_upload_module: None,
+            lazy_graphs: vec![],
             buffers,
             graphs,
             peer_copy_graphs: vec![],
@@ -4380,6 +4382,7 @@ mod lifecycle_tests {
             input_frame_bytes: 4096,
             async_transfer_channels: 0,
             queued_upload_module: None,
+            lazy_graphs: vec![],
             buffers: vec![BufferDescriptor {
                 name: "rgb_out".into(),
                 address: 0x10_0000,
@@ -4961,6 +4964,7 @@ mod omni_tests {
             gpu_ns,
             wall_ns: ns,
             queued,
+            cold_graph_build: false,
             readiness: None,
         }
     }
@@ -5730,6 +5734,7 @@ mod omni_tests {
             input_frame_bytes: 4096,
             async_transfer_channels: 0,
             queued_upload_module: None,
+            lazy_graphs: vec![],
             buffers: vec![BufferDescriptor {
                 name: "rgb_out_0".into(),
                 address: 0x10_0000,
@@ -6106,6 +6111,7 @@ mod omni_tests {
             input_frame_bytes: 4096,
             async_transfer_channels: 0,
             queued_upload_module: None,
+            lazy_graphs: vec![],
             buffers: vec![BufferDescriptor {
                 name: "rgb_out_0".into(),
                 address: 0x10_0000,
