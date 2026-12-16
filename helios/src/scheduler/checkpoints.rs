@@ -2503,8 +2503,9 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
+            let boundary = if refresh { 200 } else { 100 };
             let mut spec = super::super::tests::spec(prompt_tokens, 1);
-            spec.message_boundaries = vec![100, prompt_tokens];
+            spec.message_boundaries = vec![boundary, prompt_tokens];
             let handle = scheduler.admit(spec).unwrap();
             let records = |sequence: i64, consumed: usize| {
                 let output = consumed == prompt_tokens;
@@ -2546,7 +2547,7 @@ mod tests {
             assert_eq!(held.len(), 16);
             assert_eq!(scheduler.free_snapshots.len(), 0);
             let request = scheduler.request(handle).unwrap();
-            assert_eq!(scheduler.estimated_checkpoint_cut(request), Some(100));
+            assert_eq!(scheduler.estimated_checkpoint_cut(request), Some(boundary));
             assert_eq!(scheduler.checkpoint_cut(request), Some(prompt_tokens));
             let plan = scheduler.plan().unwrap();
             assert_eq!(plan.kind, GraphKind::Prefill);

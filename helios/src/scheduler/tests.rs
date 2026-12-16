@@ -5483,3 +5483,90 @@ fn b1_b2_h5_elastic_host_tier_grow_before_evict_live_host_demotion_and_phase_fil
     // Must NEVER select Snapshot/Finishing!
     assert_eq!(s.newest_request_touching_range(4, 8, &[]), None);
 }
+
+#[test]
+fn errored_init_is_never_resurrected_when_pipelined_chunk0_completes() {
+    for (chunk0_status, chunk0_generated, chunk0_token) in [(1, 0, -1), (2, 1, 99)] {
+        let mut s = RequestScheduler::new(
+            [9; 32],
+            SchedulerLimits {
+                request_slots: 2,
+                max_active: 2,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 512,
+                pages: 256,
+                snapshots: 8,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 16,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        let graphs = duration_graphs(2);
+        s.measured_graph_durations(&graphs).unwrap();
+        // Prompt >= 2048 enables same-slot Init -> Chunk 0 pipelining.
+        let h = s.admit(spec(2560, 8)).unwrap();
+        let init_plan = s.plan().unwrap();
+        assert_eq!(init_plan.kind, GraphKind::Init);
+        assert!(s.plan_allows_init_prefill_following(&init_plan));
+        s.commit(&init_plan, Fence(1)).unwrap();
+
+        // Pipelined Chunk 0 queues while Init is still in flight (`pending == 2`).
+        let chunk0 = s
+            .plan()
+            .expect("large-prompt Init must allow pipelined Chunk 0 Prefill");
+        assert_eq!(chunk0.kind, GraphKind::Prefill);
+        assert_eq!(chunk0.lanes[0].start_position, 0);
+        let chunk_len = chunk0.lanes[0].tokens as i64;
+        assert!(chunk_len < 2560);
+        s.commit(&chunk0, Fence(2)).unwrap();
+        assert_eq!(s.request(h).unwrap().pending, 2);
+
+        // Frame 1 (Init) fails with status == 3 and error_code == 7.
+        let mut init_err = records(h, 1, 0, 0, -1, 3);
+        init_err[h.slot as usize].error_code = 7;
+        let out_init = s.complete(Fence(1), &init_err, Default::default()).unwrap();
+        assert!(out_init.is_empty());
+        assert_eq!(s.request(h).unwrap().phase, RequestPhase::Finishing);
+        assert_eq!(s.request(h).unwrap().error_code, Some(7));
+        assert_eq!(s.request(h).unwrap().pending, 1);
+
+        // Frame 2 (pipelined Chunk 0) completes with non-error status (1 or 2).
+        // Must NEVER resurrect out of Finishing, never credit tokens, and never emit output!
+        let chunk0_rec = records(
+            h,
+            2,
+            chunk_len,
+            chunk0_generated,
+            chunk0_token,
+            chunk0_status,
+        );
+        let out_chunk0 = s
+            .complete(Fence(2), &chunk0_rec, Default::default())
+            .unwrap();
+        assert!(
+            out_chunk0.is_empty(),
+            "errored request must not emit tokens on chunk0_status={chunk0_status}"
+        );
+        let req = s.request(h).unwrap();
+        assert_eq!(
+            req.phase,
+            RequestPhase::Finishing,
+            "pipelined Chunk 0 completion (status={chunk0_status}) must not resurrect errored Init"
+        );
+        assert_eq!(req.error_code, Some(7));
+        assert_eq!(req.consumed_tokens, 0);
+        assert_eq!(req.generated_tokens, 0);
+        assert_eq!(req.pending, 0);
+        assert_eq!(s.finish(h).unwrap(), None);
+        s.assert_idle().unwrap();
+    }
+}

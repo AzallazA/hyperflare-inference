@@ -701,6 +701,12 @@ struct TextSubmission {
     origin: PlanOrigin,
     timing: SubmittedTiming,
     cold_seed_prefill: bool,
+    /// Whether this in-flight `Prefill`/`TerminalPrefill`/`Snapshot` permits a strictly
+    /// slot-disjoint `Prefill`/`TerminalPrefill`/`Init`/`Snapshot` Frame 2 to pipeline behind it.
+    allows_disjoint_prefill_following: bool,
+    /// Whether this in-flight single-lane large-prompt `Init` permits its own slot's Chunk 0
+    /// (`start_position == 0`) `Prefill`/`TerminalPrefill` Frame 2 to pipeline behind it.
+    allows_init_prefill_following: bool,
 }
 
 enum SubmissionPayload {
@@ -1388,14 +1394,29 @@ impl RequestScheduler {
     }
 
     pub(super) fn has_active_age_priced_stream(&self) -> bool {
-        self.slots.iter().filter_map(|s| s.request.as_ref()).any(|r| {
-            if policy::terminal_cleanup(r) {
-                self.policy.terminal_age_price > 0.0
-            } else {
-                self.policy.decode_age_price > 0.0
-                    && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume)
-            }
+        self.has_active_age_priced_stream_excluding(0)
+    }
+
+    pub(super) fn has_active_age_priced_stream_excluding(&self, excluded_slot_mask: u64) -> bool {
+        self.slots.iter().enumerate().any(|(slot, entry)| {
+            (excluded_slot_mask & (1u64 << slot)) == 0
+                && entry.request.as_ref().is_some_and(|r| {
+                    if policy::terminal_cleanup(r) {
+                        self.policy.terminal_age_price > 0.0
+                    } else {
+                        self.policy.decode_age_price > 0.0
+                            && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume)
+                    }
+                })
         })
+    }
+
+    /// Returns true when at least one live (non-cancelled) inbound request is waiting on an
+    /// active prefix restore ticket.
+    pub(super) fn has_live_prefix_ticket_waiter(&self) -> bool {
+        self.tickets
+            .values()
+            .any(|ticket| !ticket.waiters.is_empty())
     }
 
     pub(super) fn prefill_requires_terminal_completion_for_age(
@@ -1684,15 +1705,246 @@ impl RequestScheduler {
             || probe_requires_feedback
     }
 
-    /// Whether `plan` must wait for the in-flight execution queue to drain empty before
-    /// submission.
+    /// Returns true when `request` can safely chain a strictly slot-disjoint `Init` or `Snapshot`
+    /// onto Frame 2 behind an in-flight `TerminalPrefill` (fresh cost, no grammar/logprob/
+    /// armed-capture/completion-input barrier, disjoint slot).
+    pub(super) fn can_chain_disjoint_lifecycle(
+        &self,
+        kind: GraphKind,
+        request: &LiveRequest,
+    ) -> bool {
+        if !matches!(kind, GraphKind::Init | GraphKind::Snapshot) {
+            return false;
+        }
+        if request.grammar_constrained
+            || request.prompt_logprobs
+            || request.checkpoint_capture.is_some()
+            || (self.in_flight_slot_mask() & (1u64 << request.handle.slot)) != 0
+        {
+            return false;
+        }
+        self.costs.batches(kind).iter().any(|&batch| {
+            let key = cost::Key {
+                drafts: 0,
+                kind,
+                batch,
+                tokens: 1,
+                prefill: 0,
+                packed: 0,
+            };
+            let geometry = (kind, batch, 0, 1, 0, 0);
+            self.costs.is_fresh(key)
+                && !self
+                    .capabilities
+                    .completion_inputs
+                    .iter()
+                    .any(|(k, inputs)| *k == geometry && !inputs.is_empty())
+        })
+    }
+
+    /// Returns true when the 2-frame disjoint prefill pipeline should drain cleanly instead of
+    /// chaining behind an in-flight feedback prefill:
+    /// - Any active request awaits a non-chainable `Snapshot` or a tiny terminal prefill tail
+    ///   (`remaining <= 16`) for its first token, OR
+    /// - Under `ttft_target_ms > 0`, any overdue request awaits `Restore` or a non-chainable `Init`.
+    pub(super) fn has_disjoint_prefill_drain_waiter(&self) -> bool {
+        let check_overdue_init = self.policy.ttft_target_ms > 0.0;
+        let ttft_target_ns = (self.policy.ttft_target_ms * 1e6) as u64;
+        let in_flight_mask = self.in_flight_slot_mask();
+        self.slots
+            .iter()
+            .filter_map(|entry| entry.request.as_ref())
+            .any(|request| {
+                if (in_flight_mask & (1u64 << request.handle.slot)) != 0 {
+                    return false;
+                }
+                match request.phase {
+                    RequestPhase::Snapshot => {
+                        !self.can_chain_disjoint_lifecycle(GraphKind::Snapshot, request)
+                    }
+                    RequestPhase::Prefill if policy::awaiting_first_token(request) => {
+                        let remaining = request
+                            .prompt_tokens
+                            .saturating_sub(Self::prefill_cursor(request));
+                        remaining > 0 && remaining <= 16
+                    }
+                    RequestPhase::Initialize => {
+                        check_overdue_init
+                            && self.now_ns.saturating_sub(request.accounting.arrival_ns)
+                                >= ttft_target_ns
+                            && !self.can_chain_disjoint_lifecycle(GraphKind::Init, request)
+                    }
+                    RequestPhase::Restore => {
+                        check_overdue_init
+                            && self.now_ns.saturating_sub(request.accounting.arrival_ns)
+                                >= ttft_target_ns
+                    }
+                    _ => false,
+                }
+            })
+    }
+
+    /// Whether an in-flight `Prefill`/`TerminalPrefill` or `Snapshot` plan permits a strictly
+    /// slot-disjoint Frame 2 to pipeline behind it on the same CUDA stream.
     ///
-    /// - `TerminalPrefill` and sampling `Prefill` tail chunks still set `requires_feedback = true`
-    ///   so nothing can follow them until completion, but may overlap H2D/Engram preparation
-    ///   behind a preceding non-feedback `Prefill` chunk when no age-priced stream, grammar,
-    ///   checkpoint capture, logprob, completion input, probe, or stale cost barrier is active.
-    /// - All other feedback-requiring steps (including `Init`, `Resume`, and `Snapshot`) drain the
-    ///   in-flight queue before submission, preserving `FeedbackIsExclusive`.
+    /// For `Prefill`/`TerminalPrefill`, restricted to large single-lane chunks (`lanes.len() == 1`
+    /// with `token_capacity >= 2048` or continuation `start_position > 0`) so small burst arrivals
+    /// still coalesce into wide packed terminal-prefill batches. For `Snapshot`, allows strictly
+    /// slot-disjoint heavy `Prefill`/`TerminalPrefill` to chain behind the ~0.03 ms `Snapshot`.
+    pub(crate) fn plan_allows_disjoint_prefill_following(&self, plan: &ScheduledPlan) -> bool {
+        if self.has_disjoint_prefill_drain_waiter()
+            || plan.origin.is_probe()
+            || plan.origin == PlanOrigin::Discovery
+        {
+            return false;
+        }
+        let geometry = (
+            plan.kind,
+            plan.batch_capacity,
+            plan.draft_tokens,
+            plan.token_capacity,
+            plan.packed_token_capacity,
+            plan.prefill_capacity(),
+        );
+        if self
+            .capabilities
+            .completion_inputs
+            .iter()
+            .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+        {
+            return false;
+        }
+        if plan.kind == GraphKind::Snapshot {
+            let plan_mask = plan
+                .lanes
+                .iter()
+                .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot));
+            if !plan.checkpoint_plans.is_empty()
+                || self.has_active_age_priced_stream_excluding(plan_mask)
+                || !self.costs.is_fresh(cost::Key::from_step(plan))
+            {
+                return false;
+            }
+            return !plan.lanes.iter().any(|lane| {
+                self.request(lane.request).map_or(true, |request| {
+                    request.grammar_constrained
+                        || request.prompt_logprobs
+                        || request.checkpoint_capture.is_some()
+                })
+            });
+        }
+        if !matches!(plan.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            || plan.lanes.len() != 1
+            || (plan.token_capacity < 2048 && plan.lanes[0].start_position == 0)
+            || self.has_active_age_priced_stream()
+        {
+            return false;
+        }
+        !plan.lanes.iter().any(|lane| {
+            self.request(lane.request).map_or(true, |request| {
+                request.grammar_constrained
+                    || request.prompt_logprobs
+                    || request.checkpoint_capture.is_some()
+            })
+        })
+    }
+
+    /// Whether an in-flight single-lane `Init` permits its own slot's Chunk 0
+    /// (`start_position == 0`) `Prefill`/`TerminalPrefill` Frame 2 to pipeline behind it on the
+    /// same CUDA stream.
+    pub(crate) fn plan_allows_init_prefill_following(&self, plan: &ScheduledPlan) -> bool {
+        if plan.kind != GraphKind::Init
+            || plan.lanes.len() != 1
+            || !plan.checkpoint_plans.is_empty()
+            || self.has_active_age_priced_stream()
+            || self.has_disjoint_prefill_drain_waiter()
+            || plan.origin.is_probe()
+            || !self.costs.is_fresh(cost::Key::from_step(plan))
+        {
+            return false;
+        }
+        let geometry = (
+            plan.kind,
+            plan.batch_capacity,
+            plan.draft_tokens,
+            plan.token_capacity,
+            plan.packed_token_capacity,
+            plan.prefill_capacity(),
+        );
+        if self
+            .capabilities
+            .completion_inputs
+            .iter()
+            .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+        {
+            return false;
+        }
+        let Ok(request) = self.request(plan.lanes[0].request) else {
+            return false;
+        };
+        request.phase == RequestPhase::Initialize
+            && request.prompt_tokens >= 2048
+            && request.prefix_tokens == 0
+            && request.vision_patches.is_empty()
+            && request.conditioned_windows.len() <= 1
+            && !request.grammar_constrained
+            && !request.prompt_logprobs
+            && request.checkpoint_capture.is_none()
+    }
+
+    /// Whether `plan` must block all following submissions at the executor level.
+    ///
+    /// Returns `false` for `TerminalPrefill`/`Snapshot` (or feedback `Prefill`) when strictly
+    /// slot-disjoint Frame 2 pipelining is permitted, and for single-lane large-prompt `Init`
+    /// when Chunk 0 same-stream pipelining is permitted.
+    pub fn plan_blocks_following_executor(&self, plan: &ScheduledPlan) -> bool {
+        self.plan_requires_feedback(plan)
+            && !self.plan_allows_disjoint_prefill_following(plan)
+            && !self.plan_allows_init_prefill_following(plan)
+    }
+
+    pub(super) fn in_flight_blocks_all_following(&self) -> bool {
+        self.submissions.values().any(|sub| {
+            if let Some(text) = sub.as_text() {
+                text.step.requires_feedback
+                    && !text.allows_disjoint_prefill_following
+                    && !text.allows_init_prefill_following
+            } else {
+                sub.blocks_following
+            }
+        })
+    }
+
+    pub(super) fn in_flight_disjoint_prefill_only(&self) -> bool {
+        !self.submissions.is_empty()
+            && self.submissions.values().all(|sub| sub.as_text().is_some())
+            && self.submissions.values().any(|sub| {
+                let text = sub.as_text().unwrap();
+                text.step.requires_feedback && text.allows_disjoint_prefill_following
+            })
+            && self.submissions.values().all(|sub| {
+                let text = sub.as_text().unwrap();
+                !text.step.requires_feedback || text.allows_disjoint_prefill_following
+            })
+    }
+
+    /// Returns `Some(slot_mask)` when a single `Init` frame permitting same-slot Chunk 0 prefill
+    /// pipelining is the sole in-flight submission.
+    pub(super) fn in_flight_init_prefill_only(&self) -> Option<u64> {
+        if self.submissions.len() != 1 {
+            return None;
+        }
+        let text = self.submissions.values().next()?.as_text()?;
+        if text.step.kind == GraphKind::Init
+            && text.allows_init_prefill_following
+            && text.step.lanes.len() == 1
+        {
+            Some(1u64 << text.step.lanes[0].request.slot)
+        } else {
+            None
+        }
+    }
+
     /// Returns true when at least one in-flight text submission is not purely `Snapshot`/`Resume`.
     pub fn has_prewarm_eligible_submission(&self) -> bool {
         self.submissions.values().any(|sub| {
@@ -1701,6 +1953,22 @@ impl RequestScheduler {
         })
     }
 
+    pub(super) fn in_flight_slot_mask(&self) -> u64 {
+        self.submissions
+            .values()
+            .filter_map(Submission::as_text)
+            .flat_map(|text| text.step.lanes.iter())
+            .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot))
+    }
+
+    /// Whether `plan` must wait for the in-flight execution queue to drain empty before
+    /// submission.
+    ///
+    /// - `TerminalPrefill` and sampling `Prefill` tail chunks may chain behind non-feedback
+    ///   `Prefill`, strictly slot-disjoint `Prefill`/`TerminalPrefill`/`Snapshot`, or same-slot
+    ///   large-prompt `Init` when no grammar/logprob/capture/probe/age-priced barrier applies.
+    /// - `Init`, `Resume`, and `Snapshot` may chain behind strictly slot-disjoint non-feedback
+    ///   text frames (and `Init`/`Snapshot` behind strictly slot-disjoint `Prefill`/`TerminalPrefill`).
     pub fn plan_requires_empty_queue(&self, plan: &ScheduledPlan) -> bool {
         let geometry = (
             plan.kind,
@@ -1713,12 +1981,53 @@ impl RequestScheduler {
         // Lazy prefill prewarming is always active, so stale prefill/terminal-prefill costs do not
         // force an empty-queue drain barrier ahead of prefill chunks.
         match plan.kind {
-            GraphKind::TerminalPrefill | GraphKind::Prefill if self.plan_requires_feedback(plan) => {
-                !self.submissions.values().all(|sub| {
-                    sub.as_text()
-                        .is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)
-                })
-                    || self.has_active_age_priced_stream()
+            GraphKind::TerminalPrefill => {
+                let in_flight_snapshot_mask = if !self.submissions.is_empty()
+                    && self.submissions.values().all(|sub| {
+                        sub.as_text().is_some_and(|text| {
+                            text.step.kind == GraphKind::Snapshot
+                                && text.allows_disjoint_prefill_following
+                        })
+                    })
+                {
+                    self.in_flight_slot_mask()
+                } else {
+                    0
+                };
+                let in_flight_compatible = self.submissions.values().all(|sub| {
+                    let Some(text) = sub.as_text() else {
+                        return false;
+                    };
+                    let step = &text.step;
+                    (step.kind == GraphKind::Prefill && !step.requires_feedback)
+                        || (plan.lanes.len() == 1
+                            && (plan.token_capacity >= 2048 || plan.lanes[0].start_position > 0)
+                            && text.allows_disjoint_prefill_following
+                            && matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                            && !step.lanes.iter().any(|in_flight| {
+                                plan.lanes
+                                    .iter()
+                                    .any(|lane| lane.request.slot == in_flight.request.slot)
+                            }))
+                        || (((plan.lanes.len() == 1
+                            && (plan.token_capacity >= 2048 || plan.lanes[0].start_position > 0))
+                            || plan.packed_token_capacity >= 2048)
+                            && text.allows_disjoint_prefill_following
+                            && step.kind == GraphKind::Snapshot
+                            && !step.lanes.iter().any(|in_flight| {
+                                plan.lanes
+                                    .iter()
+                                    .any(|lane| lane.request.slot == in_flight.request.slot)
+                            }))
+                        || (plan.lanes.len() == 1
+                            && plan.lanes[0].start_position == 0
+                            && text.allows_init_prefill_following
+                            && step.kind == GraphKind::Init
+                            && step.lanes.len() == 1
+                            && step.lanes[0].request == plan.lanes[0].request)
+                });
+                !in_flight_compatible
+                    || self.has_active_age_priced_stream_excluding(in_flight_snapshot_mask)
                     || self
                         .capabilities
                         .completion_inputs
@@ -1731,6 +2040,150 @@ impl RequestScheduler {
                                 || request.checkpoint_capture.is_some()
                         })
                     })
+                    || plan.origin.is_probe()
+            }
+            GraphKind::Prefill
+                if self.plan_requires_feedback(plan)
+                    || self.in_flight_disjoint_prefill_only()
+                    || self.in_flight_init_prefill_only().is_some() =>
+            {
+                let in_flight_snapshot_mask = if !self.submissions.is_empty()
+                    && self.submissions.values().all(|sub| {
+                        sub.as_text().is_some_and(|text| {
+                            text.step.kind == GraphKind::Snapshot
+                                && text.allows_disjoint_prefill_following
+                        })
+                    })
+                {
+                    self.in_flight_slot_mask()
+                } else {
+                    0
+                };
+                let in_flight_compatible = self.submissions.values().all(|sub| {
+                    let Some(text) = sub.as_text() else {
+                        return false;
+                    };
+                    let step = &text.step;
+                    (step.kind == GraphKind::Prefill && !step.requires_feedback)
+                        || (plan.lanes.len() == 1
+                            && (plan.token_capacity >= 2048 || plan.lanes[0].start_position > 0)
+                            && text.allows_disjoint_prefill_following
+                            && matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                            && !step.lanes.iter().any(|in_flight| {
+                                plan.lanes
+                                    .iter()
+                                    .any(|lane| lane.request.slot == in_flight.request.slot)
+                            }))
+                        || (((plan.lanes.len() == 1
+                            && (plan.token_capacity >= 2048 || plan.lanes[0].start_position > 0))
+                            || plan.packed_token_capacity >= 2048)
+                            && text.allows_disjoint_prefill_following
+                            && step.kind == GraphKind::Snapshot
+                            && !step.lanes.iter().any(|in_flight| {
+                                plan.lanes
+                                    .iter()
+                                    .any(|lane| lane.request.slot == in_flight.request.slot)
+                            }))
+                        || (plan.lanes.len() == 1
+                            && plan.lanes[0].start_position == 0
+                            && text.allows_init_prefill_following
+                            && step.kind == GraphKind::Init
+                            && step.lanes.len() == 1
+                            && step.lanes[0].request == plan.lanes[0].request)
+                });
+                !in_flight_compatible
+                    || self.has_active_age_priced_stream_excluding(in_flight_snapshot_mask)
+                    || self
+                        .capabilities
+                        .completion_inputs
+                        .iter()
+                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+                    || plan.lanes.iter().any(|lane| {
+                        self.request(lane.request).map_or(true, |request| {
+                            request.grammar_constrained
+                                || request.prompt_logprobs
+                                || request.checkpoint_capture.is_some()
+                        })
+                    })
+                    || plan.origin.is_probe()
+            }
+            GraphKind::Init | GraphKind::Resume => {
+                let in_flight_compatible = self.submissions.values().all(|sub| {
+                    let Some(text) = sub.as_text() else {
+                        return false;
+                    };
+                    let step = &text.step;
+                    ((!step.requires_feedback
+                        && matches!(
+                            step.kind,
+                            GraphKind::Decode | GraphKind::Speculative | GraphKind::Prefill
+                        ))
+                        || (plan.kind == GraphKind::Init
+                            && text.allows_disjoint_prefill_following
+                            && matches!(
+                                step.kind,
+                                GraphKind::Prefill | GraphKind::TerminalPrefill
+                            )))
+                        && !step.lanes.iter().any(|in_flight| {
+                            plan.lanes
+                                .iter()
+                                .any(|lane| lane.request.slot == in_flight.request.slot)
+                        })
+                });
+                !in_flight_compatible
+                    || !plan.checkpoint_plans.is_empty()
+                    || self
+                        .capabilities
+                        .completion_inputs
+                        .iter()
+                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+                    || plan.lanes.iter().any(|lane| {
+                        self.request(lane.request).map_or(true, |request| {
+                            request.grammar_constrained
+                                || request.prompt_logprobs
+                                || request.checkpoint_capture.is_some()
+                        })
+                    })
+                    || !self.costs.is_fresh(cost::Key::from_step(plan))
+                    || plan.origin.is_probe()
+            }
+            GraphKind::Snapshot => {
+                let in_flight_compatible = self.submissions.values().all(|sub| {
+                    let Some(text) = sub.as_text() else {
+                        return false;
+                    };
+                    let step = &text.step;
+                    ((!step.requires_feedback
+                        && matches!(
+                            step.kind,
+                            GraphKind::Decode | GraphKind::Speculative | GraphKind::Prefill
+                        ))
+                        || (text.allows_disjoint_prefill_following
+                            && matches!(
+                                step.kind,
+                                GraphKind::Prefill | GraphKind::TerminalPrefill
+                            )))
+                        && !step.lanes.iter().any(|in_flight| {
+                            plan.lanes
+                                .iter()
+                                .any(|lane| lane.request.slot == in_flight.request.slot)
+                        })
+                });
+                !in_flight_compatible
+                    || !plan.checkpoint_plans.is_empty()
+                    || self
+                        .capabilities
+                        .completion_inputs
+                        .iter()
+                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+                    || plan.lanes.iter().any(|lane| {
+                        self.request(lane.request).map_or(true, |request| {
+                            request.grammar_constrained
+                                || request.prompt_logprobs
+                                || request.checkpoint_capture.is_some()
+                        })
+                    })
+                    || !self.costs.is_fresh(cost::Key::from_step(plan))
                     || plan.origin.is_probe()
             }
             _ => self.plan_requires_feedback(plan),
@@ -4604,16 +5057,56 @@ impl RequestScheduler {
         }
         let feedback = self.plan_requires_feedback(plan);
         let requires_empty_queue = self.plan_requires_empty_queue(plan);
+        let allows_disjoint_prefill_following = self.plan_allows_disjoint_prefill_following(plan);
+        let allows_init_prefill_following = self.plan_allows_init_prefill_following(plan);
+        let blocks_following =
+            feedback && !allows_disjoint_prefill_following && !allows_init_prefill_following;
         if self.submissions.len() >= 2
             || (requires_empty_queue && !self.submissions.is_empty())
-            || self
-                .submissions
-                .values()
-                .any(|sub| sub.blocks_following || sub.is_diffusion())
+            || self.in_flight_blocks_all_following()
+            || self.submissions.values().any(Submission::is_diffusion)
         {
             return Err("submission window or feedback barrier is full".into());
         }
-        if !self.submission_window_available(plan.estimated_duration_ns) {
+        if self.in_flight_disjoint_prefill_only() {
+            let plan_slots = step
+                .lanes
+                .iter()
+                .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot));
+            let in_flight_has_snapshot = self
+                .submissions
+                .values()
+                .filter_map(Submission::as_text)
+                .any(|s| s.step.kind == GraphKind::Snapshot);
+            let allowed_disjoint_kind = if in_flight_has_snapshot {
+                matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            } else {
+                matches!(
+                    step.kind,
+                    GraphKind::Prefill
+                        | GraphKind::TerminalPrefill
+                        | GraphKind::Init
+                        | GraphKind::Snapshot
+                )
+            };
+            if !allowed_disjoint_kind || (plan_slots & self.in_flight_slot_mask()) != 0 {
+                return Err("in-flight execution requires completion feedback".into());
+            }
+        }
+        if let Some(init_slot_mask) = self.in_flight_init_prefill_only() {
+            let plan_slots = step
+                .lanes
+                .iter()
+                .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot));
+            if !matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                || step.lanes.len() != 1
+                || step.lanes[0].start_position != 0
+                || plan_slots != init_slot_mask
+            {
+                return Err("in-flight execution requires completion feedback".into());
+            }
+        }
+        if !self.can_submit_plan_window(plan) {
             return Err("in-flight execution requires completion feedback".into());
         }
         for (lane, epoch) in step.lanes.iter().zip(&plan.epochs) {
@@ -4723,10 +5216,12 @@ impl RequestScheduler {
                     origin,
                     timing: submitted_timing,
                     cold_seed_prefill,
+                    allows_disjoint_prefill_following,
+                    allows_init_prefill_following,
                 }),
                 expected_finish_ns,
                 estimated_duration_ns: plan.estimated_duration_ns,
-                blocks_following: feedback,
+                blocks_following,
                 participants,
             },
         );
@@ -6220,8 +6715,8 @@ mod tail_balance_tests {
         };
         assert!(sched.plan_requires_feedback(&snap_b));
         assert!(
-            sched.plan_requires_empty_queue(&snap_b),
-            "Snapshot must require an empty queue behind in-flight Decode (Lifecycle.tla FeedbackIsExclusive)"
+            !sched.plan_requires_empty_queue(&snap_b),
+            "fresh slot-disjoint Snapshot may chain behind in-flight Decode"
         );
 
         let snap_a = ScheduledPlan {

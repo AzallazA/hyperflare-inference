@@ -1691,7 +1691,16 @@ fn nonterminal_prefill_frames_pipeline_two_deep_and_terminal_chunks_drain() {
     assert!(term.plan_requires_feedback(&terminal));
     let tfence = Fence(term.submitted.0 + 1);
     term.commit(&terminal, tfence).unwrap();
-    assert!(term.plan().is_none());
+    // Slot-disjoint `Init` chains onto Frame 2 behind a large (>=2048) terminal prefill chunk,
+    // while the in-flight slot itself remains blocked until completion.
+    let chained_init = term
+        .plan()
+        .expect("slot-disjoint Init chains behind large terminal prefill");
+    assert_eq!(chained_init.kind, GraphKind::Init);
+    assert_ne!(chained_init.lanes[0].request.slot, short.slot);
+    let init_fence = Fence(tfence.0 + 1);
+    term.commit(&chained_init, init_fence).unwrap();
+    assert!(term.plan().is_none(), "2-frame window is full after disjoint Init chains");
 
     // Single-request pipelining across consecutive nonterminal chunks + mid-flight cancellation.
     let mut single = interactive_engine(1, false);
@@ -2854,8 +2863,9 @@ fn saved_fresh_plans_gain_a_physical_staleness_feedback_barrier_at_commit() {
     assert!(s.costs.is_fresh(cost::Key::from_step(&first)));
     complete_timed(&mut s, &second, Fence(fence.0 + 1), 0, false, timing);
 
-    // Conversely, a saved Init plan requires an empty queue (both fresh and stale)
-    // and blocks following work once committed (Lifecycle.tla FeedbackIsExclusive).
+    // Conversely, a saved fresh Init plan chains behind slot-disjoint Decode while fresh,
+    // gains an empty-queue staleness barrier once its cost expires, and is rejected behind
+    // an in-flight Decode once stale.
     let mut s2 = engine(2, false);
     let d = add(&mut s2, 1, 64, 4096);
     ready(&mut s2, &[d]);
@@ -2863,8 +2873,8 @@ fn saved_fresh_plans_gain_a_physical_staleness_feedback_barrier_at_commit() {
     let saved_init = s2.phase_plan(GraphKind::Init, Some(w));
     assert!(s2.plan_requires_feedback(&saved_init));
     assert!(
-        s2.plan_requires_empty_queue(&saved_init),
-        "Init must require an empty queue"
+        !s2.plan_requires_empty_queue(&saved_init),
+        "fresh slot-disjoint Init does not require an empty queue"
     );
     s2.advance_to(s2.now_ns + s2.policy.estimate_ttl_ns).unwrap();
     assert!(
@@ -3400,14 +3410,21 @@ fn terminal_snapshot_drains_queued_decode_before_another_submission() {
     complete_timed(&mut s, &finish, a, 0, true, gpu_time(MS));
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.submissions.len(), 1);
-    assert!(s.plan().is_none(), "terminal cleanup must stop refilling the pipeline");
-    complete_timed(&mut s, &other, b, 0, true, gpu_time(MS));
     let publications = s.stats().snapshot_publications;
+    // Slot-disjoint terminal Snapshot chains behind in-flight Decode (`other`), while keeping
+    // `requires_feedback = true` so no following work enters until Snapshot completes.
     let plan = s.plan().unwrap();
     assert_eq!(plan.kind, GraphKind::Snapshot);
     assert_eq!(plan.lanes[0].request, terminal);
+    assert!(s.plan_requires_feedback(&plan));
+    assert!(!s.plan_requires_empty_queue(&plan));
     let c = Fence(b.0 + 1);
     s.commit(&plan, c).unwrap();
+    assert!(
+        s.plan().is_none(),
+        "committed Snapshot must block following submissions until completion"
+    );
+    complete_timed(&mut s, &other, b, 0, true, gpu_time(MS));
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.stats().snapshot_publications, publications);
     complete_timed(&mut s, &plan, c, 0, true, gpu_time(MS / 10));
@@ -3641,10 +3658,17 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         set_cost(&mut s, GraphKind::Prefill, 1, capacity, MS);
     }
     let waiting = add(&mut s, 2, 54, 128);
-    assert!(
-        s.plan().is_none(),
-        "refilling decode hides higher-value feedback work"
-    );
+    // Fresh, slot-disjoint Init chains directly into Frame 1 behind Decode instead of stalling
+    // Frame 0 to drain, while still blocking following non-chainable work until Init completes.
+    let feedback = s
+        .plan()
+        .expect("fresh slot-disjoint Init should chain behind Decode");
+    assert_eq!(feedback.kind, GraphKind::Init);
+    assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
+    assert!(!s.plan_requires_empty_queue(&feedback));
+    let next = Fence(s.submitted.0 + 1);
+    s.commit(&feedback, next).unwrap();
+    assert!(s.plan().is_none(), "2-frame window is full and Init blocks following work");
     let finish = s.submissions[&fence].expected_finish_ns;
     s.advance_to(finish).unwrap();
     complete_timed(
@@ -3655,12 +3679,38 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         true,
         gpu_time(plan.estimated_duration_ns()),
     );
-    let feedback = s.plan().unwrap();
-    // The arriving request first needs its feedback-only initialization.
-    assert_eq!(feedback.kind, GraphKind::Init);
-    assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
-    let next = Fence(s.submitted.0 + 1);
-    s.commit(&feedback, next).unwrap();
+    // Even after Frame 0 completes (submissions.len() == 1), in-flight Init still blocks Decode
+    // and terminal prefill chunks until Init completes.
+    assert!(s.plan().is_none(), "feedback Init still owns the window until completion");
+
+    // Non-chainable higher-value feedback work (e.g. a grammar-constrained Init) must still
+    // drain the in-flight queue rather than letting lower-value Decode steal Frame 1.
+    let mut s2 = feedback_window_engine(None, PolicyConfig::throughput());
+    set_cost(&mut s2, GraphKind::Decode, 1, 1, 10 * MS);
+    let dec_h = add(&mut s2, 1, 64, 128);
+    ready(&mut s2, &[dec_h]);
+    let dec_plan = s2.plan().unwrap();
+    let f_dec = Fence(s2.submitted.0 + 1);
+    s2.commit(&dec_plan, f_dec).unwrap();
+    for capacity in [64, 128, 256, 512] {
+        set_cost(&mut s2, GraphKind::Prefill, 1, capacity, MS);
+    }
+    let _gram_wait = s2
+        .admit(RequestSpec {
+            prompt: vec![42; 54],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: true,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    assert!(
+        s2.plan().is_none(),
+        "refilling decode must not hide non-chainable grammar Init feedback work"
+    );
     assert!(s.plan().is_none(), "feedback still owns the entire window");
 }
 

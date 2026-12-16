@@ -5958,10 +5958,9 @@ impl<'a> Worker<'a> {
         }
         let empty_queue = self.scheduler.plan_requires_empty_queue(step);
         let feedback = self.scheduler.plan_requires_feedback(step);
-        if !executor.can_submit_step(graph, empty_queue, feedback)
-            || !self
-                .scheduler
-                .submission_window_available(step.estimated_duration_ns())
+        let blocks_following = self.scheduler.plan_blocks_following_executor(step);
+        if !executor.can_submit_step(graph, empty_queue, blocks_following)
+            || !self.scheduler.can_submit_plan_window(step)
         {
             return Ok(false);
         }
@@ -6032,7 +6031,7 @@ impl<'a> Worker<'a> {
             graph,
             &uploads,
             empty_queue,
-            feedback,
+            blocks_following,
         )? != Some(fence)
         {
             return Err("executor refused a reserved scheduler submission".into());

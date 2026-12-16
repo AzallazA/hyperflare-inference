@@ -1405,6 +1405,14 @@ impl RequestScheduler {
     }
     pub(super) fn request_kind(&self, request: &LiveRequest) -> Option<GraphKind> {
         Some(match request.phase {
+            RequestPhase::Initialize
+                if request.pending == 1
+                    && self
+                        .in_flight_init_prefill_only()
+                        .is_some_and(|mask| mask == (1u64 << request.handle.slot)) =>
+            {
+                request.prefill_kind()
+            }
             RequestPhase::Initialize => GraphKind::Init,
             RequestPhase::Restore => GraphKind::Restore,
             RequestPhase::Vision => GraphKind::Vision,
@@ -1431,7 +1439,19 @@ impl RequestScheduler {
                     && !request.prompt_logprobs
                     && request.checkpoint_capture.is_none()
                     && request.scheduled_consumed < request.prefill_limit() as u64
-                    && request.scheduled_consumed < request.prompt_tokens as u64))
+                    && request.scheduled_consumed < request.prompt_tokens as u64)
+                || (request.phase == RequestPhase::Initialize
+                    && request.pending == 1
+                    && self
+                        .in_flight_init_prefill_only()
+                        .is_some_and(|mask| mask == (1u64 << request.handle.slot))
+                    && request.prefix_tokens == 0
+                    && request.vision_patches.is_empty()
+                    && request.conditioned_windows.len() <= 1
+                    && !request.prompt_logprobs
+                    && request.checkpoint_capture.is_none()
+                    && request.scheduled_consumed == 0
+                    && request.prompt_tokens >= 2048))
                 && request.pending < 2
                 && !request.grammar_constrained)
         {
@@ -1931,9 +1951,31 @@ impl RequestScheduler {
 
     pub fn submission_window_available(&self, duration_ns: u64) -> bool {
         self.submissions.len() < 2
-            && !self.submissions.values().any(|s| s.blocks_following)
+            && !self.in_flight_blocks_all_following()
             && (self.submissions.is_empty() || duration_ns > 0)
             && self.window_remaining().is_some()
+    }
+
+    /// Checks whether `plan` can enter the submission window. In addition to standard
+    /// `submission_window_available`, allows an unmeasured (`Discovery`) solo `TerminalPrefill`
+    /// to pipeline onto Frame 2 behind an in-flight non-feedback `Prefill` when no empty-queue
+    /// barrier applies: CUDA event timing isolates its replay duration cleanly.
+    pub fn can_submit_plan_window(&self, plan: &ScheduledPlan) -> bool {
+        if self.submission_window_available(plan.estimated_duration_ns()) {
+            return true;
+        }
+        self.submissions.len() < 2
+            && !self.submissions.is_empty()
+            && !self.in_flight_blocks_all_following()
+            && self.window_remaining().is_some()
+            && plan.kind == GraphKind::TerminalPrefill
+            && plan.lanes.len() == 1
+            && plan.origin == PlanOrigin::Discovery
+            && !self.plan_requires_empty_queue(plan)
+            && self.submissions.values().all(|sub| {
+                sub.as_text()
+                    .is_some_and(|text| text.step.kind == GraphKind::Prefill && !text.step.requires_feedback)
+            })
     }
 
     pub(super) fn window_remaining(&self) -> Option<u64> {
@@ -1941,6 +1983,16 @@ impl RequestScheduler {
             return Some(0);
         };
         if self.now_ns >= first.expected_finish_ns {
+            // Single-lane `Init` runs in ~20 us on the GPU, shorter than the ~60 us multi-rank
+            // CPU dispatch round-trip. Keep Frame 2 open (`Some(0)`) while `Init` is the sole
+            // in-flight step so Chunk 0 can still enqueue behind it on the same CUDA stream.
+            if self.submissions.len() == 1
+                && first.as_text().is_some_and(|text| {
+                    text.step.kind == GraphKind::Init && text.allows_init_prefill_following
+                })
+            {
+                return Some(0);
+            }
             return None;
         }
         Some(
@@ -3629,6 +3681,93 @@ impl RequestScheduler {
         !(end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window))
     }
 
+    /// Estimates the duration of draining the orphaned remainder of a partial packed prefill
+    /// cohort so myopic 1-step `ValueRate` never splits a burst into a slower 2-step sequence.
+    #[allow(clippy::too_many_arguments)]
+    fn estimate_packed_remainder_ns(
+        &self,
+        kind: GraphKind,
+        rem_mask: u64,
+        rem_count: usize,
+        rem_work: usize,
+        rem_max_work: usize,
+        rem_max_pos: u64,
+        slot_work: &[usize; REQUEST_LANES],
+    ) -> Option<u64> {
+        let solo_slot_ns = |slot: usize| -> Option<u64> {
+            let r = self.slots[slot].request.as_ref()?;
+            let work = slot_work[slot];
+            let mut best: Option<u64> = None;
+            let kinds = if kind == GraphKind::TerminalPrefill {
+                [GraphKind::TerminalPrefill, GraphKind::Prefill]
+            } else {
+                [kind, GraphKind::TerminalPrefill]
+            };
+            for candidate_kind in kinds {
+                let Some(&cap) = self
+                    .prefill_catalog(candidate_kind)
+                    .iter()
+                    .find(|&&c| c >= work)
+                else {
+                    continue;
+                };
+                let ns = self
+                    .costs
+                    .prefill_duration(candidate_kind, cap, work, r.scheduled_consumed)
+                    .filter(|&ns| ns > 0)
+                    .or_else(|| {
+                        self.costs.interpolated_prefill_duration(
+                            candidate_kind,
+                            cap,
+                            work,
+                            r.scheduled_consumed,
+                        )
+                    });
+                if let Some(ns) = ns {
+                    best = Some(best.map_or(ns, |cur| cur.min(ns)));
+                }
+            }
+            best
+        };
+        if rem_count == 1 {
+            let slot = rem_mask.trailing_zeros() as usize;
+            return solo_slot_ns(slot);
+        }
+        let mut best_packed: Option<u64> = None;
+        for &(pk_kind, batch, width, packed) in &self.packed_prefill_catalog {
+            if pk_kind != kind || batch < rem_count || width < rem_max_work || packed < rem_work {
+                continue;
+            }
+            let ns = self
+                .costs
+                .packed_prefill_duration(pk_kind, batch, width, packed)
+                .filter(|&ns| ns > 0)
+                .or_else(|| {
+                    self.costs
+                        .interpolated_packed_prefill_duration(pk_kind, packed, rem_max_pos)
+                });
+            if let Some(ns) = ns {
+                best_packed = Some(best_packed.map_or(ns, |cur| cur.min(ns)));
+            }
+        }
+        let mut solo_sum = 0u64;
+        let mut all_solo = true;
+        for slot in bits(rem_mask) {
+            if let Some(ns) = solo_slot_ns(slot) {
+                solo_sum = solo_sum.saturating_add(ns);
+            } else {
+                all_solo = false;
+                break;
+            }
+        }
+        match (best_packed, all_solo.then_some(solo_sum)) {
+            (Some(p), Some(s)) => Some(p.min(s)),
+            (Some(p), None) => Some(p),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn packed_prefill_candidates(
         &self,
@@ -3639,10 +3778,20 @@ impl RequestScheduler {
         min_solo_ordinary_seed: Option<usize>,
         prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
     ) {
+        struct EmittedPacked {
+            output_index: usize,
+            kind: GraphKind,
+            mask: u64,
+            all_offers_mask: u64,
+            duration_ns: u64,
+            total_value: f64,
+            slot_work: [usize; REQUEST_LANES],
+        }
         let cold_seed_mode = age_price > 0.0
             && discovery.has_measured_decode
             && !discovery.has_measured_ordinary_prefill;
         let mut smallest_cold_seed: Option<(usize, usize, usize, u8, Candidate)> = None;
+        let mut emitted: Vec<EmittedPacked> = Vec::new();
         for &(kind, batch, width, packed) in &self.packed_prefill_catalog {
             let Some(raw_duration_ns) = self.costs.packed_prefill_duration(kind, batch, width, packed)
             else {
@@ -3719,6 +3868,7 @@ impl RequestScheduler {
                 0
             };
             let rate = ValueRate::new(duration_ns, choice.total_value, age_price);
+            let output_index = output.len();
             output.push(Candidate {
                 host_lengths: Some(choice.lengths),
                 draft_tokens: 0,
@@ -3735,6 +3885,89 @@ impl RequestScheduler {
                 feedback: !kind.pipelines(),
                 cold_seed_prefill: false,
             });
+            if duration_ns > 0 {
+                let mut all_offers_mask = 0u64;
+                let mut slot_work = [0usize; REQUEST_LANES];
+                for &(slot, work, _, _) in &offers[..count] {
+                    all_offers_mask |= 1u64 << slot;
+                    slot_work[slot] = work;
+                }
+                emitted.push(EmittedPacked {
+                    output_index,
+                    kind,
+                    mask: choice.mask,
+                    all_offers_mask,
+                    duration_ns,
+                    total_value: choice.total_value,
+                    slot_work,
+                });
+            }
+        }
+        // Orphan-free packed bucket selection: when a larger packed bucket `big` drains ALL
+        // eligible short-prefill offers in one step (`big.mask == big.all_offers_mask`), compare
+        // `big.duration_ns` against the 2-step completion time (`small.duration_ns + rem_ns +
+        // snap_overhead`) of any strict-subset partial cohort `small` with identical per-slot work.
+        // Whenever `big` completes the full burst strictly faster, cap `small`'s rate to its true
+        // 2-step full-burst ValueRate so myopic 1-step ValueRate never orphans trailing requests.
+        if emitted.len() >= 2 {
+            let snap_overhead = if self.limits.snapshots > 0
+                && self.policy.checkpoint_extra_work_fraction > 0.0
+            {
+                self.costs.measured_duration(GraphKind::Snapshot, 1).unwrap_or(0)
+            } else {
+                0
+            };
+            for big in &emitted {
+                if big.mask != big.all_offers_mask {
+                    continue;
+                }
+                for small in &emitted {
+                    if small.kind != big.kind
+                        || small.mask == big.mask
+                        || (small.mask & !big.mask) != 0
+                    {
+                        continue;
+                    }
+                    if bits(small.mask).any(|s| small.slot_work[s] != big.slot_work[s]) {
+                        continue;
+                    }
+                    let rem_mask = big.mask & !small.mask;
+                    let rem_count = rem_mask.count_ones() as usize;
+                    let mut rem_work = 0usize;
+                    let mut rem_max_work = 0usize;
+                    let mut rem_max_pos = 0u64;
+                    for slot in bits(rem_mask) {
+                        let w = big.slot_work[slot];
+                        rem_work += w;
+                        rem_max_work = rem_max_work.max(w);
+                        rem_max_pos = rem_max_pos
+                            .max(self.slots[slot].request.as_ref().unwrap().scheduled_consumed);
+                    }
+                    let Some(rem_ns) = self.estimate_packed_remainder_ns(
+                        big.kind,
+                        rem_mask,
+                        rem_count,
+                        rem_work,
+                        rem_max_work,
+                        rem_max_pos,
+                        &big.slot_work,
+                    ) else {
+                        continue;
+                    };
+                    let two_step_ns = small
+                        .duration_ns
+                        .saturating_add(rem_ns)
+                        .saturating_add(snap_overhead);
+                    if big.duration_ns < two_step_ns {
+                        let two_step_rate =
+                            ValueRate::new(two_step_ns, big.total_value, age_price);
+                        let cand = &mut output[small.output_index];
+                        if two_step_rate.compare(cand.rate).is_lt() {
+                            cand.rate = two_step_rate;
+                        }
+                    }
+                }
+            }
         }
         if let Some((packed_seed, _, _, _, seed_candidate)) = smallest_cold_seed {
             output.retain(|c| {
@@ -4330,8 +4563,13 @@ impl RequestScheduler {
 
     pub(super) fn select_plan(&self) -> Option<ScheduledPlan> {
         let _checkpoint_selections = self.checkpoint_planning_scope();
-        if self.submissions.len() >= 2
-            || self.submissions.values().any(|s| s.blocks_following)
+        if self.submissions.len() >= 2 || self.in_flight_blocks_all_following() {
+            return None;
+        }
+        let disjoint_prefill_only = self.in_flight_disjoint_prefill_only();
+        let init_prefill_only = self.in_flight_init_prefill_only();
+        if (disjoint_prefill_only || init_prefill_only.is_some())
+            && self.has_disjoint_prefill_drain_waiter()
         {
             return None;
         }
@@ -4395,11 +4633,117 @@ impl RequestScheduler {
         defer_empty_queue_check: bool,
         curves: &mut CurveCache,
     ) -> Option<ScheduledPlan> {
+        let disjoint_prefill_only = !defer_empty_queue_check && self.in_flight_disjoint_prefill_only();
+        let init_prefill_only = (!defer_empty_queue_check)
+            .then(|| self.in_flight_init_prefill_only())
+            .flatten();
         let mut candidates = self.candidates.borrow_mut();
         self.candidates_with_curves(&mut candidates, values, age_price, curves);
+        if disjoint_prefill_only {
+            let in_flight_mask = self.in_flight_slot_mask();
+            let in_flight_has_snapshot = self
+                .submissions
+                .values()
+                .filter_map(Submission::as_text)
+                .any(|s| s.step.kind == GraphKind::Snapshot);
+            if in_flight_has_snapshot {
+                candidates.retain(|c| {
+                    matches!(c.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                        && ((c.batch == 1
+                            && (c.capacity >= 2048
+                                || bits(c.mask).next().is_some_and(|s| {
+                                    self.slots[s]
+                                        .request
+                                        .as_ref()
+                                        .is_some_and(|r| Self::prefill_cursor(r) > 0)
+                                })))
+                            || c.packed_token_capacity >= 2048)
+                        && (c.mask & in_flight_mask) == 0
+                        && !self.is_unmeasured_candidate(*c)
+                });
+            } else {
+                let is_compatible_disjoint_prefill = |c: &Candidate| {
+                    matches!(c.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                        && c.batch == 1
+                        && (c.capacity >= 2048
+                            || bits(c.mask).next().is_some_and(|s| {
+                                self.slots[s]
+                                    .request
+                                    .as_ref()
+                                    .is_some_and(|r| Self::prefill_cursor(r) > 0)
+                            }))
+                };
+                candidates.retain(|c| {
+                    (is_compatible_disjoint_prefill(c)
+                        || matches!(c.kind, GraphKind::Init | GraphKind::Snapshot))
+                        && (c.mask & in_flight_mask) == 0
+                        && !self.is_unmeasured_candidate(*c)
+                });
+                let check_overdue_init = self.policy.ttft_target_ms > 0.0;
+                let ttft_target_ns = (self.policy.ttft_target_ms * 1e6) as u64;
+                let has_chainable_snapshot = candidates.iter().any(|c| {
+                    c.kind == GraphKind::Snapshot
+                        && bits(c.mask).all(|s| {
+                            self.slots[s].request.as_ref().is_some_and(|r| {
+                                self.can_chain_disjoint_lifecycle(GraphKind::Snapshot, r)
+                            })
+                        })
+                });
+                let has_ready_disjoint_heavy_prefill =
+                    candidates.iter().any(is_compatible_disjoint_prefill);
+                let snapshot_preempts = self.free_slot_count() < 2
+                    || self.free_snapshots.is_empty()
+                    || self.has_live_prefix_ticket_waiter()
+                    || !has_ready_disjoint_heavy_prefill;
+                if has_chainable_snapshot && snapshot_preempts {
+                    candidates.retain(|c| c.kind == GraphKind::Snapshot);
+                } else {
+                    if has_chainable_snapshot && has_ready_disjoint_heavy_prefill {
+                        candidates.retain(|c| c.kind != GraphKind::Snapshot);
+                    }
+                    if check_overdue_init {
+                        let has_overdue_chainable_init = candidates.iter().any(|c| {
+                            c.kind == GraphKind::Init
+                                && bits(c.mask).all(|s| {
+                                    self.slots[s].request.as_ref().is_some_and(|r| {
+                                        self.can_chain_disjoint_lifecycle(GraphKind::Init, r)
+                                    })
+                                })
+                                && bits(c.mask).any(|s| {
+                                    self.slots[s].request.as_ref().is_some_and(|r| {
+                                        self.now_ns.saturating_sub(r.accounting.arrival_ns)
+                                            >= ttft_target_ns
+                                    })
+                                })
+                        });
+                        if has_overdue_chainable_init {
+                            candidates.retain(|c| c.kind == GraphKind::Init);
+                        }
+                    }
+                }
+            }
+        } else if let Some(init_slot_mask) = init_prefill_only {
+            candidates.retain(|c| {
+                matches!(c.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                    && c.mask == init_slot_mask
+                    && c.batch == 1
+                    && !self.is_unmeasured_candidate(*c)
+            });
+        }
         let ordinary_count = self.prune_padding(&mut candidates);
         let compare = |a: &Candidate, b: &Candidate| self.compare_candidates(a, b);
         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
+        if disjoint_prefill_only || init_prefill_only.is_some() {
+            return self.available_plan_inner(
+                ordinary,
+                values,
+                age_price,
+                log_scale,
+                PlanOrigin::Ordinary,
+                defer_empty_queue_check,
+                None,
+            );
+        }
         if self.is_unmeasured_candidate(ordinary) {
             return self.available_plan_inner(
                 ordinary,
@@ -4411,19 +4755,29 @@ impl RequestScheduler {
                 None,
             );
         }
-        // An overdue first token outranks cost refresh and acceptance probes, not discovery.
-        if self.ttft_interleave == 0 && let Some(r) = self.ttft_overdue().filter(|r| self.eligible(r)) {
+        // An overdue first token outranks cost refresh and acceptance probes, not discovery or a
+        // ~0.03 ms cache-publishing `Snapshot`.
+        if ordinary.kind != GraphKind::Snapshot
+            && self.ttft_interleave == 0
+            && let Some(r) = self.ttft_overdue().filter(|r| self.eligible(r))
+        {
             let slot = r.handle.slot as usize;
             let chunk = if self.policy.ttft_max_chunk == 0 { usize::MAX } else { self.policy.ttft_max_chunk };
             let mut forced = Vec::new();
             self.ttft_candidates(&mut forced, r, values, age_price, curves);
             let count = self.prune_padding(&mut forced);
-            // Prompt tokens the round advances; fewest chunks first, then value rate.
+            // Prompt tokens the round advances for the overdue slot; fewest chunks first, then value rate.
             let progress = |c: &Candidate| {
                 if c.mask & (1 << slot) == 0 { return None; }
                 match c.kind {
                     GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
-                        (c.capacity <= chunk).then_some(c.work)
+                        if let Some(lengths) = c.host_lengths {
+                            let work = lengths[slot];
+                            (work > 0 && c.capacity <= chunk && c.packed_token_capacity <= chunk)
+                                .then_some(work)
+                        } else {
+                            (c.capacity <= chunk).then_some(c.work)
+                        }
                     }
                     GraphKind::Mixed => (c.prefill_slot == Some(slot) && c.prefill_capacity <= chunk)
                         .then(|| self.prefill_work(r, c.prefill_capacity)),
@@ -4470,7 +4824,17 @@ impl RequestScheduler {
             for (order, target) in targets {
                 if best.is_some_and(|(best_order, _, _)| best_order < order) { break; }
                 choices.clear();
-                choices.extend(candidates.iter().copied().filter(|candidate| {
+                // Restrict prefill RefreshStart targets to non-dominated candidates
+                // (`candidates[..ordinary_count]`) so cost refresh never selects a
+                // padding-dominated oversized prefill bucket, while retaining funded
+                // batch probes for non-prefill decode/speculative shapes.
+                choices.extend(
+                    candidates
+                        .iter()
+                        .enumerate()
+                        .filter(|&(idx, candidate)| idx < ordinary_count || !candidate.kind.is_prefill())
+                        .map(|(_, candidate)| *candidate)
+                        .filter(|candidate| {
                     if candidate.cost_key() != target {
                         return false;
                     }
@@ -4483,6 +4847,13 @@ impl RequestScheduler {
                         {
                             return false;
                         }
+                    }
+                    // For prefill RefreshStart probes (solo and packed), require matching kind so
+                    // background cost refresh never crosses Prefill vs TerminalPrefill boundaries,
+                    // while still allowing non-dominated smaller stale prefill shapes (#928) to
+                    // recover.
+                    if candidate.kind.is_prefill() && candidate.kind != ordinary.kind {
+                        return false;
                     }
                     if matches!(candidate.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
                         && candidate.batch == 1
@@ -4876,8 +5247,8 @@ impl RequestScheduler {
         // of yielding to lower-value work that would keep its execution window occupied.
         if self.checkpoint_anchor_waiting(&plan.checkpoint_plans)
             || (!defer_empty_queue_check
-                && self.plan_requires_empty_queue(&plan)
-                && !self.submissions.is_empty())
+                && ((self.plan_requires_empty_queue(&plan) && !self.submissions.is_empty())
+                    || !self.can_submit_plan_window(&plan)))
         {
             return None;
         }

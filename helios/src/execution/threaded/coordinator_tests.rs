@@ -280,19 +280,21 @@ impl ThreadedRankEngine for FakeRankEngine {
             return hook(call_index, graph, fence, requires_empty_queue || blocks_following);
         }
         let descriptor = &self.manifest.graphs[graph];
-        let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();
-        let blocks_following = blocks_following || !descriptor.can_pipeline();
-        let pending_matches_predecessor =
-            super::protocol::trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
-                self.in_flight
-                    .iter()
-                    .all(|&(_, g, is_barrier)| !is_barrier && self.manifest.graphs[g].kind == pred)
-            });
+        let (requires_empty_queue, blocks_following) = super::protocol::effective_step_barriers(
+            descriptor,
+            requires_empty_queue,
+            blocks_following,
+        );
+        let chain_state = super::protocol::PendingChainState::from_frames(
+            self.in_flight
+                .iter()
+                .map(|&(_, g, is_barrier)| (&self.manifest.graphs[g], is_barrier)),
+        );
         let must_be_empty = super::protocol::step_requires_empty_queue(
             descriptor.kind,
             requires_empty_queue,
             blocks_following,
-            pending_matches_predecessor,
+            chain_state,
         );
         if !self.default_can_submit(must_be_empty) {
             return Ok(None);

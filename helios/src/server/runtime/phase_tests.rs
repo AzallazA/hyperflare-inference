@@ -19143,8 +19143,17 @@ fn h5_snapshot_vs_overdue_prefill_elastic_shrink_terminates_without_livelock() {
         executor.next_fence += 1;
         let sampled = step.kind.is_text_forward().then_some(7);
         let mut frame = completion(&worker, &step, f.0, sampled);
-        frame.timing.gpu_ns[0] = Some(1_000_000);
-        frame.timing.wall_ns = 1_000_000;
+        // Give `Snapshot` a higher measured cost than `Prefill` so `ordinary` picks `Prefill`
+        // ahead of `Snapshot` (even though `ordinary.kind == GraphKind::Snapshot` is exempt from
+        // `ttft_overdue` preemption), ensuring the `NeedsSnapshotDrain` fallback in `Worker::submit`
+        // is exercised directly.
+        let ns = if step.kind == GraphKind::Snapshot {
+            1_000_000_000
+        } else {
+            1_000_000
+        };
+        frame.timing.gpu_ns[0] = Some(ns);
+        frame.timing.wall_ns = ns;
         worker.complete(step.kind, frame).unwrap();
         let _ = worker.publish().unwrap();
     }
@@ -19199,8 +19208,17 @@ fn h5_snapshot_vs_overdue_prefill_elastic_shrink_terminates_without_livelock() {
         executor.next_fence += 1;
         let sampled = step.kind.is_text_forward().then_some(7);
         let mut frame = completion(&worker, &step, f.0, sampled);
-        frame.timing.gpu_ns[0] = Some(1_000_000);
-        frame.timing.wall_ns = 1_000_000;
+        // Give `Snapshot` a higher measured cost than `Prefill` so `ordinary` picks `Prefill`
+        // ahead of `Snapshot` (even though `ordinary.kind == GraphKind::Snapshot` is exempt from
+        // `ttft_overdue` preemption), ensuring the `NeedsSnapshotDrain` fallback in `Worker::submit`
+        // is exercised directly.
+        let ns = if step.kind == GraphKind::Snapshot {
+            1_000_000_000
+        } else {
+            1_000_000
+        };
+        frame.timing.gpu_ns[0] = Some(ns);
+        frame.timing.wall_ns = ns;
         worker.complete(step.kind, frame).unwrap();
     }
     assert_eq!(

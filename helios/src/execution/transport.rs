@@ -1750,20 +1750,22 @@ impl GraphExecutor {
         })
     }
 
-    fn pending_matches_predecessor(&self, kind: GraphKind) -> bool {
+    fn pending_chain_state(&self) -> super::threaded::protocol::PendingChainState {
         let Some(resources) = &self.resources else {
-            return false;
+            return super::threaded::protocol::PendingChainState::from_frames(std::iter::empty());
         };
-        super::threaded::protocol::trailing_barrier_predecessor(kind).is_some_and(|pred| {
+        super::threaded::protocol::PendingChainState::from_frames(
             resources
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .all(|pending| {
-                    !pending.blocks_following
-                        && self.manifest.graphs[pending.graph_index].kind == pred
-                })
-        })
+                .map(|pending| {
+                    (
+                        &self.manifest.graphs[pending.graph_index],
+                        pending.blocks_following,
+                    )
+                }),
+        )
     }
 
     fn submission_step_constraints(
@@ -1792,7 +1794,7 @@ impl GraphExecutor {
                 graph.kind,
                 requires_empty_queue,
                 blocks_following,
-                self.pending_matches_predecessor(graph.kind),
+                self.pending_chain_state(),
             );
         Ok((must_be_empty, blocks_following))
     }
