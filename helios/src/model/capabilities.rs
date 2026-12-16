@@ -280,6 +280,7 @@ mod tests {
             async_transfer_channels: 0,
             queued_upload_module: None,
             lazy_graphs: vec![],
+            elastic_vmm: None,
             buffers: vec![BufferDescriptor {
                 name: "rgb_out".into(),
                 address: 0x10_0000,

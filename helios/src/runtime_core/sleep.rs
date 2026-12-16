@@ -107,6 +107,8 @@ pub(super) struct RankVmmState {
     has_non_vmm_device_allocations: bool,
     fixed_allocations: Vec<FixedVmmAllocation>,
     shared_cache: Option<SharedCachePlan>,
+    elastic_vmm: Option<Arc<super::elastic_vmm::ElasticVmmController>>,
+    elastic_staged_count: usize,
     allocation_bases: HashMap<String, u64>,
     reload_plan: Option<DeviceReloadPlan>,
     /// Authoritative set of currently mapped VMM `(address, nbytes)` ranges per allocation name.
@@ -158,13 +160,23 @@ impl RankVmmState {
             if shared_names.contains(name.as_str()) {
                 continue;
             }
+            let fixed_nbytes = if let Some(&permanent_bytes) =
+                rank.elastic_permanent_scratch.get(name)
+            {
+                usize::try_from(permanent_bytes).unwrap_or(0)
+            } else {
+                storage.nbytes
+            };
+            if fixed_nbytes == 0 {
+                continue;
+            }
             let pinned = pinned_allocations.contains(name);
             let preserve_in_level1 = !pinned && payload_backed_allocations.contains(name);
             let zero_on_level2_wake = !pinned && zero_on_level2_allocations.contains(name);
             fixed_allocations.push(FixedVmmAllocation {
                 name: name.clone(),
                 address: storage.address,
-                nbytes: storage.nbytes,
+                nbytes: fixed_nbytes,
                 pinned,
                 preserve_in_level1,
                 zero_on_level2_wake,
@@ -186,6 +198,8 @@ impl RankVmmState {
             has_non_vmm_device_allocations,
             fixed_allocations,
             shared_cache: rank.shared_cache_plan.clone(),
+            elastic_vmm: rank.elastic_vmm.clone(),
+            elastic_staged_count: 0,
             allocation_bases,
             reload_plan,
             active_mappings,
@@ -578,6 +592,13 @@ impl RankVmmState {
                     reclaimed_bytes = reclaimed_bytes.saturating_add(chunk.bytes);
                 }
             }
+            if let Some(elastic) = self.elastic_vmm.as_ref() {
+                let elastic_reclaimed = elastic.sleep_unmap()?;
+                if elastic_reclaimed > 0 {
+                    unmapped_any = true;
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(elastic_reclaimed);
+                }
+            }
             Ok::<(), Error>(())
         };
         if let Err(err) = unmap_result {
@@ -650,12 +671,18 @@ impl RankVmmState {
     /// Unmap every range recorded in `staged` and remove it from `active_mappings`, returning
     /// `Ok(())` when the rank cleanly returned to its sleeping state (or poisoning if unmap fails).
     fn unmap_staged(&mut self, staged: &[(String, u64, usize)]) -> Result<()> {
-        if staged.is_empty() {
+        let elastic_created = std::mem::take(&mut self.elastic_staged_count);
+        if staged.is_empty() && elastic_created == 0 {
             return Ok(());
         }
         let result = unsafe {
             self.driver
                 .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            if elastic_created > 0
+                && let Some(elastic) = self.elastic_vmm.as_ref()
+            {
+                elastic.rollback_wake_staged(elastic_created)?;
+            }
             for (name, address, nbytes) in staged.iter().rev() {
                 self.driver.check(
                     "cuMemUnmap(wake_rollback)",
@@ -738,6 +765,12 @@ impl RankVmmState {
                         )?;
                     }
                     restored_bytes = restored_bytes.saturating_add(alloc.nbytes as u64);
+                }
+
+                if let Some(elastic) = self.elastic_vmm.clone() {
+                    let (elastic_bytes, created) = elastic.wake_remap_staged()?;
+                    self.elastic_staged_count = created;
+                    restored_bytes = restored_bytes.saturating_add(elastic_bytes);
                 }
 
                 if let Some(shared) = self.shared_cache.clone() {
@@ -862,6 +895,10 @@ impl RankVmmState {
     }
 
     fn commit_wake(&mut self) {
+        if let Some(elastic) = self.elastic_vmm.as_ref() {
+            elastic.commit_wake();
+        }
+        self.elastic_staged_count = 0;
         self.host_backups.clear();
         self.tuning_backups.clear();
         self.host_backup_bytes = 0;
@@ -2608,6 +2645,8 @@ mod tests {
                 },
             ],
             shared_cache: None,
+            elastic_vmm: None,
+            elastic_staged_count: 0,
             allocation_bases,
             reload_plan: None,
             active_mappings,
@@ -3228,6 +3267,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                 zero_on_level2_wake: false,
             }],
             shared_cache: None,
+            elastic_vmm: None,
+            elastic_staged_count: 0,
             allocation_bases,
             reload_plan: None,
             active_mappings,
@@ -3637,6 +3678,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                 zero_on_level2_wake: false,
             }],
             shared_cache: None,
+            elastic_vmm: None,
+            elastic_staged_count: 0,
             allocation_bases,
             reload_plan: None,
             active_mappings,

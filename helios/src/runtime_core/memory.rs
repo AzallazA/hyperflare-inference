@@ -3810,13 +3810,137 @@ impl NativeModel {
             }
         };
         local_rows = host_kv_plan.total_rows;
-        let local_pages = host_kv_plan.device_pages + host_kv_plan.host_pages;
+        let base_device_pages = host_kv_plan.device_pages;
+        let max_total_pages = ceiling.map_or(extent, |limit| limit.maximum.min(extent));
+        let elastic_scratch_plans: Option<Vec<super::elastic_vmm::ElasticScratchPlan>> =
+            if !zero_kv && options.elastic_scratch_vmm {
+                let slack = options.elastic_scratch_slack();
+                Some(
+                    self.ranks
+                        .iter()
+                        .zip(cores.iter())
+                        .enumerate()
+                        .map(|(idx, (rank, core))| {
+                            let roce_counters = self
+                                .roce(idx)
+                                .map(|spec| (spec.counters_address, spec.counters_bytes));
+                            let eligible = super::elastic_vmm::find_eligible_scratch_allocations(
+                                core,
+                                rank.rank,
+                                &rank.peer_readers,
+                                roce_counters,
+                            );
+                            super::elastic_vmm::plan_elastic_scratch(
+                                core,
+                                &eligible,
+                                &rank.scanned_scratch_watermarks,
+                                slack,
+                            )
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        let mut local_elastic_pages = 0u64;
+        let mut local_elastic_agreement: Option<super::ElasticClusterAgreement> = None;
+        if let Some(scratch_plans) = elastic_scratch_plans.as_ref() {
+            let logical_page_tokens = contract.cache.page_tokens as u64;
+            let has_host_tier = host_kv_plan.host_pages > 0;
+            let mut min_elastic = u64::MAX;
+            let mut rank_geoms = Vec::with_capacity(cores.len());
+            let mut rank_pins = Vec::with_capacity(cores.len());
+            for (core, scratch_plan) in cores.iter().zip(scratch_plans) {
+                let geom = cache_geometry(
+                    core,
+                    logical_page_tokens,
+                    local_rows,
+                    base_device_pages.max(1),
+                    codec_layout,
+                )?;
+                let pins = super::cache_memory::pinned_kv_planes(core, &geom)?;
+                let rank_max = super::elastic_vmm::max_elastic_pages_for_budget(
+                    base_device_pages,
+                    max_total_pages,
+                    has_host_tier,
+                    &geom.planes,
+                    &pins,
+                    scratch_plan.slots.len() as u64,
+                );
+                min_elastic = min_elastic.min(rank_max);
+                rank_geoms.push(geom);
+                rank_pins.push(pins);
+            }
+            local_elastic_pages = if min_elastic == u64::MAX {
+                0
+            } else {
+                min_elastic
+            };
+            let local_host_pages = host_kv_plan
+                .host_pages
+                .min(max_total_pages.saturating_sub(base_device_pages + local_elastic_pages));
+            let mut clamped: Option<super::ElasticClusterAgreement> = None;
+            for ((geom, pins), scratch_plan) in
+                rank_geoms.iter().zip(&rank_pins).zip(scratch_plans)
+            {
+                let plan = super::elastic_vmm::build_elastic_kv_plan(
+                    base_device_pages,
+                    local_elastic_pages,
+                    local_host_pages,
+                    &geom.planes,
+                    pins,
+                    scratch_plan,
+                )?;
+                let rank_agree = super::ElasticClusterAgreement::from_plan(&plan);
+                clamped = Some(match clamped {
+                    None => rank_agree,
+                    Some(prev) => prev.clamp_min(&rank_agree)?,
+                });
+            }
+            if let Some(agreed) = clamped {
+                local_elastic_pages = u64::from(agreed.elastic_pages);
+                local_elastic_agreement = Some(agreed);
+            }
+        }
+        let local_device_with_elastic = base_device_pages + local_elastic_pages;
+        let local_host_pages = host_kv_plan
+            .host_pages
+            .min(max_total_pages.saturating_sub(local_device_with_elastic));
+        let local_pages = local_device_with_elastic + local_host_pages;
         // Fewer pages only shrink KV, and fewer rows only the snapshot slots aliased into it, so
         // the smallest capacity any rank can back fits every rank. Snapshot rows need no
         // dedicated backing; the alias layout below rejects rows the agreed pages cannot back.
         let (rows, pages) = agree.caches((local_rows, local_pages))?;
-        let local_device_pages = host_kv_plan.device_pages.min(pages);
+        let local_device_pages = local_device_with_elastic.min(pages);
         let cluster_device_pages = agree.device_pages(local_device_pages)?.min(pages);
+        let agreed_elastic: Option<super::ElasticClusterAgreement> =
+            if let Some(local_agree) = local_elastic_agreement.as_ref() {
+                let mut cluster_agree = agree.elastic_kv(local_agree)?;
+                // Clamp elastic pages if cluster capacity agreement shrank total pages below B + E.
+                let max_elastic = cluster_device_pages.saturating_sub(base_device_pages) as u32;
+                if cluster_agree.elastic_pages > max_elastic {
+                    cluster_agree.elastic_pages = max_elastic;
+                    let limit = cluster_agree.base_device_pages.saturating_add(max_elastic);
+                    for p in &mut cluster_agree.pages_at_granules {
+                        *p = (*p).min(limit);
+                    }
+                    for s in &mut cluster_agree.safe_page_floor_from {
+                        *s = (*s).min(limit);
+                    }
+                }
+                (cluster_agree.elastic_pages > 0 && cluster_agree.max_granules > 0)
+                    .then_some(cluster_agree)
+            } else {
+                None
+            };
+        let elastic_pages = agreed_elastic
+            .as_ref()
+            .map_or(0u64, |a| u64::from(a.elastic_pages));
+        let effective_base_device_pages = if elastic_pages > 0 {
+            base_device_pages.min(cluster_device_pages.saturating_sub(elastic_pages))
+        } else {
+            local_device_pages
+        };
         let limiting = if let Some(host_limit) =
             host_kv_plan.limiting.filter(|_| local_device_pages < pages)
         {
@@ -3892,6 +4016,17 @@ impl NativeModel {
         };
         if zero_kv {
             summary.push_str(&format!(" · {rows} state rows"));
+        } else if elastic_pages > 0 && local_device_pages < pages {
+            summary.push_str(&format!(
+                " · {effective_base_device_pages} base + {elastic_pages} elastic VRAM + {} host-RAM KV pages · {} shared snapshot slots",
+                pages - local_device_pages,
+                rows - execution
+            ));
+        } else if elastic_pages > 0 {
+            summary.push_str(&format!(
+                " · {pages} KV pages (base {effective_base_device_pages} + elastic {elastic_pages}) · {} shared snapshot slots",
+                rows - execution
+            ));
         } else if local_device_pages < pages {
             summary.push_str(&format!(
                 " · {local_device_pages} VRAM + {} host-RAM KV pages · {} shared snapshot slots",
@@ -3933,6 +4068,9 @@ impl NativeModel {
                     cluster_device_pages,
                     execution,
                     &limiting,
+                    agreed_elastic
+                        .as_ref()
+                        .zip(elastic_scratch_plans.as_deref()),
                 )?
             }
         };
@@ -4033,6 +4171,10 @@ impl NativeModel {
         cluster_device_pages: u64,
         execution: u64,
         limiting: &str,
+        elastic: Option<(
+            &super::ElasticClusterAgreement,
+            &[super::elastic_vmm::ElasticScratchPlan],
+        )>,
     ) -> Result<PendingCapacityPublication> {
         let snapshots = rows - execution;
         // Scheduler page ids count the model contract's tokens per page, which
@@ -4045,9 +4187,57 @@ impl NativeModel {
         for g in &mut geometry {
             g.placement = compression;
         }
-        let mut layouts = cores
+        let pinned_planes = cores
             .iter()
             .zip(&geometry)
+            .map(|(core, g)| super::cache_memory::pinned_kv_planes(core, g))
+            .collect::<Result<Vec<_>>>()?;
+        // When elastic scratch VMM is active, confine ALL ContinuationAlias snapshot chunks
+        // strictly inside permanent base VRAM `[0 .. B)` by building `Layout::new` against
+        // `base_geometry` (`page_capacity = B`), then appending permanent host-VMM chunks beyond
+        // `[B .. B + E)` if `--kv-cache-extend` is also active (`H > 0`).
+        let elastic_active = elastic.filter(|(a, _)| a.elastic_pages > 0 && a.max_granules > 0);
+        let elastic_plans: Option<Vec<super::elastic_vmm::ElasticKvPlan>> =
+            if let Some((agreed, scratch_plans)) = elastic_active {
+                let base_pages = u64::from(agreed.base_device_pages);
+                let elastic_pages = u64::from(agreed.elastic_pages);
+                let host_pages = pages.saturating_sub(base_pages + elastic_pages);
+                Some(
+                    geometry
+                        .iter()
+                        .zip(&pinned_planes)
+                        .zip(scratch_plans)
+                        .map(|((g, pins), scratch_plan)| {
+                            super::elastic_vmm::build_elastic_kv_plan(
+                                base_pages,
+                                elastic_pages,
+                                host_pages,
+                                &g.planes,
+                                pins,
+                                scratch_plan,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                )
+            } else {
+                None
+            };
+        let layout_geometry: Vec<CacheGeometry> = if let Some((agreed, _)) = elastic_active {
+            let base_pages = u64::from(agreed.base_device_pages);
+            geometry
+                .iter()
+                .map(|g| {
+                    let mut base = g.clone();
+                    base.page_capacity = base_pages;
+                    base
+                })
+                .collect()
+        } else {
+            geometry.clone()
+        };
+        let mut layouts = cores
+            .iter()
+            .zip(&layout_geometry)
             .map(|(core, geometry)| {
                 let alignment = |name: &str| {
                     core.allocations
@@ -4068,20 +4258,46 @@ impl NativeModel {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let pinned_planes = cores
-            .iter()
-            .zip(&geometry)
-            .map(|(core, g)| super::cache_memory::pinned_kv_planes(core, g))
-            .collect::<Result<Vec<_>>>()?;
+        let elastic_handle_overhead: u64 = elastic_plans
+            .as_ref()
+            .map(|plans| plans.iter().map(|p| p.bindings.len() as u64 * 2).sum())
+            .unwrap_or(0);
+        let handle_limit = super::cache_memory::local_handle_limit(
+            std::env::consts::OS,
+            self.cluster().is_some(),
+        )
+        .map(|limit| limit.saturating_sub(elastic_handle_overhead));
+        let split_device_pages = if elastic_active.is_some() {
+            // Base geometry `[0..B)` is 100% device VRAM; host tier `[B+E..B+E+H)` is appended below.
+            None
+        } else {
+            (local_device_pages < pages).then_some(local_device_pages)
+        };
         let (original, planned) = super::cache_memory::compact_cache_layouts(
             &self.ranks,
-            &geometry,
+            &layout_geometry,
             &mut layouts,
             execution,
-            super::cache_memory::local_handle_limit(std::env::consts::OS, self.cluster().is_some()),
-            (local_device_pages < pages).then_some(local_device_pages),
+            handle_limit,
+            split_device_pages,
             &pinned_planes,
         )?;
+        if let Some(plans) = elastic_plans.as_ref() {
+            for (((layout, full_geom), plan), pins) in layouts
+                .iter_mut()
+                .zip(&geometry)
+                .zip(plans)
+                .zip(&pinned_planes)
+            {
+                if plan.host_pages > 0 {
+                    layout.append_post_elastic_chunks(
+                        full_geom,
+                        &plan.elastic_end_granules,
+                        pins,
+                    )?;
+                }
+            }
+        }
         if original != planned {
             progress.phase("Place cache backing", None).finish(format!(
                 "{original} → {planned} estimated VMM handles across {} local GPUs",
@@ -4160,15 +4376,19 @@ impl NativeModel {
             total_host_bytes += host;
         }
         let phase = progress.phase("Allocate cache", Some(total_device_bytes + total_host_bytes));
-        for (((rank, core), geometry), layout) in self
+        for (idx, (((rank, core), geometry), layout)) in self
             .ranks
             .iter_mut()
             .zip(cores.iter())
             .zip(&geometry)
             .zip(&layouts)
+            .enumerate()
         {
             unsafe {
                 rank.allocate_shared_cache(core, geometry, layout)?;
+                if let (Some((agreed, _)), Some(plans)) = (elastic_active, elastic_plans.as_ref()) {
+                    rank.install_elastic_vmm(geometry, &plans[idx], agreed.clone())?;
+                }
             }
         }
         // Record cache geometry and resolve each rank's `memory_capacity` target;
@@ -4203,7 +4423,28 @@ impl NativeModel {
         self.server_config["snapshots"] = snapshots.into();
         self.server_config["pages"] = pages.into();
         self.server_config["device_pages"] = cluster_device_pages.into();
-        if total_host_bytes > 0 {
+        if let Some((agreed, _)) = elastic_active {
+            let base_p = u64::from(agreed.base_device_pages);
+            let elastic_p = u64::from(agreed.elastic_pages);
+            let elastic_mib = (agreed.max_granules as u64 * super::VMM_GRANULE_BYTES) >> 20;
+            if total_host_bytes > 0 {
+                phase.finish(format!(
+                    "{:.1} GiB VRAM (+ {elastic_mib} MiB/GPU elastic scratch) + {:.1} GiB host RAM · {} KV tokens (base {} + elastic {} VRAM + {} host RAM; base {base_p} + elastic {elastic_p} pages) · {snapshots} shared snapshot slots · limited by {limiting}",
+                    total_device_bytes as f64 / (1u64 << 30) as f64,
+                    total_host_bytes as f64 / (1u64 << 30) as f64,
+                    pages * logical_page_tokens,
+                    base_p * logical_page_tokens,
+                    elastic_p * logical_page_tokens,
+                    pages.saturating_sub(base_p + elastic_p) * logical_page_tokens,
+                ));
+            } else {
+                phase.finish(format!(
+                    "{:.1} GiB (+ {elastic_mib} MiB/GPU elastic scratch) · {} KV tokens (base {base_p} + elastic {elastic_p} pages) · {snapshots} shared snapshot slots · limited by {limiting}",
+                    total_device_bytes as f64 / (1u64 << 30) as f64,
+                    pages * logical_page_tokens,
+                ));
+            }
+        } else if total_host_bytes > 0 {
             phase.finish(format!(
                 "{:.1} GiB VRAM + {:.1} GiB host RAM · {} KV tokens ({} VRAM + {} host RAM) · {snapshots} shared snapshot slots · limited by {limiting}",
                 total_device_bytes as f64 / (1u64 << 30) as f64,

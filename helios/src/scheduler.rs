@@ -70,6 +70,19 @@ pub struct KvPageMigrationBatch {
     pub pairs: Vec<(PageId, PageId)>,
 }
 
+/// Coalesced in-VRAM compaction batch moving pages out of `[P_safe .. active_kv_limit)` into
+/// free unaliased pages `< P_safe` across both checkpoints and live requests during an idle
+/// elastic VMM shrink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElasticCompactionBatch {
+    pub checkpoint_plans: Vec<KvPageMigrationPlan>,
+    pub live_private_plans: Vec<(RequestHandle, Vec<(PageId, PageId)>)>,
+    /// Flat concatenation of all GPU `(src, dst)` copy pairs with mutually disjoint sources/dests.
+    pub pairs: Vec<(PageId, PageId)>,
+    /// Unused `reserved_pages` already swapped in place without GPU copies.
+    pub reserved_swaps: usize,
+}
+
 /// Minimum expected decode tokens before promoting host VMM prefix pages back into device
 /// VRAM. Very short replies (e.g. `max_new_tokens == 1`) and `prompt_logprobs` requests attend
 /// directly to host VMM pages rather than paying bulk PCIe promotion bandwidth for a single step.
@@ -182,6 +195,8 @@ pub struct SchedulerStats {
     pub free_device_pages: usize,
     /// Free KV pages backed by host VMM (`page_id >= device_pages`).
     pub free_host_pages: usize,
+    /// Unmapped elastic GPU-VRAM KV pages currently quarantined in `[active_kv_limit .. B + E)`.
+    pub elastic_quarantined_pages: usize,
     /// Idle checkpoint KV pages migrated from device VRAM to host VMM.
     pub device_pages_demoted: u64,
     /// Prefix-hit checkpoint KV pages promoted from host VMM back into device VRAM.
@@ -852,6 +867,14 @@ pub struct RequestScheduler {
     /// Incremental count of pages in `free_pages` with `page.0 < device_pages`, kept in sync
     /// on every `free_pages` mutation so `stats()` and `free_device_page_count()` stay O(1).
     free_device_pages: usize,
+    /// Permanent base device-VRAM boundary `B` for elastic scratch VMM (`== limits.pages` when disabled).
+    elastic_base_pages: u32,
+    /// Upper boundary `B + E` of the elastic GPU-VRAM band (`== limits.pages` when disabled).
+    elastic_end_pages: u32,
+    /// Currently mapped upper page bound inside `[B .. B + E]` (`== B` at startup when enabled).
+    active_kv_limit: u32,
+    /// Unmapped elastic KV pages `[active_kv_limit .. B + E)` quarantined out of `free_pages`.
+    quarantined_elastic_pages: BTreeSet<PageId>,
     free_image_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
@@ -964,6 +987,10 @@ impl RequestScheduler {
             free_pages: (0..limits.pages).map(PageId).collect(),
             device_pages: limits.pages,
             free_device_pages: limits.pages as usize,
+            elastic_base_pages: limits.pages,
+            elastic_end_pages: limits.pages,
+            active_kv_limit: limits.pages,
+            quarantined_elastic_pages: BTreeSet::new(),
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
@@ -1735,6 +1762,7 @@ impl RequestScheduler {
     pub fn stats(&self) -> SchedulerStats {
         let cache = self.cache.stats();
         let free_device_pages = self.free_device_page_count();
+        let quarantined = self.quarantined_elastic_pages.len();
         debug_assert!(free_device_pages <= self.free_pages.len());
         SchedulerStats {
             active_requests: self
@@ -1744,9 +1772,10 @@ impl RequestScheduler {
                 .count(),
             free_slots: self.free_slot_count(),
             retiring_slots: self.slots.iter().filter(|slot| slot.has_retiring()).count(),
-            free_pages: self.free_pages.len(),
-            free_device_pages,
+            free_pages: self.free_pages.len() + quarantined,
+            free_device_pages: free_device_pages + quarantined,
             free_host_pages: self.free_pages.len().saturating_sub(free_device_pages),
+            elastic_quarantined_pages: quarantined,
             free_snapshots: self.free_snapshots.len(),
             checkpoint_anchor_guards: self.slots.iter().filter_map(|slot| slot.request.as_ref()).filter(|request| request.anchor_guard.is_some()).count(),
             snapshot_capacity: self.limits.snapshots as usize,
@@ -1797,6 +1826,520 @@ impl RequestScheduler {
     }
     pub fn device_page_capacity(&self) -> u32 {
         self.device_pages
+    }
+
+    /// Configure the elastic GPU-VRAM KV page band `[base_pages .. elastic_end_pages)` at startup
+    /// (`k_kv = 0`), quarantining all unmapped elastic pages out of `free_pages` so `pop_free_page`
+    /// never allocates an unmapped page before `grow_elastic_pages` runs.
+    pub fn configure_elastic_pages(&mut self, base_pages: u32, elastic_end_pages: u32) -> Result<()> {
+        if base_pages > elastic_end_pages || elastic_end_pages > self.device_pages {
+            return Err("invalid elastic KV page band".into());
+        }
+        if !self.quarantined_elastic_pages.is_empty() {
+            return Err("elastic KV page band already configured".into());
+        }
+        for page in base_pages..elastic_end_pages {
+            let id = PageId(page);
+            if !self.remove_free_page(id) {
+                return Err("elastic KV page is not free at startup configuration".into());
+            }
+            self.quarantined_elastic_pages.insert(id);
+        }
+        self.elastic_base_pages = base_pages;
+        self.elastic_end_pages = elastic_end_pages;
+        self.active_kv_limit = base_pages;
+        Ok(())
+    }
+
+    pub fn elastic_base_pages(&self) -> u32 {
+        self.elastic_base_pages
+    }
+
+    pub fn elastic_end_pages(&self) -> u32 {
+        self.elastic_end_pages
+    }
+
+    pub fn elastic_active_limit(&self) -> u32 {
+        self.active_kv_limit
+    }
+
+    pub fn quarantined_elastic_page_count(&self) -> usize {
+        self.quarantined_elastic_pages.len()
+    }
+
+    /// Move newly mapped elastic KV pages `[old_limit .. new_limit)` from
+    /// `quarantined_elastic_pages` into `free_pages` after `set_elastic_kv_granules` grows.
+    pub fn grow_elastic_pages(&mut self, new_limit: u32) -> Result<usize> {
+        if new_limit < self.active_kv_limit || new_limit > self.elastic_end_pages {
+            return Err("elastic KV grow limit out of range".into());
+        }
+        let mut added = 0usize;
+        for page in self.active_kv_limit..new_limit {
+            let id = PageId(page);
+            if !self.quarantined_elastic_pages.remove(&id) {
+                return Err("missing expected quarantined elastic KV page during grow".into());
+            }
+            self.insert_free_page(id);
+            added += 1;
+        }
+        self.active_kv_limit = new_limit;
+        Ok(added)
+    }
+
+    /// Move vacated elastic KV pages `[new_limit .. old_limit)` from `free_pages` back into
+    /// `quarantined_elastic_pages` BEFORE `set_elastic_kv_granules` unmaps them. Verifies zero
+    /// snapshot aliases, zero cache ownership, zero live/retiring request ownership, and zero
+    /// inbound ticket references on every quarantined page.
+    pub fn quarantine_elastic_pages(&mut self, new_limit: u32) -> Result<usize> {
+        if new_limit < self.elastic_base_pages || new_limit > self.active_kv_limit {
+            return Err("elastic KV quarantine limit out of range".into());
+        }
+        if new_limit == self.active_kv_limit {
+            return Ok(0);
+        }
+        let old_limit = self.active_kv_limit;
+        if self.has_pages_in_range(new_limit, old_limit) {
+            return Err("cannot quarantine elastic KV pages still referenced by requests, cache, or snapshots".into());
+        }
+        let mut removed = 0usize;
+        for page in new_limit..old_limit {
+            let id = PageId(page);
+            if !self.remove_free_page(id) {
+                return Err("expected vacated elastic KV page to be in free_pages".into());
+            }
+            self.quarantined_elastic_pages.insert(id);
+            removed += 1;
+        }
+        self.active_kv_limit = new_limit;
+        Ok(removed)
+    }
+
+    /// True if ANY page in `[start .. end)` is owned by a live request, retiring request, prefix
+    /// cache checkpoint, inbound ticket, or snapshot alias (i.e. not freely unmappable).
+    pub fn has_pages_in_range(&self, start: u32, end: u32) -> bool {
+        if start >= end {
+            return false;
+        }
+        let in_range = |p: PageId| p.0 >= start && p.0 < end;
+        for page in start..end {
+            if self.page_snapshot_refs[page as usize] != 0 {
+                return true;
+            }
+            let id = PageId(page);
+            if !self.free_pages.contains(&id) && !self.quarantined_elastic_pages.contains(&id) {
+                return true;
+            }
+        }
+        if self.cache.has_owned_pages_in_range(start, end) {
+            return true;
+        }
+        for slot in &self.slots {
+            if let Some(req) = &slot.request
+                && (req.shared_pages.iter().copied().any(in_range)
+                    || req.private_pages.iter().copied().any(in_range)
+                    || req.reserved_pages.iter().copied().any(in_range))
+            {
+                return true;
+            }
+        }
+        for ticket in self.tickets.values() {
+            if ticket.pages.iter().copied().any(in_range) {
+                return true;
+            }
+        }
+        for retired in &self.retired {
+            if retired.pages.iter().copied().any(in_range) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if any in-flight host-store inbound restore ticket writes into `[start .. end)`.
+    pub fn has_inbound_ticket_in_range(&self, start: u32, end: u32) -> bool {
+        if start >= end {
+            return false;
+        }
+        self.tickets
+            .values()
+            .any(|t| t.pages.iter().any(|p| p.0 >= start && p.0 < end))
+    }
+
+    /// Returns how many additional pages active growable decoders need beyond currently mapped
+    /// `free_pages` (returns `0` when mapped free pages suffice).
+    pub fn decode_elastic_page_shortfall(&self) -> usize {
+        if self.quarantined_elastic_pages.is_empty() {
+            return 0;
+        }
+        let page_tokens = self.capabilities.page_tokens as u64;
+        let mut needed = 0usize;
+        for slot in &self.slots {
+            let Some(request) = &slot.request else {
+                continue;
+            };
+            if !request.growable_output || request.preempted || request.paused_for_park {
+                continue;
+            }
+            if !matches!(
+                request.phase,
+                RequestPhase::Decode | RequestPhase::Resume | RequestPhase::Prefill
+            ) {
+                continue;
+            }
+            let have = request.shared_pages.len()
+                + request.private_pages.len()
+                + request.reserved_pages.len();
+            let want = (request.consumed_tokens.div_ceil(page_tokens) as usize).saturating_add(2);
+            needed = needed.saturating_add(want.saturating_sub(have));
+        }
+        needed.saturating_sub(self.free_pages.len())
+    }
+
+    /// Return any unused `reserved_pages` in `[start .. end)` back to `free_pages` (for growable
+    /// decoders or before falling back to preemption during elastic shrink).
+    pub fn strip_reserved_pages_in_range(&mut self, start: u32, end: u32) -> usize {
+        if start >= end {
+            return 0;
+        }
+        let mut stripped = Vec::new();
+        for slot in &mut self.slots {
+            let Some(req) = slot.request.as_mut() else {
+                continue;
+            };
+            if req.pending != 0 {
+                continue;
+            }
+            let mut keep = Vec::with_capacity(req.reserved_pages.len());
+            for page in req.reserved_pages.drain(..) {
+                if page.0 >= start && page.0 < end {
+                    stripped.push(page);
+                } else {
+                    keep.push(page);
+                }
+            }
+            req.reserved_pages = keep;
+        }
+        let count = stripped.len();
+        self.extend_free_pages(stripped);
+        count
+    }
+
+    /// Step (a) of elastic shrink vacation: move pages in `[page_floor .. page_ceiling)` into
+    /// free unaliased pages `< page_floor` across live requests (`reserved_pages` in place,
+    /// `private_pages` via GPU copy) and checkpoints (excluding checkpoints pinned by active
+    /// host-store exports).
+    pub fn begin_elastic_compaction_to_base(
+        &mut self,
+        page_floor: u32,
+        page_ceiling: u32,
+        excluded_export_checkpoints: &std::collections::HashSet<CheckpointId>,
+    ) -> Result<Option<ElasticCompactionBatch>> {
+        if page_floor >= page_ceiling || !self.submissions.is_empty() {
+            return Ok(None);
+        }
+        let mut destinations: VecDeque<PageId> = self
+            .free_pages
+            .range(..PageId(page_floor))
+            .copied()
+            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+            .collect();
+        if destinations.is_empty() {
+            return Ok(None);
+        }
+
+        // 1. Swap unused `reserved_pages` in `[page_floor .. page_ceiling)` with free pages
+        //    `< page_floor` directly (zero GPU copies needed).
+        let mut reserved_swaps = 0usize;
+        let mut released_reserved = Vec::new();
+        for slot in &mut self.slots {
+            let Some(req) = slot.request.as_mut() else {
+                continue;
+            };
+            if req.pending != 0 {
+                continue;
+            }
+            for page in &mut req.reserved_pages {
+                if page.0 >= page_floor && page.0 < page_ceiling {
+                    let Some(dst) = destinations.pop_front() else {
+                        break;
+                    };
+                    let old = *page;
+                    *page = dst;
+                    released_reserved.push((old, dst));
+                    reserved_swaps += 1;
+                }
+            }
+        }
+        for (old, dst) in released_reserved {
+            self.remove_free_page(dst);
+            self.insert_free_page(old);
+        }
+
+        // 2. Plan GPU copies for live requests' `private_pages` in `[page_floor .. page_ceiling)`.
+        let mut all_pairs = Vec::new();
+        let mut live_private_plans = Vec::new();
+        for slot in &self.slots {
+            if destinations.is_empty() {
+                break;
+            }
+            let Some(req) = slot.request.as_ref() else {
+                continue;
+            };
+            if req.pending != 0 {
+                continue;
+            }
+            let mut pairs = Vec::new();
+            for &src in &req.private_pages {
+                if src.0 >= page_floor && src.0 < page_ceiling {
+                    let Some(dst) = destinations.pop_front() else {
+                        break;
+                    };
+                    pairs.push((src, dst));
+                    all_pairs.push((src, dst));
+                }
+            }
+            if !pairs.is_empty() {
+                live_private_plans.push((req.handle, pairs));
+            }
+        }
+
+        // 3. Plan GPU copies for quiescent checkpoints touching `[page_floor .. page_ceiling)`
+        //    (excluding any checkpoint pinned by an active host-store export).
+        let mut checkpoint_plans = Vec::new();
+        if !destinations.is_empty() {
+            let candidates = self
+                .cache
+                .checkpoints_touching_range(page_floor, page_ceiling, true);
+            for ckpt in candidates {
+                if destinations.is_empty() {
+                    break;
+                }
+                if excluded_export_checkpoints.contains(&ckpt) {
+                    continue;
+                }
+                let sources: Vec<PageId> = self
+                    .cache
+                    .checkpoint(ckpt)?
+                    .tail_pages()
+                    .iter()
+                    .copied()
+                    .filter(|p| p.0 >= page_floor && p.0 < page_ceiling)
+                    .collect();
+                if sources.is_empty() {
+                    continue;
+                }
+                let mut pairs = Vec::new();
+                for src in sources {
+                    let Some(dst) = destinations.pop_front() else {
+                        break;
+                    };
+                    pairs.push((src, dst));
+                    all_pairs.push((src, dst));
+                }
+                if !pairs.is_empty() {
+                    checkpoint_plans.push(KvPageMigrationPlan {
+                        checkpoint: ckpt,
+                        pairs,
+                    });
+                }
+            }
+        }
+
+        // Reserve all destination pages out of `free_pages` until commit or abort.
+        for &(_, dst) in &all_pairs {
+            self.remove_free_page(dst);
+        }
+
+        if all_pairs.is_empty() && reserved_swaps == 0 {
+            return Ok(None);
+        }
+        Ok(Some(ElasticCompactionBatch {
+            checkpoint_plans,
+            live_private_plans,
+            pairs: all_pairs,
+            reserved_swaps,
+        }))
+    }
+
+    /// Commit an elastic compaction batch after `migrate_kv_pages(&batch.pairs)` succeeded,
+    /// updating checkpoint page tables and all active requests' `shared_pages` and `private_pages`.
+    pub fn commit_elastic_compaction(&mut self, batch: ElasticCompactionBatch) -> Result<usize> {
+        let mut moved = batch.reserved_swaps;
+        let mut shared_remap: HashMap<PageId, PageId> = HashMap::new();
+        for plan in &batch.checkpoint_plans {
+            self.cache
+                .remap_tail_pages_quiescent(plan.checkpoint, &plan.pairs)?;
+            for &(old, new) in &plan.pairs {
+                shared_remap.insert(old, new);
+                self.insert_free_page(old);
+                moved += 1;
+            }
+        }
+        if !shared_remap.is_empty() {
+            for slot in &mut self.slots {
+                if let Some(req) = slot.request.as_mut() {
+                    for page in &mut req.shared_pages {
+                        if let Some(&new) = shared_remap.get(page) {
+                            *page = new;
+                        }
+                    }
+                }
+            }
+        }
+        for (handle, pairs) in &batch.live_private_plans {
+            let map: HashMap<PageId, PageId> = pairs.iter().copied().collect();
+            let req = self.request_mut(*handle)?;
+            for page in &mut req.private_pages {
+                if let Some(&new) = map.get(page) {
+                    *page = new;
+                }
+            }
+            for &(old, _) in pairs {
+                self.insert_free_page(old);
+                moved += 1;
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Roll back a planned elastic compaction batch on copy error.
+    pub fn abort_elastic_compaction(
+        &mut self,
+        batch: ElasticCompactionBatch,
+        drained: bool,
+    ) -> Result<()> {
+        if drained {
+            self.release_unaliased_destinations(&batch.pairs);
+        }
+        Ok(())
+    }
+
+    /// Step (b) of elastic shrink vacation: demote idle checkpoints touching
+    /// `[page_floor .. page_ceiling)` into free Host VMM pages `[device_pages .. limits.pages)`.
+    pub fn begin_elastic_demotion_to_host(
+        &mut self,
+        page_floor: u32,
+        page_ceiling: u32,
+        excluded_export_checkpoints: &std::collections::HashSet<CheckpointId>,
+    ) -> Result<Option<KvPageMigrationBatch>> {
+        if page_floor >= page_ceiling
+            || self.device_pages >= self.limits.pages
+            || !self.submissions.is_empty()
+        {
+            return Ok(None);
+        }
+        let mut destinations: VecDeque<PageId> = self
+            .free_pages
+            .range(PageId(self.device_pages)..)
+            .copied()
+            .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+            .collect();
+        if destinations.is_empty() {
+            return Ok(None);
+        }
+        let candidates = self
+            .cache
+            .checkpoints_touching_range(page_floor, page_ceiling, false);
+        let mut plans: Vec<KvPageMigrationPlan> = Vec::new();
+        let mut all_pairs = Vec::new();
+        for ckpt in candidates {
+            if destinations.is_empty() {
+                break;
+            }
+            if excluded_export_checkpoints.contains(&ckpt) {
+                continue;
+            }
+            let sources: Vec<PageId> = self
+                .cache
+                .checkpoint(ckpt)?
+                .tail_pages()
+                .iter()
+                .copied()
+                .filter(|p| p.0 >= page_floor && p.0 < page_ceiling)
+                .collect();
+            if sources.is_empty() {
+                continue;
+            }
+            if let Err(error) = self.cache.pin(ckpt) {
+                for prior in &plans {
+                    let _ = self.cache.unpin(prior.checkpoint);
+                    self.release_unaliased_destinations(&prior.pairs);
+                }
+                return Err(error);
+            }
+            let mut pairs = Vec::with_capacity(sources.len());
+            for src in sources {
+                let Some(dst) = destinations.pop_front() else {
+                    break;
+                };
+                self.remove_free_page(dst);
+                pairs.push((src, dst));
+                all_pairs.push((src, dst));
+            }
+            if pairs.is_empty() {
+                let _ = self.cache.unpin(ckpt);
+            } else {
+                plans.push(KvPageMigrationPlan {
+                    checkpoint: ckpt,
+                    pairs,
+                });
+            }
+        }
+        if plans.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(KvPageMigrationBatch {
+            plans,
+            pairs: all_pairs,
+        }))
+    }
+
+    /// Step (c) of elastic shrink vacation: range-targeted prefix-cache eviction for
+    /// `[page_floor .. page_ceiling)`. Leaves all checkpoints strictly outside `[page_floor .. page_ceiling)`
+    /// untouched.
+    pub fn evict_pages_at_or_above(&mut self, page_floor: u32, page_ceiling: u32) -> Result<usize> {
+        if page_floor >= page_ceiling {
+            return Ok(0);
+        }
+        let report = self.cache.evict_pages_in_range(page_floor, page_ceiling);
+        self.record_evictions(&report);
+        self.stats.snapshot_evictions += report.retired.len() as u64;
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        Ok(report.pages_scheduled)
+    }
+
+    /// Step (d) of elastic shrink vacation: select the newest active request holding any page in
+    /// `[start .. end)`, preferring requests NOT in `preferred_keep` so incoming prefill lanes
+    /// are disturbed only as an absolute last resort.
+    pub fn newest_request_touching_range(
+        &self,
+        start: u32,
+        end: u32,
+        preferred_keep: &[RequestHandle],
+    ) -> Option<RequestHandle> {
+        if start >= end {
+            return None;
+        }
+        let touches = |req: &LiveRequest| {
+            let in_range = |p: PageId| p.0 >= start && p.0 < end;
+            req.shared_pages.iter().copied().any(in_range)
+                || req.private_pages.iter().copied().any(in_range)
+                || req.reserved_pages.iter().copied().any(in_range)
+        };
+        let pick = |allow_keep: bool| {
+            self.slots
+                .iter()
+                .filter_map(|slot| slot.request.as_ref())
+                .filter(|req| {
+                    req.pending == 0
+                        && touches(req)
+                        && (allow_keep || !preferred_keep.contains(&req.handle))
+                })
+                .max_by_key(|req| req.admission_order)
+                .map(|req| req.handle)
+        };
+        pick(false).or_else(|| pick(true))
     }
     pub fn free_device_page_count(&self) -> usize {
         if self.device_pages >= self.limits.pages {

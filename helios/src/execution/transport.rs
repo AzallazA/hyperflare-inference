@@ -970,6 +970,58 @@ impl GraphExecutor {
         &self.manifest
     }
 
+    /// True when the rank's elastic scratch VMM is compatible with launching or prewarming
+    /// `graph_index` (`k_kv <= graph_max_kv_granules[graph_index]`). Always true when elastic
+    /// scratch VMM is disabled.
+    pub(crate) fn is_elastic_ready_for(&self, graph_index: usize) -> bool {
+        self.manifest
+            .elastic_vmm
+            .as_ref()
+            .is_none_or(|elastic| elastic.is_ready_for_graph(graph_index))
+    }
+
+    /// Current active elastic KV granule count on this rank (`0` when disabled or retracted).
+    pub(crate) fn elastic_kv_granules(&self) -> usize {
+        self.manifest
+            .elastic_vmm
+            .as_ref()
+            .map_or(0, |elastic| elastic.current_kv_granules())
+    }
+
+    /// Transition elastic scratch-to-KV VMM mappings to `target_k` granules while idle
+    /// (`outstanding() == 0`). Zero-syscall no-op when `target_k` already matches current state.
+    pub(crate) fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        let Some(elastic) = self.manifest.elastic_vmm.as_ref() else {
+            return if target_k == 0 {
+                Ok(false)
+            } else {
+                Err(Error::execution(
+                    ExecutionError::State,
+                    "elastic scratch VMM is not enabled on this rank",
+                ))
+            };
+        };
+        if elastic.current_kv_granules() == target_k {
+            return Ok(false);
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot remap elastic scratch VMM while graph execution is in flight",
+            ));
+        }
+        match elastic.set_kv_granules(target_k) {
+            Ok(changed) => Ok(changed),
+            Err(error) => {
+                self.poison = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
     /// Copies KV page contents for `(source, destination)` page-ID pairs across every declared
     /// `KV_PAGES` plane on this rank's copy stream and waits for stream completion.
     ///
@@ -1313,6 +1365,15 @@ impl GraphExecutor {
             self.poison = Some(error.clone());
             return Err(error);
         }
+        if !self.is_elastic_ready_for(graph) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!(
+                    "cannot submit graph {graph} while elastic KV granules ({}) exceed graph limit",
+                    self.elastic_kv_granules()
+                ),
+            ));
+        }
         validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
         let (must_be_empty, _) =
             self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
@@ -1387,6 +1448,15 @@ impl GraphExecutor {
         if let Err(error) = self.manifest.check_async_transfers() {
             self.poison = Some(error.clone());
             return Err(error);
+        }
+        if !self.is_elastic_ready_for(graph_index) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!(
+                    "cannot submit graph {graph_index} while elastic KV granules ({}) exceed graph limit",
+                    self.elastic_kv_granules()
+                ),
+            ));
         }
         let (must_be_empty, blocks_following) =
             self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
@@ -2036,6 +2106,9 @@ impl GraphExecutor {
         if self.manifest.has_async_transfers() && self.outstanding() > 0 {
             return false;
         }
+        if !self.is_elastic_ready_for(graph_index) {
+            return false;
+        }
         let Some(resources) = self.resources.as_ref() else {
             return false;
         };
@@ -2060,6 +2133,9 @@ impl GraphExecutor {
             return Err(error.clone());
         }
         if self.manifest.has_async_transfers() && self.outstanding() > 0 {
+            return Ok(false);
+        }
+        if !self.is_elastic_ready_for(graph_index) {
             return Ok(false);
         }
         let Some(resources) = self.resources.as_mut() else {
@@ -3171,6 +3247,7 @@ mod confidence_tests {
             queued_upload_module: None,
             lazy_graphs: vec![],
             cache: None,
+            elastic_vmm: None,
             buffers: vec![
                 BufferDescriptor {
                     name: "frame_index".into(),

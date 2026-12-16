@@ -1401,6 +1401,22 @@ pub struct ServingOptions {
     #[arg(long, value_name = "MODE", help_heading = "Serving options")]
     pub kv_cache_extend: Option<KvCacheExtend>,
 
+    /// Reclaim unused 2 MiB granules from zero-initialized rank-local scratch workspaces (such as
+    /// prefill workspace pools and vision-only scratch) into elastic GPU KV cache via independent
+    /// 1:1 CUDA VMM handles.
+    #[arg(long, help_heading = "Serving options")]
+    pub elastic_scratch_vmm: bool,
+
+    /// Tail safety slack added to scanned graph scratch pointer watermarks when
+    /// `--elastic-scratch-vmm` is enabled [default: 4M].
+    #[arg(
+        long,
+        value_name = "SIZE",
+        value_parser = parse_size,
+        help_heading = "Serving options"
+    )]
+    pub elastic_scratch_slack: Option<u64>,
+
     /// Per-GPU serving memory: occupied size (30G), free reserve (-30G), or total fraction (0.8).
     /// Omitted: memory.reserve from configuration, then the core serving reserve.
     #[arg(
@@ -1728,6 +1744,8 @@ impl Run {
                 gpus: Vec::new(),
                 kv_cache_limit: KvCacheLimit::Memory,
                 kv_cache_extend: None,
+                elastic_scratch_vmm: false,
+                elastic_scratch_slack: None,
                 memory_limit: None,
                 pool_vram: None,
                 pool_ram: None,
@@ -1796,6 +1814,12 @@ impl ServingOptions {
         }
         if let Some(extend) = self.kv_cache_extend {
             options.extend(["--kv-cache-extend".into(), extend.to_string()]);
+        }
+        if self.elastic_scratch_vmm {
+            options.push("--elastic-scratch-vmm".into());
+        }
+        if let Some(slack) = self.elastic_scratch_slack {
+            options.extend(["--elastic-scratch-slack".into(), slack.to_string()]);
         }
         if let Some(limit) = self.memory_limit {
             options.push(format!("--memory-limit={limit}"));
@@ -1934,6 +1958,8 @@ impl ServingOptions {
         LoadOptions {
             kv_cache_limit: self.kv_cache_limit,
             kv_cache_extend: self.kv_cache_extend.unwrap_or_default(),
+            elastic_scratch_vmm: self.elastic_scratch_vmm,
+            elastic_scratch_slack_bytes: self.elastic_scratch_slack,
             memory_limit: self.memory_limit,
             pool_vram_limit: self.pool_vram,
             pool_ram_limit: self.pool_ram,

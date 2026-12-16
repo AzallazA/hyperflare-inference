@@ -37,6 +37,8 @@ pub(super) const PAUSE_ROCE: u8 = 20;
 pub(super) const PAUSED_ROCE: u8 = 21;
 pub(super) const RESET_ROCE: u8 = 22;
 pub(super) const RESUMED_ROCE: u8 = 23;
+pub(super) const SET_ELASTIC_KV: u8 = 24;
+pub(super) const SET_ELASTIC_KV_OK: u8 = 25;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;

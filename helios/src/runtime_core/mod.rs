@@ -26,6 +26,11 @@ pub use deployment_select::{
 mod device_memory;
 pub use device_memory::DeviceCapability;
 pub mod driver;
+mod elastic_vmm;
+pub use elastic_vmm::{
+    DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES, ELASTIC_GROW_QUANTUM_GRANULES,
+    ELASTIC_SHRINK_COOLDOWN_NS, ElasticClusterAgreement, VMM_GRANULE_BYTES,
+};
 mod engram;
 #[cfg(test)]
 mod event_tests;
@@ -320,6 +325,15 @@ pub struct NativeResources {
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
     kernel_stack: stack_limit::StackNeed,
+    /// Per-graph, per-allocation max byte watermark scanned from decoded `WireNode`s during
+    /// `prepare_graphs` when `--elastic-scratch-vmm` is enabled.
+    scanned_scratch_watermarks: HashMap<String, HashMap<String, u64>>,
+    /// Permanent static prefix bytes kept in `Storage.mappings` for scratch allocations whose
+    /// elastic suffix is managed by `elastic_vmm` (used by `RankVmmState::from_rank`).
+    elastic_permanent_scratch: HashMap<String, u64>,
+    /// Per-rank elastic scratch-to-KV VMM controller (shared with `ExecutionManifest` and
+    /// `RankVmmState`).
+    elastic_vmm: Option<Arc<elastic_vmm::ElasticVmmController>>,
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -1023,6 +1037,9 @@ impl NativeResources {
                 shared_cache_plan: None,
                 vmm_sleep: None,
                 kernel_stack: stack_limit::StackNeed::Empty,
+                scanned_scratch_watermarks: HashMap::new(),
+                elastic_permanent_scratch: HashMap::new(),
+                elastic_vmm: None,
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
@@ -1927,6 +1944,16 @@ impl NativeResources {
         core: &Core,
         phase: &Phase,
     ) -> Result<()> {
+        unsafe { self.prepare_graphs_with_elastic(files, core, phase, None) }
+    }
+
+    unsafe fn prepare_graphs_with_elastic<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+        phase: &Phase,
+        elastic_scratch: Option<&[elastic_vmm::EligibleScratch]>,
+    ) -> Result<()> {
         let driver = self.driver.clone();
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
@@ -2089,9 +2116,15 @@ impl NativeResources {
                 let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> =
                     HashMap::new();
                 let mut records = files.records(core, &graph.resource)?;
+                let mut elastic_scanner = elastic_scratch
+                    .filter(|eligible| !eligible.is_empty())
+                    .map(elastic_vmm::GraphWatermarkScanner::new);
                 for _ in 0..graph.node_count {
                     let node = protobuf::node(records.read()?)?;
                     core.validate_node(&node)?;
+                    if let Some(scanner) = elastic_scanner.as_mut() {
+                        scanner.record_node(&node);
+                    }
                     if let Node::Kernel { function, .. } = &node {
                         if !graph.functions.contains(function) {
                             return Err(invalid(
@@ -2613,6 +2646,13 @@ impl NativeResources {
                     }
                     nodes.push(result);
                     phase.advance(1);
+                }
+                if let Some(scanner) = elastic_scanner {
+                    let scanned = scanner.finish();
+                    if !scanned.is_empty() {
+                        self.scanned_scratch_watermarks
+                            .insert(graph.name.clone(), scanned);
+                    }
                 }
                 if let Some(partition) = partition_cluster {
                     validate_graph_confirmed_cluster_size(
@@ -3449,6 +3489,9 @@ impl NativeResources {
             }
             for channel in &self.async_transfers {
                 channel.invalidate_control();
+            }
+            if let Some(elastic) = self.elastic_vmm.take() {
+                elastic.destroy();
             }
             if let Some(remaining) = teardown_vmm_mappings {
                 for (address, bytes) in remaining {

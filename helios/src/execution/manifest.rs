@@ -551,6 +551,67 @@ impl PersistentWorkerDescriptor {
     }
 }
 
+/// Geometry and per-graph watermark table for elastic scratch-to-KV CUDA VMM pooling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElasticKvConfig {
+    /// Permanent base device-VRAM KV page boundary (`[0 .. base_device_pages)`).
+    pub base_device_pages: u32,
+    /// Maximum elastic GPU-VRAM KV pages (`[base_device_pages .. base_device_pages + elastic_pages)`).
+    pub elastic_pages: u32,
+    /// Total number of independent 2 MiB elastic VMM handles in the pool.
+    pub max_granules: usize,
+    /// Monotonic total GPU KV page limit at `k` elastic granules (`len == max_granules + 1`).
+    pub pages_at_granules: Vec<u32>,
+    /// Lowest page ID that stays 100% resident when shrinking to `k` granules (`len == max_granules + 1`).
+    pub safe_page_floor_from: Vec<u32>,
+    /// Maximum `k_kv` allowed when launching execution graph `g` (`len == manifest.graphs.len()`).
+    pub graph_max_kv_granules: Vec<usize>,
+}
+
+/// Per-rank controller for swapping independent 2 MiB handles between scratch VAs and elastic KV VAs.
+pub trait ElasticVmmControl: Send + Sync {
+    fn config(&self) -> &ElasticKvConfig;
+    fn current_kv_granules(&self) -> usize;
+    fn set_kv_granules(&self, target_k: usize) -> crate::Result<bool>;
+
+    fn is_ready_for_graph(&self, graph_index: usize) -> bool {
+        let max_k = self
+            .config()
+            .graph_max_kv_granules
+            .get(graph_index)
+            .copied()
+            .unwrap_or(0);
+        self.current_kv_granules() <= max_k
+    }
+}
+
+/// Shared handle to a rank's elastic scratch-to-KV VMM controller.
+#[derive(Clone)]
+pub struct ElasticVmmHandle(pub std::sync::Arc<dyn ElasticVmmControl>);
+
+impl ElasticVmmHandle {
+    pub fn new(control: std::sync::Arc<dyn ElasticVmmControl>) -> Self {
+        Self(control)
+    }
+}
+
+impl std::ops::Deref for ElasticVmmHandle {
+    type Target = dyn ElasticVmmControl;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+
+impl std::fmt::Debug for ElasticVmmHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ElasticVmmHandle")
+            .field("current_kv_granules", &self.0.current_kv_granules())
+            .field("max_granules", &self.0.config().max_granules)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
@@ -561,6 +622,8 @@ pub struct ExecutionManifest {
     pub async_transfers: Option<AsyncTransferHealth>,
     /// This rank's prefix checkpoint storage, present after cache allocation.
     pub cache: Option<flare_selene::CacheGeometry>,
+    /// Optional elastic scratch-to-KV VMM controller (`--elastic-scratch-vmm`).
+    pub elastic_vmm: Option<ElasticVmmHandle>,
     /// Host prefix store resources shared by every rank, present when configured.
     pub offload: Option<crate::offload::Binding>,
     pub abi_version: u32,

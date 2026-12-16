@@ -233,6 +233,10 @@ impl NativeResources {
             async_transfers,
             engram: None,
             cache: self.cache.clone(),
+            elastic_vmm: self
+                .elastic_vmm
+                .as_ref()
+                .map(|controller| crate::execution::ElasticVmmHandle::new(controller.clone())),
             offload: None,
             abi_version: execution.abi_version,
             completion_token_capacity: crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity),

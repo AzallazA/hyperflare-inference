@@ -5128,3 +5128,172 @@ fn pipelined_errored_prefill_drains_without_resurrection() {
         s.assert_idle().unwrap();
     }
 }
+
+#[test]
+fn elastic_quarantine_compaction_host_demotion_range_eviction_and_preemption() {
+    use std::collections::HashSet;
+
+    // 16 total pages: [0..4) base VRAM, [4..10) elastic VRAM, [10..16) Host VMM.
+    let mut s = scheduler(4, 16, 8);
+    s.set_device_pages(10);
+    s.configure_elastic_pages(4, 10).unwrap();
+
+    // At startup (k_kv == 0): [4..10) is quarantined; pop_free_page never returns [4..10)!
+    assert_eq!(s.elastic_base_pages(), 4);
+    assert_eq!(s.elastic_end_pages(), 10);
+    assert_eq!(s.elastic_active_limit(), 4);
+    assert_eq!(s.quarantined_elastic_page_count(), 6);
+    assert_eq!(s.free_page_count(), 10); // [0..4) + [10..16)
+    assert_eq!(s.stats().free_pages, 16); // includes quarantined for accurate idle utilization
+
+    let publish = |s: &mut RequestScheduler, mut request: RequestSpec, fence_base: u64| {
+        request.growable_output = false;
+        let prompt_len = request.prompt.len() as i64;
+        let h = s.admit(request).unwrap();
+        let init = s.plan().unwrap();
+        s.commit(&init, Fence(fence_base)).unwrap();
+        s.complete(
+            Fence(fence_base),
+            &state_records(s, &init, fence_base),
+            Default::default(),
+        )
+        .unwrap();
+        let pf = s.plan().unwrap();
+        s.commit(&pf, Fence(fence_base + 1)).unwrap();
+        for out in s
+            .complete(
+                Fence(fence_base + 1),
+                &records(h, fence_base + 1, prompt_len, 1, 7, 1),
+                Default::default(),
+            )
+            .unwrap()
+        {
+            s.published_output(out.request, Fence(fence_base + 1))
+                .unwrap();
+        }
+        let snap = s.plan().unwrap();
+        s.commit(&snap, Fence(fence_base + 2)).unwrap();
+        s.complete(
+            Fence(fence_base + 2),
+            &state_records(s, &snap, fence_base + 2),
+            Default::default(),
+        )
+        .unwrap();
+        s.finish(h).unwrap().unwrap()
+    };
+
+    // Publish checkpoint 1 (2 pages) -> consumes base pages [0, 1].
+    let mut sp1 = spec(128, 1);
+    sp1.prompt = vec![1; 128];
+    let ckpt_base = publish(&mut s, sp1, 1);
+    assert!(
+        s.cache()
+            .checkpoint(ckpt_base)
+            .unwrap()
+            .tail_pages()
+            .iter()
+            .all(|p| p.0 < 4)
+    );
+
+    // Grow elastic window [4..10) -> active_kv_limit = 10.
+    assert_eq!(s.grow_elastic_pages(10).unwrap(), 6);
+    assert_eq!(s.elastic_active_limit(), 10);
+    assert_eq!(s.quarantined_elastic_page_count(), 0);
+
+    // Publish checkpoint 2 (2 pages -> [2, 3]) and checkpoint 3 (3 pages -> [4, 5, 6] in elastic!).
+    let mut sp2 = spec(128, 1);
+    sp2.prompt = vec![2; 128];
+    let ckpt_base2 = publish(&mut s, sp2, 10);
+    let mut sp3 = spec(192, 1);
+    sp3.prompt = vec![3; 192];
+    let ckpt_elastic_a = publish(&mut s, sp3, 20);
+    assert!(
+        s.cache()
+            .checkpoint(ckpt_elastic_a)
+            .unwrap()
+            .tail_pages()
+            .iter()
+            .all(|p| (4..10).contains(&p.0))
+    );
+
+    // Publish checkpoint 4 (2 pages -> [7, 8] in elastic!).
+    let mut sp4 = spec(128, 1);
+    sp4.prompt = vec![4; 128];
+    let ckpt_elastic_b = publish(&mut s, sp4, 30);
+    assert!(
+        s.cache()
+            .checkpoint(ckpt_elastic_b)
+            .unwrap()
+            .tail_pages()
+            .iter()
+            .all(|p| (4..10).contains(&p.0))
+    );
+
+    // Step (b) Host-VMM demotion: shrink [7..10) -> demotes ckpt_elastic_b into host [10..16),
+    // leaving [0..7) completely intact!
+    let empty_exports = HashSet::new();
+    let demote = s
+        .begin_elastic_demotion_to_host(7, 10, &empty_exports)
+        .unwrap()
+        .expect("elastic checkpoint in [7..10) should demote to host VMM");
+    assert_eq!(demote.pairs.len(), 2);
+    assert!(demote.pairs.iter().all(|&(src, dst)| src.0 >= 7 && dst.0 >= 10));
+    assert_eq!(s.commit_device_demotion_batch(demote).unwrap(), 2);
+    assert!(!s.has_pages_in_range(7, 10));
+    assert_eq!(s.quarantine_elastic_pages(7).unwrap(), 3);
+    assert_eq!(s.elastic_active_limit(), 7);
+    assert!(s.cache().checkpoint(ckpt_base).is_ok());
+    assert!(s.cache().checkpoint(ckpt_base2).is_ok());
+    assert!(s.cache().checkpoint(ckpt_elastic_a).is_ok());
+
+    // Step (c) Range-targeted eviction for [4..7): evicts ckpt_elastic_a ONLY, keeping base
+    // checkpoints ckpt_base and ckpt_base2 100% resident!
+    let evicted_pages = s.evict_pages_at_or_above(4, 7).unwrap();
+    assert_eq!(evicted_pages, 3);
+    assert!(s.cache().checkpoint(ckpt_base).is_ok());
+    assert!(s.cache().checkpoint(ckpt_base2).is_ok());
+    assert!(s.cache().checkpoint(ckpt_elastic_a).is_err());
+    assert_eq!(s.quarantine_elastic_pages(4).unwrap(), 3);
+
+    // Step (a) In-VRAM compaction of live request private/reserved pages + Step (d) preemption:
+    // Re-grow [4..10), evict ckpt_base2 to open 2 free base pages (< 4), and admit a live
+    // request that occupies elastic pages >= 4.
+    assert_eq!(s.grow_elastic_pages(10).unwrap(), 6);
+    let _ = s.evict_pages_at_or_above(2, 4).unwrap(); // frees pages [2, 3] in base!
+    let mut sp_live1 = spec(256, 8);
+    sp_live1.prompt = vec![5; 256]; // needs 4 prompt + 1 output = 5 pages -> takes [2, 3, 4, 5, 6]
+    sp_live1.growable_output = true;
+    let h1 = s.admit(sp_live1).unwrap();
+    let init1 = s.plan().unwrap();
+    s.commit(&init1, Fence(40)).unwrap();
+    s.complete(Fence(40), &state_records(&s, &init1, 40), Default::default())
+        .unwrap();
+    // Prefill h1 so its prompt pages move into private_pages.
+    let pf1 = s.plan().unwrap();
+    s.commit(&pf1, Fence(41)).unwrap();
+    for out in s
+        .complete(Fence(41), &records(h1, 41, 256, 1, 9, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(41)).unwrap();
+    }
+    assert!(s.has_pages_in_range(4, 10));
+
+    // Free base pages [0, 1] by evicting ckpt_base, then run in-VRAM compaction into < 4!
+    assert_eq!(s.evict_pages_at_or_above(0, 2).unwrap(), 2);
+    let compact = s
+        .begin_elastic_compaction_to_base(4, 10, &empty_exports)
+        .unwrap()
+        .expect("live request pages in [4..10) should compact into freed base pages [0, 1]");
+    assert!(compact.pairs.len() + compact.reserved_swaps >= 2);
+    assert!(compact.pairs.iter().all(|&(src, dst)| src.0 >= 4 && dst.0 < 4));
+    s.commit_elastic_compaction(compact).unwrap();
+
+    // Remaining live pages in [4..10) cannot fit in base (< 4); Step (d) picks h1 for preemption!
+    assert!(s.has_pages_in_range(4, 10));
+    assert_eq!(s.newest_request_touching_range(4, 10, &[]), Some(h1));
+    s.cancel(h1).unwrap();
+    assert!(!s.has_pages_in_range(4, 10));
+    assert_eq!(s.quarantine_elastic_pages(4).unwrap(), 6);
+    assert_eq!(s.elastic_active_limit(), 4);
+}

@@ -136,6 +136,8 @@ fn readiness_with(pairs: &[[u64; 2]]) -> ReadinessIntervals {
 struct EngineTrace {
     submitted: Mutex<Vec<Fence>>,
     migrated: Mutex<Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>>,
+    elastic_transitions: Mutex<Vec<usize>>,
+    prewarmed: Mutex<Vec<usize>>,
     poll_completions_sent: AtomicUsize,
     closed: AtomicBool,
     abandoned: Mutex<Option<String>>,
@@ -146,6 +148,8 @@ impl EngineTrace {
         Arc::new(Self {
             submitted: Mutex::new(Vec::new()),
             migrated: Mutex::new(Vec::new()),
+            elastic_transitions: Mutex::new(Vec::new()),
+            prewarmed: Mutex::new(Vec::new()),
             poll_completions_sent: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             abandoned: Mutex::new(None),
@@ -158,6 +162,7 @@ type SubmitHook = Box<dyn FnMut(usize, Fence, usize, bool) -> Result<Option<Fenc
 type CompletionHook = Box<dyn FnMut(Fence, usize) -> Result<FrameCompletion> + Send>;
 type CloseHook = Box<dyn FnMut() -> Shutdown + Send>;
 type MigrateHook = Box<dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + Send>;
+type ElasticHook = Box<dyn FnMut(usize) -> Result<bool> + Send>;
 
 struct FakeRankEngine {
     manifest: ExecutionManifest,
@@ -171,6 +176,7 @@ struct FakeRankEngine {
     on_complete: Option<CompletionHook>,
     on_close: Option<CloseHook>,
     on_migrate: Option<MigrateHook>,
+    on_elastic: Option<ElasticHook>,
     extra_poll_results: VecDeque<Result<FrameCompletion>>,
     trace: Arc<EngineTrace>,
 }
@@ -190,6 +196,7 @@ impl FakeRankEngine {
             on_complete: None,
             on_close: None,
             on_migrate: None,
+            on_elastic: None,
             extra_poll_results: VecDeque::new(),
             trace: Arc::clone(&trace),
         };
@@ -370,6 +377,46 @@ impl ThreadedRankEngine for FakeRankEngine {
         }
         self.trace.migrated.lock().unwrap().push(pairs.to_vec());
         Ok(())
+    }
+
+    fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+        if let Some(hook) = self.on_elastic.as_mut() {
+            let changed = hook(target_k)?;
+            if changed {
+                self.trace.elastic_transitions.lock().unwrap().push(target_k);
+            }
+            return Ok(changed);
+        }
+        let Some(elastic) = self.manifest.elastic_vmm.as_ref() else {
+            return if target_k == 0 {
+                Ok(false)
+            } else {
+                Err(invalid("elastic scratch VMM disabled"))
+            };
+        };
+        let changed = elastic.set_kv_granules(target_k)?;
+        if changed {
+            self.trace.elastic_transitions.lock().unwrap().push(target_k);
+        }
+        Ok(changed)
+    }
+
+    fn can_prewarm_lazy_graph(&self, graph_index: usize) -> bool {
+        self.manifest
+            .lazy_graphs
+            .get(graph_index)
+            .copied()
+            .flatten()
+            .is_some()
+            && self.is_elastic_ready_for(graph_index)
+    }
+
+    fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        if !self.can_prewarm_lazy_graph(graph_index) {
+            return Ok(false);
+        }
+        self.trace.prewarmed.lock().unwrap().push(graph_index);
+        Ok(true)
     }
 
     fn close(&mut self) -> Shutdown {
@@ -1846,4 +1893,124 @@ fn threaded_coordinator_publishes_rank_zero_outputs_after_peer_output_agreement(
         );
         assert!(!coord.close().drained);
     }
+}
+
+struct FakeElasticControl {
+    config: crate::execution::ElasticKvConfig,
+    current_k: AtomicUsize,
+}
+
+impl FakeElasticControl {
+    fn new(graph_max_kv_granules: Vec<usize>, max_granules: usize) -> Self {
+        let mut pages = Vec::with_capacity(max_granules + 1);
+        for k in 0..=max_granules {
+            pages.push(100 + (k as u32) * 10);
+        }
+        Self {
+            config: crate::execution::ElasticKvConfig {
+                base_device_pages: 100,
+                elastic_pages: (max_granules as u32) * 10,
+                max_granules,
+                safe_page_floor_from: pages.clone(),
+                pages_at_granules: pages,
+                graph_max_kv_granules,
+            },
+            current_k: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl crate::execution::ElasticVmmControl for FakeElasticControl {
+    fn config(&self) -> &crate::execution::ElasticKvConfig {
+        &self.config
+    }
+    fn current_kv_granules(&self) -> usize {
+        self.current_k.load(Ordering::Acquire)
+    }
+    fn set_kv_granules(&self, target_k: usize) -> Result<bool> {
+        if target_k > self.config.max_granules {
+            return Err(invalid("target exceeds max elastic granules"));
+        }
+        let prev = self.current_k.swap(target_k, Ordering::AcqRel);
+        Ok(prev != target_k)
+    }
+}
+
+#[test]
+fn threaded_coordinator_set_elastic_kv_granules_lockstep_poison_and_prewarm_guard() {
+    let make_manifest = || {
+        let mut m = test_manifest();
+        // Add graph 1 as a lazy heavy prefill graph requiring k_kv == 0; graph 0 (decode) allows k <= 16.
+        let mut prefill = m.graphs[0].clone();
+        prefill.name = "prefill_heavy".into();
+        prefill.kind = GraphKind::Prefill;
+        prefill.handle += 0x100;
+        m.graphs.push(prefill);
+        m.lazy_graphs = vec![
+            None,
+            Some(crate::execution::LazyGraphTemplate {
+                template: 0xDEAD,
+                flags: 0,
+                node_count: 10,
+            }),
+        ];
+        m.elastic_vmm = Some(crate::execution::ElasticVmmHandle::new(Arc::new(
+            FakeElasticControl::new(vec![16, 0], 16),
+        )));
+        m
+    };
+
+    let release = Arc::new(AtomicU64::new(0));
+    let (local, local_trace) = FakeRankEngine::new(make_manifest(), Arc::clone(&release));
+    let (peer1, peer1_trace) = FakeRankEngine::new(make_manifest(), Arc::clone(&release));
+    let (peer2, peer2_trace) = FakeRankEngine::new(make_manifest(), Arc::clone(&release));
+
+    let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+    // Zero-syscall no-op at k == 0.
+    assert!(!coord.set_elastic_kv_granules(0).unwrap());
+    for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+        assert!(trace.elastic_transitions.lock().unwrap().is_empty());
+    }
+
+    // Lockstep grow 0 -> 16 across all 3 ranks.
+    assert!(coord.set_elastic_kv_granules(16).unwrap());
+    assert!(!coord.set_elastic_kv_granules(16).unwrap()); // steady-state 0-call fast path!
+    for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+        assert_eq!(*trace.elastic_transitions.lock().unwrap(), vec![16]);
+    }
+
+    // Prewarm guard: while k_kv == 16 > graph_max_kv_granules[1] == 0, prewarm MUST skip cleanly!
+    assert!(!coord.prewarm_lazy_graph(1).unwrap());
+    for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+        assert!(trace.prewarmed.lock().unwrap().is_empty());
+    }
+
+    // Cannot remap while a frame is outstanding, without poisoning.
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_err_contains(coord.set_elastic_kv_granules(0), "frames are outstanding");
+    release.store(1, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+
+    // Shrink 16 -> 0 in lockstep across all 3 ranks; now lazy prefill prewarm succeeds!
+    assert!(coord.set_elastic_kv_granules(0).unwrap());
+    assert!(coord.prewarm_lazy_graph(1).unwrap());
+    for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+        assert_eq!(*trace.elastic_transitions.lock().unwrap(), vec![16, 0]);
+        assert_eq!(*trace.prewarmed.lock().unwrap(), vec![1]);
+    }
+    assert!(coord.close().drained);
+
+    // Peer elastic VMM failure poisons coordinator cleanly.
+    let (local_err, _) = FakeRankEngine::new(make_manifest(), Arc::clone(&release));
+    let (mut failing_peer, _) = FakeRankEngine::new(make_manifest(), Arc::clone(&release));
+    failing_peer.on_elastic = Some(Box::new(|_| {
+        Err(invalid("peer rank 1 cuMemMap elastic VMM failed"))
+    }));
+    let mut err_coord = spawn_coordinator(local_err, vec![failing_peer], TEST_TIMEOUT);
+    assert_err_contains(
+        err_coord.set_elastic_kv_granules(16),
+        "peer rank 1 cuMemMap elastic VMM failed",
+    );
+    assert!(err_coord.is_poisoned());
+    assert!(!err_coord.close().drained);
 }

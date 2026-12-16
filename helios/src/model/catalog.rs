@@ -712,6 +712,7 @@ mod context_variant_tests {
             collectives: None,
             async_transfers: None,
             cache: None,
+            elastic_vmm: None,
             offload: None,
             persistent_workers: vec![],
             abi_version: crate::execution::ABI_VERSION,

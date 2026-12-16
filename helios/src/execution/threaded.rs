@@ -206,6 +206,7 @@ enum LoopEvent {
     Step,
     Prewarm(u64, usize),
     MigrateKvPages,
+    SetElasticKv(usize),
     Drain,
 }
 
@@ -253,6 +254,8 @@ struct DispatchRing {
     parked: CacheAligned<AtomicUsize>,
     migration_epoch: CacheAligned<AtomicU64>,
     migration_pairs: Mutex<Vec<(crate::cache::PageId, crate::cache::PageId)>>,
+    elastic_epoch: CacheAligned<AtomicU64>,
+    elastic_target: CacheAligned<AtomicUsize>,
     prewarm_epoch: CacheAligned<AtomicU64>,
     prewarm_graph: CacheAligned<AtomicUsize>,
     prewarm_ack: [CacheAligned<AtomicU64>; MAX_RANKS],
@@ -287,6 +290,8 @@ impl DispatchRing {
             parked: CacheAligned(AtomicUsize::new(0)),
             migration_epoch: CacheAligned(AtomicU64::new(0)),
             migration_pairs: Mutex::new(Vec::new()),
+            elastic_epoch: CacheAligned(AtomicU64::new(0)),
+            elastic_target: CacheAligned(AtomicUsize::new(0)),
             prewarm_epoch: CacheAligned(AtomicU64::new(0)),
             prewarm_graph: CacheAligned(AtomicUsize::new(0)),
             prewarm_ack: std::array::from_fn(|_| CacheAligned(AtomicU64::new(0))),
@@ -511,11 +516,21 @@ impl DispatchRing {
             .clone()
     }
 
-    fn poll_loop_event(
+    fn publish_elastic_kv(&self, target_k: usize) {
+        self.elastic_target.0.store(target_k, Ordering::Relaxed);
+        self.elastic_epoch.0.fetch_add(1, Ordering::SeqCst);
+        if self.parked.0.load(Ordering::SeqCst) != 0 {
+            let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.idle_wake.notify_all();
+        }
+    }
+
+    fn poll_loop_event_with_elastic(
         &self,
         next_epoch: u64,
         next_prewarm_epoch: u64,
         next_migration: u64,
+        next_elastic: u64,
     ) -> Option<LoopEvent> {
         if self.drain.0.load(Ordering::Acquire) {
             return Some(LoopEvent::Drain);
@@ -533,7 +548,22 @@ impl DispatchRing {
         if self.migration_epoch.0.load(Ordering::Acquire) >= next_migration {
             return Some(LoopEvent::MigrateKvPages);
         }
+        if self.elastic_epoch.0.load(Ordering::Acquire) >= next_elastic {
+            return Some(LoopEvent::SetElasticKv(
+                self.elastic_target.0.load(Ordering::Relaxed),
+            ));
+        }
         None
+    }
+
+    #[cfg(test)]
+    fn poll_loop_event(
+        &self,
+        next_epoch: u64,
+        next_prewarm_epoch: u64,
+        next_migration: u64,
+    ) -> Option<LoopEvent> {
+        self.poll_loop_event_with_elastic(next_epoch, next_prewarm_epoch, next_migration, u64::MAX)
     }
 
     fn wait_loop_event(
@@ -541,9 +571,15 @@ impl DispatchRing {
         next_epoch: u64,
         next_prewarm_epoch: u64,
         next_migration: u64,
+        next_elastic: u64,
     ) -> LoopEvent {
         if let Some(event) = spin_wait_until(HANDOFF_POLL, || {
-            self.poll_loop_event(next_epoch, next_prewarm_epoch, next_migration)
+            self.poll_loop_event_with_elastic(
+                next_epoch,
+                next_prewarm_epoch,
+                next_migration,
+                next_elastic,
+            )
         }) {
             return event;
         }
@@ -569,6 +605,10 @@ impl DispatchRing {
             if self.migration_epoch.0.load(Ordering::SeqCst) >= next_migration {
                 self.parked.0.fetch_sub(1, Ordering::Release);
                 return LoopEvent::MigrateKvPages;
+            }
+            if self.elastic_epoch.0.load(Ordering::SeqCst) >= next_elastic {
+                self.parked.0.fetch_sub(1, Ordering::Release);
+                return LoopEvent::SetElasticKv(self.elastic_target.0.load(Ordering::Relaxed));
             }
             guard = self
                 .idle_wake
@@ -810,6 +850,7 @@ enum Reply {
     Started(Result<()>),
     Complete(FrameCompletion),
     MigratedKv(Result<()>),
+    SetElasticKv(Result<bool>),
     Drained,
 }
 struct Peer {
@@ -918,6 +959,25 @@ trait ThreadedRankEngine {
     ) -> Result<()> {
         Ok(())
     }
+    fn elastic_kv_granules(&self) -> usize {
+        self.manifest()
+            .elastic_vmm
+            .as_ref()
+            .map_or(0, |elastic| elastic.current_kv_granules())
+    }
+    fn is_elastic_ready_for(&self, graph_index: usize) -> bool {
+        self.manifest()
+            .elastic_vmm
+            .as_ref()
+            .is_none_or(|elastic| elastic.is_ready_for_graph(graph_index))
+    }
+    fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+        if target_k == 0 {
+            Ok(false)
+        } else {
+            Err(invalid("elastic scratch VMM is not enabled on this rank"))
+        }
+    }
     #[cfg(any(feature = "server", test))]
     fn can_prewarm_in_flight(&self) -> bool {
         false
@@ -1024,6 +1084,15 @@ impl ThreadedRankEngine for GraphExecutor {
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
     ) -> Result<()> {
         GraphExecutor::migrate_kv_pages(self, pairs)
+    }
+    fn elastic_kv_granules(&self) -> usize {
+        GraphExecutor::elastic_kv_granules(self)
+    }
+    fn is_elastic_ready_for(&self, graph_index: usize) -> bool {
+        GraphExecutor::is_elastic_ready_for(self, graph_index)
+    }
+    fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+        GraphExecutor::set_elastic_kv_granules(self, target_k)
     }
     #[cfg(any(feature = "server", test))]
     fn can_prewarm_in_flight(&self) -> bool {
@@ -1316,6 +1385,21 @@ impl ThreadedExecutor {
     }
     #[cfg(feature = "server")]
     #[inline]
+    pub(crate) fn elastic_kv_granules(&self) -> usize {
+        self.0.local.elastic_kv_granules()
+    }
+    #[cfg(feature = "server")]
+    #[inline]
+    pub(crate) fn is_elastic_ready_for(&self, graph_index: usize) -> bool {
+        self.0.local.is_elastic_ready_for(graph_index)
+    }
+    #[cfg(feature = "server")]
+    #[inline]
+    pub(crate) fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+        self.0.set_elastic_kv_granules(target_k)
+    }
+    #[cfg(feature = "server")]
+    #[inline]
     pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
         self.0.local.is_graph_resident(graph_index)
     }
@@ -1476,6 +1560,76 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         Ok(())
     }
 
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        if self.local.elastic_kv_granules() == target_k {
+            return Ok(false);
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+            return Err(invalid(
+                "cannot remap elastic scratch VMM while frames are outstanding",
+            ));
+        }
+        if self.ring.peer_exited() {
+            let error = Self::surface_peer_error(&self.peers);
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
+        self.ring.publish_elastic_kv(target_k);
+        let local_result = self.local.set_elastic_kv_granules(target_k);
+        let mut changed = false;
+        let mut first_error = match local_result {
+            Ok(c) => {
+                changed |= c;
+                None
+            }
+            Err(error) => Some(error),
+        };
+        for (index, peer) in self.peers.iter().enumerate() {
+            match receive(&peer.receiver, Some(self.timeout)) {
+                Ok(Ok(Reply::SetElasticKv(Ok(c)))) => {
+                    changed |= c;
+                }
+                Ok(Ok(Reply::SetElasticKv(Err(error)))) => {
+                    first_error.get_or_insert(error);
+                }
+                Ok(Ok(_)) => {
+                    first_error.get_or_insert_with(|| {
+                        invalid(format!(
+                            "rank {} sent unexpected reply during elastic VMM remap",
+                            index + 1
+                        ))
+                    });
+                }
+                Ok(Err(error)) => {
+                    first_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    first_error.get_or_insert_with(|| {
+                        invalid(format!(
+                            "rank {} elastic VMM remap response deadline expired",
+                            index + 1
+                        ))
+                    });
+                }
+            }
+        }
+        self.watchdog_state.record_progress();
+        if let Some(error) = first_error {
+            self.ring.request_drain();
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(changed)
+    }
+
     /// Fast O(1) capability check for whether lockstep in-flight lazy prefill prewarming can
     /// proceed across all local ranks.
     #[cfg(any(feature = "server", test))]
@@ -1512,6 +1666,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             return Ok(false);
         }
         if self.local.manifest().has_async_transfers() && self.outstanding() > 0 {
+            return Ok(false);
+        }
+        if !self.local.is_elastic_ready_for(graph_index) {
             return Ok(false);
         }
         if !self.local.can_prewarm_lazy_graph(graph_index) {
@@ -2156,11 +2313,22 @@ fn rank_loop<E: ThreadedRankEngine>(
     let mut next_epoch = 1u64;
     let mut next_prewarm_epoch = 1u64;
     let mut next_migration = 1u64;
+    let mut next_elastic = 1u64;
     loop {
         let event = if executor.outstanding() == 0 {
-            Some(ring.wait_loop_event(next_epoch, next_prewarm_epoch, next_migration))
+            Some(ring.wait_loop_event(
+                next_epoch,
+                next_prewarm_epoch,
+                next_migration,
+                next_elastic,
+            ))
         } else {
-            ring.poll_loop_event(next_epoch, next_prewarm_epoch, next_migration)
+            ring.poll_loop_event_with_elastic(
+                next_epoch,
+                next_prewarm_epoch,
+                next_migration,
+                next_elastic,
+            )
         };
         match event {
             Some(LoopEvent::Prewarm(prewarm_epoch, graph)) => {
@@ -2285,6 +2453,23 @@ fn rank_loop<E: ThreadedRankEngine>(
                     Ok(()) => send(Reply::MigratedKv(Ok(())))?,
                     Err(error) => {
                         let _ = replies.send(Ok(Reply::MigratedKv(Err(error.clone()))));
+                        ring.mark_peer_exited();
+                        return Err(error);
+                    }
+                }
+            }
+            Some(LoopEvent::SetElasticKv(target_k)) => {
+                if executor.outstanding() != 0 {
+                    let error = invalid("rank elastic VMM remap arrived with outstanding frames");
+                    let _ = replies.send(Err(error.clone()));
+                    ring.mark_peer_exited();
+                    return Err(error);
+                }
+                next_elastic += 1;
+                match executor.set_elastic_kv_granules(target_k) {
+                    Ok(changed) => send(Reply::SetElasticKv(Ok(changed)))?,
+                    Err(error) => {
+                        let _ = replies.send(Ok(Reply::SetElasticKv(Err(error.clone()))));
                         ring.mark_peer_exited();
                         return Err(error);
                     }
@@ -4564,6 +4749,9 @@ mod tests {
                     ModelPeerPhase::WaitingStep => {
                         match ring_ro.poll_loop_event(epoch, 1, migration) {
                             Some(LoopEvent::Prewarm(..)) => unreachable!("no prewarm in model"),
+                            Some(LoopEvent::SetElasticKv(..)) => {
+                                unreachable!("no elastic VMM remap in model")
+                            }
                             Some(LoopEvent::Step) => {
                                 // 2. PeerObserveStep
                                 let mut after = state.clone();

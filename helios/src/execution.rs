@@ -61,7 +61,8 @@ pub(crate) use lazy_graphs::{
 
 pub use manifest::{
     ABI_VERSION, AsyncTransferHealth, BufferDescriptor, CollectiveHandle, CollectiveTransport,
-    Dtype, ExecutionManifest, GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind,
+    Dtype, ElasticKvConfig, ElasticVmmControl, ElasticVmmHandle, ExecutionManifest,
+    GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind,
     OutputReadback, PersistentWorkerControl, PersistentWorkerDescriptor, PersistentWorkerReader,
     PersistentWorkerSnapshot, PrefixAllocation, InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS,
     DEFAULT_COMPLETION_TOKEN_CAPACITY, COMPLETION_METADATA_FIELDS,

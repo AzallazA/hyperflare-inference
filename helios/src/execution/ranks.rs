@@ -449,6 +449,33 @@ impl RankExecutor {
         }
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn elastic_kv_granules(&self) -> usize {
+        match &self.inner {
+            RankExecutorInner::Local(executor) => executor.elastic_kv_granules(),
+            RankExecutorInner::Threaded(executor) => executor.elastic_kv_granules(),
+            RankExecutorInner::Parallel(executor) => executor.elastic_kv_granules(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn is_elastic_ready_for(&self, graph_index: usize) -> bool {
+        match &self.inner {
+            RankExecutorInner::Local(executor) => executor.is_elastic_ready_for(graph_index),
+            RankExecutorInner::Threaded(executor) => executor.is_elastic_ready_for(graph_index),
+            RankExecutorInner::Parallel(executor) => executor.is_elastic_ready_for(graph_index),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+        match &mut self.inner {
+            RankExecutorInner::Local(executor) => executor.set_elastic_kv_granules(target_k),
+            RankExecutorInner::Threaded(executor) => executor.set_elastic_kv_granules(target_k),
+            RankExecutorInner::Parallel(executor) => executor.set_elastic_kv_granules(target_k),
+        }
+    }
+
     pub(crate) fn close(&mut self) -> Shutdown {
         let shutdown = self.inner.close();
         self.leases.finish_shutdown(&shutdown);

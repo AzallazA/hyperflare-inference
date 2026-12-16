@@ -187,6 +187,17 @@ impl flare_helios::runtime_core::CacheAgreement for Membership {
         }
     }
 
+    fn elastic_kv(
+        &mut self,
+        local: &flare_helios::runtime_core::ElasticClusterAgreement,
+    ) -> flare_helios::Result<flare_helios::runtime_core::ElasticClusterAgreement> {
+        use flare_helios::execution::rendezvous;
+        match self {
+            Membership::Zero(peers) => rendezvous::agree_elastic_kv(peers, local),
+            Membership::Peer(stream) => rendezvous::propose_elastic_kv(stream, local),
+        }
+    }
+
     fn pool(
         &mut self,
         offer: flare_helios::offload::shard::PoolOffer,

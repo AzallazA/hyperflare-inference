@@ -1058,6 +1058,105 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
+    /// Returns true if any checkpoint in `leaf`'s ancestor chain owns a page in `[start .. end)`.
+    pub fn checkpoint_chain_touches_range(
+        &self,
+        leaf: CheckpointId,
+        start: u32,
+        end: u32,
+    ) -> bool {
+        if start >= end {
+            return false;
+        }
+        let Ok(chain) = self.chain(leaf) else {
+            return false;
+        };
+        chain.into_iter().any(|id| {
+            self.nodes
+                .get(&id)
+                .is_some_and(|node| node.tail_pages.iter().any(|p| p.0 >= start && p.0 < end))
+        })
+    }
+
+    /// Returns true if any live or retiring checkpoint owns a page in `[start .. end)`.
+    pub fn has_owned_pages_in_range(&self, start: u32, end: u32) -> bool {
+        if start >= end {
+            return false;
+        }
+        self.owned_pages.iter().any(|p| p.0 >= start && p.0 < end)
+    }
+
+    /// Returns ready, GPU-quiescent checkpoints holding at least one page in `[start .. end)`.
+    /// When `allow_pinned` is false, only unpinned checkpoints (`pins == 0`) are returned.
+    pub fn checkpoints_touching_range(
+        &self,
+        start: u32,
+        end: u32,
+        allow_pinned: bool,
+    ) -> Vec<CheckpointId> {
+        if start >= end {
+            return Vec::new();
+        }
+        self.nodes
+            .values()
+            .filter(|node| {
+                node.ready
+                    && node.last_use <= self.completed
+                    && (allow_pinned || node.pins == 0)
+                    && node.tail_pages.iter().any(|p| p.0 >= start && p.0 < end)
+            })
+            .map(|node| node.id)
+            .collect()
+    }
+
+    /// Atomically replaces physical page IDs owned by a ready, GPU-quiescent checkpoint during an
+    /// idle compaction (such as elastic VMM shrink) where callers guarantee zero in-flight GPU
+    /// frames and zero host-store export pins on `id`, and update all active request page tables.
+    pub fn remap_tail_pages_quiescent(
+        &mut self,
+        id: CheckpointId,
+        swaps: &[(PageId, PageId)],
+    ) -> Result<()> {
+        if swaps.is_empty() {
+            return Ok(());
+        }
+        let node = self.checkpoint(id)?;
+        if !node.ready || node.last_use > self.completed {
+            return Err("cannot remap pages of an unreadied or in-flight checkpoint".into());
+        }
+        let mut mapping = HashMap::with_capacity(swaps.len());
+        let mut destinations = HashSet::with_capacity(swaps.len());
+        for &(old, new) in swaps {
+            if old == new || new.0 >= self.page_capacity {
+                return Err("invalid page migration destination".into());
+            }
+            if mapping.insert(old, new).is_some() || !destinations.insert(new) {
+                return Err("duplicate source or destination page in migration".into());
+            }
+            if !self.owned_pages.contains(&old) || self.owned_pages.contains(&new) {
+                return Err("page migration violates cache ownership".into());
+            }
+        }
+        let node = self.nodes.get_mut(&id).unwrap();
+        let mut matched = 0usize;
+        for page in &node.tail_pages {
+            if mapping.contains_key(page) {
+                matched += 1;
+            }
+        }
+        if matched != swaps.len() {
+            return Err("page migration source does not belong to target checkpoint".into());
+        }
+        for page in &mut node.tail_pages {
+            if let Some(&new) = mapping.get(page) {
+                self.owned_pages.remove(page);
+                self.owned_pages.insert(new);
+                *page = new;
+            }
+        }
+        Ok(())
+    }
+
     fn retire_leaf(&mut self, id: CheckpointId) -> RetiredResources {
         self.retire_leaf_with_only_child(id, None, None)
     }
@@ -1403,6 +1502,85 @@ impl PrefixCheckpointCache {
     /// Retire every removable ready checkpoint (unpinned leaves and compactable ancestors)
     /// in O(N) bottom-up worklist order without disturbing pinned entries or bypassing GPU
     /// read retirement fences.
+    /// Evict every unpinned ready checkpoint (and its descendants) that holds at least one page
+    /// in `[start .. end)`, leaving all checkpoints strictly outside `[start .. end)` resident.
+    pub fn evict_pages_in_range(&mut self, start: u32, end: u32) -> EvictionReport {
+        let mut report = EvictionReport::default();
+        if start >= end || self.nodes.is_empty() {
+            return report;
+        }
+        let mut children: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
+        let mut affected: HashSet<CheckpointId> = HashSet::new();
+        for node in self.nodes.values() {
+            if let Some(parent) = node.parent {
+                children.entry(parent).or_default().push(node.id);
+            }
+            if node.tail_pages.iter().any(|p| p.0 >= start && p.0 < end) {
+                affected.insert(node.id);
+            }
+        }
+        if affected.is_empty() {
+            return report;
+        }
+        // Any descendant of an affected checkpoint must be retired first so the parent becomes
+        // a leaf and releases its pages in `[start .. end)`.
+        let mut stack: Vec<CheckpointId> = affected.iter().copied().collect();
+        while let Some(id) = stack.pop() {
+            if let Some(kids) = children.get(&id) {
+                for &kid in kids {
+                    if affected.insert(kid) {
+                        stack.push(kid);
+                    }
+                }
+            }
+        }
+        let mut worklist: Vec<CheckpointId> = affected
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.nodes
+                    .get(id)
+                    .is_some_and(|n| n.ready && n.pins == 0 && n.child_count == 0)
+            })
+            .collect();
+        while let Some(id) = worklist.pop() {
+            let Some((ready, pins, child_count, parent)) = self
+                .nodes
+                .get(&id)
+                .map(|node| (node.ready, node.pins, node.child_count, node.parent))
+            else {
+                continue;
+            };
+            if !ready || pins != 0 || child_count != 0 {
+                continue;
+            }
+            let only_child = if let Some(parent_id) = parent {
+                let list = children.entry(parent_id).or_default();
+                if let Some(pos) = list.iter().position(|&c| c == id) {
+                    list.swap_remove(pos);
+                }
+                Some(if list.len() == 1 { Some(list[0]) } else { None })
+            } else {
+                None
+            };
+            children.remove(&id);
+            let retired = self.retire_leaf_with_only_child(id, only_child, None);
+            report.pages_scheduled += retired.pages.len();
+            report.snapshots_scheduled += 1;
+            report.retired.push(retired);
+            if let Some(parent_id) = parent
+                && affected.contains(&parent_id)
+                && self
+                    .nodes
+                    .get(&parent_id)
+                    .is_some_and(|p| p.ready && p.pins == 0 && p.child_count == 0)
+            {
+                worklist.push(parent_id);
+            }
+        }
+        report
+    }
+
     pub fn evict_all_unpinned(&mut self) -> EvictionReport {
         let mut report = EvictionReport::default();
         if self.nodes.is_empty() {

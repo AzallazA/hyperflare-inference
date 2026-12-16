@@ -53,9 +53,22 @@ pub struct LoadOptions {
     pub max_prefill_chunk: Option<usize>,
     /// For a core whose ranks run on separate hosts: the one rank this host loads.
     pub cluster_rank: Option<usize>,
+    /// Reclaim unused 2 MiB granules from zero-initialized rank-local scratch allocations
+    /// (such as `pool0` prefill workspace and vision-only scratch buffers) into elastic GPU KV
+    /// cache pages via independent 1:1 CUDA VMM handles.
+    pub elastic_scratch_vmm: bool,
+    /// Optional tail safety slack (bytes) added to scanned `WireNode` pointer watermarks when
+    /// `--elastic-scratch-vmm` is enabled. Defaults to `DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES` (4 MiB).
+    pub elastic_scratch_slack_bytes: Option<u64>,
 }
 
 impl LoadOptions {
+    /// Effective tail safety slack (bytes) for elastic scratch VMM watermark scanning.
+    pub fn elastic_scratch_slack(&self) -> u64 {
+        self.elastic_scratch_slack_bytes
+            .unwrap_or(super::DEFAULT_ELASTIC_SCRATCH_SLACK_BYTES)
+    }
+
     /// Resolve the disk-reader default without treating it as an explicit storage override.
     pub fn embedding_workers(&self) -> usize {
         self.embedding_table_workers

@@ -346,6 +346,44 @@ pub fn propose_device_pages(stream: &mut RankStream, local: u64) -> Result<u64> 
     Ok(agreed)
 }
 
+/// Rank zero: agree on the elementwise minimum elastic scratch-to-KV VMM parameters across all
+/// cluster hosts, then broadcast the clamped agreement to every peer.
+#[cfg(feature = "runtime-core")]
+pub fn agree_elastic_kv(
+    peers: &mut [RankStream],
+    local: &crate::runtime_core::ElasticClusterAgreement,
+) -> Result<crate::runtime_core::ElasticClusterAgreement> {
+    let mut agreed = local.clone();
+    for peer in peers.iter_mut() {
+        let remote = crate::runtime_core::ElasticClusterAgreement::decode(&read_frame(peer)?)?;
+        agreed = agreed.clamp_min(&remote)?;
+    }
+    let encoded = agreed.encode();
+    for peer in peers.iter_mut() {
+        write_frame(peer, &encoded)?;
+    }
+    Ok(agreed)
+}
+
+/// A peer: propose this host's local elastic scratch-to-KV VMM parameters and receive the
+/// cluster-wide elementwise minimum.
+#[cfg(feature = "runtime-core")]
+pub fn propose_elastic_kv(
+    stream: &mut RankStream,
+    local: &crate::runtime_core::ElasticClusterAgreement,
+) -> Result<crate::runtime_core::ElasticClusterAgreement> {
+    write_frame(stream, &local.encode())?;
+    let agreed = crate::runtime_core::ElasticClusterAgreement::decode(&read_frame(stream)?)?;
+    // Ensure rank zero did not exceed any local rank bound.
+    let clamped = local.clamp_min(&agreed)?;
+    if clamped != agreed {
+        return Err(failure(
+            "rank zero agreed on elastic KV parameters that exceed this rank's safe bounds",
+        ));
+    }
+    Ok(agreed)
+}
+
 /// Rank zero: collect every peer's transport record and send all of them, in rank order, to each.
 pub fn share_records(peers: &mut [RankStream], local: Vec<u8>) -> Result<Vec<Vec<u8>>> {
     let mut records = vec![local];

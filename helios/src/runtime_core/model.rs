@@ -419,6 +419,16 @@ pub trait CacheAgreement {
         Ok(local_device)
     }
 
+    /// Agree across cluster ranks on elastic scratch-to-KV VMM parameters (elementwise minimum
+    /// of granule capacities, `pages_at_granules`, `safe_page_floor_from`, and
+    /// `graph_max_kv_granules`). Only invoked when `--elastic-scratch-vmm` is enabled.
+    fn elastic_kv(
+        &mut self,
+        local: &super::ElasticClusterAgreement,
+    ) -> Result<super::ElasticClusterAgreement> {
+        Ok(local.clone())
+    }
+
     fn pool(
         &mut self,
         offer: crate::offload::shard::PoolOffer,
@@ -969,6 +979,7 @@ impl NativeModel {
         codec_gpu_module: Option<&str>,
         reserve_codec_partition: bool,
         free_before_upload: Option<&AtomicU64>,
+        scan_elastic_scratch: bool,
     ) -> Result<()> {
         let kernels = cores.iter().map(|p| p.functions.len() as u64).sum::<u64>();
         let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
@@ -1005,8 +1016,37 @@ impl NativeModel {
             .map(|graph| graph.node_count as u64 + 1)
             .sum();
         let phase = progress.phase("Prepare execution", Some(nodes));
+        let elastic_eligible: Vec<Option<Vec<super::elastic_vmm::EligibleScratch>>> =
+            if scan_elastic_scratch {
+                self.ranks
+                    .iter()
+                    .zip(cores.iter())
+                    .enumerate()
+                    .map(|(idx, (rank, core))| {
+                        let roce_counters = self
+                            .roce
+                            .get(idx)
+                            .and_then(Option::as_ref)
+                            .map(|spec| (spec.counters_address, spec.counters_bytes));
+                        Some(super::elastic_vmm::find_eligible_scratch_allocations(
+                            core,
+                            rank.rank,
+                            &rank.peer_readers,
+                            roce_counters,
+                        ))
+                    })
+                    .collect()
+            } else {
+                vec![None; self.ranks.len()]
+            };
+        let elastic_ref = &elastic_eligible;
         self.parallel(cores, files, |rank, core, files| unsafe {
-            rank.prepare_graphs(files, core, &phase)
+            rank.prepare_graphs_with_elastic(
+                files,
+                core,
+                &phase,
+                elastic_ref.get(rank.rank).and_then(Option::as_deref),
+            )
         })?;
         let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
         let lazy_prefill = self
@@ -1107,6 +1147,7 @@ impl NativeModel {
                 codec,
                 false,
                 (index == 0 && estimate_first && ranges.len() > 1).then_some(&free_before_upload),
+                options.elastic_scratch_vmm,
             ) {
                 Err(crate::Error::Execution(crate::ExecutionError::Driver(error)))
                     if first > 1 && error.code == super::driver::CUDA_ERROR_OUT_OF_MEMORY =>
@@ -1924,6 +1965,7 @@ impl NativeModel {
                                 codec_gpu_module.as_deref(),
                                 reserve_codec_partition,
                                 None,
+                                options.elastic_scratch_vmm,
                             )?;
                             prepare_embeddings(model, stage_progress)?;
                         }

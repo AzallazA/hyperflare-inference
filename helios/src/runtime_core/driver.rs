@@ -146,6 +146,7 @@ pub struct AllocationProperties {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Access {
     pub location: Location,
     pub flags: c_int,

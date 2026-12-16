@@ -200,6 +200,26 @@ trait ParallelRankEngine {
     ) -> Result<()> {
         Ok(())
     }
+    fn elastic_kv_granules(&self) -> usize {
+        self.manifest()
+            .elastic_vmm
+            .as_ref()
+            .map_or(0, |elastic| elastic.current_kv_granules())
+    }
+    #[allow(dead_code)]
+    fn is_elastic_ready_for(&self, graph: usize) -> bool {
+        self.manifest()
+            .elastic_vmm
+            .as_ref()
+            .is_none_or(|elastic| elastic.is_ready_for_graph(graph))
+    }
+    fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+        if target_k == 0 {
+            Ok(false)
+        } else {
+            Err(invalid("elastic scratch VMM is not enabled on this rank"))
+        }
+    }
     fn is_graph_resident(&self, _graph: usize) -> bool {
         true
     }
@@ -290,6 +310,16 @@ impl ParallelRankEngine for GraphExecutor {
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
     ) -> Result<()> {
         GraphExecutor::migrate_kv_pages(self, pairs)
+    }
+    fn elastic_kv_granules(&self) -> usize {
+        GraphExecutor::elastic_kv_granules(self)
+    }
+    #[allow(dead_code)]
+    fn is_elastic_ready_for(&self, graph: usize) -> bool {
+        GraphExecutor::is_elastic_ready_for(self, graph)
+    }
+    fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+        GraphExecutor::set_elastic_kv_granules(self, target_k)
     }
     fn is_graph_resident(&self, graph: usize) -> bool {
         GraphExecutor::is_graph_resident(self, graph)
@@ -574,6 +604,21 @@ impl TensorParallelExecutor {
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
     ) -> Result<()> {
         self.0.migrate_kv_pages(pairs)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn elastic_kv_granules(&self) -> usize {
+        self.0.local.elastic_kv_granules()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn is_elastic_ready_for(&self, graph_index: usize) -> bool {
+        self.0.local.is_elastic_ready_for(graph_index)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+        self.0.set_elastic_kv_granules(target_k)
     }
 
     #[cfg(feature = "server")]
@@ -893,6 +938,69 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             return Err(error);
         }
         Ok(())
+    }
+
+    #[cfg(any(feature = "server", test))]
+    fn set_elastic_kv_granules(&mut self, target_k: usize) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("tensor-parallel executor is closed"));
+        }
+        if self.local.elastic_kv_granules() == target_k {
+            return Ok(false);
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+            return Err(invalid(
+                "cannot remap elastic scratch VMM while frames are outstanding",
+            ));
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
+        let payload = (target_k as u64).to_le_bytes();
+        let mut first_error: Option<Error> = None;
+        let mut sent = vec![false; self.peers.len()];
+        for (peer, did_send) in self.peers.iter_mut().zip(&mut sent) {
+            match peer.channel.send(SET_ELASTIC_KV, &payload) {
+                Ok(()) => *did_send = true,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        let mut changed = false;
+        if first_error.is_none() {
+            match self.local.set_elastic_kv_granules(target_k) {
+                Ok(c) => changed |= c,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        for (peer, did_send) in self.peers.iter_mut().zip(sent) {
+            if !did_send {
+                continue;
+            }
+            match peer.channel.receive(SET_ELASTIC_KV_OK) {
+                Ok(reply) if reply.len() == 1 => {
+                    changed |= reply[0] != 0;
+                }
+                Ok(_) => {
+                    first_error.get_or_insert_with(|| {
+                        invalid("unexpected rank elastic VMM reply payload")
+                    });
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        self.watchdog_state.record_progress();
+        if let Some(error) = first_error {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(changed)
     }
 
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -1761,6 +1869,25 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     let pairs = decode_page_pairs(&bytes)?;
                     executor.migrate_kv_pages(&pairs)?;
                     channel.send(MIGRATED_KV, &[])?;
+                    watchdog_state.record_progress();
+                }
+                SET_ELASTIC_KV => {
+                    if roce_paused {
+                        return Err(invalid(
+                            "rank elastic VMM remap arrived while RoCE collectives are paused",
+                        ));
+                    }
+                    if active {
+                        return Err(invalid(
+                            "rank elastic VMM remap arrived with outstanding frames",
+                        ));
+                    }
+                    if bytes.len() != 8 {
+                        return Err(invalid("malformed rank elastic VMM remap payload"));
+                    }
+                    let target_k = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+                    let changed = executor.set_elastic_kv_granules(target_k)?;
+                    channel.send(SET_ELASTIC_KV_OK, &[u8::from(changed)])?;
                     watchdog_state.record_progress();
                 }
                 PAUSE_ROCE if bytes.is_empty() => {

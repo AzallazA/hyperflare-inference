@@ -744,6 +744,56 @@ impl Layout {
         Ok(())
     }
 
+    /// Append permanent backing chunks beyond the elastic GPU KV band `[base .. elastic_end)`
+    /// up to `total_pages` when both `--elastic-scratch-vmm` and `--kv-cache-extend` are active.
+    /// Unpinned planes place `[elastic_end_granules[p] .. total_granules[p])` in Host VMM;
+    /// `pin_in_device` planes place that tail in Device VRAM.
+    pub(super) fn append_post_elastic_chunks(
+        &mut self,
+        geometry: &CacheGeometry,
+        elastic_end_granules: &[u64],
+        pinned_planes: &[bool],
+    ) -> Result<()> {
+        if elastic_end_granules.len() != geometry.planes.len()
+            || pinned_planes.len() != geometry.planes.len()
+        {
+            return Err(invalid(
+                "elastic end granule table must match KV plane count",
+            ));
+        }
+        let row_end = (geometry.row_capacity * geometry.row.unit_bytes).div_ceil(self.alignment)
+            * self.alignment;
+        for (plane_idx, ((plane, &elastic_end_g), &pinned)) in geometry
+            .planes
+            .iter()
+            .zip(elastic_end_granules)
+            .zip(pinned_planes)
+            .enumerate()
+        {
+            let total_aligned = (geometry.page_capacity * plane.unit_bytes)
+                .div_ceil(self.alignment)
+                * self.alignment;
+            let elastic_end_bytes = elastic_end_g
+                .checked_mul(self.alignment)
+                .ok_or_else(|| invalid("elastic KV boundary overflows address space"))?;
+            if elastic_end_bytes < total_aligned {
+                self.chunks.push(Chunk {
+                    plane: plane_idx,
+                    offset: elastic_end_bytes,
+                    bytes: total_aligned - elastic_end_bytes,
+                    row_offset: row_end,
+                    row_bytes: 0,
+                    tier: if pinned {
+                        ChunkTier::Device
+                    } else {
+                        ChunkTier::Host
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Physical bytes backed by `(device_vram, host_vmm)` across fixed execution rows and KV chunks.
     pub(super) fn tier_bytes(&self) -> (u64, u64) {
         let (_, granule, tail) = self.fixed_segments();
@@ -3490,14 +3540,38 @@ impl Layout {
                 mappings,
             });
         }
-        for plane in &geometry.planes {
-            let bytes = plane_nbytes
+        // Coalesce mapped byte spans per KV plane so zeroing covers every mapped base/host chunk
+        // without touching any unmapped elastic KV hole between base VRAM and host VMM.
+        for (plane_idx, plane) in geometry.planes.iter().enumerate() {
+            let max_bytes = plane_nbytes
                 .iter()
                 .find(|(name, _)| *name == plane.name)
-                .map(|(_, bytes)| *bytes)
+                .map(|(_, bytes)| *bytes as u64)
                 .unwrap_or(0);
-            if bytes > 0 {
-                zero_ranges.push((plane.address, bytes));
+            if max_bytes == 0 {
+                continue;
+            }
+            let mut spans: Vec<(u64, u64)> = self
+                .chunks
+                .iter()
+                .filter(|c| c.plane == plane_idx && c.bytes > 0)
+                .filter_map(|c| {
+                    let start = c.offset.min(max_bytes);
+                    let end = c.offset.saturating_add(c.bytes).min(max_bytes);
+                    (start < end).then_some((start, end))
+                })
+                .collect();
+            spans.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::new();
+            for (start, end) in spans {
+                if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
+                    last.1 = last.1.max(end);
+                } else {
+                    merged.push((start, end));
+                }
+            }
+            for (start, end) in merged {
+                zero_ranges.push((plane.address + start, (end - start) as usize));
             }
         }
         let allocation_names = std::iter::once(geometry.row.name.clone())

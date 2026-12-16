@@ -3407,6 +3407,7 @@ pub(crate) mod tests {
             async_transfer_channels: 0,
             queued_upload_module: None,
             lazy_graphs: Vec::new(),
+            elastic_vmm: None,
             buffers,
             graphs,
             tuning_graphs: Vec::new(),
