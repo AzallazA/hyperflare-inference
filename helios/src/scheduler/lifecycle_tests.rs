@@ -439,7 +439,7 @@ impl Fixture {
                 plan.lanes
                     .iter()
                     .fold(0, |mask, lane| mask | (1 << lane.request.slot)),
-                u64::from(s.plan_requires_feedback(&plan))
+                u64::from(s.plan_blocks_following_executor(&plan))
                     + 2 * u64::from(matches!(
                         plan.kind,
                         GraphKind::Prefill | GraphKind::TerminalPrefill
@@ -499,7 +499,7 @@ impl Fixture {
                 );
                 assert_eq!(
                     action[2],
-                    u64::from(s.plan_requires_feedback(&plan))
+                    u64::from(s.plan_blocks_following_executor(&plan))
                         + 2 * u64::from(matches!(
                             plan.kind,
                             GraphKind::Prefill | GraphKind::TerminalPrefill

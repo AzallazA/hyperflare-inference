@@ -1619,7 +1619,7 @@ impl RequestScheduler {
 
     pub fn submission_window_available(&self, duration_ns: u64) -> bool {
         self.submissions.len() < 2
-            && !self.submissions.values().any(|s| s.blocks_following)
+            && !self.in_flight_blocks_all_following()
             && (self.submissions.is_empty() || duration_ns > 0)
             && self.window_remaining().is_some()
     }
@@ -4042,9 +4042,7 @@ impl RequestScheduler {
 
     pub(super) fn select_plan(&self) -> Option<ScheduledPlan> {
         let _checkpoint_selections = self.checkpoint_planning_scope();
-        if self.submissions.len() >= 2
-            || self.submissions.values().any(|s| s.blocks_following)
-        {
+        if self.submissions.len() >= 2 || self.in_flight_blocks_all_following() {
             return None;
         }
         let window = self.window_remaining()?;
@@ -4117,12 +4115,17 @@ impl RequestScheduler {
                 .filter_map(|c| progress(c).map(|work| (work, c)))
                 .max_by(|(x, a), (y, b)| x.cmp(y).then_with(|| compare(a, b))) {
                 let max_prefill_capacity = (self.policy.ttft_max_chunk > 0).then_some(chunk);
+                let origin = if self.is_unmeasured_candidate(*forced) {
+                    PlanOrigin::Discovery
+                } else {
+                    PlanOrigin::Ordinary
+                };
                 return self.available_plan_inner(
                     *forced,
                     values,
                     age_price,
                     log_scale,
-                    PlanOrigin::Ordinary,
+                    origin,
                     defer_empty_queue_check,
                     max_prefill_capacity,
                 );
@@ -4491,6 +4494,8 @@ impl RequestScheduler {
                     } else {
                         PlanOrigin::Ordinary
                     };
+                } else if kind_changed || actual_work == 0 {
+                    return None;
                 }
             }
         } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
@@ -4561,8 +4566,10 @@ impl RequestScheduler {
         // of yielding to lower-value work that would keep its execution window occupied.
         if self.checkpoint_anchor_waiting(&plan.checkpoint_plans)
             || (!defer_empty_queue_check
-                && self.plan_requires_empty_queue(&plan)
-                && !self.submissions.is_empty())
+                && !self.submissions.is_empty()
+                && (self.plan_requires_empty_queue(&plan)
+                    || (self.in_flight_disjoint_prefill_only()
+                        && !self.plan_is_slot_disjoint_from_in_flight(&plan))))
         {
             return None;
         }

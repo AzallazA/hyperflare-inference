@@ -1697,7 +1697,16 @@ fn nonterminal_prefill_frames_pipeline_two_deep_and_terminal_chunks_drain() {
     assert!(term.plan_requires_feedback(&terminal));
     let tfence = Fence(term.submitted.0 + 1);
     term.commit(&terminal, tfence).unwrap();
-    assert!(term.plan().is_none());
+    // Slot-disjoint `Init` chains onto Frame 2 behind a single-lane terminal prefill chunk
+    // above the core's packed-prefill lane width, while the in-flight slot remains blocked.
+    let chained_init = term
+        .plan()
+        .expect("slot-disjoint Init chains behind large terminal prefill");
+    assert_eq!(chained_init.kind, GraphKind::Init);
+    assert_ne!(chained_init.lanes[0].request.slot, short.slot);
+    let init_fence = Fence(tfence.0 + 1);
+    term.commit(&chained_init, init_fence).unwrap();
+    assert!(term.plan().is_none(), "2-frame window is full after disjoint Init chains");
 
     // Single-request pipelining across consecutive nonterminal chunks + mid-flight cancellation.
     let mut single = interactive_engine(1, false);
@@ -2860,8 +2869,9 @@ fn saved_fresh_plans_gain_a_physical_staleness_feedback_barrier_at_commit() {
     assert!(s.costs.is_fresh(cost::Key::from_step(&first)));
     complete_timed(&mut s, &second, Fence(fence.0 + 1), 0, false, timing);
 
-    // Conversely, a saved Init plan requires an empty queue (both fresh and stale)
-    // and blocks following work once committed (Lifecycle.tla FeedbackIsExclusive).
+    // Conversely, a saved fresh Init plan chains behind slot-disjoint Decode while fresh,
+    // gains an empty-queue staleness barrier once its cost expires, and is rejected behind
+    // an in-flight Decode once stale.
     let mut s2 = engine(2, false);
     let d = add(&mut s2, 1, 64, 4096);
     ready(&mut s2, &[d]);
@@ -2869,8 +2879,8 @@ fn saved_fresh_plans_gain_a_physical_staleness_feedback_barrier_at_commit() {
     let saved_init = s2.phase_plan(GraphKind::Init, Some(w));
     assert!(s2.plan_requires_feedback(&saved_init));
     assert!(
-        s2.plan_requires_empty_queue(&saved_init),
-        "Init must require an empty queue"
+        !s2.plan_requires_empty_queue(&saved_init),
+        "fresh slot-disjoint Init does not require an empty queue"
     );
     s2.advance_to(s2.now_ns + s2.policy.estimate_ttl_ns).unwrap();
     assert!(
@@ -3406,14 +3416,21 @@ fn terminal_snapshot_drains_queued_decode_before_another_submission() {
     complete_timed(&mut s, &finish, a, 0, true, gpu_time(MS));
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.submissions.len(), 1);
-    assert!(s.plan().is_none(), "terminal cleanup must stop refilling the pipeline");
-    complete_timed(&mut s, &other, b, 0, true, gpu_time(MS));
     let publications = s.stats().snapshot_publications;
+    // Slot-disjoint terminal Snapshot chains behind in-flight Decode (`other`), while keeping
+    // `requires_feedback = true` so no following work enters until Snapshot completes.
     let plan = s.plan().unwrap();
     assert_eq!(plan.kind, GraphKind::Snapshot);
     assert_eq!(plan.lanes[0].request, terminal);
+    assert!(s.plan_requires_feedback(&plan));
+    assert!(!s.plan_requires_empty_queue(&plan));
     let c = Fence(b.0 + 1);
     s.commit(&plan, c).unwrap();
+    assert!(
+        s.plan().is_none(),
+        "committed Snapshot must block following submissions until completion"
+    );
+    complete_timed(&mut s, &other, b, 0, true, gpu_time(MS));
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.stats().snapshot_publications, publications);
     complete_timed(&mut s, &plan, c, 0, true, gpu_time(MS / 10));
@@ -3648,10 +3665,17 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         set_cost(&mut s, GraphKind::Prefill, 1, capacity, MS);
     }
     let waiting = add(&mut s, 2, 54, 128);
-    assert!(
-        s.plan().is_none(),
-        "refilling decode hides higher-value feedback work"
-    );
+    // Fresh, slot-disjoint Init chains directly into Frame 1 behind Decode instead of stalling
+    // Frame 0 to drain, while still blocking following non-chainable work until Init completes.
+    let feedback = s
+        .plan()
+        .expect("fresh slot-disjoint Init should chain behind Decode");
+    assert_eq!(feedback.kind, GraphKind::Init);
+    assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
+    assert!(!s.plan_requires_empty_queue(&feedback));
+    let next = Fence(s.submitted.0 + 1);
+    s.commit(&feedback, next).unwrap();
+    assert!(s.plan().is_none(), "2-frame window is full and Init blocks following work");
     let finish = s.submissions[&fence].expected_finish_ns;
     s.advance_to(finish).unwrap();
     complete_timed(
@@ -3662,12 +3686,38 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         true,
         gpu_time(plan.estimated_duration_ns()),
     );
-    let feedback = s.plan().unwrap();
-    // The arriving request first needs its feedback-only initialization.
-    assert_eq!(feedback.kind, GraphKind::Init);
-    assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
-    let next = Fence(s.submitted.0 + 1);
-    s.commit(&feedback, next).unwrap();
+    // Even after Frame 0 completes (submissions.len() == 1), in-flight Init still blocks Decode
+    // and prefill work until Init completes.
+    assert!(s.plan().is_none(), "feedback Init still owns the window until completion");
+
+    // Non-chainable higher-value feedback work (e.g. a grammar-constrained Init) must still
+    // drain the in-flight queue rather than letting lower-value Decode steal Frame 1.
+    let mut s2 = feedback_window_engine(None, PolicyConfig::throughput());
+    set_cost(&mut s2, GraphKind::Decode, 1, 1, 10 * MS);
+    let dec_h = add(&mut s2, 1, 64, 128);
+    ready(&mut s2, &[dec_h]);
+    let dec_plan = s2.plan().unwrap();
+    let f_dec = Fence(s2.submitted.0 + 1);
+    s2.commit(&dec_plan, f_dec).unwrap();
+    for capacity in [64, 128, 256, 512] {
+        set_cost(&mut s2, GraphKind::Prefill, 1, capacity, MS);
+    }
+    let _gram_wait = s2
+        .admit(RequestSpec {
+            prompt: vec![42; 54],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: true,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    assert!(
+        s2.plan().is_none(),
+        "refilling decode must not hide non-chainable grammar Init feedback work"
+    );
     assert!(s.plan().is_none(), "feedback still owns the entire window");
 }
 
@@ -14990,4 +15040,401 @@ fn audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion() {
     assert_eq!(scheduler.free_audio_slot_count(), 2);
     assert!(scheduler.has_available_audio_slot());
     let _ = fence;
+}
+
+#[test]
+fn disjoint_two_frame_terminal_prefill_chaining_respects_slot_isolation() {
+    let mut s = interactive_engine(2, false);
+    let r1 = add(&mut s, 1, 4096, 64);
+    let r2 = add(&mut s, 2, 4096, 64);
+    initialize(&mut s, r1);
+    initialize(&mut s, r2);
+
+    // Frame 1: single-lane terminal prefill on r1 above the core's packed-prefill lane width
+    // permits strictly slot-disjoint Frame 2 pipelining (`plan_blocks_following_executor == false`).
+    let first = s.plan().expect("first terminal prefill");
+    assert_eq!(first.kind, GraphKind::Prefill);
+    assert_eq!(first.lanes.len(), 1);
+    assert!(s.plan_requires_feedback(&first));
+    assert!(!s.plan_blocks_following_executor(&first));
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&first, f1).unwrap();
+
+    // Frame 2: strictly disjoint slot chains behind Frame 1.
+    let second = s
+        .plan()
+        .expect("strictly slot-disjoint terminal prefill must chain into Frame 2");
+    assert_eq!(second.kind, GraphKind::Prefill);
+    assert_eq!(second.lanes.len(), 1);
+    assert_ne!(second.lanes[0].request.slot, first.lanes[0].request.slot);
+    assert!(!s.plan_requires_empty_queue(&second));
+    let f2 = Fence(f1.0 + 1);
+    s.commit(&second, f2).unwrap();
+    assert!(s.plan().is_none(), "2-frame window is full");
+
+    // Completing Frame 1 and Frame 2 cleanly advances both requests past Prefill (to Decode or
+    // prompt-endpoint Snapshot when checkpoint capture triggers).
+    complete(&mut s, &first, f1, 0, false);
+    complete(&mut s, &second, f2, 0, false);
+    assert!(matches!(
+        s.request(r1).unwrap().phase,
+        RequestPhase::Decode | RequestPhase::Snapshot
+    ));
+    assert!(matches!(
+        s.request(r2).unwrap().phase,
+        RequestPhase::Decode | RequestPhase::Snapshot
+    ));
+}
+
+#[test]
+fn disjoint_two_frame_chaining_respects_value_ttft_capabilities_and_lifecycle_exclusions() {
+    // 1. Higher-value non-chainable Decode drains cleanly instead of chaining lower-value Prefill.
+    let mut s = interactive_engine(4, false);
+    s.policy.decode_age_price = 0.0;
+    s.policy.terminal_age_price = 0.0;
+    let dec = add(&mut s, 1, 64, 64);
+    ready(&mut s, &[dec]);
+    let r1 = add(&mut s, 2, 4096, 64);
+    let r2 = add(&mut s, 3, 4096, 64);
+    initialize(&mut s, r1);
+    initialize(&mut s, r2);
+    // Commit Frame 1: single-lane terminal Prefill on r1 (blocks_following == false because
+    // decode_age_price == 0.0 and packed_prefill_catalog is empty).
+    let f1_plan = s.phase_plan(GraphKind::Prefill, Some(r1));
+    assert!(!s.plan_blocks_following_executor(&f1_plan));
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&f1_plan, f1).unwrap();
+    // Make Decode much faster than Prefill so Decode wins unified ValueRate scoring.
+    set_cost(&mut s, GraphKind::Decode, 1, 1, MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 400 * MS);
+    let dec_plan = s.phase_plan(GraphKind::Decode, Some(dec));
+    assert!(
+        s.plan_requires_empty_queue(&dec_plan),
+        "Decode must require empty queue behind disjoint feedback Prefill"
+    );
+    assert!(
+        s.plan().is_none(),
+        "higher-value non-chainable Decode must drain Frame 1 instead of launching lower-value disjoint Prefill"
+    );
+
+    // 2. Overdue TTFT waiter awaiting non-chainable AudioEncode drains cleanly instead of chaining.
+    let mut s_audio = interactive_engine(4, false);
+    let mut graphs = super::tests::duration_graphs(4);
+    graphs.push(crate::execution::GraphDescriptor {
+        name: "audio_encode".into(),
+        kind: GraphKind::AudioEncode,
+        sampling_mode: SamplingMode::General,
+        handle: 99,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        grammar_delivery: false,
+        estimated_duration_ns: MS,
+        input_bindings: vec![],
+        output_bindings: vec![],
+        tuned_bindings: vec![],
+    });
+    s_audio.measured_graph_durations(&graphs).unwrap();
+    s_audio.set_audio_input_slots(2);
+    s_audio.policy.ttft_target_ms = 5.0;
+    let audio_req = add(&mut s_audio, 3, 256, 16);
+    s_audio.assign_audio_input(audio_req).unwrap();
+    initialize(&mut s_audio, audio_req);
+    assert_eq!(
+        s_audio.request(audio_req).unwrap().phase,
+        RequestPhase::AudioEncode
+    );
+    // Advance past ttft_target_ms before p1/p2 arrive so audio_req is the sole overdue waiter.
+    s_audio.advance_to(10 * MS).unwrap();
+    let p1 = add(&mut s_audio, 1, 4096, 64);
+    let p2 = add(&mut s_audio, 2, 4096, 64);
+    initialize(&mut s_audio, p1);
+    initialize(&mut s_audio, p2);
+    let f1_plan = s_audio.phase_plan(GraphKind::Prefill, Some(p1));
+    assert!(!s_audio.plan_blocks_following_executor(&f1_plan));
+    s_audio.commit(&f1_plan, Fence(s_audio.submitted.0 + 1)).unwrap();
+    let audio_plan = s_audio.phase_plan(GraphKind::AudioEncode, Some(audio_req));
+    assert!(
+        s_audio.plan_requires_empty_queue(&audio_plan),
+        "AudioEncode must always require an empty queue behind disjoint Prefill"
+    );
+    assert!(
+        s_audio.plan().is_none(),
+        "overdue AudioEncode waiter must drain Frame 1 instead of chaining p2"
+    );
+
+    // 3. requires_sync_grammar blocks both Frame 1 disjoint following and Frame 2 chaining.
+    let mut s_gram = interactive_engine(4, false);
+    let g1 = s_gram
+        .admit(RequestSpec {
+            prompt: vec![1; 4096],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 64,
+            grammar_constrained: true,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let u2 = add(&mut s_gram, 2, 4096, 64);
+    initialize(&mut s_gram, g1);
+    initialize(&mut s_gram, u2);
+    let g1_plan = s_gram.phase_plan(GraphKind::Prefill, Some(g1));
+    assert!(
+        s_gram.plan_blocks_following_executor(&g1_plan),
+        "sync-grammar Prefill must block Frame 2 chaining"
+    );
+    let u2_plan = s_gram.phase_plan(GraphKind::Prefill, Some(u2));
+    assert!(!s_gram.plan_blocks_following_executor(&u2_plan));
+    s_gram.commit(&u2_plan, Fence(s_gram.submitted.0 + 1)).unwrap();
+    assert!(
+        s_gram.plan_requires_empty_queue(&g1_plan),
+        "sync-grammar Frame 2 must require empty queue behind disjoint Prefill"
+    );
+    assert!(
+        s_gram.plan().is_none(),
+        "sync-grammar request must drain Frame 1 rather than chain onto Frame 2"
+    );
+
+    // 4. Restore and Resume cannot chain behind disjoint feedback Prefill.
+    let mut s_rr = interactive_engine(4, false);
+    let seed = add(&mut s_rr, 1, 64, 64);
+    ready(&mut s_rr, &[seed]);
+    s_rr.cancel(seed).unwrap();
+    let p_a = add(&mut s_rr, 2, 4096, 64);
+    initialize(&mut s_rr, p_a);
+    let r_restore = add(&mut s_rr, 1, 64, 64); // hits 64-token prefix cache -> Restore
+    assert_eq!(s_rr.request(r_restore).unwrap().phase, RequestPhase::Restore);
+    let r_resume = add(&mut s_rr, 1, 64, 64);
+    // Advance r_resume through Restore -> Resume phase.
+    let restore_r = s_rr.phase_plan(GraphKind::Restore, Some(r_resume));
+    let rf = Fence(s_rr.submitted.0 + 1);
+    s_rr.commit(&restore_r, rf).unwrap();
+    complete(&mut s_rr, &restore_r, rf, 0, false);
+    assert_eq!(s_rr.request(r_resume).unwrap().phase, RequestPhase::Resume);
+    let pa_plan = s_rr.phase_plan(GraphKind::Prefill, Some(p_a));
+    // With decode_age_price > 0, Resume counts as an active age-priced stream so Frame 1 blocks.
+    assert!(s_rr.plan_blocks_following_executor(&pa_plan));
+    // Even with decode_age_price == 0 (so Frame 1 permits disjoint following), Restore and Resume
+    // must still require an empty queue behind disjoint feedback Prefill.
+    s_rr.policy.decode_age_price = 0.0;
+    assert!(!s_rr.plan_blocks_following_executor(&pa_plan));
+    s_rr.commit(&pa_plan, Fence(s_rr.submitted.0 + 1)).unwrap();
+    let restore_plan = s_rr.phase_plan(GraphKind::Restore, Some(r_restore));
+    let resume_plan = s_rr.phase_plan(GraphKind::Resume, Some(r_resume));
+    assert!(
+        s_rr.plan_requires_empty_queue(&restore_plan),
+        "Restore must require empty queue behind disjoint Prefill"
+    );
+    assert!(
+        s_rr.plan_requires_empty_queue(&resume_plan),
+        "Resume must require empty queue behind disjoint feedback Prefill"
+    );
+
+    // 5. Capability-derived packed-prefill lane width governs eligibility (no hardcoded 2048).
+    let mut s_cap = interactive_engine(4, false);
+    s_cap
+        .packed_prefill_graphs(&[(GraphKind::Prefill, 2, 1024, 2048)])
+        .unwrap();
+    let packable = add(&mut s_cap, 1, 1024, 64);
+    let above_packed = add(&mut s_cap, 2, 2048, 64);
+    initialize(&mut s_cap, packable);
+    initialize(&mut s_cap, above_packed);
+    let packable_plan = s_cap.phase_plan(GraphKind::Prefill, Some(packable));
+    assert!(
+        !s_cap.plan_allows_disjoint_prefill_following(&packable_plan),
+        "fresh chunk at or below max_packed_prefill_lane_width (1024) must drain to coalesce"
+    );
+    let above_plan = s_cap.phase_plan(GraphKind::Prefill, Some(above_packed));
+    assert!(
+        s_cap.plan_allows_disjoint_prefill_following(&above_plan),
+        "fresh chunk strictly above max_packed_prefill_lane_width (2048 > 1024) may chain"
+    );
+}
+
+#[test]
+fn discovery_and_unmeasured_overdue_prefill_require_empty_queue_and_block_following() {
+    // 1. An unmeasured TerminalPrefill (PlanOrigin::Discovery) must require an empty queue behind
+    // an in-flight non-feedback Prefill so `plan()` drains Frame 1 instead of returning a plan
+    // that `commit()` would reject.
+    let mut s1 = RequestScheduler::new(
+        [41; 32],
+        SchedulerLimits {
+            max_active: 2,
+            request_slots: 2,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 64,
+            pages: 128,
+            snapshots: 0,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s1.prefill_graphs(&[64]).unwrap();
+    s1.terminal_prefill_graphs(&[64]).unwrap();
+    let mut g1 = super::tests::duration_graphs(2);
+    g1.push(crate::execution::GraphDescriptor {
+        grammar_delivery: false,
+        output_bindings: vec![],
+        name: "TerminalPrefill-1-64".into(),
+        kind: GraphKind::TerminalPrefill,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: 1,
+        token_capacity: 64,
+        prefill_capacity: 0,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+    });
+    s1.measured_graph_durations(&g1).unwrap();
+    set_cost(&mut s1, GraphKind::Prefill, 1, 64, 4 * MS);
+    set_cost(&mut s1, GraphKind::Init, 1, 1, MS);
+    set_cost(&mut s1, GraphKind::Decode, 1, 1, MS);
+    let r1 = add(&mut s1, 1, 128, 64);
+    initialize(&mut s1, r1);
+    let first = s1.plan().expect("first non-feedback prefill chunk");
+    assert_eq!(first.kind, GraphKind::Prefill);
+    assert!(!s1.plan_requires_feedback(&first));
+    let f1 = Fence(s1.submitted.0 + 1);
+    s1.commit(&first, f1).unwrap();
+    assert!(
+        s1.plan().is_none(),
+        "unmeasured TerminalPrefill Discovery must drain non-feedback Prefill instead of emitting a plan commit() would reject"
+    );
+    complete_timed(&mut s1, &first, f1, 0, false, gpu_time(4 * MS));
+    let disc = s1.plan().expect("discovery TerminalPrefill after drain");
+    assert_eq!(disc.kind, GraphKind::TerminalPrefill);
+    assert_eq!(disc.origin, PlanOrigin::Discovery);
+    assert!(
+        s1.plan_requires_empty_queue(&disc),
+        "unmeasured Discovery TerminalPrefill must unconditionally require an empty queue"
+    );
+    assert!(
+        !s1.plan_allows_disjoint_prefill_following(&disc),
+        "unmeasured Discovery TerminalPrefill must not allow disjoint following"
+    );
+    assert!(s1.plan_blocks_following_executor(&disc));
+    s1.commit(&disc, Fence(f1.0 + 1)).unwrap();
+
+    // 2. When an overdue request forces an unmeasured TerminalPrefill via `ttft_overdue` (while a
+    // measured Decode wins ordinary selection), the plan must be tagged PlanOrigin::Discovery,
+    // drain an in-flight Decode cleanly, and block following work at the executor.
+    let mut s2 = RequestScheduler::new(
+        [42; 32],
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 8192,
+            prefill_chunk_size: 4096,
+            pages: 256,
+            snapshots: 0,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s2.prefill_graphs(&[64, 4096]).unwrap();
+    s2.terminal_prefill_graphs(&[64, 4096]).unwrap();
+    let mut g2 = super::tests::duration_graphs(4);
+    for cap in [64usize, 4096] {
+        for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
+            if !g2.iter().any(|g| {
+                g.kind == kind
+                    && g.batch_capacity == 1
+                    && g.token_capacity == cap
+                    && g.packed_token_capacity == 0
+            }) {
+                g2.push(crate::execution::GraphDescriptor {
+                    grammar_delivery: false,
+                    output_bindings: vec![],
+                    name: format!("{kind:?}-1-{cap}"),
+                    kind,
+                    sampling_mode: SamplingMode::General,
+                    handle: 1,
+                    batch_capacity: 1,
+                    token_capacity: cap,
+                    prefill_capacity: 0,
+                    packed_token_capacity: 0,
+                    draft_tokens: 0,
+                    confidence_width: 0,
+                    estimated_duration_ns: 0,
+                    input_bindings: vec![],
+                    tuned_bindings: vec![],
+                });
+            }
+        }
+    }
+    s2.measured_graph_durations(&g2).unwrap();
+    set_cost(&mut s2, GraphKind::Init, 1, 1, MS);
+    set_cost(&mut s2, GraphKind::Decode, 1, 1, MS);
+    set_cost(&mut s2, GraphKind::Prefill, 1, 64, 2 * MS);
+    set_cost(&mut s2, GraphKind::TerminalPrefill, 1, 64, 2 * MS);
+    // Leave TerminalPrefill(4096) unmeasured (0) so ttft_overdue selects an unmeasured shape.
+    s2.policy.ttft_target_ms = 5.0;
+    s2.policy.decode_age_price = 0.0;
+    s2.policy.terminal_age_price = 0.0;
+    let dec = add(&mut s2, 1, 64, 64);
+    ready(&mut s2, &[dec]);
+    let overdue = add(&mut s2, 2, 4096, 64);
+    initialize(&mut s2, overdue);
+    // Commit measured Decode in Frame 1 before overdue crosses ttft_target_ms.
+    let dec_plan = s2.phase_plan(GraphKind::Decode, Some(dec));
+    let dec_fence = Fence(s2.submitted.0 + 1);
+    s2.commit(&dec_plan, dec_fence).unwrap();
+    // Advance past ttft_target_ms so `ttft_overdue` triggers while Decode is in flight.
+    s2.advance_to(10 * MS).unwrap();
+    assert!(
+        s2.plan().is_none(),
+        "overdue unmeasured TerminalPrefill must drain in-flight Decode cleanly"
+    );
+    complete_timed(&mut s2, &dec_plan, dec_fence, 0, false, gpu_time(MS));
+    let forced = s2.plan().expect("overdue unmeasured TerminalPrefill plan after drain");
+    assert_eq!(forced.kind, GraphKind::TerminalPrefill);
+    assert_eq!(forced.lanes[0].request, overdue);
+    assert_eq!(
+        forced.origin,
+        PlanOrigin::Discovery,
+        "ttft_overdue must tag an unmeasured forced candidate with PlanOrigin::Discovery"
+    );
+    assert!(
+        !s2.plan_allows_disjoint_prefill_following(&forced),
+        "unmeasured overdue TerminalPrefill must not allow disjoint following"
+    );
+    assert!(
+        s2.plan_blocks_following_executor(&forced),
+        "unmeasured overdue TerminalPrefill must block following work at the executor"
+    );
+    assert!(
+        s2.plan_requires_empty_queue(&forced),
+        "unmeasured overdue TerminalPrefill must require an empty queue"
+    );
 }

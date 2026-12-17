@@ -86,15 +86,29 @@ non-blocking (`can_submit_pending_step` / `step_requires_empty_queue` in
 [`protocol.rs`](../helios/src/execution/threaded/protocol.rs) and `GraphKind::pipelines()` in
 [`manifest.rs`](../helios/src/execution/manifest.rs): `Decode`, `Speculative`, and `Prefill`).
 Non-terminal `Prefill` pipelines when `plan_requires_feedback`
-([`scheduler.rs`](../helios/src/scheduler.rs)) is false; `TerminalPrefill` and sampling
-`Prefill` tail chunks set `blocks_following = true` (`plan_requires_feedback = true`) while
-setting `requires_empty_queue = false` (`plan_requires_empty_queue = false`) so they may chain
-behind a committed non-feedback `Prefill` frame when no grammar constraint, active age-priced
-stream, prompt-logprobs barrier, already-armed checkpoint capture, completion input, stale/probe
-cost, or other barrier is active. All other blocking operations require an empty window;
-single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and multi-process
-`RankPeers::Processes` (`TensorParallelExecutor`) all enforce the same split
-`(requires_empty_queue, blocks_following)` rules via `can_submit_pending_step` and
+([`scheduler.rs`](../helios/src/scheduler.rs)) is false. `TerminalPrefill` and
+sampling `Prefill` tail chunks keep `plan_requires_feedback = true` while
+setting `requires_empty_queue = false` (`plan_requires_empty_queue = false`) so
+they may chain behind a committed non-feedback `Prefill` frame—and, when no
+synchronous grammar constraint, active age-priced stream, prompt-logprobs
+barrier, already-armed checkpoint capture, completion input, discovery, or probe
+barrier applies, output-free `TerminalPrefill` (single-lane chunks above the
+core's packed-prefill lane width or continuations with `start_position > 0`) and
+fresh output-free `Snapshot` frames may also pass `blocks_following = false`
+(`plan_blocks_following_executor`) so a strictly slot-disjoint Frame 2
+(`Prefill`, `TerminalPrefill`, `Init`, or `Snapshot` behind prefill; `Prefill`
+or `TerminalPrefill` behind `Snapshot`) overlaps in the two-frame window. Fresh,
+barrier-free, strictly slot-disjoint `Init`, `Resume`, and `Snapshot` steps may
+also chain behind committed non-feedback text pipelining frames (`Decode`,
+`Speculative`, `Prefill`), while `Init` and `Resume` always keep
+`blocks_following = true` (`Resume` never chains behind `TerminalPrefill` or
+`Snapshot`), and `Restore`, `AudioEncode`, `Vision`, `DiffusionEncode`,
+`DiffusionDecode`, and any graph with `output_bindings` always require an empty
+window and block following steps. Single-rank `GraphExecutor`, same-process
+`ThreadedExecutor`, and multi-process `RankPeers::Processes`
+(`TensorParallelExecutor`) all enforce the same split
+`(requires_empty_queue, blocks_following)` rules via `PendingChainState`,
+`effective_step_barriers`, `can_submit_pending_step`, and
 `step_requires_empty_queue`.
 
 ## 4. Execution modes and preparation diagnostics

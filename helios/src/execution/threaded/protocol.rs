@@ -20,58 +20,22 @@ pub(crate) trait PendingFrame {
     fn completions_mut(&mut self) -> &mut [Option<FrameCompletion>];
 }
 
-/// Returns the pending non-barrier graph kind that a trailing-barrier step of `kind`
-/// may chain behind without draining the execution queue first.
-pub(in crate::execution) fn trailing_barrier_predecessor(kind: GraphKind) -> Option<GraphKind> {
-    match kind {
-        GraphKind::Prefill | GraphKind::TerminalPrefill => Some(GraphKind::Prefill),
-        GraphKind::DiffusionDenoise => Some(GraphKind::DiffusionDenoise),
-        _ => None,
-    }
-}
-
-/// Whether submitting a graph of `kind` requires an empty execution queue ahead of it.
-///
-/// Ordinary pipelining steps (`kind.pipelines() && !blocks_following`) overlap freely
-/// behind any committed non-blocking step. Trailing barriers (`blocks_following`)
-/// on `Prefill` or `TerminalPrefill` may chain only behind non-barrier `Prefill` work,
-/// and trailing barriers on `DiffusionDenoise` may chain only behind non-barrier
-/// `DiffusionDenoise` work; all other blocking steps (including `DiffusionEncode`,
-/// `DiffusionDecode`, and `Decode` or `Speculative` with `blocks_following`) require
-/// an empty queue.
-pub(in crate::execution) fn step_requires_empty_queue(
-    kind: GraphKind,
-    requires_empty_queue: bool,
-    blocks_following: bool,
-    pending_matches_predecessor: bool,
-) -> bool {
-    let can_chain = (kind.pipelines() && !blocks_following)
-        || (trailing_barrier_predecessor(kind).is_some() && pending_matches_predecessor);
-    requires_empty_queue || !can_chain
-}
-
-pub(crate) fn can_submit_pending<P: PendingFrame>(
-    pending: &VecDeque<P>,
-    barrier: bool,
-    manifest: &ExecutionManifest,
-) -> bool {
-    pending.len() < 2
-        && pending.back().is_none_or(|frame| frame.committed())
-        && (!barrier || pending.is_empty())
-        && !pending.iter().any(|frame| {
-            frame.blocks_following() || !manifest.graphs[frame.graph()].can_pipeline()
-        })
-}
-
 /// Returns effective `(requires_empty_queue, blocks_following)` barrier flags
 /// after incorporating `descriptor`'s bulk output readback and pipelining rules.
+///
+/// `TerminalPrefill` and `Snapshot` without `output_bindings` may opt into
+/// non-blocking 2-frame slot-disjoint pipelining when the scheduler explicitly
+/// passes `blocks_following = false`.
 pub(in crate::execution) fn effective_step_barriers(
     descriptor: &crate::execution::GraphDescriptor,
     requires_empty_queue: bool,
     blocks_following: bool,
 ) -> (bool, bool) {
     let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();
-    let blocks_following = blocks_following || !descriptor.can_pipeline();
+    let may_pipeline_disjoint = descriptor.output_bindings.is_empty()
+        && matches!(descriptor.kind, GraphKind::TerminalPrefill | GraphKind::Snapshot);
+    let blocks_following =
+        blocks_following || (!descriptor.can_pipeline() && !may_pipeline_disjoint);
     (requires_empty_queue, blocks_following)
 }
 
@@ -90,6 +54,91 @@ pub(in crate::execution) fn single_flag_step_barriers(
     (requires_empty_queue, grammar)
 }
 
+/// Summary of the currently pending frames for queue-chaining checks.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::execution) struct PendingChainState {
+    pub all_non_feedback_pipelining: bool,
+    pub all_non_feedback_text_pipelining: bool,
+    pub all_non_feedback_prefill: bool,
+    pub all_non_feedback_snapshot: bool,
+    pub all_non_feedback_diffusion_denoise: bool,
+}
+
+impl PendingChainState {
+    pub(in crate::execution) fn from_frames<'a>(
+        frames: impl IntoIterator<Item = (&'a crate::execution::GraphDescriptor, bool)>,
+    ) -> Self {
+        let mut state = Self {
+            all_non_feedback_pipelining: true,
+            all_non_feedback_text_pipelining: true,
+            all_non_feedback_prefill: true,
+            all_non_feedback_snapshot: true,
+            all_non_feedback_diffusion_denoise: true,
+        };
+        for (descriptor, blocks_following) in frames {
+            let kind = descriptor.kind;
+            let no_outputs = descriptor.output_bindings.is_empty();
+            if blocks_following || !descriptor.can_pipeline() {
+                state.all_non_feedback_pipelining = false;
+                state.all_non_feedback_text_pipelining = false;
+            } else if kind.is_diffusion() {
+                state.all_non_feedback_text_pipelining = false;
+            }
+            if blocks_following
+                || !no_outputs
+                || !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            {
+                state.all_non_feedback_prefill = false;
+            }
+            if blocks_following || !no_outputs || kind != GraphKind::Snapshot {
+                state.all_non_feedback_snapshot = false;
+            }
+            if blocks_following || !no_outputs || kind != GraphKind::DiffusionDenoise {
+                state.all_non_feedback_diffusion_denoise = false;
+            }
+        }
+        state
+    }
+}
+
+/// Whether submitting a graph of `kind` requires an empty execution queue ahead of it.
+///
+/// Ordinary pipelining steps (`kind.pipelines() && !blocks_following`) overlap freely behind
+/// committed non-blocking pipelining steps. `Prefill` and `TerminalPrefill` may chain behind
+/// non-blocking `Prefill`, `TerminalPrefill`, or `Snapshot` frames; slot-disjoint `Init`,
+/// `Resume`, and `Snapshot` steps may chain behind non-blocking text pipelining frames
+/// (and `Init`/`Snapshot` behind non-blocking `Prefill`/`TerminalPrefill` frames); and trailing
+/// `DiffusionDenoise` barriers may chain only behind non-blocking `DiffusionDenoise` frames.
+pub(in crate::execution) fn step_requires_empty_queue(
+    kind: GraphKind,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+    pending: PendingChainState,
+) -> bool {
+    let can_chain = (kind.pipelines() && !blocks_following && pending.all_non_feedback_pipelining)
+        || (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            && (pending.all_non_feedback_prefill || pending.all_non_feedback_snapshot))
+        || (matches!(kind, GraphKind::Init | GraphKind::Resume | GraphKind::Snapshot)
+            && pending.all_non_feedback_text_pipelining)
+        || (matches!(kind, GraphKind::Init | GraphKind::Snapshot)
+            && pending.all_non_feedback_prefill)
+        || (kind == GraphKind::DiffusionDenoise && pending.all_non_feedback_diffusion_denoise);
+    requires_empty_queue || !can_chain
+}
+
+pub(crate) fn can_submit_pending<P: PendingFrame>(
+    pending: &VecDeque<P>,
+    barrier: bool,
+    manifest: &ExecutionManifest,
+) -> bool {
+    pending.len() < 2
+        && pending.back().is_none_or(|frame| frame.committed())
+        && (!barrier || pending.is_empty())
+        && !pending.iter().any(|frame| {
+            frame.blocks_following() || !manifest.graphs[frame.graph()].can_pipeline()
+        })
+}
+
 pub(crate) fn can_submit_pending_step<P: PendingFrame>(
     pending: &VecDeque<P>,
     graph: usize,
@@ -102,19 +151,20 @@ pub(crate) fn can_submit_pending_step<P: PendingFrame>(
     };
     let (requires_empty_queue, blocks_following) =
         effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
-    let pending_matches_predecessor =
-        trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
-            pending.iter().all(|frame| {
-                !frame.blocks_following() && manifest.graphs[frame.graph()].kind == pred
-            })
-        });
+    let chain_state = PendingChainState::from_frames(
+        pending
+            .iter()
+            .map(|frame| (&manifest.graphs[frame.graph()], frame.blocks_following())),
+    );
     let must_be_empty = step_requires_empty_queue(
         descriptor.kind,
         requires_empty_queue,
         blocks_following,
-        pending_matches_predecessor,
+        chain_state,
     );
-    can_submit_pending(pending, must_be_empty, manifest)
+    pending.len() < 2
+        && pending.back().is_none_or(|frame| frame.committed())
+        && (!must_be_empty || pending.is_empty())
 }
 
 pub(crate) fn record_ready<P: PendingFrame>(

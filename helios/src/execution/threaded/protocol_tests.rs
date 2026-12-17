@@ -40,10 +40,22 @@ fn manifest() -> ExecutionManifest {
         shape: vec![denoise_readback.batch_capacity, 16],
         strides: vec![16, 1],
     });
+    let mut init = manifest.graphs[0].clone();
+    init.name = "init".into();
+    init.kind = GraphKind::Init;
+    let mut snapshot = manifest.graphs[0].clone();
+    snapshot.name = "snapshot".into();
+    snapshot.kind = GraphKind::Snapshot;
+    let mut resume = manifest.graphs[0].clone();
+    resume.name = "resume".into();
+    resume.kind = GraphKind::Resume;
     manifest.graphs.push(prefill);
     manifest.graphs.push(terminal);
     manifest.graphs.push(denoise);
     manifest.graphs.push(denoise_readback);
+    manifest.graphs.push(init);
+    manifest.graphs.push(snapshot);
+    manifest.graphs.push(resume);
     manifest
 }
 
@@ -239,11 +251,55 @@ fn rank_coordinator_matches_model_edges() {
                         !can_submit_pending_step(&state.pending, 4, false, false, &manifest),
                         "DiffusionDenoise must not chain an output_bindings graph"
                     );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 5, false, true, &manifest),
+                        "DiffusionDenoise must not chain an Init step"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 6, false, true, &manifest),
+                        "DiffusionDenoise must not chain a Snapshot step"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 7, false, true, &manifest),
+                        "DiffusionDenoise must not chain a Resume step"
+                    );
+                }
+                2 => {
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 0, false, false, &manifest),
+                        "TerminalPrefill must not chain Decode"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 3, false, false, &manifest),
+                        "TerminalPrefill must not chain DiffusionDenoise"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 7, false, true, &manifest),
+                        "TerminalPrefill must not chain Resume"
+                    );
+                }
+                6 => {
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 0, false, false, &manifest),
+                        "Snapshot must not chain Decode"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 5, false, true, &manifest),
+                        "Snapshot must not chain Init"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 6, false, true, &manifest),
+                        "Snapshot must not chain Snapshot"
+                    );
+                    assert!(
+                        !can_submit_pending_step(&state.pending, 7, false, true, &manifest),
+                        "Snapshot must not chain Resume"
+                    );
                 }
                 _ => {}
             }
         }
-        for graph in 0..5 {
+        for graph in 0..8 {
             for (requires_empty_queue, blocks_following) in
                 [(false, false), (false, true), (true, true)]
             {
@@ -256,7 +312,11 @@ fn rank_coordinator_matches_model_edges() {
                         &manifest,
                     )
                 {
-                    let barrier = blocks_following || !manifest.graphs[graph].can_pipeline();
+                    let (_, barrier) = effective_step_barriers(
+                        &manifest.graphs[graph],
+                        requires_empty_queue,
+                        blocks_following,
+                    );
                     let mut after = state.fork();
                     after.submitted += 1;
                     after
@@ -312,7 +372,7 @@ fn rank_coordinator_matches_model_edges() {
             }
             let mut rejected = state.fork();
             assert!(
-                record_ready(&mut rejected.pending, 0, fence, (pending.graph + 1) % 5).is_err()
+                record_ready(&mut rejected.pending, 0, fence, (pending.graph + 1) % 8).is_err()
             );
             assert_eq!(rejected.projection(), before);
             edge(rejected, [6, 0, 0]);
@@ -364,6 +424,24 @@ fn rank_coordinator_matches_model_edges() {
             .iter()
             .any(|state| state[2] == 1 && state[4] == 4 && state[5] == 1),
         "model exploration must cover exclusive output_bindings DiffusionDenoise frame"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|state| state[2] == 2 && state[4] == 2 && state[5] == 0 && state[10] == 2),
+        "model exploration must cover disjoint TerminalPrefill -> TerminalPrefill chaining"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|state| state[2] == 2 && state[4] == 0 && state[5] == 0 && state[10] == 5 && state[11] == 1),
+        "model exploration must cover Decode -> Init disjoint chaining"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|state| state[2] == 2 && state[4] == 6 && state[5] == 0 && state[10] == 1),
+        "model exploration must cover Snapshot -> Prefill disjoint chaining"
     );
     println!("RANK_COUNTS states={} edges={}", states.len(), edges.len());
     for (before, action, after) in edges {
@@ -1090,4 +1168,68 @@ fn rank_outputs_agree_for_nvenc_video_only_video_audio_and_video_before_all_rank
         agree_outputs(&root_va, &peer_wrong_audio, &video_before_all_rank),
         "output readback \"audio_pcm\" differs between rank zero and the peer",
     );
+}
+
+#[test]
+fn lifecycle_chaining_excludes_audio_encode_restore_and_resume_behind_disjoint_frames() {
+    let mut manifest = manifest();
+    let mut restore = manifest.graphs[0].clone();
+    restore.name = "restore".into();
+    restore.kind = GraphKind::Restore;
+    let mut audio_encode = manifest.graphs[0].clone();
+    audio_encode.name = "audio_encode".into();
+    audio_encode.kind = GraphKind::AudioEncode;
+    let restore_idx = manifest.graphs.len();
+    manifest.graphs.push(restore);
+    let audio_idx = manifest.graphs.len();
+    manifest.graphs.push(audio_encode);
+    let resume_idx = 7;
+
+    // AudioEncode, Restore, and Resume always force `blocks_following = true` even when the
+    // caller passes `blocks_following = false`, so no Frame 2 may chain behind them.
+    for (label, idx) in [
+        ("AudioEncode", audio_idx),
+        ("Restore", restore_idx),
+        ("Resume", resume_idx),
+    ] {
+        let (_, blocks) = effective_step_barriers(&manifest.graphs[idx], false, false);
+        assert!(blocks, "{label} must always force blocks_following = true");
+        let mut pending = VecDeque::new();
+        let mut f = frame(1, idx, blocks);
+        f.committed = true;
+        pending.push_back(f);
+        for next in 0..manifest.graphs.len() {
+            assert!(
+                !can_submit_pending_step(&pending, next, false, false, &manifest),
+                "{label} as Frame 1 must block graph {next}"
+            );
+        }
+    }
+
+    // AudioEncode and Restore must never chain onto Frame 2 behind any committed non-blocking
+    // Frame 1 (Decode=0, Prefill=1, TerminalPrefill=2, DiffusionDenoise=3, Snapshot=6).
+    for pred in [0usize, 1, 2, 3, 6] {
+        let (_, pred_blocks) = effective_step_barriers(&manifest.graphs[pred], false, false);
+        assert!(!pred_blocks);
+        let mut pending = VecDeque::new();
+        let mut f = frame(1, pred, false);
+        f.committed = true;
+        pending.push_back(f);
+        assert!(
+            !can_submit_pending_step(&pending, audio_idx, false, false, &manifest),
+            "AudioEncode must not chain behind graph {pred}"
+        );
+        assert!(
+            !can_submit_pending_step(&pending, restore_idx, false, false, &manifest),
+            "Restore must not chain behind graph {pred}"
+        );
+        // Resume may chain behind non-blocking Decode(0) or Prefill(1), never behind
+        // TerminalPrefill(2), DiffusionDenoise(3), or Snapshot(6).
+        let resume_allowed = matches!(pred, 0 | 1);
+        assert_eq!(
+            can_submit_pending_step(&pending, resume_idx, false, true, &manifest),
+            resume_allowed,
+            "Resume chaining mismatch behind graph {pred}"
+        );
+    }
 }

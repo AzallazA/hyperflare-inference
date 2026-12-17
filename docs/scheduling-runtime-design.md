@@ -462,31 +462,49 @@ The transport has two frame slots. Ordinary decode, complete speculative
 generation, and consecutive nonterminal `PREFILL` chunks may fill both only
 when neither reaching prompt completion/conditioned-window limit nor arming or
 landing on a checkpoint cut, and only with no active age-priced stream so
-decoders re-compete after every prefill chunk. `RequestScheduler` separates
-empty-queue admission (`plan_requires_empty_queue`) from trailing feedback
-barriers (`plan_requires_feedback`): `TERMINAL_PREFILL` and sampling `PREFILL`
-tail chunks still set `requires_feedback = true` so nothing can follow them
-until completion, but may chain behind a preceding non-feedback `PREFILL` chunk
-when no age-priced stream, grammar constraint, prompt-logprobs barrier,
-already-armed checkpoint capture, completion input, probe, or stale cost barrier
-is active. Armed checkpoint captures record their arming fence so completing an
-earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
-chunk (while still releasing unconsumed captures whose fence has completed).
-`SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, `DIFFUSION_ENCODE`,
-`DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state
-ops, unknown/stale costs, synchronous host-uploaded grammar constraints,
-copy-only proposals, host-fed pending tokens/committed cursors, history inputs,
-and phase transitions drain the window before replay (graphs declaring
-`ExecutionGraph.grammar_delivery = true` serve asynchronous-grammar requests at
-full speculative widths with two-frame pipelining, while `MIXED` graphs without
-`grammar_delivery` exclude asynchronous-grammar lanes; graphs declaring
-`output_bindings` also set a trailing barrier so single-buffered readback
-storage cannot be overwritten before host copy completion; `DIFFUSION_DENOISE`
-without `output_bindings` pipelines and may chain a trailing barrier behind
-non-barrier `DIFFUSION_DENOISE` in the transport layer). Tail chaining applies
-across single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and
-multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`,
-over rank-control protocol version 11's split step barrier flags). Checkpoint
+decoders re-compete after every prefill chunk. `RequestScheduler` separates empty-queue admission
+(`plan_requires_empty_queue`), scheduler completion-feedback tracking
+(`plan_requires_feedback`), and executor-level following-step blocking
+(`plan_blocks_following_executor`): `TERMINAL_PREFILL` and sampling `PREFILL`
+tail chunks always set `requires_feedback = true`, may chain behind a preceding
+non-feedback `PREFILL` chunk, and—for single-lane chunks above the core's
+prepared packed-prefill lane width or continuation chunks (`start_position > 0`)
+—may also clear `blocks_following` at the executor so a strictly slot-disjoint
+Frame 2 (`PREFILL`, `TERMINAL_PREFILL`, `INIT`, or `SNAPSHOT`) overlaps on the
+same CUDA stream when no age-priced stream, synchronous grammar constraint,
+prompt-logprobs barrier, already-armed checkpoint capture, completion input,
+discovery, or probe barrier is active. Likewise, a fresh, barrier-free
+`SNAPSHOT` without `output_bindings` may clear `blocks_following` so a strictly
+slot-disjoint `PREFILL` or `TERMINAL_PREFILL` (including packed batches) chains
+behind it when no other slot holds an active age-priced stream. Fresh,
+barrier-free, strictly slot-disjoint `INIT`, `RESUME`, and `SNAPSHOT` steps may
+chain in Frame 2 behind committed non-feedback text pipelining frames (`DECODE`,
+`SPECULATIVE`, `PREFILL`), and `INIT`/`SNAPSHOT` may chain behind a non-blocking
+disjoint `PREFILL`/`TERMINAL_PREFILL` frame (`INIT` and `RESUME` always block
+following steps, and `RESUME` never chains behind `TERMINAL_PREFILL` or
+`SNAPSHOT`). Selection scores all eligible candidates through the unified
+`ValueRate`, discovery, overdue-TTFT, refresh, and acceptance pipeline; if the
+winning plan requires an empty queue or overlaps an in-flight slot, planning
+returns `None` so Frame 1 drains cleanly instead of launching lower-value
+chainable work. Armed checkpoint captures record their arming fence so
+completing an earlier pipelined `PREFILL` chunk preserves captures armed for a
+chained tail chunk (while still releasing unconsumed captures whose fence has
+completed). `SCORED_PREFILL`, `MIXED`, `RESTORE`, `VISION`, `AUDIO_ENCODE`,
+`DIFFUSION_ENCODE`, `DIFFUSION_DECODE`, any graph declaring
+`ExecutionGraph.output_bindings`, unknown/stale costs, synchronous host-uploaded
+grammar constraints, copy-only proposals, host-fed pending tokens/committed
+cursors, history inputs, and probes drain the window before replay (graphs
+declaring `ExecutionGraph.grammar_delivery = true` serve asynchronous-grammar
+requests at full speculative widths with two-frame pipelining, while `MIXED`
+graphs without `grammar_delivery` exclude asynchronous-grammar lanes; graphs
+declaring `output_bindings` also set a trailing barrier so single-buffered
+readback storage cannot be overwritten before host copy completion;
+`DIFFUSION_DENOISE` without `output_bindings` pipelines and may chain a trailing
+barrier behind non-barrier `DIFFUSION_DENOISE` in the transport layer). Tail and
+slot-disjoint chaining apply across single-rank `GraphExecutor`, same-process
+`ThreadedExecutor`, and multi-process / cross-node `RankPeers::Processes`
+(`TensorParallelExecutor`, over rank-control protocol version 12's split step
+barrier flags). Checkpoint
 cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy

@@ -507,19 +507,31 @@ consumed. `decode`, complete `speculative`, `diffusion_denoise` (when it
 declares no `output_bindings`), and non-terminal `prefill` (when no
 active age-priced stream, checkpoint capture barrier, prompt-logprobs barrier,
 or prompt/prefill-limit boundary exists) can occupy both frames.
-`terminal_prefill` and sampling `prefill` tail chunks block following steps
-until completion (`blocks_following = true`) but may chain behind an in-flight
-non-feedback `prefill` frame on single-rank `GraphExecutor`, same-process
-`ThreadedExecutor`, and multi-process `TensorParallelExecutor` when no
-age-priced stream, grammar, prompt-logprobs, already-armed checkpoint capture,
-completion-input, probe, or stale-cost barrier is active. `scored_prefill`, `mixed`, `resume`, `vision`,
-`audio_encode`, `diffusion_encode`, `diffusion_decode`, any graph with non-empty
-`output_bindings`, and state operations drain the window before replay. Among stop constraints, synchronous host-uploaded device grammar enforcement
-requires an empty window, whereas asynchronous mid-graph grammar delivery
-(`Execution.grammar_delivery`) and host string or token-sequence stops keep
-two-frame pipelining active on participating graphs. Scheduler dependencies also serialize host-fed
-pending tokens, committed cursors, history inputs, unknown or stale costs,
-probes, and phase transitions.
+`terminal_prefill` and sampling `prefill` tail chunks keep
+`requires_feedback = true` for completion tracking, may chain behind an
+in-flight non-feedback `prefill` frame, and—when declaring no `output_bindings`
+and eligible under the scheduler's capability-derived single-lane prefill
+chaining rules—may pass `blocks_following = false` to allow a strictly
+slot-disjoint `prefill`, `terminal_prefill`, `init`, or `snapshot` Frame 2 on
+single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and multi-process
+`TensorParallelExecutor` when no age-priced stream, synchronous grammar,
+prompt-logprobs, already-armed checkpoint capture, completion-input, discovery,
+or probe barrier is active. Fresh, barrier-free, strictly slot-disjoint `init`,
+`resume`, and `snapshot` frames may chain behind committed non-feedback text
+pipelining frames (`decode`, `speculative`, `prefill`), and output-free
+`snapshot` frames may also pass `blocks_following = false` to allow a strictly
+slot-disjoint `prefill` or `terminal_prefill` Frame 2 when no other slot holds
+an active age-priced stream (`init` and `resume` always set
+`blocks_following = true`, and `resume` never chains behind `terminal_prefill`
+or `snapshot`). `scored_prefill`, `mixed`, `restore`, `vision`, `audio_encode`,
+`diffusion_encode`, `diffusion_decode`, and any graph with non-empty
+`output_bindings` always drain the window before replay and block following
+steps. Among stop constraints, synchronous host-uploaded device grammar
+enforcement requires an empty window, whereas asynchronous mid-graph grammar
+delivery (`Execution.grammar_delivery`) and host string or token-sequence stops
+keep two-frame pipelining active on participating graphs. Scheduler dependencies
+also serialize host-fed pending tokens, committed cursors, history inputs,
+unknown or stale costs, and probes.
 
 `ExecutionGraph.estimated_duration_ns` uses `0` for indeterminate duration
 (Ignition leaves it `0`; Helios learns and refreshes costs as specified in

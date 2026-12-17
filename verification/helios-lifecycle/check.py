@@ -460,7 +460,10 @@ def main():
                 ("Lifecycle",
                  "       /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
                  "          \\/ (prefill = 1 /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "                 before.queue[i].prefill = 1 /\\ before.queue[i].barrier = 0)",
+                 "                 before.queue[i].prefill = 1 /\\ before.queue[i].barrier = 0)\n"
+                 "          \\/ (\\A i \\in 1..Len(before.queue) :\n"
+                 "                 before.queue[i].barrier = 0\n"
+                 "                 /\\ before.queue[i].members \\cap selected = {})",
                  "       /\\ TRUE",
                  "FeedbackIsExclusive"),
                 ("CopyEngineGate",
@@ -491,19 +494,31 @@ def main():
                 ("RankProtocol", "Head(before.queue).done = Ranks",
                  "0 \\in Head(before.queue).done", "RemovalRequiresEveryRank"),
                 ("RankProtocol",
-                 "    /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
-                 "       \\/ (graph \\in {1, 2} /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "              before.queue[i].graph = 1 /\\ before.queue[i].barrier = 0)\n"
-                 "       \\/ (graph = 3 /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "              before.queue[i].graph = 3 /\\ before.queue[i].barrier = 0)",
+                 "    /\\ (   Len(before.queue) = 0\n"
+                 "        \\/ (graph \\in {0, 1, 3} /\\ barrier = 0 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "               before.queue[i].graph \\in {0, 1, 3})\n"
+                 "        \\/ (graph \\in {1, 2} /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "               before.queue[i].graph \\in {1, 2, 6})\n"
+                 "        \\/ (graph \\in {5, 6} /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "               before.queue[i].graph \\in {0, 1, 2})\n"
+                 "        \\/ (graph = 7 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "               before.queue[i].graph \\in {0, 1})\n"
+                 "        \\/ (graph = 3 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "               before.queue[i].graph = 3))",
                  "    /\\ TRUE", "FeedbackIsExclusive"),
                 ("RankProtocol",
-                 "       \\/ (graph = 3 /\\ \\A i \\in 1..Len(before.queue) :",
-                 "       \\/ (graph \\in {3, 4} /\\ \\A i \\in 1..Len(before.queue) :",
+                 "        \\/ (graph = 3 /\\ \\A i \\in 1..Len(before.queue) :",
+                 "        \\/ (graph \\in {3, 4} /\\ \\A i \\in 1..Len(before.queue) :",
                  "FeedbackIsExclusive"),
                 ("RankProtocol",
-                 "    /\\ graph \\in {2, 4} => barrier = 1",
-                 "    /\\ graph = 2 => barrier = 1",
+                 "    /\\ graph \\in {4, 5, 7} => barrier = 1",
+                 "    /\\ graph = 4 => barrier = 1",
+                 "FeedbackIsExclusive"),
+                ("RankProtocol",
+                 "        \\/ (graph = 7 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "               before.queue[i].graph \\in {0, 1})",
+                 "        \\/ (graph = 7 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "               before.queue[i].graph \\in {0, 1, 2})",
                  "FeedbackIsExclusive"),
                 ("RankDispatch", "!.failed = TRUE]", "!.failed = TRUE, !.released = TRUE]",
                  "FailureRetainsOwnership"),
@@ -769,8 +784,8 @@ def main():
                  "        if request.phase == RequestPhase::Inbound {",
                  "finish_for_park accepted a request with pending GPU work"),
                 ("prefill tail chains behind decode",
-                 ".is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)",
-                 ".is_some_and(|_step| !sub.blocks_following)",
+                 "                    (step.kind == GraphKind::Prefill && !step.requires_feedback)",
+                 "                    !step.requires_feedback",
                  "prefill tail must require empty queue behind in-flight Decode"),
             ])
             check_mutations(
@@ -814,14 +829,13 @@ def main():
                  "    local_submit()?;\n    dispatch_commit(peers, send)",
                  "parallel commit must be dispatched to every peer before local CUDA submission"),
                 ("executor chains blocking prefill behind decode",
-                 "    let can_chain = (kind.pipelines() && !blocks_following)\n"
-                 "        || (trailing_barrier_predecessor(kind).is_some() && pending_matches_predecessor);",
-                 "    let can_chain = kind.pipelines()\n"
-                 "        || (trailing_barrier_predecessor(kind).is_some() && pending_matches_predecessor);",
+                 "    let can_chain = (kind.pipelines() && !blocks_following && pending.all_non_feedback_pipelining)",
+                 "    let can_chain = (kind.pipelines() && pending.all_non_feedback_pipelining)",
                  "Decode must not chain a blocking Prefill or TerminalPrefill step"),
                 ("trailing barrier ignores predecessor kind",
-                 "        || (trailing_barrier_predecessor(kind).is_some() && pending_matches_predecessor);",
-                 "        || trailing_barrier_predecessor(kind).is_some();",
+                 "        || (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)\n"
+                 "            && (pending.all_non_feedback_prefill || pending.all_non_feedback_snapshot))",
+                 "        || matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)",
                  "DiffusionDenoise must not chain a blocking Prefill step"),
                 ("output_bindings graph chains behind denoise",
                  "    let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();",

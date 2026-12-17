@@ -55,10 +55,10 @@ The invariants require ordered completion, retained ownership and generation
 identity for every queued reference, retirement through the last-use fence,
 trailing feedback-barrier placement (`FeedbackIsExclusive`: no submission
 queues behind a `barrier = 1` entry, and a `barrier = 1` entry may occupy queue
-slot 2 only when both it and the preceding queue slot 1 are prefill steps with
-slot 1 having `barrier = 0`), and exclusive feedback-barrier
-enforcement whenever a live grammar-constrained slot is queued
-(`GrammarRequiresFeedbackBarrier`: `barrier = 1` and `Len(queue) = 1`).
+slot 2 only when queue slot 1 has `barrier = 0` and either both entries are
+prefill steps or their participant slot sets are strictly disjoint), and
+exclusive feedback-barrier enforcement whenever a live grammar-constrained slot
+is queued (`GrammarRequiresFeedbackBarrier`: `barrier = 1` and `Len(queue) = 1`).
 `ToggleGrammar` flips a live slot's grammar-constrained bit only while that slot
 has no queued submission, and `Commit` requires `barrier = 1` and an empty queue
 whenever any selected slot has `grammar[s] = 1`. Submission and generation bounds stop
@@ -145,22 +145,25 @@ fail the corresponding Rust assertion or TLA+ admission invariant.
 
 ## Rank coordination
 
-`RankProtocol.tla` checks two submissions, five graph identities (`0 = Decode`,
-`1 = Prefill`, `2 = TerminalPrefill`, `3 = DiffusionDenoise`, and
-`4 = DiffusionDenoise` declaring `output_bindings`), and three ranks.
-Readiness is tracked for both peers; completion is tracked for every rank.
-Preparing frames occupy execution-window slots. A second reservation requires
-the preceding frame to be committed and non-blocking (`barrier = 0`).
-Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill` and
-`output_bindings` frames) occupy the window exclusively unless they chain in
-queue slot 2 behind a matching committed non-blocking predecessor: `Prefill` or
-`TerminalPrefill` behind `Prefill` (`graph = 1, barrier = 0`), or
-`DiffusionDenoise` without `output_bindings` (`graph = 3`) behind
-`DiffusionDenoise` (`graph = 3, barrier = 0`). Graphs with `output_bindings`
-(`graph = 4`) always drain the queue before launch (`Len(queue) = 0`) and set
-`barrier = 1` so single-buffered readback storage cannot be overwritten while a
-copy is in flight. Queue removal requires every rank's completion for the oldest
-frame.
+`RankProtocol.tla` checks two submissions, eight graph identities (`0 = Decode`,
+`1 = Prefill`, `2 = TerminalPrefill`, `3 = DiffusionDenoise`,
+`4 = DiffusionDenoise` declaring `output_bindings`, `5 = Init`, `6 = Snapshot`,
+and `7 = Resume`), and three ranks. Readiness is tracked for both peers;
+completion is tracked for every rank. Preparing frames occupy execution-window
+slots. A second reservation requires the preceding frame to be committed and
+non-blocking (`barrier = 0`). Graphs with `output_bindings` (`graph = 4`)
+always drain the queue before launch (`Len(queue) = 0`) and set `barrier = 1`
+so single-buffered readback storage cannot be overwritten while a copy is in
+flight. `Init` (`graph = 5`) and `Resume` (`graph = 7`) always set
+`barrier = 1`, while `TerminalPrefill` (`graph = 2`) and `Snapshot` (`graph = 6`)
+without `output_bindings` may set `barrier = 0` when the scheduler permits
+strictly slot-disjoint Frame 2 chaining. In queue slot 2 behind a committed
+non-blocking predecessor (`queue[1].barrier = 0`), the protocol permits only:
+non-blocking pipelining graphs (`{0, 1, 3}`) behind `{0, 1, 3}`; `Prefill` or
+`TerminalPrefill` (`{1, 2}`) behind `{1, 2, 6}`; `Init` or `Snapshot`
+(`{5, 6}`) behind `{0, 1, 2}`; `Resume` (`7`) behind `{0, 1}`; and
+`DiffusionDenoise` (`3`) behind `3`. Queue removal requires every rank's
+completion for the oldest frame.
 
 The Rust tests call the private helpers in
 `helios/src/execution/threaded/protocol.rs` shared by
