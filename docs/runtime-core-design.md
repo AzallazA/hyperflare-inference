@@ -773,6 +773,9 @@ mapped-host payloads overlap coalesced fixed `MappedHost` VMA mapping with
 device weight uploads; Linux `MADV_HUGEPAGE` advice and ordered 2 MiB-strided
 pre-faulting run only when Linux transparent huge page policy is non-blocking
 (matching `eos::map_host`). Host registration runs in `512 MiB`-aligned chunks
+(extending any cut that splits a `MappedHost` allocation to that allocation's
+page-aligned end before resynchronizing to the next `512 MiB` boundary, because
+CUDA graph memcpy nodes reject copies spanning adjacent host registrations)
 coordinated through `RegistrationGate` so `MappedHost` readers stream into each
 chunk as soon as it is registered. Once registration completes, kernel loading,
 graph preparation, and embedding-table setup overlap with remaining

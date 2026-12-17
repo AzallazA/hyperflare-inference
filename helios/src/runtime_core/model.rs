@@ -3493,7 +3493,8 @@ impl NativeModel {
             } else {
                 Some(super::sleep::ColdWakeReplayPlan {
                     graphs: cold_wake_graphs,
-                    reference_addresses: rank.fixed_reference_addresses(),
+                    reference_allocations: rank.fixed_reference_allocations(),
+                    host_vmm: rank.host_vmm,
                     compute_partition: rank.compute_partition_cluster(),
                     device_sms: rank.device_sm_count()?,
                 })

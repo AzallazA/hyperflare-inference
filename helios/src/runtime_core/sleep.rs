@@ -287,7 +287,8 @@ struct TuningBackupEntry {
 /// graphs completed before cache planning and must replay on level-2 VMM cold wake.
 pub(super) struct ColdWakeReplayPlan {
     pub(super) graphs: Vec<ColdWakeTuningGraph>,
-    pub(super) reference_addresses: HashMap<String, u64>,
+    pub(super) reference_allocations: HashMap<String, super::ResolvedAllocation>,
+    pub(super) host_vmm: bool,
     pub(super) compute_partition: Option<super::PartitionClusterContext>,
     pub(super) device_sms: u32,
 }
@@ -629,7 +630,8 @@ impl RankVmmState {
             rank: self.rank,
             device_sms: plan.device_sms,
             partition_cluster: plan.compute_partition,
-            reference_addresses: &plan.reference_addresses,
+            reference_allocations: &plan.reference_allocations,
+            host_vmm: plan.host_vmm,
             surviving_modules: &self.surviving_modules,
             deadline,
             phase_label: "cold-wake",
@@ -5910,7 +5912,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
     fn live_cuda_early_tuning_direct_dyn_smem_fallback_and_exclusive_module_l2_wake() {
         use std::io::Write as _;
         use crate::runtime_core::{
-            TuningReplayContext,
+            Memory, ResolvedAllocation, TuningReplayContext,
             driver::{Access, CU_DEVICE_ATTRIBUTE_INTEGRATED},
             execute_cold_wake_tuning_graph,
             format::{CU_STREAM_MEM_OP_WRITE_VALUE_32, Function, Graph},
@@ -6189,7 +6191,14 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             exclusive_modules: vec![("mod_exclusive_repack".into(), Arc::clone(&ptx_module))],
         };
 
-        let reference_addresses = HashMap::from([("weights".to_string(), weights_va)]);
+        let reference_allocations = HashMap::from([(
+            "weights".to_string(),
+            ResolvedAllocation {
+                address: weights_va,
+                nbytes: weights_bytes,
+                memory: Memory::Device,
+            },
+        )]);
         let empty_surviving: HashMap<String, Handle> = HashMap::new();
         let read_u32 = |va: u64| -> u32 {
             let mut buf = [0u8; 4];
@@ -6220,7 +6229,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             rank: 0,
             device_sms,
             partition_cluster: None,
-            reference_addresses: &reference_addresses,
+            reference_allocations: &reference_allocations,
+            host_vmm: false,
             surviving_modules: &empty_surviving,
             deadline: Instant::now() + Duration::from_secs(30),
             phase_label: "test-sm-bounds",
@@ -6239,7 +6249,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             rank: 0,
             device_sms,
             partition_cluster: None,
-            reference_addresses: &reference_addresses,
+            reference_allocations: &reference_allocations,
+            host_vmm: false,
             surviving_modules: &empty_surviving,
             deadline: Instant::now() + Duration::from_secs(30),
             phase_label: "test-direct",
@@ -6264,7 +6275,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             rank: 0,
             device_sms,
             partition_cluster: None,
-            reference_addresses: &reference_addresses,
+            reference_allocations: &reference_allocations,
+            host_vmm: false,
             surviving_modules: &empty_surviving,
             deadline: Instant::now() + Duration::from_secs(30),
             phase_label: "test-fallback",
@@ -6341,7 +6353,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             ],
             cold_wake: Some(ColdWakeReplayPlan {
                 graphs: vec![direct_cold_graph],
-                reference_addresses,
+                reference_allocations,
+                host_vmm: false,
                 compute_partition: None,
                 device_sms,
             }),
