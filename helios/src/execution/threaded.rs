@@ -133,6 +133,34 @@ fn spin_wait_until<'a, T>(
     spin_wait_until_with_yield(timeout, poll, wait_target, thread::yield_now)
 }
 
+/// Bounded `spin_loop` wait on an `AtomicU64` wake counter for platforms without hardware
+/// user-space cache-line monitoring (`MWAITX`/`WAITPKG`/`WFET`), checking `SeqCst` updates on
+/// every iteration so concurrent pushes wake in `< 1 us` instead of stalling inside an
+/// uninterruptible OS sleep.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn spin_wait_u64_change(word: &AtomicU64, seen: u64, limit_us: u64) -> bool {
+    const CLOCK_CHECK_STRIDE: u32 = 32;
+    if word.load(Ordering::SeqCst) != seen {
+        return true;
+    }
+    if limit_us == 0 {
+        return false;
+    }
+    let budget = Duration::from_micros(limit_us);
+    let started = Instant::now();
+    let mut iter = 0u32;
+    loop {
+        if word.load(Ordering::SeqCst) != seen {
+            return true;
+        }
+        std::hint::spin_loop();
+        iter = iter.wrapping_add(1);
+        if iter % CLOCK_CHECK_STRIDE == 0 && started.elapsed() >= budget {
+            return word.load(Ordering::SeqCst) != seen;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SlotUpload {
     name_start: usize,
@@ -594,16 +622,14 @@ impl DispatchRing {
                 }
                 return self.wake_seq.0.load(Ordering::SeqCst) != seen;
             }
-            thread::sleep(Duration::from_micros(limit_us));
-            self.wake_seq.0.load(Ordering::SeqCst) != seen
+            spin_wait_u64_change(&self.wake_seq.0, seen, limit_us)
         }
         #[cfg(not(any(
             target_arch = "x86_64",
             all(target_arch = "aarch64", target_os = "linux")
         )))]
         {
-            thread::sleep(Duration::from_micros(limit_us));
-            self.wake_seq.0.load(Ordering::SeqCst) != seen
+            spin_wait_u64_change(&self.wake_seq.0, seen, limit_us)
         }
     }
 
@@ -2176,9 +2202,12 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 self.pending.len(),
             )));
         }
-        if let Some(completion) = self.local.poll()? {
+        let local_completed = if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
-        }
+            true
+        } else {
+            false
+        };
         // Snapshot `peer_reply_seq` with SeqCst BEFORE draining peer channels so any peer sending
         // `Reply::Complete` followed by `notify_peer_reply()` (SeqCst) is either observed below or
         // advances `peer_reply_seq` strictly after `reply_seq`, waking `park()` without missed wakes.
@@ -2201,6 +2230,18 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         }
         self.observed_peer_reply_seq = reply_seq;
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
+            if local_completed
+                && self
+                    .pending
+                    .front()
+                    .is_some_and(|front| front.completions[0].is_some())
+            {
+                // Rank zero's GPU copy stream just finished ahead of one or more peers. Poke
+                // `wake_seq` once so depth-1 (`C=1`) peers parked in
+                // `wait_while_outstanding(..., 10 us)` re-check their rank-local GPU completion
+                // wake word immediately (< 1 us) instead of waiting out the remaining timer slice.
+                self.ring.wake_seq.0.fetch_add(1, Ordering::SeqCst);
+            }
             return Ok(None);
         };
         let mut root = frame.completions[0].take().unwrap();
@@ -6334,6 +6375,128 @@ mod tests {
         }
         producer.join().unwrap();
         assert!(wait_start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn poll_ranks_pokes_wake_seq_once_when_local_completes_ahead_of_peer() {
+        let manifest = stub_decode_manifest();
+        let local_release = Arc::new(AtomicU64::new(0));
+        let peer_release = Arc::new(AtomicU64::new(0));
+        let peer_wake = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (local, _, _, _) =
+            StubRankEngine::new(manifest.clone(), Arc::clone(&local_release), None);
+        let (peer, _, _, _) = StubRankEngine::new(
+            manifest,
+            Arc::clone(&peer_release),
+            Some(Arc::clone(&peer_wake)),
+        );
+        let mut coord = spawn_stub_coordinator(local, vec![peer], Duration::from_secs(5));
+
+        // 1. Depth-1 frame in flight: neither rank done -> poll() must not poke wake_seq.
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        let wake_before = coord.ring.wake_seq.0.load(Ordering::SeqCst);
+        assert!(coord.poll().unwrap().is_none());
+        assert_eq!(
+            coord.ring.wake_seq.0.load(Ordering::SeqCst),
+            wake_before,
+            "poll() must not poke wake_seq before rank 0 records a local completion"
+        );
+
+        // 2. Rank 0 completes Fence(1) ahead of peer: poll() must poke wake_seq exactly once so
+        //    depth-1 peers waiting in wait_while_outstanding(..., 10 us) wake immediately.
+        local_release.store(1, Ordering::Release);
+        assert!(coord.poll().unwrap().is_none());
+        assert!(coord.pending[0].completions[0].is_some());
+        assert!(coord.pending[0].completions[1].is_none());
+        assert_eq!(
+            coord.ring.wake_seq.0.load(Ordering::SeqCst),
+            wake_before + 1,
+            "poll() must poke wake_seq once when local completion lands ahead of peers"
+        );
+
+        // 3. Repeated poll() while still awaiting peer must NOT poke wake_seq again.
+        for _ in 0..5 {
+            assert!(coord.poll().unwrap().is_none());
+        }
+        assert_eq!(
+            coord.ring.wake_seq.0.load(Ordering::SeqCst),
+            wake_before + 1,
+            "repeated poll() calls awaiting peer must not cause a wake_seq storm"
+        );
+
+        // Release peer for Fence(1) and collect the frame.
+        peer_release.store(1, Ordering::Release);
+        peer_wake.store(1, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let done1 = loop {
+            if let Some(done) = coord.poll().unwrap() {
+                break done;
+            }
+            assert!(Instant::now() < deadline, "Fence(1) did not complete");
+            let _ = coord.park();
+        };
+        assert_eq!(done1.fence, Fence(1));
+
+        // 4. When peer completes BEFORE rank 0 calls poll(), pop_completed_front succeeds directly
+        //    and wake_seq must not be poked unnecessarily.
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        let reply_before = coord.ring.peer_reply_seq.0.load(Ordering::SeqCst);
+        peer_release.store(2, Ordering::Release);
+        peer_wake.store(2, Ordering::Release);
+        let peer_deadline = Instant::now() + Duration::from_secs(2);
+        while coord.ring.peer_reply_seq.0.load(Ordering::SeqCst) == reply_before {
+            assert!(
+                Instant::now() < peer_deadline,
+                "peer did not publish Reply::Complete for Fence(2)"
+            );
+            thread::sleep(Duration::from_micros(50));
+        }
+        let wake_before_f2 = coord.ring.wake_seq.0.load(Ordering::SeqCst);
+        local_release.store(2, Ordering::Release);
+        let done2 = coord
+            .poll()
+            .unwrap()
+            .expect("Fence(2) must complete immediately when peer already replied");
+        assert_eq!(done2.fence, Fence(2));
+        assert_eq!(
+            coord.ring.wake_seq.0.load(Ordering::SeqCst),
+            wake_before_f2,
+            "poll() must not poke wake_seq when front frame already completed across all ranks"
+        );
+
+        let shutdown = coord.close();
+        assert!(shutdown.drained, "expected clean drain: {shutdown:?}");
+    }
+
+    #[test]
+    fn spin_wait_u64_change_respects_budget_and_wakes_immediately_on_seqcst_store() {
+        let word = Arc::new(AtomicU64::new(7));
+
+        // Zero budget returns false immediately when unchanged.
+        assert!(!spin_wait_u64_change(&word, 7, 0));
+
+        // Already changed returns true immediately.
+        assert!(spin_wait_u64_change(&word, 6, 0));
+
+        // Bounded timeout returns false cleanly when unchanged.
+        let idle_start = Instant::now();
+        assert!(!spin_wait_u64_change(&word, 7, 25));
+        assert!(idle_start.elapsed() < Duration::from_millis(50));
+
+        // Concurrent SeqCst store wakes well before a long 20 ms budget.
+        let writer_word = Arc::clone(&word);
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_micros(300));
+            writer_word.fetch_add(1, Ordering::SeqCst);
+        });
+        let wake_start = Instant::now();
+        assert!(spin_wait_u64_change(&word, 7, 20_000));
+        let elapsed = wake_start.elapsed();
+        writer.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(15),
+            "spin_wait_u64_change stalled instead of waking immediately on SeqCst store: {elapsed:?}"
+        );
     }
 }
 
