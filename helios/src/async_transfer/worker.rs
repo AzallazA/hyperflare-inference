@@ -660,6 +660,7 @@ struct PendingDmaOp {
 struct PendingEventDma {
     event: Handle,
     wake_seq: Option<u64>,
+    wake_polled: bool,
     first: PendingDmaOp,
     extra: Vec<PendingDmaOp>,
 }
@@ -669,6 +670,7 @@ impl PendingEventDma {
         Self {
             event,
             wake_seq,
+            wake_polled: false,
             first: op,
             extra: Vec::new(),
         }
@@ -682,6 +684,7 @@ impl PendingEventDma {
         Self {
             event,
             wake_seq,
+            wake_polled: false,
             first: ops.next().expect("DMA batch must contain at least one op"),
             extra: ops.collect(),
         }
@@ -1739,8 +1742,9 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let use_write_value64 = args.use_write_value64;
 
     // Enqueue a release-ordered 64-bit write to the stream's host-coherent wake word strictly
-    // AFTER `cuEventRecord(ev, stream)`. Once the host observes `wake_word >= seq`, stream FIFO
-    // order guarantees `ev` is already signaled so the first `cuEventQuery` returns `0`.
+    // AFTER `cuEventRecord(ev, stream)` as a best-effort completion hint so the host skips
+    // per-iteration `cuEventQuery` polling while the copy is in flight. `cuEventQuery` remains the
+    // sole authoritative completion and error signal.
     let enqueue_stream_wake = |stream: Handle,
                                wake: Option<(&AtomicU64, u64)>,
                                next_seq: &mut u64|
@@ -2011,19 +2015,32 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         //    D2H (`d2h_stream`) so slow D2H demotions never head-of-line block H2D completions.
         //    When a host-coherent wake word is active, skip `cuEventQuery` while `wake_word < seq`
         //    except on the `DMA_DRIVER_HEALTH_POLL` fallback so sticky CUDA errors are still
-        //    observed without contending on the NVIDIA driver mutex.
+        //    observed without contending on the NVIDIA driver mutex. Once `wake_word >= seq`, the
+        //    first probe is immediate; if `cuEventQuery` still reports `CUDA_ERROR_NOT_READY`,
+        //    subsequent retries throttle to `min_untracked_event_poll_interval`.
         let mut harvested_h2d = false;
         loop {
+            let mut wake_reached = false;
             let status = {
                 let Some(front) = pending_dma_events.front() else {
                     break;
                 };
                 if let Some(seq) = front.wake_seq {
                     if let Some((wake_word, _)) = h2d_wake_word {
-                        if wake_word.load(Ordering::Acquire) < seq
-                            && last_h2d_driver_poll.elapsed() < DMA_DRIVER_HEALTH_POLL
-                        {
-                            break;
+                        if wake_word.load(Ordering::Acquire) < seq {
+                            if last_h2d_driver_poll.elapsed() < DMA_DRIVER_HEALTH_POLL {
+                                break;
+                            }
+                        } else {
+                            wake_reached = true;
+                            if front.wake_polled
+                                && !harvested_h2d
+                                && !min_untracked_event_poll_interval.is_zero()
+                                && last_h2d_driver_poll.elapsed()
+                                    < min_untracked_event_poll_interval
+                            {
+                                break;
+                            }
                         }
                     }
                 } else if !harvested_h2d
@@ -2037,6 +2054,9 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 status
             };
             if status == CUDA_ERROR_NOT_READY {
+                if wake_reached {
+                    pending_dma_events.front_mut().unwrap().wake_polled = true;
+                }
                 break;
             }
             harvested_h2d = true;
@@ -2084,16 +2104,27 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         }
         let mut harvested_d2h = false;
         loop {
+            let mut wake_reached = false;
             let status = {
                 let Some(front) = pending_d2h_events.front() else {
                     break;
                 };
                 if let Some(seq) = front.wake_seq {
                     if let Some((wake_word, _)) = d2h_wake_word {
-                        if wake_word.load(Ordering::Acquire) < seq
-                            && last_d2h_driver_poll.elapsed() < DMA_DRIVER_HEALTH_POLL
-                        {
-                            break;
+                        if wake_word.load(Ordering::Acquire) < seq {
+                            if last_d2h_driver_poll.elapsed() < DMA_DRIVER_HEALTH_POLL {
+                                break;
+                            }
+                        } else {
+                            wake_reached = true;
+                            if front.wake_polled
+                                && !harvested_d2h
+                                && !min_untracked_event_poll_interval.is_zero()
+                                && last_d2h_driver_poll.elapsed()
+                                    < min_untracked_event_poll_interval
+                            {
+                                break;
+                            }
                         }
                     }
                 } else if !harvested_d2h
@@ -2107,6 +2138,9 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 status
             };
             if status == CUDA_ERROR_NOT_READY {
+                if wake_reached {
+                    pending_d2h_events.front_mut().unwrap().wake_polled = true;
+                }
                 break;
             }
             harvested_d2h = true;
@@ -6172,6 +6206,238 @@ mod unit_tests {
             rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
             let exit = handle.join().unwrap();
             assert!(matches!(exit, WorkerExit::Drained(true, _)));
+        }
+
+        #[test]
+        fn wake_reached_not_ready_probes_immediately_then_throttles_retries() {
+            let rig = TestRig::new(8, 2);
+            rig.cuda_state.hold_events.store(true, Ordering::Release);
+            rig.cuda_state
+                .hold_wake_writes
+                .store(true, Ordering::Release);
+            let handle = rig.spawn_with_options(
+                Box::new(ScriptedIoBackend::new()),
+                2,
+                true,
+                fake_cuda_ops(),
+                Some(rig.wake_pointers()),
+                DMA_UNTRACKED_EVENT_POLL,
+            );
+
+            // 1. H2D: let a 250 us health poll fire while h2d_wake < seq (must NOT mark
+            //    wake_polled), then advance h2d_wake >= seq while cuEventQuery still reports
+            //    CUDA_ERROR_NOT_READY. The first probe must run immediately, subsequent retries
+            //    must throttle to DMA_UNTRACKED_EVENT_POLL, and releasing hold_events must harvest.
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 0,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 707,
+                _reserved: 0,
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rig
+                .cuda_state
+                .last_enqueued_h2d_wake_seq
+                .load(Ordering::Acquire)
+                < 1
+            {
+                assert!(Instant::now() < deadline, "H2D wake write was not enqueued");
+                std::hint::spin_loop();
+            }
+            // Wait for a 250 us health poll to fire so last_h2d_driver_poll is fresh (and confirm
+            // it did not set wake_polled while h2d_wake < seq).
+            let q_sync = rig.cuda_state.event_query_calls.load(Ordering::Acquire);
+            while rig.cuda_state.event_query_calls.load(Ordering::Acquire) == q_sync {
+                assert!(Instant::now() < deadline, "H2D health poll did not fire");
+                std::hint::spin_loop();
+            }
+            let q_before_wake = rig.cuda_state.event_query_calls.load(Ordering::Acquire);
+            let probe_start = Instant::now();
+            rig.wake_words.h2d.0.store(1, Ordering::Release);
+            while rig.cuda_state.event_query_calls.load(Ordering::Acquire) == q_before_wake {
+                assert!(
+                    Instant::now() < deadline,
+                    "first cuEventQuery after h2d_wake >= seq did not fire"
+                );
+                std::hint::spin_loop();
+            }
+            let first_probe_elapsed = probe_start.elapsed();
+            assert!(
+                first_probe_elapsed < Duration::from_millis(10),
+                "first probe after h2d_wake >= seq stalled: {first_probe_elapsed:?}"
+            );
+
+            // While cuEventQuery keeps returning CUDA_ERROR_NOT_READY after wake_word >= seq,
+            // retries must be throttled by DMA_UNTRACKED_EVENT_POLL (~400 calls in 10 ms).
+            let q_retry_before = rig.cuda_state.event_query_calls.load(Ordering::Acquire);
+            thread::sleep(Duration::from_millis(10));
+            let q_retries =
+                rig.cuda_state.event_query_calls.load(Ordering::Acquire) - q_retry_before;
+            assert!(
+                q_retries >= 5,
+                "post-wake NOT_READY fallback must keep retrying cuEventQuery, got {q_retries}"
+            );
+            assert!(
+                q_retries < 1_500,
+                "post-wake NOT_READY busy-spun cuEventQuery: {q_retries} calls in 10 ms"
+            );
+            assert_eq!(
+                rig.host_comp(0),
+                0,
+                "H2D completion must not publish while cuEventQuery still returns NOT_READY"
+            );
+
+            // Transition cuEventQuery to 0: event must harvest cleanly.
+            rig.cuda_state.hold_events.store(false, Ordering::Release);
+            let done_deadline = Instant::now() + Duration::from_secs(2);
+            while rig.host_comp(0) < 707 && Instant::now() < done_deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rig.host_comp(0), 707);
+            assert_eq!(rig.dev_comp(0), 707);
+
+            // 2. D2H: verify identical post-wake NOT_READY retry throttling and harvest on d2h_stream.
+            rig.cuda_state.hold_events.store(true, Ordering::Release);
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::DevToHost as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 1,
+                host_offset: 4096,
+                device_offset: 4096,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 808,
+                _reserved: 0,
+            });
+            let d2h_deadline = Instant::now() + Duration::from_secs(2);
+            while rig
+                .cuda_state
+                .last_enqueued_d2h_wake_seq
+                .load(Ordering::Acquire)
+                < 1
+            {
+                assert!(Instant::now() < d2h_deadline, "D2H wake write was not enqueued");
+                std::hint::spin_loop();
+            }
+            let q_d2h_before = rig.cuda_state.event_query_calls.load(Ordering::Acquire);
+            rig.wake_words.d2h.0.store(1, Ordering::Release);
+            while rig.cuda_state.event_query_calls.load(Ordering::Acquire) == q_d2h_before {
+                assert!(
+                    Instant::now() < d2h_deadline,
+                    "first cuEventQuery after d2h_wake >= seq did not fire"
+                );
+                std::hint::spin_loop();
+            }
+            let q_d2h_retry_before = rig.cuda_state.event_query_calls.load(Ordering::Acquire);
+            thread::sleep(Duration::from_millis(10));
+            let q_d2h_retries =
+                rig.cuda_state.event_query_calls.load(Ordering::Acquire) - q_d2h_retry_before;
+            assert!(
+                q_d2h_retries >= 5,
+                "D2H post-wake NOT_READY must keep retrying cuEventQuery, got {q_d2h_retries}"
+            );
+            assert!(
+                q_d2h_retries < 1_500,
+                "D2H post-wake NOT_READY busy-spun cuEventQuery: {q_d2h_retries} calls in 10 ms"
+            );
+            assert_eq!(rig.host_comp(1), 0);
+
+            rig.cuda_state.hold_events.store(false, Ordering::Release);
+            let d2h_done = Instant::now() + Duration::from_secs(2);
+            while rig.host_comp(1) < 808 && Instant::now() < d2h_done {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rig.host_comp(1), 808);
+            assert_eq!(rig.dev_comp(1), 808);
+
+            rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+
+            // 3. Deterministic state-machine check with a long (200 ms) retry throttle:
+            //    a 250 us health poll while wake_word < seq must NOT set wake_polled (so the
+            //    first post-wake probe fires immediately, << 200 ms), whereas the subsequent
+            //    post-wake NOT_READY must set wake_polled and suppress retries for the full window.
+            {
+                let rig = TestRig::new(8, 2);
+                rig.cuda_state.hold_events.store(true, Ordering::Release);
+                rig.cuda_state
+                    .hold_wake_writes
+                    .store(true, Ordering::Release);
+                let handle = rig.spawn_with_options(
+                    Box::new(ScriptedIoBackend::new()),
+                    2,
+                    true,
+                    fake_cuda_ops(),
+                    Some(rig.wake_pointers()),
+                    Duration::from_millis(200),
+                );
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 0,
+                    completion_slot: 0,
+                    host_offset: 0,
+                    device_offset: 0,
+                    nbytes: 4096,
+                    epoch: 1,
+                    signal_value: 909,
+                    _reserved: 0,
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while rig
+                    .cuda_state
+                    .last_enqueued_h2d_wake_seq
+                    .load(Ordering::Acquire)
+                    < 1
+                {
+                    assert!(Instant::now() < deadline);
+                    std::hint::spin_loop();
+                }
+                // Wait for a 250 us health poll while h2d_wake == 0 < 1.
+                let q_sync = rig.cuda_state.event_query_calls.load(Ordering::Acquire);
+                while rig.cuda_state.event_query_calls.load(Ordering::Acquire) == q_sync {
+                    assert!(Instant::now() < deadline);
+                    std::hint::spin_loop();
+                }
+                let q_before_wake = rig.cuda_state.event_query_calls.load(Ordering::Acquire);
+                let probe_start = Instant::now();
+                rig.wake_words.h2d.0.store(1, Ordering::Release);
+                while rig.cuda_state.event_query_calls.load(Ordering::Acquire) == q_before_wake {
+                    assert!(Instant::now() < deadline);
+                    std::hint::spin_loop();
+                }
+                let first_probe_elapsed = probe_start.elapsed();
+                assert!(
+                    first_probe_elapsed < Duration::from_millis(50),
+                    "health poll while wake_word < seq must not set wake_polled (first probe took {first_probe_elapsed:?})"
+                );
+                // Allow the post-wake probe to finish updating `wake_polled = true` even if a
+                // 250 us health poll coincided with `h2d.store(1)`, then confirm zero additional
+                // cuEventQuery calls occur across the next 15 ms (well inside the 200 ms throttle).
+                let settle = Instant::now();
+                while settle.elapsed() < Duration::from_micros(100) {
+                    std::hint::spin_loop();
+                }
+                let q_after_first = rig.cuda_state.event_query_calls.load(Ordering::Acquire);
+                thread::sleep(Duration::from_millis(15));
+                assert_eq!(
+                    rig.cuda_state.event_query_calls.load(Ordering::Acquire),
+                    q_after_first,
+                    "post-wake NOT_READY must set wake_polled and suppress tight retries"
+                );
+                rig.cuda_state.hold_events.store(false, Ordering::Release);
+                rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+                let exit = handle.join().unwrap();
+                assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            }
         }
     }
 }
