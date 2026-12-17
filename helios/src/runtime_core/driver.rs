@@ -175,6 +175,10 @@ pub const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0x0;
 pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x1;
 /// `CU_MEMHOSTREGISTER_DEVICEMAP`: map registered host memory into the device address space.
 pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x2;
+/// `CU_MEMHOSTALLOC_PORTABLE`: allocate pinned host memory usable across all CUDA contexts.
+pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
+/// `CU_MEMHOSTALLOC_DEVICEMAP`: map allocated pinned host memory into the device address space.
+pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x2;
 /// `CUDA_ERROR_INVALID_VALUE`: one or more parameters or resource split flags were rejected.
 pub const CUDA_ERROR_INVALID_VALUE: c_int = 1;
 /// `CUDA_ERROR_OUT_OF_MEMORY`: device or unified-memory allocation failed.
