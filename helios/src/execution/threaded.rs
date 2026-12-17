@@ -30,6 +30,19 @@ use std::{
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const HANDOFF_POLL: Duration = Duration::from_micros(500);
+/// Bounded coherent wait on `peer_reply_seq` when rank zero already collected its local
+/// completion for the oldest frame and is waiting only for peers to publish `Reply::Complete`.
+const PEER_REPLY_PARK_LIMIT_US: u64 = 50;
+/// Bounded wait interval for peer `rank_loop` monitoring `ring.wake_seq` while a pipelinable
+/// frame is in flight and no coherent GPU completion wake word is available.
+const RANK_OUTSTANDING_POLL_US: u64 = 25;
+/// Short bounded wait interval for peer `rank_loop` monitoring `ring.wake_seq` while a
+/// pipelinable frame is in flight and a coherent GPU wake word lets us check completion in
+/// ~1 ns without invoking `cuEventQuery` on every tick.
+const RANK_OUTSTANDING_WAKE_CHECK_US: u64 = 10;
+/// Periodic fallback interval for `executor.poll()` (`cuEventQuery` + collective health) while
+/// the coherent GPU wake word has not yet observed the oldest pending fence.
+const RANK_DRIVER_HEALTH_POLL: Duration = Duration::from_micros(250);
 const STACK_UPLOAD_CAPACITY: usize = 64;
 const MAX_RANKS: usize = 16;
 
@@ -283,6 +296,7 @@ struct DispatchRing {
     prewarm_graph: CacheAligned<AtomicUsize>,
     prewarm_ack: [CacheAligned<AtomicU64>; MAX_RANKS],
     wake_seq: CacheAligned<AtomicU64>,
+    peer_reply_seq: CacheAligned<AtomicU64>,
     idle_lock: Mutex<()>,
     idle_wake: Condvar,
 }
@@ -320,6 +334,7 @@ impl DispatchRing {
             prewarm_graph: CacheAligned(AtomicUsize::new(0)),
             prewarm_ack: std::array::from_fn(|_| CacheAligned(AtomicU64::new(0))),
             wake_seq: CacheAligned(AtomicU64::new(0)),
+            peer_reply_seq: CacheAligned(AtomicU64::new(0)),
             idle_lock: Mutex::new(()),
             idle_wake: Condvar::new(),
         }
@@ -475,8 +490,13 @@ impl DispatchRing {
         self.idle_wake.notify_all();
     }
 
+    fn notify_peer_reply(&self) {
+        self.peer_reply_seq.0.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn mark_peer_exited(&self) {
         self.peer_exited.0.store(true, Ordering::SeqCst);
+        self.peer_reply_seq.0.fetch_add(1, Ordering::SeqCst);
     }
 
     fn peer_exited(&self) -> bool {
@@ -487,12 +507,104 @@ impl DispatchRing {
         self.drain.0.load(Ordering::SeqCst)
     }
 
-    fn has_step(&self, next_epoch: u64) -> bool {
-        self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch
+    /// Wait up to `limit_us` microseconds for any peer to publish a completion reply or exit
+    /// (incrementing `peer_reply_seq` with `SeqCst`). Returns `true` if `peer_reply_seq`
+    /// advanced away from `observed`, `false` on timeout.
+    fn wait_peer_reply(&self, observed: u64, limit_us: u64) -> bool {
+        if self.peer_reply_seq.0.load(Ordering::SeqCst) != observed {
+            return true;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            super::transport::host_wait::wait_u64_change(
+                &self.peer_reply_seq.0,
+                observed,
+                limit_us,
+            )
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        {
+            if super::host_wait::wfxt_available() {
+                let ticks = super::host_wait::frequency().saturating_mul(limit_us) / 1_000_000;
+                let deadline = super::host_wait::ticks().saturating_add(ticks.max(1));
+                // SAFETY: `self.peer_reply_seq.0` is live, 8-byte aligned, coherent, and WFxT is checked.
+                unsafe {
+                    super::host_wait::wait_change_wfet_u64(
+                        self.peer_reply_seq.0.as_ptr() as *const u64,
+                        observed,
+                        deadline,
+                    );
+                }
+                return self.peer_reply_seq.0.load(Ordering::SeqCst) != observed;
+            }
+            let _ = limit_us;
+            false
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_os = "linux")
+        )))]
+        {
+            let _ = limit_us;
+            false
+        }
     }
 
-    fn has_prewarm(&self, next_prewarm_epoch: u64) -> bool {
-        self.prewarm_epoch.0.load(Ordering::Acquire) >= next_prewarm_epoch
+    /// Wait up to `limit_us` microseconds for any `DispatchRing` event while GPU frames are in
+    /// flight, capturing `wake_seq` with `SeqCst` BEFORE re-polling all wake sources so any
+    /// concurrent push (`prepare_step`, `request_prewarm`, `request_drain`, etc.) wakes
+    /// `MONITORX`/`MWAITX`, `UMONITOR`/`UMWAIT`, or `WFET` without missed wakeups.
+    fn wait_while_outstanding(
+        &self,
+        next_epoch: u64,
+        next_prewarm_epoch: u64,
+        next_migration: u64,
+        next_elastic: u64,
+        limit_us: u64,
+    ) -> bool {
+        let seen = self.wake_seq.0.load(Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self
+            .poll_loop_event_with_elastic(
+                next_epoch,
+                next_prewarm_epoch,
+                next_migration,
+                next_elastic,
+            )
+            .is_some()
+        {
+            return true;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            super::transport::host_wait::wait_u64_change(&self.wake_seq.0, seen, limit_us)
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        {
+            if super::host_wait::wfxt_available() {
+                let ticks = super::host_wait::frequency().saturating_mul(limit_us) / 1_000_000;
+                let deadline = super::host_wait::ticks().saturating_add(ticks.max(1));
+                // SAFETY: `self.wake_seq.0` is live, 8-byte aligned, coherent, and WFxT is checked.
+                unsafe {
+                    super::host_wait::wait_change_wfet_u64(
+                        self.wake_seq.0.as_ptr() as *const u64,
+                        seen,
+                        deadline,
+                    );
+                }
+                return self.wake_seq.0.load(Ordering::SeqCst) != seen;
+            }
+            thread::sleep(Duration::from_micros(limit_us));
+            self.wake_seq.0.load(Ordering::SeqCst) != seen
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_os = "linux")
+        )))]
+        {
+            thread::sleep(Duration::from_micros(limit_us));
+            self.wake_seq.0.load(Ordering::SeqCst) != seen
+        }
     }
 
     #[cfg(any(feature = "server", test))]
@@ -899,11 +1011,13 @@ where
     }
 }
 
-/// Drain every already-committed in-flight frame on a rank thread before closing its executor.
-fn drain_outstanding_frames<S, T>(
+/// Drain every already-committed in-flight frame on a rank thread before closing its executor,
+/// parking coherently between `poll` checks instead of busy-spinning `cuEventQuery`.
+fn drain_outstanding_frames_with_park<S, T>(
     state: &mut S,
     mut outstanding: impl FnMut(&S) -> usize,
     mut poll: impl FnMut(&mut S) -> Result<Option<T>>,
+    mut park: impl FnMut(&S) -> bool,
     started: &mut VecDeque<Instant>,
     timeout: Duration,
     mut on_complete: impl FnMut(T),
@@ -914,12 +1028,24 @@ fn drain_outstanding_frames<S, T>(
             on_complete(completion);
         } else if started.front().is_some_and(|time| time.elapsed() > timeout) {
             return Err(invalid("rank graph completion deadline expired during drain"));
-        } else {
-            std::hint::spin_loop();
-            thread::yield_now();
+        } else if !park(state) {
+            thread::sleep(Duration::from_micros(50));
         }
     }
     Ok(())
+}
+
+/// Drain every already-committed in-flight frame on a rank thread before closing its executor.
+#[cfg(test)]
+fn drain_outstanding_frames<S, T>(
+    state: &mut S,
+    outstanding: impl FnMut(&S) -> usize,
+    poll: impl FnMut(&mut S) -> Result<Option<T>>,
+    started: &mut VecDeque<Instant>,
+    timeout: Duration,
+    on_complete: impl FnMut(T),
+) -> Result<()> {
+    drain_outstanding_frames_with_park(state, outstanding, poll, |_| false, started, timeout, on_complete)
 }
 
 struct PeerExitGuard {
@@ -1004,6 +1130,12 @@ impl protocol::PendingFrame for InFlightFrame {
 trait ThreadedRankEngine {
     fn manifest(&self) -> &ExecutionManifest;
     fn outstanding(&self) -> usize;
+    fn park(&self) -> bool {
+        false
+    }
+    fn completion_wake_reached(&self) -> Option<bool> {
+        None
+    }
     fn can_submit(&self, grammar: bool) -> bool;
     fn can_submit_step(
         &self,
@@ -1103,6 +1235,12 @@ impl ThreadedRankEngine for GraphExecutor {
     }
     fn outstanding(&self) -> usize {
         GraphExecutor::outstanding(self)
+    }
+    fn park(&self) -> bool {
+        GraphExecutor::park(self)
+    }
+    fn completion_wake_reached(&self) -> Option<bool> {
+        GraphExecutor::completion_wake_reached(self)
     }
     fn can_submit(&self, grammar: bool) -> bool {
         GraphExecutor::can_submit(self, grammar)
@@ -1227,6 +1365,7 @@ struct ThreadedCoordinator<E: ThreadedRankEngine> {
     next_epoch: u64,
     #[cfg(any(feature = "server", test))]
     next_prewarm_epoch: u64,
+    observed_peer_reply_seq: u64,
     pending: VecDeque<InFlightFrame>,
     poison: Option<Error>,
     shutdown: Option<Shutdown>,
@@ -1276,6 +1415,7 @@ impl ThreadedExecutor {
             next_epoch: 1,
             #[cfg(any(feature = "server", test))]
             next_prewarm_epoch: 1,
+            observed_peer_reply_seq: 0,
             pending: VecDeque::with_capacity(2),
             poison: None,
             shutdown: None,
@@ -1423,6 +1563,10 @@ impl ThreadedExecutor {
     pub fn outstanding(&self) -> usize {
         self.0.outstanding()
     }
+    #[inline]
+    pub fn park(&self) -> bool {
+        self.0.park()
+    }
     #[cfg(test)]
     #[inline]
     pub fn can_submit(&self, grammar: bool) -> bool {
@@ -1546,6 +1690,28 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     }
     fn outstanding(&self) -> usize {
         self.pending.len()
+    }
+    /// Wait briefly for the oldest in-flight frame to complete on rank zero (or for peer ranks
+    /// to publish their completion reply once rank zero already finished the front frame).
+    fn park(&self) -> bool {
+        if self.poison.is_some() || self.shutdown.is_some() {
+            return false;
+        }
+        let Some(front) = self.pending.front() else {
+            return false;
+        };
+        if self.ring.peer_exited() {
+            return true;
+        }
+        if front.completions[0].is_some() {
+            // Rank zero already collected its local completion for the oldest in-flight frame;
+            // wait coherently for peer completion publication rather than parking on a second
+            // pipelined frame's GPU wake word.
+            return self
+                .ring
+                .wait_peer_reply(self.observed_peer_reply_seq, PEER_REPLY_PARK_LIMIT_US);
+        }
+        self.local.park()
     }
     #[cfg(test)]
     fn can_submit(&self, grammar: bool) -> bool {
@@ -2013,6 +2179,11 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
         }
+        // Snapshot `peer_reply_seq` with SeqCst BEFORE draining peer channels so any peer sending
+        // `Reply::Complete` followed by `notify_peer_reply()` (SeqCst) is either observed below or
+        // advances `peer_reply_seq` strictly after `reply_seq`, waking `park()` without missed wakes.
+        let reply_seq = self.ring.peer_reply_seq.0.load(Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
         for (index, peer) in self.peers.iter_mut().enumerate() {
             loop {
                 let reply = match peer.receiver.try_recv() {
@@ -2028,6 +2199,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 }
             }
         }
+        self.observed_peer_reply_seq = reply_seq;
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
             return Ok(None);
         };
@@ -2215,10 +2387,11 @@ fn drain_rank<E: ThreadedRankEngine>(
     timeout: Duration,
     send: &(impl Fn(Reply) -> Result<()> + ?Sized),
 ) -> Result<()> {
-    drain_outstanding_frames(
+    drain_outstanding_frames_with_park(
         executor,
         |exec| exec.outstanding(),
         |exec| exec.poll(),
+        |exec| exec.park(),
         started,
         timeout,
         |completion| {
@@ -2270,6 +2443,7 @@ fn run_peer_thread<E: ThreadedRankEngine>(
         Ok(()) => executor.close(),
         Err(error) => {
             let _ = replies.send(Err(error.clone()));
+            _exit_guard.ring.notify_peer_reply();
             executor.abandon(error)
         }
     }
@@ -2387,11 +2561,17 @@ fn rank_loop<E: ThreadedRankEngine>(
     timeout: Duration,
 ) -> Result<()> {
     let send = |reply| {
-        replies
+        let res = replies
             .send(Ok(reply))
-            .map_err(|_| invalid("rank coordinator disconnected"))
+            .map_err(|_| invalid("rank coordinator disconnected"));
+        if res.is_ok() {
+            ring.notify_peer_reply();
+        }
+        res
     };
     let mut started = VecDeque::with_capacity(2);
+    let mut in_flight_blocks = VecDeque::with_capacity(2);
+    let mut last_driver_poll = Instant::now();
     // Startup phase: run startup tuning graphs and FinishStartup over the control channel.
     if !run_startup_phase(
         executor,
@@ -2446,10 +2626,11 @@ fn rank_loop<E: ThreadedRankEngine>(
                 if let Err(error) = outcome {
                     let _ = replies.send(Err(error.clone()));
                     ring.mark_peer_exited();
-                    let _ = drain_outstanding_frames(
+                    let _ = drain_outstanding_frames_with_park(
                         executor,
                         |exec| exec.outstanding(),
                         |exec| exec.poll(),
+                        |exec| exec.park(),
                         &mut started,
                         timeout,
                         |completion| {
@@ -2490,10 +2671,11 @@ fn rank_loop<E: ThreadedRankEngine>(
                     // launching a stranded collective, then drain any prior in-flight frame.
                     let _ = replies.send(Err(error.clone()));
                     ring.mark_peer_exited();
-                    let _ = drain_outstanding_frames(
+                    let _ = drain_outstanding_frames_with_park(
                         executor,
                         |exec| exec.outstanding(),
                         |exec| exec.poll(),
+                        |exec| exec.park(),
                         &mut started,
                         timeout,
                         |completion| {
@@ -2522,8 +2704,14 @@ fn rank_loop<E: ThreadedRankEngine>(
                         if submitted != Some(fence) {
                             return Err(invalid("rank submission fence differs"));
                         }
+                        let was_idle = started.is_empty();
                         next_epoch += 1;
-                        started.push_back(Instant::now());
+                        let now = Instant::now();
+                        started.push_back(now);
+                        in_flight_blocks.push_back(blocks_following);
+                        if was_idle {
+                            last_driver_poll = now;
+                        }
                     }
                     DecisionEvent::Cancel => {
                         ring.mark_peer_cancelled(peer_index, next_epoch);
@@ -2574,18 +2762,70 @@ fn rank_loop<E: ThreadedRankEngine>(
             }
             None => {}
         }
-        if let Some(completion) = executor.poll()? {
-            started.pop_front();
-            send(Reply::Complete(completion))?;
+        let wake_reached = executor.completion_wake_reached();
+        if wake_reached != Some(false) || last_driver_poll.elapsed() >= RANK_DRIVER_HEALTH_POLL {
+            last_driver_poll = Instant::now();
+            if let Some(completion) = executor.poll()? {
+                started.pop_front();
+                in_flight_blocks.pop_front();
+                send(Reply::Complete(completion))?;
+            }
         }
         if started.front().is_some_and(|time| time.elapsed() > timeout) {
             return Err(invalid("rank graph completion deadline expired"));
         }
         if executor.outstanding() != 0
-            && !ring.has_step(next_epoch)
-            && !ring.has_prewarm(next_prewarm_epoch)
+            && ring
+                .poll_loop_event_with_elastic(
+                    next_epoch,
+                    next_prewarm_epoch,
+                    next_migration,
+                    next_elastic,
+                )
+                .is_none()
         {
-            thread::yield_now();
+            let wake_reached = executor.completion_wake_reached();
+            if wake_reached == Some(true) {
+                // GPU copy stream already wrote the mapped wake word; re-poll immediately so
+                // cuEventQuery harvests the completion without sleeping.
+                std::hint::spin_loop();
+                continue;
+            }
+            let can_pipeline_more =
+                executor.outstanding() < 2 && !in_flight_blocks.iter().any(|&blocks| blocks);
+            if !can_pipeline_more {
+                // Pipeline is full (depth 2) or the in-flight frame blocks following steps, so
+                // rank zero cannot submit another Step until a frame completes. Park directly on
+                // the rank-local GPU completion wake word when available; otherwise fall back to
+                // bounded waiting on `ring.wake_seq`.
+                if executor.park() || wake_reached.is_some() {
+                    continue;
+                }
+                ring.wait_while_outstanding(
+                    next_epoch,
+                    next_prewarm_epoch,
+                    next_migration,
+                    next_elastic,
+                    RANK_OUTSTANDING_POLL_US,
+                );
+            } else {
+                // One pipelinable frame is in flight: rank zero may publish a second pipelined
+                // Step (or Prewarm/Drain) on `ring` at any microsecond. Monitor `ring.wake_seq`
+                // with SeqCst ordering so ring pushes wake in < 1 us while avoiding a tight
+                // `cuEventQuery` mutex storm.
+                let wait_us = if wake_reached.is_some() {
+                    RANK_OUTSTANDING_WAKE_CHECK_US
+                } else {
+                    RANK_OUTSTANDING_POLL_US
+                };
+                ring.wait_while_outstanding(
+                    next_epoch,
+                    next_prewarm_epoch,
+                    next_migration,
+                    next_elastic,
+                    wait_us,
+                );
+            }
         }
     }
 }
@@ -5487,6 +5727,613 @@ mod tests {
         );
         assert!(expired.is_none());
         assert!(timeout_yields > 0, "expected yields before timeout");
+    }
+
+    struct StubRankEngine {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        in_flight: VecDeque<(Fence, usize, bool)>,
+        release_up_to: Arc<AtomicU64>,
+        wake_word: Option<Arc<std::sync::atomic::AtomicU32>>,
+        poll_calls: Arc<AtomicUsize>,
+        park_calls: Arc<AtomicUsize>,
+        park_return: Arc<AtomicBool>,
+        closed: bool,
+    }
+
+    impl StubRankEngine {
+        fn new(
+            manifest: ExecutionManifest,
+            release_up_to: Arc<AtomicU64>,
+            wake_word: Option<Arc<std::sync::atomic::AtomicU32>>,
+        ) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicBool>) {
+            let poll_calls = Arc::new(AtomicUsize::new(0));
+            let park_calls = Arc::new(AtomicUsize::new(0));
+            let park_return = Arc::new(AtomicBool::new(false));
+            let engine = Self {
+                manifest,
+                next_fence: 1,
+                in_flight: VecDeque::new(),
+                release_up_to,
+                wake_word,
+                poll_calls: Arc::clone(&poll_calls),
+                park_calls: Arc::clone(&park_calls),
+                park_return: Arc::clone(&park_return),
+                closed: false,
+            };
+            (engine, poll_calls, park_calls, park_return)
+        }
+
+        fn stub_completion(fence: Fence, graph_index: usize) -> FrameCompletion {
+            let mut timing = crate::execution::ExecutionTiming::default();
+            timing.gpu_ns[0] = Some(100);
+            FrameCompletion {
+                fence,
+                graph_index,
+                timing,
+                records: [crate::execution::CompletionRecord {
+                    generation: 1,
+                    submission_sequence: 1,
+                    consumed_tokens: 1,
+                    generated_tokens: 1,
+                    token_id: 42,
+                    status: 1,
+                    error_code: 0,
+                    reserved: 0,
+                    vector: None,
+                }]
+                .into(),
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                outputs: Vec::new(),
+            }
+        }
+    }
+
+    impl ThreadedRankEngine for StubRankEngine {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+
+        fn outstanding(&self) -> usize {
+            self.in_flight.len()
+        }
+
+        fn park(&self) -> bool {
+            self.park_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(wake) = &self.wake_word {
+                let Some(&(fence, _, _)) = self.in_flight.front() else {
+                    return false;
+                };
+                let seen = wake.load(Ordering::Acquire);
+                if (seen.wrapping_sub(fence.0 as u32) as i32) >= 0 {
+                    return true;
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    return super::super::transport::host_wait::wait_u32_atomic_change(
+                        wake, seen, 250,
+                    );
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    thread::sleep(Duration::from_micros(250));
+                    return (wake.load(Ordering::Acquire).wrapping_sub(fence.0 as u32) as i32) >= 0;
+                }
+            }
+            self.park_return.load(Ordering::Acquire)
+        }
+
+        fn completion_wake_reached(&self) -> Option<bool> {
+            let wake = self.wake_word.as_ref()?;
+            let &(fence, _, _) = self.in_flight.front()?;
+            let seen = wake.load(Ordering::Acquire);
+            Some((seen.wrapping_sub(fence.0 as u32) as i32) >= 0)
+        }
+
+        fn can_submit(&self, grammar: bool) -> bool {
+            !self.closed
+                && self.in_flight.len() < 2
+                && (!grammar || self.in_flight.is_empty())
+                && !self.in_flight.iter().any(|&(_, _, blocks)| blocks)
+        }
+
+        fn next_fence(&self) -> Result<Fence> {
+            if self.closed {
+                return Err(invalid("stub rank engine is closed"));
+            }
+            Ok(Fence(self.next_fence))
+        }
+
+        fn validate_submission(
+            &mut self,
+            _graph: usize,
+            _uploads: &[Upload<'_>],
+            grammar: bool,
+        ) -> Result<Option<Fence>> {
+            let fence = self.next_fence()?;
+            if !self.can_submit(grammar) {
+                return Ok(None);
+            }
+            Ok(Some(fence))
+        }
+
+        fn validate_submission_step(
+            &mut self,
+            _graph: usize,
+            _uploads: &[Upload<'_>],
+            requires_empty_queue: bool,
+            blocks_following: bool,
+        ) -> Result<Option<Fence>> {
+            let fence = self.next_fence()?;
+            if !self.can_submit(requires_empty_queue || blocks_following) {
+                return Ok(None);
+            }
+            Ok(Some(fence))
+        }
+
+        fn submit(
+            &mut self,
+            graph: usize,
+            uploads: &[Upload<'_>],
+            grammar: bool,
+        ) -> Result<Option<Fence>> {
+            self.submit_step(graph, uploads, grammar, grammar)
+        }
+
+        fn submit_step(
+            &mut self,
+            graph: usize,
+            _uploads: &[Upload<'_>],
+            _requires_empty_queue: bool,
+            blocks_following: bool,
+        ) -> Result<Option<Fence>> {
+            let fence = self.next_fence()?;
+            self.next_fence += 1;
+            self.in_flight.push_back((fence, graph, blocks_following));
+            Ok(Some(fence))
+        }
+
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            self.poll_calls.fetch_add(1, Ordering::AcqRel);
+            let Some(&(fence, graph, _)) = self.in_flight.front() else {
+                return Ok(None);
+            };
+            if fence.0 > self.release_up_to.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            self.in_flight.pop_front();
+            Ok(Some(Self::stub_completion(fence, graph)))
+        }
+
+        fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
+            Ok(())
+        }
+
+        fn finish_startup(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn close(&mut self) -> Shutdown {
+            self.closed = true;
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+
+        fn abandon(&mut self, error: Error) -> Shutdown {
+            self.closed = true;
+            Shutdown {
+                drained: false,
+                error: Some(error),
+            }
+        }
+    }
+
+    fn stub_decode_manifest() -> ExecutionManifest {
+        let mut manifest = super::super::tests::manifest();
+        manifest.graphs[0].name = "decode_b4_t1".to_string();
+        manifest.graphs[0].kind = crate::execution::GraphKind::Decode;
+        manifest
+    }
+
+    fn spawn_stub_coordinator(
+        local: StubRankEngine,
+        peer_engines: Vec<StubRankEngine>,
+        timeout: Duration,
+    ) -> ThreadedCoordinator<StubRankEngine> {
+        let ring = Arc::new(DispatchRing::new(
+            local.manifest.input_frame_bytes.max(64),
+            16,
+        ));
+        let watchdog_state = Arc::new(WatchdogState::new());
+        let mut peers = Vec::with_capacity(peer_engines.len());
+        for (index, engine) in peer_engines.into_iter().enumerate() {
+            let (sender, commands) = mpsc::channel();
+            let (replies, receiver) = mpsc::channel();
+            let peer_ring = Arc::clone(&ring);
+            let peer_watchdog = Arc::clone(&watchdog_state);
+            let handle = thread::spawn(move || {
+                run_peer_thread(
+                    index,
+                    || Ok(engine),
+                    commands,
+                    replies,
+                    peer_ring,
+                    peer_watchdog,
+                    timeout,
+                )
+            });
+            assert!(matches!(
+                receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Ok(Reply::Initialized)
+            ));
+            peers.push(Peer {
+                sender,
+                receiver,
+                thread: Some(handle),
+            });
+        }
+        finish_startup_handshake(&peers, || Ok(())).unwrap();
+        ThreadedCoordinator {
+            local,
+            peers,
+            ring,
+            watchdog_state,
+            watchdog: None,
+            started: true,
+            next_epoch: 1,
+            next_prewarm_epoch: 1,
+            observed_peer_reply_seq: 0,
+            pending: VecDeque::with_capacity(2),
+            poison: None,
+            shutdown: None,
+            timeout,
+        }
+    }
+
+    #[test]
+    fn threaded_coordinator_park_delegates_local_and_wakes_on_peer_reply_and_exit() {
+        let manifest = stub_decode_manifest();
+        let local_release = Arc::new(AtomicU64::new(0));
+        let peer_release = Arc::new(AtomicU64::new(0));
+        let (local, _local_polls, local_parks, local_park_return) =
+            StubRankEngine::new(manifest.clone(), Arc::clone(&local_release), None);
+        let (peer, _peer_polls, _peer_parks, _peer_park_return) =
+            StubRankEngine::new(manifest, Arc::clone(&peer_release), None);
+        let mut coord = spawn_stub_coordinator(local, vec![peer], Duration::from_secs(5));
+
+        // 1. Idle coordinator must not park.
+        assert!(!coord.park());
+        assert_eq!(local_parks.load(Ordering::Acquire), 0);
+
+        // 2. While rank 0 has not completed the oldest frame locally, park() delegates to local.park().
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        local_park_return.store(false, Ordering::Release);
+        assert!(!coord.park());
+        assert_eq!(local_parks.load(Ordering::Acquire), 1);
+        local_park_return.store(true, Ordering::Release);
+        assert!(coord.park());
+        assert_eq!(local_parks.load(Ordering::Acquire), 2);
+
+        // 3. Submit a pipelined second frame (depth 2), then complete Fence(1) ONLY on rank 0.
+        //    park() must wait coherently on peer_reply_seq instead of calling local.park()
+        //    (which would wrongly park on Fence(2)'s GPU wake word).
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        local_release.store(1, Ordering::Release);
+        assert!(coord.poll().unwrap().is_none());
+        assert!(coord.pending[0].completions[0].is_some());
+        assert!(coord.pending[0].completions[1].is_none());
+
+        let parks_before_peer_wait = local_parks.load(Ordering::Acquire);
+        let release_for_thread = Arc::clone(&peer_release);
+        let completer = thread::spawn(move || {
+            thread::sleep(Duration::from_micros(300));
+            release_for_thread.store(1, Ordering::Release);
+        });
+        let started = Instant::now();
+        let mut woke = false;
+        while !woke {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "coordinator park() did not wake when peer published Reply::Complete"
+            );
+            woke = coord.park();
+        }
+        completer.join().unwrap();
+        assert_eq!(
+            local_parks.load(Ordering::Acquire),
+            parks_before_peer_wait,
+            "park() must not delegate to local.park() once rank 0 already completed front frame"
+        );
+        let completed1 = coord
+            .poll()
+            .unwrap()
+            .expect("Fence(1) must be ready immediately after peer_reply_seq wake");
+        assert_eq!(completed1.fence, Fence(1));
+
+        // 4. Peer exit wakes park() immediately without delegating to local.park().
+        let parks_before_exit = local_parks.load(Ordering::Acquire);
+        coord.ring.mark_peer_exited();
+        assert!(coord.park());
+        assert_eq!(local_parks.load(Ordering::Acquire), parks_before_exit);
+
+        // 5. Release Fence(2) so shutdown drains cleanly; closed coordinator park() returns false.
+        local_release.store(2, Ordering::Release);
+        peer_release.store(2, Ordering::Release);
+        let shutdown = coord.close();
+        assert!(shutdown.drained, "expected clean drain: {shutdown:?}");
+        assert!(!coord.park());
+    }
+
+    #[test]
+    fn rank_loop_avoids_busy_spin_poll_storm_and_wakes_immediately_on_pipelined_step_and_drain() {
+        let manifest = stub_decode_manifest();
+
+        // Scenario A: No coherent GPU wake word (`completion_wake_reached() == None`).
+        // With 1 pipelinable frame in flight, rank_loop must NOT busy-spin poll() at 1000+/ms,
+        // and must still wake immediately when a pipelined step arrives on `ring`.
+        {
+            let local_release = Arc::new(AtomicU64::new(0));
+            let peer_release = Arc::new(AtomicU64::new(0));
+            let (local, _, _, _) =
+                StubRankEngine::new(manifest.clone(), Arc::clone(&local_release), None);
+            let (peer, peer_polls, _, _) =
+                StubRankEngine::new(manifest.clone(), Arc::clone(&peer_release), None);
+            let mut coord = spawn_stub_coordinator(local, vec![peer], Duration::from_secs(5));
+
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            let polls_before = peer_polls.load(Ordering::Acquire);
+            thread::sleep(Duration::from_millis(15));
+            let polls_during_15ms = peer_polls.load(Ordering::Acquire) - polls_before;
+            // Old thread::yield_now() busy-spin hammered poll() ~15,000+ times in 15 ms.
+            // Bounded 25 us wait keeps poll() around ~600 calls in 15 ms (well under 3,000 even
+            // with spurious hardware wakeups or scheduler jitter).
+            assert!(
+                polls_during_15ms < 3_000,
+                "rank_loop busy-spun poll() without wake word: {polls_during_15ms} calls in 15 ms"
+            );
+
+            // Pipelined step 2 must wake the peer immediately while frame 1 is still in flight.
+            let submit_start = Instant::now();
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+            let submit_elapsed = submit_start.elapsed();
+            assert!(
+                submit_elapsed < Duration::from_millis(50),
+                "pipelined step submission stalled: {submit_elapsed:?}"
+            );
+            assert_eq!(coord.outstanding(), 2);
+
+            local_release.store(2, Ordering::Release);
+            peer_release.store(2, Ordering::Release);
+            let shutdown = coord.close();
+            assert!(shutdown.drained, "expected clean drain: {shutdown:?}");
+        }
+
+        // Scenario B: With a coherent GPU wake word (`completion_wake_reached() == Some(...)`):
+        // - Depth-2 full pipeline parks directly via `executor.park()` and barely touches `poll()`.
+        // - Depth-1 unpipelined (`C=1`) monitors `ring.wake_seq` every 10 us while gating
+        //   `poll()` to the 250 us health interval, AND wakes immediately on Drain.
+        {
+            let local_release = Arc::new(AtomicU64::new(0));
+            let peer_release = Arc::new(AtomicU64::new(0));
+            let peer_wake = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let (local, _, _, _) =
+                StubRankEngine::new(manifest.clone(), Arc::clone(&local_release), None);
+            let (peer, peer_polls, peer_parks, _) = StubRankEngine::new(
+                manifest.clone(),
+                Arc::clone(&peer_release),
+                Some(Arc::clone(&peer_wake)),
+            );
+            let mut coord = spawn_stub_coordinator(local, vec![peer], Duration::from_secs(5));
+
+            // Submit 2 pipelined frames (depth 2).
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+
+            let polls_d2_start = peer_polls.load(Ordering::Acquire);
+            let parks_d2_start = peer_parks.load(Ordering::Acquire);
+            thread::sleep(Duration::from_millis(10));
+            let polls_d2 = peer_polls.load(Ordering::Acquire) - polls_d2_start;
+            let parks_d2 = peer_parks.load(Ordering::Acquire) - parks_d2_start;
+            assert!(
+                parks_d2 > 0,
+                "depth-2 full pipeline must park via executor.park() on peer GPU wake word"
+            );
+            assert!(
+                polls_d2 < 200,
+                "depth-2 rank_loop polled driver too aggressively: {polls_d2} calls in 10 ms"
+            );
+
+            // Flip simulated GPU wake word + release Fence(1) -> must complete promptly.
+            local_release.store(1, Ordering::Release);
+            peer_release.store(1, Ordering::Release);
+            peer_wake.store(1, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let completed1 = loop {
+                if let Some(done) = coord.poll().unwrap() {
+                    break done;
+                }
+                assert!(Instant::now() < deadline, "Fence(1) did not complete");
+                let _ = coord.park();
+            };
+            assert_eq!(completed1.fence, Fence(1));
+            assert_eq!(coord.outstanding(), 1);
+
+            // Now depth-1 (`C=1` regime: 1 pipelinable frame in flight, wake word not yet reached).
+            // poll() must stay gated to ~250 us health interval (~40 calls in 10 ms).
+            let polls_d1_start = peer_polls.load(Ordering::Acquire);
+            thread::sleep(Duration::from_millis(10));
+            let polls_d1 = peer_polls.load(Ordering::Acquire) - polls_d1_start;
+            assert!(
+                polls_d1 < 200,
+                "depth-1 rank_loop polled driver too aggressively: {polls_d1} calls in 10 ms"
+            );
+
+            // Complete Fence(2) and close cleanly.
+            local_release.store(2, Ordering::Release);
+            peer_release.store(2, Ordering::Release);
+            peer_wake.store(2, Ordering::Release);
+            let shutdown = coord.close();
+            assert!(shutdown.drained, "expected clean drain: {shutdown:?}");
+        }
+
+        // Scenario C: Mid-flight Drain arriving on `ring` while a frame is still running on a
+        // peer thread must wake `rank_loop` immediately from `wait_while_outstanding`, enter
+        // `drain_rank` -> `drain_outstanding_frames_with_park`, park without busy-spinning,
+        // and emit `Reply::Complete` followed by `Reply::Drained`.
+        {
+            let ring = Arc::new(DispatchRing::new(256, 8));
+            let watchdog = Arc::new(WatchdogState::new());
+            let peer_release = Arc::new(AtomicU64::new(0));
+            let peer_wake = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let (peer, peer_polls, peer_parks, _) = StubRankEngine::new(
+                manifest.clone(),
+                Arc::clone(&peer_release),
+                Some(Arc::clone(&peer_wake)),
+            );
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let (rep_tx, rep_rx) = mpsc::channel();
+            let peer_ring = Arc::clone(&ring);
+            let peer_wd = Arc::clone(&watchdog);
+            let handle = thread::spawn(move || {
+                run_peer_thread(
+                    0,
+                    || Ok(peer),
+                    cmd_rx,
+                    rep_tx,
+                    peer_ring,
+                    peer_wd,
+                    Duration::from_secs(5),
+                )
+            });
+            assert!(matches!(
+                rep_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Ok(Reply::Initialized)
+            ));
+            cmd_tx.send(Command::FinishStartup).unwrap();
+            assert!(matches!(
+                rep_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Ok(Reply::Started(Ok(())))
+            ));
+
+            let mut next_epoch = 1u64;
+            let submitted = unsafe {
+                coordinate_step_with_barrier(
+                    &ring,
+                    1,
+                    &mut next_epoch,
+                    Fence(1),
+                    0,
+                    false,
+                    false,
+                    &[],
+                    Duration::from_secs(2),
+                    || invalid("unexpected peer exit"),
+                    &mut (),
+                    |_| Ok(Some(Fence(1))),
+                    |_| Ok(Some(Fence(1))),
+                )
+                .unwrap()
+            };
+            assert_eq!(submitted, Some(Fence(1)));
+
+            let parks_before_drain = peer_parks.load(Ordering::Acquire);
+            let polls_before_drain = peer_polls.load(Ordering::Acquire);
+            ring.request_drain();
+            thread::sleep(Duration::from_millis(5));
+            let parks_during_drain = peer_parks.load(Ordering::Acquire) - parks_before_drain;
+            let polls_during_drain = peer_polls.load(Ordering::Acquire) - polls_before_drain;
+            assert!(
+                parks_during_drain > 0,
+                "mid-flight drain must wake rank_loop and park via drain_outstanding_frames_with_park"
+            );
+            assert!(
+                polls_during_drain < 200,
+                "mid-flight drain busy-spun poll(): {polls_during_drain} calls in 5 ms"
+            );
+
+            peer_release.store(1, Ordering::Release);
+            peer_wake.store(1, Ordering::Release);
+            match rep_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap() {
+                Reply::Complete(done) => assert_eq!(done.fence, Fence(1)),
+                _ => panic!("expected Reply::Complete(Fence(1)), got unexpected reply"),
+            }
+            assert!(matches!(
+                rep_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Ok(Reply::Drained)
+            ));
+            let shutdown = handle.join().unwrap();
+            assert!(shutdown.drained, "expected clean peer drain: {shutdown:?}");
+        }
+    }
+
+    #[test]
+    fn dispatch_ring_wait_while_outstanding_seqcst_wakes_on_step_prewarm_and_drain() {
+        let ring = Arc::new(DispatchRing::new(128, 4));
+
+        // 1. Idle timeout returns false cleanly within bound.
+        let idle_start = Instant::now();
+        assert!(!ring.wait_while_outstanding(1, 1, 1, 1, 25));
+        assert!(idle_start.elapsed() < Duration::from_millis(50));
+
+        // 2. Concurrent prepare_step wakes wait_while_outstanding promptly (long 20 ms budget).
+        let producer_ring = Arc::clone(&ring);
+        let producer = thread::spawn(move || {
+            thread::sleep(Duration::from_micros(300));
+            unsafe { producer_ring.prepare(1, Fence(1), 0, false, &[]) };
+        });
+        let wait_start = Instant::now();
+        let mut woke = false;
+        while !woke {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(1),
+                "wait_while_outstanding missed prepare_step"
+            );
+            woke = ring.wait_while_outstanding(1, 1, 1, 1, 20_000);
+        }
+        producer.join().unwrap();
+        assert!(wait_start.elapsed() < Duration::from_millis(100));
+
+        // 3. Pre-published event returns true immediately without waiting.
+        let immediate_start = Instant::now();
+        assert!(ring.wait_while_outstanding(1, 1, 1, 1, 20_000));
+        assert!(immediate_start.elapsed() < Duration::from_millis(5));
+
+        // 4. Concurrent prewarm wakes wait_while_outstanding promptly.
+        let producer_ring = Arc::clone(&ring);
+        let producer = thread::spawn(move || {
+            thread::sleep(Duration::from_micros(300));
+            producer_ring.request_prewarm(1, 0);
+        });
+        let wait_start = Instant::now();
+        while !ring.wait_while_outstanding(2, 1, 1, 1, 20_000) {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(1),
+                "wait_while_outstanding missed request_prewarm"
+            );
+        }
+        producer.join().unwrap();
+        assert!(wait_start.elapsed() < Duration::from_millis(100));
+
+        // 5. Concurrent drain wakes wait_while_outstanding promptly.
+        let producer_ring = Arc::clone(&ring);
+        let producer = thread::spawn(move || {
+            thread::sleep(Duration::from_micros(300));
+            producer_ring.request_drain();
+        });
+        let wait_start = Instant::now();
+        while !ring.wait_while_outstanding(2, 2, 1, 1, 20_000) {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(1),
+                "wait_while_outstanding missed request_drain"
+            );
+        }
+        producer.join().unwrap();
+        assert!(wait_start.elapsed() < Duration::from_millis(100));
     }
 }
 

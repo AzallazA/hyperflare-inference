@@ -1728,6 +1728,35 @@ impl GraphExecutor {
         }
     }
 
+    /// Coherent host-side hint for whether the copy stream's mapped wake word has already
+    /// observed the oldest pending frame's fence.
+    ///
+    /// Returns `Some(true)` once the mapped wake word reaches `oldest_pending.fence`, `Some(false)`
+    /// while the GPU has not yet written that fence, and `None` when no frame is pending or no
+    /// mapped wake word is configured (`ParkMode::Spin` / non-wake `Predictive`).
+    ///
+    /// [`GraphExecutor::poll`] (`cuEventQuery`) remains the authoritative completion and error
+    /// signal; this hint lets multi-rank worker loops skip per-tick `cuEventQuery` mutex calls
+    /// while monitoring `DispatchRing` for pipelined submissions.
+    pub(super) fn completion_wake_reached(&self) -> Option<bool> {
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "linux")))]
+        {
+            let resources = self.resources.as_ref()?;
+            let wake = resources.park_mode.wake()?;
+            let pending = Self::oldest_pending(resources)?;
+            let word = wake.word.address() as *const u32;
+            // SAFETY: The mapped word is live, aligned and written only by the copy stream.
+            let seen = unsafe { std::sync::atomic::AtomicU32::from_ptr(word as *mut u32) }
+                .load(std::sync::atomic::Ordering::Acquire);
+            Some((seen.wrapping_sub(pending.fence.0 as u32) as i32) >= 0)
+        }
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "linux"))))]
+        {
+            let _ = &self.resources;
+            None
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_arch = "x86_64"))]
     fn oldest_pending(resources: &Resources) -> Option<&Pending> {
         resources
