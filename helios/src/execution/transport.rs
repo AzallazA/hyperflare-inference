@@ -34,6 +34,28 @@ struct CompletionWake {
     device: usize,
 }
 
+#[cfg_attr(not(all(target_arch = "aarch64", target_os = "linux")), allow(dead_code))]
+impl CompletionWake {
+    fn word_ptr(&self) -> *const u32 {
+        self.word.address() as *const u32
+    }
+
+    fn load(&self) -> u32 {
+        let word = self.word_ptr();
+        // SAFETY: The mapped word is live, aligned and written only by the copy stream.
+        unsafe { std::sync::atomic::AtomicU32::from_ptr(word as *mut u32) }
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn is_reached(seen: u32, fence: Fence) -> bool {
+        (seen.wrapping_sub(fence.0 as u32) as i32) >= 0
+    }
+
+    fn reached(&self, fence: Fence) -> bool {
+        Self::is_reached(self.load(), fence)
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use super::host_wait;
 
@@ -1310,17 +1332,14 @@ impl GraphExecutor {
                 ParkMode::Spin => false,
                 #[cfg(target_arch = "aarch64")]
                 ParkMode::Wfet(wake) => {
-                    let word = wake.word.address() as *const u32;
-                    // SAFETY: The mapped word is live, aligned and written only by the copy stream.
-                    let seen = unsafe { std::sync::atomic::AtomicU32::from_ptr(word as *mut u32) }
-                        .load(std::sync::atomic::Ordering::Acquire);
-                    if (seen.wrapping_sub(pending.fence.0 as u32) as i32) >= 0 {
+                    let seen = wake.load();
+                    if CompletionWake::is_reached(seen, pending.fence) {
                         return false;
                     }
                     let deadline = host_wait::ticks()
                         + host_wait::frequency() * WFET_PARK_LIMIT_US / 1_000_000;
                     // SAFETY: `Wfet` is constructed only when HWCAP2_WFXT is available.
-                    unsafe { host_wait::wait_change_wfet(word, seen, deadline) };
+                    unsafe { host_wait::wait_change_wfet(wake.word_ptr(), seen, deadline) };
                     true
                 }
                 ParkMode::Predictive {
@@ -1337,17 +1356,12 @@ impl GraphExecutor {
                         ParkAction::Land => {
                             #[cfg(target_arch = "aarch64")]
                             if let Some(wake) = wfe_wake.as_ref() {
-                                let word = wake.word.address() as *const u32;
-                                // SAFETY: The mapped word is live, aligned and written only by the copy stream.
-                                let seen = unsafe {
-                                    std::sync::atomic::AtomicU32::from_ptr(word as *mut u32)
-                                }
-                                .load(std::sync::atomic::Ordering::Acquire);
-                                if (seen.wrapping_sub(pending.fence.0 as u32) as i32) >= 0 {
+                                let seen = wake.load();
+                                if CompletionWake::is_reached(seen, pending.fence) {
                                     return false;
                                 }
                                 // SAFETY: `wfe_wake` is constructed only when HWCAP_EVTSTRM is available.
-                                unsafe { host_wait::wait_change_wfe(word, seen) };
+                                unsafe { host_wait::wait_change_wfe(wake.word_ptr(), seen) };
                                 return true;
                             }
                             false
@@ -1360,6 +1374,31 @@ impl GraphExecutor {
         {
             let _ = &self.resources;
             false
+        }
+    }
+
+    /// Coherent host-side hint for whether the copy stream's mapped wake word has already
+    /// observed the oldest pending frame's fence.
+    ///
+    /// Returns `Some(true)` once the mapped wake word reaches `oldest_pending.fence`, `Some(false)`
+    /// while the GPU has not yet written that fence, and `None` when no frame is pending or no
+    /// mapped wake word is configured (`ParkMode::Spin` / non-wake `Predictive`).
+    ///
+    /// [`GraphExecutor::poll`] (`cuEventQuery`) remains the authoritative completion and error
+    /// signal; this hint lets multi-rank worker loops skip per-tick `cuEventQuery` mutex calls
+    /// while monitoring `DispatchRing` for pipelined submissions.
+    pub(super) fn completion_wake_reached(&self) -> Option<bool> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        {
+            let resources = self.resources.as_ref()?;
+            let wake = resources.park_mode.wake()?;
+            let pending = Self::oldest_pending(resources)?;
+            Some(wake.reached(pending.fence))
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        {
+            let _ = &self.resources;
+            None
         }
     }
 
@@ -2908,6 +2947,16 @@ mod input_copy_tests {
             cursor += n;
         }
         assert_eq!(cursor, big);
+    }
+
+    #[test]
+    fn completion_wake_wrap_safe_comparison_handles_boundary() {
+        assert!(!CompletionWake::is_reached(0, Fence(1)));
+        assert!(CompletionWake::is_reached(1, Fence(1)));
+        assert!(CompletionWake::is_reached(2, Fence(1)));
+        assert!(!CompletionWake::is_reached(u32::MAX, Fence((u32::MAX as u64) + 1)));
+        assert!(CompletionWake::is_reached(0, Fence((u32::MAX as u64) + 1)));
+        assert!(CompletionWake::is_reached(1, Fence((u32::MAX as u64) + 1)));
     }
 }
 

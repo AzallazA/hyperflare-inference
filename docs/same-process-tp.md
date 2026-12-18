@@ -70,7 +70,7 @@ ranks joined between stages, with common runtime-sized row/page capacity across 
   ranks map and grant cache. CUDA free bytes do not describe every driver resource limit.
 
 Serving steps coordinate via the lock-free two-slot parity ping-pong ring `DispatchRing`
-([`helios/src/execution/threaded.rs:198-235`](../helios/src/execution/threaded.rs)) with zero
+([`helios/src/execution/threaded.rs`](../helios/src/execution/threaded.rs)) with zero
 per-step heap allocations. Rank zero publishes `Commit` before `local.submit()` so ranks
 enter collectives concurrently; pre-commit backpressure publishes `Cancel` (unpoisoned),
 while peer, pre-commit local, or post-commit errors publish `Drain`. Peers inspect `decision`
@@ -80,6 +80,24 @@ every peer's readiness store, strictly after peers drop `epoch - 2` slot borrows
 retire only when all ranks agree on epochs, consumed tokens, and status; a 120-second
 deadline bounds stranded collectives, and frame, graph, and collective owners stay live until
 all referencing ranks complete.
+
+While frames are in flight, `ThreadedExecutor::park()` delegates to rank zero's
+`GraphExecutor::park()` until rank zero completes the oldest frame locally, then waits on
+`DispatchRing::peer_reply_seq` (50 us bound, switching from spinning to cooperative
+`thread::yield_now()` after `HANDOFF_POLL` on non-`FEAT_WFxT` hosts, and returning
+immediately on peer exit) using the sequence snapshotted in `poll_ranks()` before draining
+peer reply channels. Peer rank threads monitor `DispatchRing::wake_seq` via bounded
+`SeqCst` waits (`WFET` on Linux aarch64 `FEAT_WFxT`, or pause-strided cooperative yielding
+after `HANDOFF_POLL` elsewhere; 10 us when a coherent GPU wake word is active, 25 us
+without one) and park directly via `GraphExecutor::park()` when the pipeline is full or
+blocked. When rank zero finishes the oldest frame ahead of peers, it records
+`local_completed_fence` and pokes `wake_seq` once so waiting peers re-poll immediately
+(using a 50 us completion-landing window when no GPU wake word is active before falling
+back to bounded waits). When a GPU completion wake word is active, peer `executor.poll()`
+runs immediately once reached (throttling post-wake `CUDA_ERROR_NOT_READY` retries to
+10 us) and on a 250 us health-poll fallback while waiting so collective health and sticky
+CUDA errors remain bounded. Teardown drains (`drain_rank` and validation-error teardown)
+park via `drain_outstanding_frames_with_park` with a 50 us fallback sleep.
 
 At most two steps are outstanding: a second step enters only after the first commits and is
 non-blocking (`can_submit_pending_step` / `step_requires_empty_queue` in

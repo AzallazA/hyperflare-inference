@@ -207,6 +207,24 @@ source without a device alias, a group of one DMA, and a batch whose submission
 fails are issued as individual `cuMemcpyHtoDAsync_v2` copies with one event
 each.
 
+To avoid per-iteration `cuEventQuery` driver lock contention while transfers are
+in flight, each channel allocates a best-effort 128-byte pinned, device-mapped
+host buffer (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`) containing
+two 64-byte-isolated `AtomicU64` wake counters (one for `copy_stream` H2D and
+one for `d2h_stream` D2H) without changing `ControlHeader` or `ABI_VERSION`.
+When 64-bit stream memory operations are supported and no fatal fault is
+latched, the worker enqueues `cuStreamWriteValue64_v2` strictly after
+`cuEventRecord` on each batched H2D, single H2D, and D2H submission; write
+failures fall back to untracked event polling without leaking the event. While
+a pending DMA's wake counter lags its recorded sequence, `cuEventQuery` runs
+only on a 250 us health-poll fallback so sticky CUDA errors still surface. Once
+the wake counter reaches the sequence (or immediately on untracked fallbacks),
+the first `cuEventQuery` probe executes with zero lockout and remains the sole
+authoritative completion and error signal; subsequent retries after
+`CUDA_ERROR_NOT_READY` throttle to 25 us while doorbell polling continues at
+full speed. The wake buffer is freed only after confirmed Copy Engine stream
+drain and retained until process exit on `FailedDrain`.
+
 Startup waits for every channel worker to bind its CUDA context, initialize its
 I/O backend, create its Copy Engine streams and event pool, and publish
 `ControlHeader.worker_state = Running` before running `Execution.tuning_graphs`,
