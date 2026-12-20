@@ -421,6 +421,140 @@ def test_cooperative_run_fails_closed_on_occupancy_query_failure_during_capture(
         assert outer == {555: 'fixed'}
 
 
+def test_declared_clampable_cooperative_triton_kernel_skips_full_sm_pinning(patched, monkeypatch):
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+
+    kernel = _kernel(constants={2: 16, 3: 1.0})
+    inner = SimpleNamespace(__name__='inner_kernel')
+    kernel.src.fn.fn = inner
+    static_triton.declare_cooperative_grid_policy('clamp_largest_axis', min_compute_sms=4)(kernel.src.fn)
+    assert inner._flare_cooperative_grid_policy == 'clamp_largest_axis'
+    assert inner._flare_cooperative_min_compute_sms == 4
+
+    result = launcher.StaticallyLaunchedCudaKernel(kernel)
+    assert result.cooperative_grid_policy == 'clamp_largest_axis'
+    assert result.cooperative_min_compute_sms == 4
+    result.__dict__['_attributes_launcher'] = (lambda *args: None, None, None)
+    result.function = 777
+
+    def forbid_occupancy(*_args):
+        raise AssertionError('clamp_largest_axis must not query full-grid occupancy for min_compute_sms')
+
+    monkeypatch.setattr(static_triton, '_query_cooperative_blocks_per_sm', forbid_occupancy)
+    with track_capture_min_compute_sms() as sm_tracker, static_triton.track_capture_cooperative_policies() as policies:
+        result.run(96, 1, 1, 777, object(), 19)
+    assert policies == {777: 'clamp_largest_axis'}
+    assert sm_tracker['min_compute_sms'] == 4
+
+    # Clampable kernel with no min_compute_sms floor leaves min_compute_sms at 0.
+    kernel_no_floor = _kernel(constants={2: 16, 3: 1.0})
+    static_triton.declare_cooperative_grid_policy('clamp_largest_axis')(kernel_no_floor.src.fn)
+    result_no_floor = launcher.StaticallyLaunchedCudaKernel(kernel_no_floor)
+    result_no_floor.__dict__['_attributes_launcher'] = (lambda *args: None, None, None)
+    result_no_floor.function = 888
+    with track_capture_min_compute_sms() as sm_tracker, static_triton.track_capture_cooperative_policies() as policies:
+        result_no_floor.run(96, 1, 1, 777, object(), 19)
+    assert policies == {888: 'clamp_largest_axis'}
+    assert sm_tracker['min_compute_sms'] == 0
+
+    # Decorator namespace does not leak a plain cooperative_min_compute_sms attribute when None.
+    kernel_mixed_ns = _kernel(constants={2: 16, 3: 1.0})
+    kernel_mixed_ns.src.fn.cooperative_min_compute_sms = 48
+    static_triton.declare_cooperative_grid_policy('clamp_largest_axis', min_compute_sms=None)(kernel_mixed_ns.src.fn)
+    assert static_triton._declared_cooperative_grid_policy(kernel_mixed_ns) == ('clamp_largest_axis', None)
+
+    # Plain cooperative_grid_policy / cooperative_min_compute_sms attributes still resolve in their own namespace.
+    kernel_plain_ns = _kernel(constants={2: 16, 3: 1.0})
+    kernel_plain_ns.src.fn.cooperative_grid_policy = 'clamp_largest_axis'
+    kernel_plain_ns.src.fn.cooperative_min_compute_sms = 8
+    assert static_triton._declared_cooperative_grid_policy(kernel_plain_ns) == ('clamp_largest_axis', 8)
+
+
+def test_record_cooperative_kernel_capture_public_helper_and_validation(monkeypatch):
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+
+    # Policy must be declared explicitly (never defaults fail-open to clamp_largest_axis).
+    with pytest.raises(TypeError):
+        static_triton.record_cooperative_kernel_capture(123, total_ctas=96, blocks_per_sm=2)
+
+    # No-op outside capture scopes, while still validating policy, min_compute_sms, function, and total_ctas.
+    static_triton.record_cooperative_kernel_capture(123, policy='clamp_largest_axis', min_compute_sms=4)
+    with pytest.raises(ValueError, match='unsupported cooperative_grid_policy'):
+        static_triton.record_cooperative_kernel_capture(123, policy='bogus')
+    with pytest.raises(ValueError, match='nonnegative integer'):
+        static_triton.record_cooperative_kernel_capture(123, policy='clamp_largest_axis', min_compute_sms=-1)
+    with pytest.raises(ValueError, match='nonnegative integer'):
+        static_triton.record_cooperative_kernel_capture(123, policy='clamp_largest_axis', min_compute_sms=True)
+    with pytest.raises(ValueError, match='fixed cooperative_grid_policy requires a positive min_compute_sms or None'):
+        static_triton.record_cooperative_kernel_capture(123, policy='fixed', min_compute_sms=0)
+    with pytest.raises(ValueError, match='fixed cooperative_grid_policy requires a positive min_compute_sms or None'):
+        static_triton.declare_cooperative_grid_policy('fixed', min_compute_sms=0)
+    for bad_fn in (0, -1, True, '0x1000', object()):
+        with pytest.raises(ValueError, match='positive integer'):
+            static_triton.record_cooperative_kernel_capture(bad_fn, policy='clamp_largest_axis')
+    for bad_ctas in (0, -4, True, 1.5, '96'):
+        with pytest.raises(ValueError, match='positive integer'):
+            static_triton.record_cooperative_kernel_capture(
+                123,
+                policy='fixed',
+                total_ctas=bad_ctas,
+                blocks_per_sm=2,
+            )
+
+    # Clampable registration records policy + true floor without occupancy lookup.
+    with track_capture_min_compute_sms() as sm_tracker, static_triton.track_capture_cooperative_policies() as policies:
+        static_triton.record_cooperative_kernel_capture(
+            0x1000,
+            policy='clamp_largest_axis',
+            min_compute_sms=4,
+            total_ctas=96,
+        )
+        assert policies == {0x1000: 'clamp_largest_axis'}
+        assert sm_tracker['min_compute_sms'] == 4
+
+        # Fixed registration derives ceil(total_ctas / blocks_per_sm) when min_compute_sms is omitted.
+        static_triton.record_cooperative_kernel_capture(
+            0x2000,
+            policy='fixed',
+            total_ctas=96,
+            blocks_per_sm=2,
+        )
+        assert policies == {0x1000: 'clamp_largest_axis', 0x2000: 'fixed'}
+        assert sm_tracker['min_compute_sms'] == 48
+
+        # Fixed registration rejects missing total_ctas or invalid occupancy query dimensions without mutating trackers.
+        with pytest.raises(ValueError, match='positive total_ctas'):
+            static_triton.record_cooperative_kernel_capture(0x3000, policy='fixed')
+        with pytest.raises(ValueError, match='positive integer block_threads'):
+            static_triton.record_cooperative_kernel_capture(
+                0x3000,
+                policy='fixed',
+                total_ctas=96,
+                block_threads=True,
+                shared_bytes=0,
+            )
+        with pytest.raises(ValueError, match='nonnegative integer shared_bytes'):
+            static_triton.record_cooperative_kernel_capture(
+                0x3000,
+                policy='fixed',
+                total_ctas=96,
+                block_threads=128,
+                shared_bytes=-1,
+            )
+        assert policies == {0x1000: 'clamp_largest_axis', 0x2000: 'fixed'}
+        assert sm_tracker['min_compute_sms'] == 48
+
+        # Conflict fails closed without mutating min_compute_sms or policies.
+        with pytest.raises(ValueError, match='conflicting cooperative_grid_policy'):
+            static_triton.record_cooperative_kernel_capture(
+                0x1000,
+                policy='fixed',
+                min_compute_sms=128,
+            )
+        assert policies == {0x1000: 'clamp_largest_axis', 0x2000: 'fixed'}
+        assert sm_tracker['min_compute_sms'] == 48
+
+
 def test_raw_cubin_reloads_use_atomic_writes_instead_of_in_place_open(patched, tmp_path, monkeypatch):
     import builtins
 
