@@ -16,6 +16,7 @@ mod mimo;
 mod glm;
 mod area_budget;
 mod moonvit;
+mod nemotron_parse;
 mod orientation;
 mod conditioned;
 mod padded_grid;
@@ -60,6 +61,8 @@ pub struct ImageLimits {
     pub max_patches_per_image: usize,
     pub max_total_patches: usize,
     pub patches_per_feature: usize,
+    /// Additional non-patch feature tokens emitted per image beyond `patches / patches_per_feature`.
+    pub extra_features_per_image: usize,
 }
 
 impl Default for ImageLimits {
@@ -71,6 +74,7 @@ impl Default for ImageLimits {
             max_patches_per_image: 16_384,
             max_total_patches: 16_384,
             patches_per_feature: 1,
+            extra_features_per_image: 0,
         }
     }
 }
@@ -87,9 +91,23 @@ pub struct ImageOverrun {
 
 impl ImageLimits {
     /// Derive admission and decoded-source retention limits from a model's declared vision contract.
-    pub fn for_vision(vision: &crate::model::VisionCapabilities, context_tokens: usize) -> Result<Self> {
+    pub fn for_vision(
+        vision: &crate::model::VisionCapabilities,
+        context_tokens: usize,
+    ) -> Result<Self> {
+        Self::for_vision_with_extra(vision, context_tokens, 0)
+    }
+
+    /// Derive admission and decoded-source retention limits, reserving `extra_features_per_image`
+    /// non-patch feature tokens per image from the per-request feature window and prompt budgets.
+    pub fn for_vision_with_extra(
+        vision: &crate::model::VisionCapabilities,
+        context_tokens: usize,
+        extra_features_per_image: usize,
+    ) -> Result<Self> {
         let live_patches = vision
             .features_per_request
+            .saturating_sub(extra_features_per_image)
             .checked_mul(vision.patches_per_feature)
             .ok_or("prepared image patch capacity overflow")?;
         let max_patches_per_image = vision
@@ -109,6 +127,7 @@ impl ImageLimits {
             max_patches_per_image,
             max_total_patches,
             patches_per_feature: vision.patches_per_feature,
+            extra_features_per_image,
             ..Self::default()
         })
     }
@@ -116,6 +135,23 @@ impl ImageLimits {
     /// Image tokens for `patches`, rounding partial features up.
     pub fn tokens(&self, patches: usize) -> usize {
         patches.div_ceil(self.patches_per_feature.max(1))
+    }
+
+    /// Feature tokens produced by a single image of `patches` patches, including any
+    /// per-image non-patch summary tokens.
+    pub fn image_tokens(&self, patches: usize) -> usize {
+        if patches == 0 {
+            0
+        } else {
+            self.tokens(patches)
+                .saturating_add(self.extra_features_per_image)
+        }
+    }
+
+    /// Feature tokens produced by a request containing `images` images totaling `patches` patches.
+    pub fn batch_tokens(&self, images: usize, patches: usize) -> usize {
+        self.tokens(patches)
+            .saturating_add(images.saturating_mul(self.extra_features_per_image))
     }
 
     /// Soft byte cap for decoded source images retained between prompt admission and preprocessing.
@@ -137,30 +173,37 @@ impl ImageLimits {
     }
 
     pub fn max_image_tokens_per_image(&self) -> usize {
-        self.max_patches_per_image / self.patches_per_feature.max(1)
+        if self.max_patches_per_image == 0 {
+            0
+        } else {
+            (self.max_patches_per_image / self.patches_per_feature.max(1))
+                .saturating_add(self.extra_features_per_image)
+        }
     }
 
     pub(crate) fn check_batch(&self, images: usize, patches: usize) -> Result<()> {
         self.check_budget(images, patches, None)
     }
 
-    /// Checks the image count and the whole request's patch total. `patches` must be the
-    /// complete total, so the message reports what the request needs rather than a running
-    /// sum; `overrun` names the image that crossed the budget when the caller tracked it.
+    /// Checks the image count and the whole request's patch and feature-token totals. `patches`
+    /// must be the complete total, so the message reports what the request needs rather than a
+    /// running sum; `overrun` names the image that crossed the budget when the caller tracked it.
     pub(crate) fn check_budget(
         &self,
         images: usize,
         patches: usize,
         overrun: Option<ImageOverrun>,
     ) -> Result<()> {
+        let needed_tokens = self.batch_tokens(images, patches);
         let message = if images == 0 {
             "image input must contain at least one image".to_owned()
         } else if images > self.max_images {
             format!("request has {images} images; max_images_per_prompt is {}", self.max_images)
-        } else if patches > self.max_total_patches {
+        } else if patches > self.max_total_patches
+            || needed_tokens > self.max_image_tokens_per_prompt()
+        {
             let mut message = format!(
-                "request needs {} image tokens ({patches} patches); max_image_tokens_per_prompt is {} ({} patches)",
-                self.tokens(patches),
+                "request needs {needed_tokens} image tokens ({patches} patches); max_image_tokens_per_prompt is {} ({} patches)",
                 self.max_image_tokens_per_prompt(),
                 self.max_total_patches
             );
@@ -318,6 +361,7 @@ pub enum ImageSettings {
     PaddedGrid {},
     AreaBudget(AreaBudgetImageSettings),
     MaxSidePatchMerge(MaxSidePatchMergeImageSettings),
+    NemotronParse {},
 }
 
 /// The text that stands for an image in a RADIO prompt.
@@ -346,6 +390,7 @@ impl ImageSettings {
             Self::PaddedGrid {} => ImagePreparationKind::PaddedGrid,
             Self::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Self::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
+            Self::NemotronParse {} => ImagePreparationKind::NemotronParse,
         }
     }
 }
@@ -425,6 +470,7 @@ enum Profile {
     PaddedGrid,
     AreaBudget(area_budget::Processor),
     MaxSidePatchMerge(max_side_patch_merge::Processor),
+    NemotronParse,
 }
 
 impl ImageProcessor {
@@ -458,6 +504,7 @@ impl ImageProcessor {
             ImageSettings::Radio {} => Profile::Radio,
             ImageSettings::Glm {} => Profile::Glm,
             ImageSettings::PaddedGrid {} => Profile::PaddedGrid,
+            ImageSettings::NemotronParse {} => Profile::NemotronParse,
             ImageSettings::AreaBudget(settings) => Profile::AreaBudget(area_budget::Processor::load(settings, limits)?),
             ImageSettings::MaxSidePatchMerge(settings) => {
                 Profile::MaxSidePatchMerge(max_side_patch_merge::Processor::load(settings, limits)?)
@@ -554,6 +601,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => ImagePreparationKind::PaddedGrid,
             Profile::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Profile::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
+            Profile::NemotronParse => ImagePreparationKind::NemotronParse,
         }
     }
 
@@ -610,6 +658,7 @@ impl ImageProcessor {
             Profile::PatchMerge(_) => Some(MERGE * MERGE),
             Profile::AreaBudget(processor) => Some(processor.patches_per_feature()),
             Profile::MaxSidePatchMerge(processor) => Some(processor.patches_per_feature()),
+            Profile::NemotronParse => Some(nemotron_parse::PATCHES_PER_FEATURE),
             _ => None,
         }
     }
@@ -1080,6 +1129,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => padded_grid::geometry(self.limits, width, height),
             Profile::AreaBudget(profile) => profile.geometry(width, height),
             Profile::MaxSidePatchMerge(profile) => profile.geometry(width, height),
+            Profile::NemotronParse => nemotron_parse::geometry(self.limits, width, height),
         }
     }
     pub fn resized_rgb(&self, image: &RgbImage) -> Result<(ImageGeometry, Vec<u8>)> {
@@ -1096,6 +1146,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => Err("padded-grid preparation pads with values outside RGB8; use process".into()),
             Profile::AreaBudget(profile) => profile.resized_rgb(image),
             Profile::MaxSidePatchMerge(profile) => profile.resized_rgb(image),
+            Profile::NemotronParse => Err("NemotronParse preparation outputs normalized float32 patches; use process".into()),
         }
     }
     pub fn process(&self, images: &[RgbImage]) -> Result<ProcessedImages> {
@@ -1117,6 +1168,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => padded_grid::process(self.limits, images),
             Profile::AreaBudget(profile) => profile.process(images),
             Profile::MaxSidePatchMerge(profile) => profile.process(images),
+            Profile::NemotronParse => nemotron_parse::process(self.limits, images),
         }
     }
     pub fn expand_prompt(
@@ -1146,6 +1198,9 @@ impl ImageProcessor {
             Profile::AreaBudget(_) => {
                 Err("area-budget image expansion requires its prepared layout".into())
             }
+            Profile::NemotronParse => {
+                Err("NemotronParse image expansion requires its prepared layout".into())
+            }
         }
     }
 }
@@ -1163,6 +1218,7 @@ pub(super) fn fixed_patch_features(
         ImagePreparationKind::Radio => Some(768),
         ImagePreparationKind::Glm => Some(1176),
         ImagePreparationKind::PaddedGrid => Some(padded_grid::FEATURES),
+        ImagePreparationKind::NemotronParse => Some(nemotron_parse::FEATURES),
         ImagePreparationKind::PatchMerge
         | ImagePreparationKind::AreaBudget
         | ImagePreparationKind::MaxSidePatchMerge => None,
@@ -1192,7 +1248,7 @@ fn check_image_patches(limits: ImageLimits, patches: usize) -> Result<()> {
     if patches > limits.max_patches_per_image {
         return Err(Error::frontend(FrontendError::Input(Failure::new(format!(
             "image needs {} image tokens ({patches} patches); max_image_tokens_per_image is {} ({} patches)",
-            limits.tokens(patches),
+            limits.image_tokens(patches),
             limits.max_image_tokens_per_image(),
             limits.max_patches_per_image
         )))));

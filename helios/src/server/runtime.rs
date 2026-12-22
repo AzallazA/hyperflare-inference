@@ -8140,6 +8140,7 @@ mod tests {
                     patch_features: 0,
                 },
 
+                extra_features_per_image: 0,
                 draft_pages_per_request: 1,
                 completion_inputs: vec![],
                 async_grammar_graphs: vec![],
@@ -8419,6 +8420,7 @@ mod tests {
                 page_tokens: 64,
                 vision: crate::model::testing::metadata().vision,
 
+                extra_features_per_image: 0,
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
                 async_grammar_graphs: vec![],
@@ -9201,6 +9203,7 @@ mod tests {
                     patch_features: 0,
                 },
 
+                extra_features_per_image: 0,
                 draft_pages_per_request: 1,
                 completion_inputs: vec![],
                 async_grammar_graphs: vec![],
