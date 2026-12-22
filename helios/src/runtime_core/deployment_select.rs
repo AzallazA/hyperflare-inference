@@ -19,6 +19,8 @@
 //! finally pooled asynchronous-transfer deployments (which then fill pinned host RAM before
 //! spilling cold extents to disk as a last resort).
 
+pub mod plan;
+
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
@@ -168,6 +170,27 @@ pub struct SelectedDeployment {
     pub deployment_id: String,
     /// Short human-readable summary of why this deployment was selected among multiple candidates.
     pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct DeploymentDecision {
+    pub deployment: String,
+    pub tensor_parallel: u32,
+    pub mode: &'static str,
+    pub outcome: &'static str,
+    pub reason: String,
+}
+
+impl DeploymentCapabilities {
+    fn decision(&self, outcome: &'static str, reason: impl Into<String>) -> DeploymentDecision {
+        DeploymentDecision {
+            deployment: self.deployment_id.clone(),
+            tensor_parallel: self.tensor_parallel,
+            mode: self.mode_label(),
+            outcome,
+            reason: reason.into(),
+        }
+    }
 }
 
 impl DeploymentCapabilities {
@@ -887,9 +910,7 @@ impl DeploymentCapabilities {
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
             },
         )?;
-        // When `--embedding-table-storage` is `auto` (`None`), feasibility checks only mandatory
-        // staging overhead because automatic tiering gracefully degrades down to uncached disk
-        // when host or unified memory is tight.
+        // Zero discretionary bytes still cover staging and any explicit cache or scale settings.
         let auto_budget = options.embedding_table_storage.is_none().then_some(0);
         super::memory::plan_engram_host_memory_with_budget(
             self.engram.has_tables,
@@ -1130,16 +1151,7 @@ impl DeploymentCapabilities {
             .clamp(1, self.max_active.max(1))
     }
 
-    /// Minimum physical cache requirements (execution state rows + minimum KV pages) required on
-    /// `rank` under `options`, computed via the shared `memory.rs` planning helper.
-    fn min_cache_requirement(
-        &self,
-        rank: &RankMemoryProfile,
-        integrated: bool,
-        options: &LoadOptions,
-        preferred_tokens: Option<u64>,
-    ) -> Result<MinCacheRequirement> {
-        let active = self.effective_active(options);
+    fn cache_geometry(&self, options: &LoadOptions) -> (u64, u64) {
         let speculating = options.mtp_draft_tokens != Some(0) && self.max_draft_tokens > 0;
         let rows_per_request = if speculating {
             self.spec_state_rows_per_request
@@ -1152,6 +1164,20 @@ impl DeploymentCapabilities {
         } else {
             self.plain_draft_page_offset
         };
+        (rows_per_request, draft_page_offset)
+    }
+
+    /// Minimum physical cache requirements (execution state rows + minimum KV pages) required on
+    /// `rank` under `options`, computed via the shared `memory.rs` planning helper.
+    fn min_cache_requirement(
+        &self,
+        rank: &RankMemoryProfile,
+        integrated: bool,
+        options: &LoadOptions,
+        preferred_tokens: Option<u64>,
+    ) -> Result<MinCacheRequirement> {
+        let active = self.effective_active(options);
+        let (rows_per_request, draft_page_offset) = self.cache_geometry(options);
         min_cache_requirement(
             options.kv_cache_limit,
             integrated,
@@ -1663,6 +1689,18 @@ fn check_deployment_feasibility(
     options: &LoadOptions,
     preferred_tokens: Option<u64>,
 ) -> Result<Feasibility> {
+    evaluate_memory(cap, devices, host_ram, requested_rank, options, preferred_tokens, None)
+}
+
+fn evaluate_memory(
+    cap: &DeploymentCapabilities,
+    devices: &[DeviceCapability],
+    host_ram: MemorySnapshot,
+    requested_rank: Option<u32>,
+    options: &LoadOptions,
+    preferred_tokens: Option<u64>,
+    mut budgets: Option<&mut plan::Budgets>,
+) -> Result<Feasibility> {
     options
         .prefix_cache
         .validate_compression()
@@ -1689,6 +1727,9 @@ fn check_deployment_feasibility(
                 devices.len()
             ),
         });
+    }
+    if let Some(budgets) = &mut budgets {
+        budgets.available.resize(selected_ranks.len(), 0);
     }
     for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
         if dev.architecture != cap.architecture {
@@ -1743,12 +1784,7 @@ fn check_deployment_feasibility(
                 ),
             });
         }
-        let speculating = options.mtp_draft_tokens != Some(0) && cap.max_draft_tokens > 0;
-        let draft_page_offset = if speculating {
-            cap.spec_draft_page_offset
-        } else {
-            cap.plain_draft_page_offset
-        };
+        let (_, draft_page_offset) = cap.cache_geometry(options);
         let ceiling_pages = match options.kv_cache_limit {
             KvCacheLimit::Memory => None,
             KvCacheLimit::Auto if !any_integrated => None,
@@ -1894,6 +1930,20 @@ fn check_deployment_feasibility(
         // Match `memory.rs`: apply `limited_budget` and divide across local integrated ranks
         // before computing `AsyncTransfer` reserves and checking `DEVICE_POOL` minimums.
         let per_rank_avail = avail_after_fixed / (integrated_count as u64);
+        if let Some(budgets) = &mut budgets {
+            budgets.prefix = offload_plan;
+            budgets.unified = Some(plan::UnifiedBudget {
+                memory,
+                fixed: shared_fixed.saturating_sub(engram_plan.total_bytes),
+                pools: integrated_ranks.iter().fold(0u64, |sum, r| sum.saturating_add(r.2)),
+                charged_embeddings: engram_plan.total_bytes,
+            });
+            for (slot, dev) in budgets.available.iter_mut().zip(devices) {
+                if dev.integrated {
+                    *slot = per_rank_avail;
+                }
+            }
+        }
         for (rank, dev, min_pools, min_cache, state_bytes) in integrated_ranks {
             let ram_avail = per_rank_avail.saturating_sub(min_cache.saturating_add(min_pools));
             let async_budget = async_transfer_device_reserve_from_specs(
@@ -2069,6 +2119,12 @@ fn check_deployment_feasibility(
         ),
         total: host_ram.total,
     };
+    if let Some(budgets) = &mut budgets {
+        if budgets.unified.is_none() {
+            budgets.prefix = offload_plan;
+        }
+        budgets.async_host = async_host_ram.free;
+    }
     let pinned_host_for_pt = total_fixed_mapped_host.saturating_add(engram_plan.staging_bytes);
     // Host RAM for `--kv-cache-extend <TOKENS>` KV bytes beyond each rank's VRAM: rank-private
     // planes count on every local rank, replicated planes once for the whole host.
@@ -2076,7 +2132,7 @@ fn check_deployment_feasibility(
     let mut kv_host_replicated = 0u64;
 
     // Per-rank feasibility for discrete GPUs.
-    for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
+    for (local, (rank, dev)) in selected_ranks.iter().zip(devices).enumerate() {
         if dev.integrated {
             continue;
         }
@@ -2138,6 +2194,9 @@ fn check_deployment_feasibility(
                 });
             }
         };
+        if let Some(budgets) = &mut budgets {
+            budgets.available[local] = avail_after_fixed;
+        }
         let post_fixed_needed = mins
             .min_pools
             .saturating_add(mins.min_cache)
@@ -2258,7 +2317,7 @@ fn select_from_matching<'a>(
     options: &LoadOptions,
     target_label: &str,
     mut check: impl FnMut(&DeploymentCapabilities, &LoadOptions, Option<u64>) -> Result<Option<String>>,
-) -> Result<SelectedDeployment> {
+) -> Result<(SelectedDeployment, Vec<DeploymentDecision>)> {
     if let Some(arch) = target_arch {
         let arch_matching: Vec<&DeploymentCapabilities> = matching
             .iter()
@@ -2298,20 +2357,25 @@ fn select_from_matching<'a>(
                 only.deployment_id
             )));
         }
-        return Ok(SelectedDeployment {
+        let selected = SelectedDeployment {
             index: only.index,
             deployment_id: only.deployment_id.clone(),
             summary: format!("{} ({})", only.deployment_id, only.mode_label()),
-        });
+        };
+        return Ok((selected, vec![only.decision("selected", "only matching deployment")]));
     }
 
     // Stage 2: Requested runtime capability filters.
+    let mut decisions = Vec::with_capacity(matching.len());
     let mut cap_rejections: Vec<String> = Vec::new();
     let mut capable: Vec<&DeploymentCapabilities> = Vec::new();
     for &cand in &matching {
         match cand.check_requested_capabilities(options) {
             Ok(()) => capable.push(cand),
-            Err(reason) => cap_rejections.push(reason),
+            Err(reason) => {
+                decisions.push(cand.decision("filtered", &reason));
+                cap_rejections.push(reason);
+            }
         }
     }
     if capable.is_empty() {
@@ -2348,6 +2412,7 @@ fn select_from_matching<'a>(
             break;
         }
         if let Some(reason) = rejection {
+            decisions.push(cand.decision("infeasible", &reason));
             mem_rejections.push(format!("{}: {reason}", cand.deployment_id));
         }
     }
@@ -2376,28 +2441,59 @@ fn select_from_matching<'a>(
             id,
         )
     });
-    let chosen = feasible[0].2;
+    let (reduced, missed, chosen) = feasible[0];
+    for &(lower, below, candidate) in &feasible {
+        let decision = if candidate.deployment_id == chosen.deployment_id {
+            let reason = match (reduced, missed) {
+                (true, _) => "fits after reducing automatic concurrency",
+                (_, true) => "fits at the minimum KV capacity",
+                _ => "best fit for the requested limits",
+            };
+            candidate.decision("selected", reason)
+        } else {
+            let reason = if lower != reduced {
+                "requires lower concurrency"
+            } else if below != missed {
+                "misses the preferred KV capacity"
+            } else if candidate.has_external_extents != chosen.has_external_extents {
+                "prefers weights without external extents"
+            } else if candidate.has_async_transfers != chosen.has_async_transfers {
+                "prefers weights without async transfers"
+            } else if candidate.has_device_pool != chosen.has_device_pool {
+                "prefers resident weights over device pools"
+            } else if candidate.has_mapped_host_weights != chosen.has_mapped_host_weights {
+                "prefers device weights over mapped host weights"
+            } else if candidate.tensor_parallel != chosen.tensor_parallel {
+                "narrower tensor parallelism"
+            } else {
+                "deployment ID tie-break"
+            };
+            candidate.decision("alternative", reason)
+        };
+        decisions.push(decision);
+    }
     let mut summary = format!("{} ({})", chosen.deployment_id, chosen.mode_label());
     if !mem_rejections.is_empty() {
         summary.push_str(&format!("; skipped {}", mem_rejections.join(", ")));
     } else if !cap_rejections.is_empty() {
         summary.push_str(&format!("; filtered {}", cap_rejections.join(", ")));
     }
-    Ok(SelectedDeployment {
+    let selected = SelectedDeployment {
         index: chosen.index,
         deployment_id: chosen.deployment_id.clone(),
         summary,
-    })
+    };
+    Ok((selected, decisions))
 }
 
 /// Select one deployment from `candidates` using only structural capabilities, topology,
 /// target device capabilities, and serving options.
-pub fn select_deployment(
+pub(super) fn select_deployment_with_decisions(
     candidates: &[DeploymentCapabilities],
     requested_tp: Option<u32>,
     requested_rank: Option<u32>,
     selection: &CapabilitySelection,
-) -> Result<SelectedDeployment> {
+) -> Result<(SelectedDeployment, Vec<DeploymentDecision>)> {
     if candidates.is_empty() {
         return Err(invalid("core holds no prepared deployment"));
     }
@@ -2406,10 +2502,11 @@ pub fn select_deployment(
         requested_tp.is_none() && requested_rank.is_none() && !selection.devices.is_empty();
     let prefer_multi_host = selection.options.cluster_rank.is_some();
 
+    let mut excluded = Vec::new();
     let mut matching: Vec<&DeploymentCapabilities> = candidates
         .iter()
         .filter(|c| {
-            if let Some(tp) = requested_tp {
+            let fits = if let Some(tp) = requested_tp {
                 c.tensor_parallel == tp
             } else if auto_local {
                 // Multi-host deployments run one rank per host; single-host deployments run all
@@ -2431,10 +2528,21 @@ pub fn select_deployment(
                 }
             } else {
                 true
+            };
+            if !fits {
+                let reason = if requested_tp.is_some() {
+                    "different requested TP size"
+                } else {
+                    "too few compatible GPUs"
+                };
+                excluded.push(c.decision("filtered", reason));
+                return false;
             }
-        })
-        .filter(|c| {
-            requested_rank.is_none_or(|rank| c.ranks.iter().any(|r| r.rank == rank))
+            if requested_rank.is_some_and(|rank| !c.ranks.iter().any(|r| r.rank == rank)) {
+                excluded.push(c.decision("filtered", "requested rank is absent"));
+                return false;
+            }
+            true
         })
         .collect();
 
@@ -2484,6 +2592,11 @@ pub fn select_deployment(
             .filter(|c| c.architecture == arch)
             .collect();
         if !arch_matching.is_empty() {
+            for cand in &matching {
+                if cand.architecture != arch {
+                    excluded.push(cand.decision("filtered", "different GPU architecture"));
+                }
+            }
             matching = arch_matching;
         }
     }
@@ -2494,7 +2607,13 @@ pub fn select_deployment(
     let has_single_host = matching.iter().any(|c| c.cluster_world.is_none());
     let has_multi_host = matching.iter().any(|c| c.cluster_world.is_some());
     if has_single_host && has_multi_host {
-        matching.retain(|c| preferred_topology(c));
+        matching.retain(|c| {
+            let keep = preferred_topology(c);
+            if !keep {
+                excluded.push(c.decision("filtered", "different host topology"));
+            }
+            keep
+        });
     }
 
     // Local GPU count disambiguates distinct TP sizes only for single-host deployments.
@@ -2506,7 +2625,7 @@ pub fn select_deployment(
     let host_ram = selection
         .host_ram
         .unwrap_or_else(|| super::memory::host_ram_bytes().unwrap_or_default());
-    select_from_matching(
+    let (selected, mut decisions) = select_from_matching(
         matching,
         target_arch,
         allow_multi_tp,
@@ -2541,7 +2660,9 @@ pub fn select_deployment(
                 Feasibility::Infeasible { reason, .. } => Ok(Some(reason)),
             }
         },
-    )
+    )?;
+    decisions.extend(excluded);
+    Ok((selected, decisions))
 }
 
 /// Select one multi-host deployment across a cluster of per-rank hosts.
@@ -2577,7 +2698,7 @@ pub fn select_cluster_deployment(
         )));
     }
 
-    select_from_matching(
+    let (selected, _) = select_from_matching(
         matching,
         ranks.iter().find_map(|r| r.device.map(|d| d.architecture)),
         false,
@@ -2602,7 +2723,8 @@ pub fn select_cluster_deployment(
             }
             Ok(None)
         },
-    )
+    )?;
+    Ok(selected)
 }
 
 /// Default `MemoryLimit::Reserve` helper exposed for tests and diagnostic formatting.
@@ -2616,6 +2738,15 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
+
+    fn select_deployment(
+        candidates: &[DeploymentCapabilities],
+        tp: Option<u32>,
+        rank: Option<u32>,
+        selection: &CapabilitySelection,
+    ) -> Result<SelectedDeployment> {
+        select_deployment_with_decisions(candidates, tp, rank, selection).map(|(selected, _)| selected)
+    }
 
     fn qwen38_resident(index: usize) -> DeploymentCapabilities {
         DeploymentCapabilities {
@@ -3307,7 +3438,7 @@ mod tests {
 
         // On 96 GiB VRAM + 512 GiB RAM, all three fit -> pure VRAM wins.
         let candidates = vec![pooled.clone(), mapped_host.clone(), pure_vram.clone()];
-        let sel_vram = select_deployment(
+        let (sel_vram, decisions) = select_deployment_with_decisions(
             &candidates,
             Some(1),
             None,
@@ -3319,6 +3450,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sel_vram.deployment_id, "gb202-tp1-fixed");
+        assert_eq!(decisions.len(), 3);
+        assert_eq!(decisions[0].outcome, "selected");
+        assert_eq!(decisions[1].outcome, "alternative");
+        assert!(decisions[1].reason.contains("mapped host"));
+        assert_eq!(decisions[2].mode, "pooled + async offload");
 
         // On 32 GiB VRAM + 512 GiB RAM, pure VRAM fails -> mapped-host resident beats pooled.
         let sel_mapped = select_deployment(
@@ -3335,7 +3471,7 @@ mod tests {
         assert_eq!(sel_mapped.deployment_id, "gb202-tp1-mapped-host");
 
         // On 32 GiB VRAM + 128 GiB RAM, 250 GiB mapped host cannot fit -> falls back to pooled.
-        let sel_pooled = select_deployment(
+        let (sel_pooled, decisions) = select_deployment_with_decisions(
             &candidates,
             Some(1),
             None,
@@ -3347,6 +3483,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sel_pooled.deployment_id, "gb202-tp1-pooled");
+        assert!(decisions.iter().any(|d|
+            d.outcome == "infeasible" && d.reason.contains("fixed mapped host memory")
+        ));
         assert!(
             sel_pooled.summary.contains("fixed mapped host memory"),
             "{}",
@@ -4953,6 +5092,231 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn preview_budgets_use_local_device_order_for_a_selected_rank() {
+        let mut cap = qwen38_resident(0);
+        cap.tensor_parallel = 2;
+        cap.ranks.push(RankMemoryProfile { rank: 1, ..cap.ranks[0].clone() });
+        let host = ram(96 * GIB, 96 * GIB);
+        for integrated in [true, false] {
+            let device = DeviceCapability { integrated, ..discrete_gpu(96, 96) };
+            let available = |rank| {
+                let mut budgets = plan::Budgets::default();
+                let fit = evaluate_memory(
+                    &cap,
+                    &[device],
+                    host,
+                    Some(rank),
+                    &LoadOptions::default(),
+                    None,
+                    Some(&mut budgets),
+                )
+                .unwrap();
+                assert_eq!(fit, Feasibility::Feasible);
+                assert_eq!(budgets.available.len(), 1);
+                budgets.available[0]
+            };
+            let first = available(0);
+            assert!(first > 0);
+            assert_eq!(available(1), first);
+        }
+    }
+
+    fn preview_with_tables(
+        gpu: DeviceCapability,
+        host: MemorySnapshot,
+        max_host_pool_bytes: u64,
+        options: &LoadOptions,
+    ) -> Result<plan::ServingEstimate> {
+        use crate::engram::{Index, Plane, Planes, Table};
+        use crate::runtime_core::{RankNeeds, memory::tests::core};
+        let mut cap = qwen38_resident(0);
+        cap.ranks[0].kv_planes[0].unit_bytes = 2 * MIB;
+        cap.input_window_bytes = 64 * MIB;
+        let mut rank = core(4 * MIB, 2 * MIB, 65536);
+        rank.execution = Some(rwire::Execution {
+            graphs: vec![rwire::ExecutionGraph {
+                kind: "decode".into(),
+                batch_capacity: 16,
+                token_capacity: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        if max_host_pool_bytes > 0 {
+            cap.has_async_transfers = true;
+            cap.ranks[0].async_channels.push((4096, max_host_pool_bytes));
+            rank.execution.as_mut().unwrap().async_transfers.push(rwire::AsyncTransfer {
+                name: "weights".into(),
+                alignment: 4096,
+                max_host_pool_bytes,
+                ..Default::default()
+            });
+        }
+        let index = Index {
+            tables: vec![Table {
+                layer: 0,
+                planes: Planes::two(
+                    Plane::single(0, 0, (35 * GIB) as usize, 56),
+                    Plane::single(1, 0, (5 * GIB) as usize, 8),
+                ),
+                partition: None,
+                heads: 1,
+                per_rank: false,
+                weights: "w".into(),
+                scales: Some("scales".into()),
+                hashes: "hash".into(),
+                event: "ready".into(),
+                request: None,
+                prefetch: None,
+            }],
+        };
+        cap.engram = EngramMemoryProfile {
+            has_tables: true,
+            has_scale_planes: true,
+            shared_weight_bytes: 35 * GIB,
+            shared_scale_bytes: 5 * GIB,
+            shared_staging_bytes: crate::engram::staging_bytes(&index, 16, 1).unwrap(),
+            ..Default::default()
+        };
+        let profile = plan::ServingProfile {
+            contract: &rwire::ServingContract::default(),
+            candidates: &[],
+            ranks: vec![RankNeeds {
+                architecture: cap.architecture,
+                device_bytes: cap.ranks[0].fixed_device_bytes,
+            }],
+            deployment: Some(cap),
+            cores: &[rank],
+            embedding_groups: vec![(index, vec![0])],
+        };
+        profile.estimate(&[gpu], host, options).map(Option::unwrap)
+    }
+
+    #[test]
+    fn preview_reserves_prefix_inputs_and_embedding_tables_before_discrete_kv_extension() {
+        use crate::engram::Storage;
+        let host = ram(64 * GIB, 64 * GIB);
+        let estimate = |integrated, options: &LoadOptions| {
+            let gpu = DeviceCapability { integrated, ..discrete_gpu(94, 96) };
+            preview_with_tables(gpu, host, 0, options)
+        };
+        let mut options = LoadOptions {
+            kv_cache_extend: KvCacheExtend::Off,
+            ..Default::default()
+        };
+        let plain = estimate(false, &options).unwrap();
+        assert_eq!(plain.embedding.unwrap().storage, Storage::Ram);
+        options.prefix_cache.memory_bytes = Some(48 * GIB);
+        let prefix = estimate(false, &options).unwrap();
+        assert_eq!(prefix.embedding.unwrap().storage, Storage::Disk);
+        assert!(prefix.memory.prefix_host_bytes >= 48 * GIB);
+        assert_eq!(prefix.memory.input_host_bytes, 64 * MIB);
+        assert_eq!(
+            prefix.memory.embedding_budget_bytes.unwrap() + prefix.memory.prefix_host_bytes,
+            plain.memory.embedding_budget_bytes.unwrap()
+        );
+
+        options.kv_cache_extend = KvCacheExtend::Ram;
+        for (storage, prefix_gib) in [(None, 48), (Some(Storage::Ram), 8), (Some(Storage::Disk), 8)] {
+            options.embedding_table_storage = storage;
+            options.prefix_cache.memory_bytes = Some(prefix_gib * GIB);
+            let estimate = estimate(false, &options).unwrap();
+            let m = &estimate.memory;
+            let used = m.host_reserve_bytes + m.input_host_bytes + m.prefix_host_bytes
+                + m.embedding_host_bytes.unwrap() + m.host_kv_bytes
+                + qwen38_resident(0).ranks[0].fixed_mapped_host_bytes;
+            assert!(m.host_kv_bytes > 0);
+            assert_eq!(m.host_kv_bytes, estimate.host_kv_pages * 2 * MIB);
+            assert!(used <= host.free && host.free - used < 2 * MIB, "{m:?}");
+        }
+
+        options = LoadOptions {
+            embedding_table_share_directory: Some("unused".into()),
+            ..Default::default()
+        };
+        for storage in [None, Some(Storage::Disk), Some(Storage::Ram)] {
+            options.embedding_table_storage = storage;
+            let result = estimate(false, &options);
+            if cfg!(target_os = "linux") && storage == Some(Storage::Ram) {
+                result.unwrap();
+            } else {
+                let message = if cfg!(target_os = "linux") { "RAM table storage" } else { "Linux" };
+                assert!(result.unwrap_err().to_string().contains(message));
+            }
+        }
+        let error = estimate(true, &options).unwrap_err();
+        let message = if cfg!(target_os = "linux") { "discrete GPUs" } else { "Linux" };
+        assert!(error.to_string().contains(message), "{error}");
+        options.embedding_table_storage = None;
+        options.embedding_table_share_from_config = true;
+        estimate(false, &options).unwrap();
+    }
+
+    #[test]
+    fn preview_reserves_explicit_cache_and_scales_with_automatic_table_storage() {
+        let host = ram(64 * GIB, 64 * GIB);
+        for (cache, scales) in [
+            (Some(GIB), None),
+            (Some(8 * GIB), None),
+            (None, Some(true)),
+            (Some(GIB), Some(true)),
+        ] {
+            let options = LoadOptions {
+                embedding_table_cache_bytes: cache,
+                embedding_table_resident_scales: scales,
+                kv_cache_extend: KvCacheExtend::Ram,
+                ..Default::default()
+            };
+            let estimate = preview_with_tables(discrete_gpu(94, 96), host, 0, &options).unwrap();
+            let m = &estimate.memory;
+            let tables = m.embedding_host_bytes.unwrap();
+            if let Some(bytes) = cache {
+                assert_eq!(estimate.embedding.unwrap().cache_bytes, bytes);
+            }
+            if scales == Some(true) {
+                assert_eq!(m.embedding_resident_bytes, Some(5 * GIB));
+            }
+            assert!(m.host_kv_bytes > 0);
+            assert!(tables <= m.embedding_budget_bytes.unwrap(), "{m:?}");
+            let used = qwen38_resident(0).ranks[0].fixed_mapped_host_bytes
+                + m.host_reserve_bytes + m.input_host_bytes + tables + m.host_kv_bytes;
+            assert!(used <= host.free && host.free - used < 2 * MIB, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn preview_uses_final_device_pages_after_reducing_the_async_host_pool() {
+        let host = ram(64 * GIB, 64 * GIB);
+        let gpu = discrete_gpu(77, 96);
+        let preview = |kv_cache_extend| {
+            preview_with_tables(gpu, host, 64 * GIB, &LoadOptions {
+                kv_cache_extend,
+                ..Default::default()
+            }).unwrap()
+        };
+        let baseline = preview(KvCacheExtend::Off);
+        for mode in [KvCacheExtend::Ram, KvCacheExtend::Auto] {
+            let estimate = preview(mode);
+            let m = &estimate.memory;
+            let rank = &estimate.cache.ranks[0];
+            assert!(rank.host_pool_bytes < baseline.cache.ranks[0].host_pool_bytes);
+            assert!(estimate.device_kv_pages > baseline.device_kv_pages);
+            let used = qwen38_resident(0).ranks[0].fixed_mapped_host_bytes
+                + m.host_reserve_bytes + m.input_host_bytes + rank.host_pool_bytes
+                + rank.bounce_bytes + m.host_kv_bytes;
+            assert_eq!(host.free - used, m.embedding_budget_bytes.unwrap(), "{mode:?} {m:?}");
+            if mode == KvCacheExtend::Ram {
+                assert!(host.free - used - m.embedding_host_bytes.unwrap() < 2 * MIB, "{m:?}");
+            } else {
+                assert_eq!(
+                    estimate.device_kv_pages + estimate.host_kv_pages,
+                    estimate.host_kv_floor_pages.unwrap()
+                );
+            }
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub use describe::InspectionOptions;
 pub mod address_space;
 mod va_guard;
 mod deployment_select;
+pub use deployment_select::plan;
 #[cfg(windows)]
 mod wddm;
 pub use deployment_select::{

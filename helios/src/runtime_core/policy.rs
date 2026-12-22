@@ -530,6 +530,15 @@ pub enum ResolvedKvLimit {
     },
 }
 
+/// The automatic unified mode retains its own minimum even with a concurrency ceiling.
+pub(super) fn effective_kv_mode(mode: KvCacheLimit, integrated: bool) -> KvCacheLimit {
+    match mode {
+        KvCacheLimit::Auto if integrated => KvCacheLimit::Concurrency,
+        KvCacheLimit::Auto => KvCacheLimit::Memory,
+        other => other,
+    }
+}
+
 /// Resolve `--kv-cache-limit` into concrete minimum floor and optional upper ceiling pages.
 ///
 /// Key invariant: on unified-memory GPUs, `KvCacheLimit::Auto` caps growth at
@@ -553,11 +562,7 @@ pub fn resolve_kv_cache_limit(
     if context == 0 || page_tokens == 0 {
         return Err("KV cache limit requires a positive context and page size".into());
     }
-    let effective_mode = match mode {
-        KvCacheLimit::Auto if integrated => KvCacheLimit::Concurrency,
-        KvCacheLimit::Auto => KvCacheLimit::Memory,
-        other => other,
-    };
+    let effective_mode = effective_kv_mode(mode, integrated);
     let is_unified_auto = mode == KvCacheLimit::Auto && integrated;
 
     if effective_mode == KvCacheLimit::Memory {
@@ -850,6 +855,15 @@ pub struct DiscreteHostMemoryPlan {
 /// 2. `HOST_POOL` (`Execution.async_transfers`), bounded by remaining pinned budget.
 /// 3. `--embedding-table-storage auto` (`ram` -> `disk` with promotion or bounded row cache) from remaining general host RAM.
 pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHostMemoryPlan {
+    discrete_host_budgets(req, 0).0
+}
+
+/// A pre-load snapshot includes mandatory embedding storage. Keep it available to
+/// the embedding resolver, but exclude it from the bytes KV and transfers can spend.
+pub(super) fn discrete_host_budgets(
+    req: DiscreteHostMemoryRequest,
+    reserved_embedding_bytes: u64,
+) -> (DiscreteHostMemoryPlan, u64) {
     let ranks = req.local_ranks.max(1);
     let os_reserve = if req.apply_host_reserve {
         flare_selene::offload::host_reserve_bytes(req.host_ram_total)
@@ -864,7 +878,8 @@ pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHost
         .wddm_non_local_budget
         .map_or(general_initial, |wddm| {
             general_initial.min(wddm.saturating_sub(req.fixed_mapped_host))
-        });
+        })
+        .saturating_sub(reserved_embedding_bytes);
 
     let bytes_per_page_total = req
         .spillable_bytes_per_page_per_rank
@@ -999,13 +1014,14 @@ pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHost
         req.no_embedding_prefetch,
     );
 
-    DiscreteHostMemoryPlan {
+    let plan = DiscreteHostMemoryPlan {
         kv_extend_active,
         kv_extend_host_bytes,
         kv_extend_target_pages,
         async_host_pool_budget_bytes,
         embedding,
-    }
+    };
+    (plan, general_for_embeddings)
 }
 
 /// Inputs to the unified-memory DRAM waterfall (DGX Spark / RTX Spark N1X).

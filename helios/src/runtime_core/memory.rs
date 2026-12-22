@@ -148,8 +148,10 @@ pub fn integrated_host_reserve_bytes(total: u64) -> u64 {
 }
 
 /// Per-rank memory reservations planned for declared `Execution.async_transfers` channels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AsyncTransferBudget {
+    host_pool_bytes: u64,
+    bounce_bytes: u64,
     /// Bytes deducted from the rank's device (or unified DRAM) cache budget before sizing
     /// `DEVICE_POOL` and KV caches.
     pub(super) device_reserve: u64,
@@ -170,11 +172,7 @@ pub(super) fn async_transfer_device_reserve_from_specs(
     integrated: bool,
 ) -> AsyncTransferBudget {
     if channels.is_empty() {
-        return AsyncTransferBudget {
-            device_reserve: 0,
-            host_reserve: 0,
-            host_cap: 0,
-        };
+        return AsyncTransferBudget::default();
     }
     let total_bounce = channels.iter().fold(0u64, |acc, &(alignment, _)| {
         acc.saturating_add(
@@ -244,6 +242,8 @@ pub(super) fn async_transfer_device_reserve_from_specs(
     };
     let host_reserve = if integrated { device_reserve } else { pinned };
     AsyncTransferBudget {
+        host_pool_bytes: host_pools,
+        bounce_bytes: total_bounce,
         device_reserve,
         host_reserve,
         host_cap: cap,
@@ -266,11 +266,7 @@ fn async_transfer_device_reserve(
         .map(|exec| exec.async_transfers.as_slice())
         .filter(|channels| !channels.is_empty())
     else {
-        return AsyncTransferBudget {
-            device_reserve: 0,
-            host_reserve: 0,
-            host_cap: 0,
-        };
+        return AsyncTransferBudget::default();
     };
     let specs: Vec<(u32, u64)> = channels
         .iter()
@@ -694,12 +690,20 @@ pub(super) fn headroom(
 /// also the server's later host allocations and a twentieth of memory for the system when using
 /// the default reserve. An explicit memory limit removes those implicit reserves.
 fn budget(free: u64, total: u64, headroom: u64, integrated: bool, explicit_limit: bool) -> u64 {
-    let host = if integrated && !explicit_limit {
-        host_reserve_bytes(total)
-    } else {
-        0
-    };
+    let host = unified_reserve(total, integrated, explicit_limit);
     free.saturating_sub(headroom.saturating_add(host))
+}
+
+pub(super) fn unified_reserve(total: u64, integrated: bool, explicit_limit: bool) -> u64 {
+    if integrated && !explicit_limit { host_reserve_bytes(total) } else { 0 }
+}
+
+pub(super) fn device_headroom(limit: Option<MemoryLimit>, default: u64) -> u64 {
+    match limit {
+        None => default,
+        Some(MemoryLimit::Reserve(reserve)) => reserve,
+        Some(_) => 0,
+    }
 }
 
 /// Host memory available for prefix-cache offload on an integrated (unified-memory) GPU.
@@ -785,11 +789,7 @@ pub(super) fn limited_budget(
     integrated: bool,
     future: u64,
 ) -> Result<u64> {
-    let headroom = match limit {
-        None => default_headroom,
-        Some(MemoryLimit::Reserve(reserve)) => reserve,
-        Some(_) => 0,
-    };
+    let headroom = device_headroom(limit, default_headroom);
     let available = budget(
         memory.free.min(memory.total),
         memory.total,
@@ -1008,6 +1008,19 @@ enum DevicePoolFitError {
     Fatal(crate::Error),
 }
 
+impl DevicePoolFitError {
+    fn into_error(self) -> crate::Error {
+        match self {
+            Self::Fatal(error) => error,
+            Self::Insufficient { pool_name, min_pool, chosen } => invalid(format!(
+                "device pool {pool_name} requires at least {} MiB, but only {} MiB are available",
+                min_pool >> 20,
+                chosen >> 20,
+            )),
+        }
+    }
+}
+
 fn collect_device_pool_bounds(
     cores: &[Core],
     device_pool_names: &[String],
@@ -1178,6 +1191,35 @@ fn size_local_device_pools(
     })
 }
 
+/// Device pools have a common size on all local ranks. Rank bytes exclude
+/// snapshot aliases because those rows reuse the same KV backing.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct CacheEstimate {
+    pub execution_rows: u64,
+    pub snapshot_rows: u64,
+    pub device_pools: Vec<DevicePoolEstimate>,
+    pub ranks: Vec<RankCacheEstimate>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct DevicePoolEstimate {
+    pub name: String,
+    pub minimum_bytes: u64,
+    pub maximum_bytes: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct RankCacheEstimate {
+    pub context_overhead_bytes: u64,
+    pub async_device_reserve_bytes: u64,
+    pub host_pool_cap_bytes: u64,
+    pub host_pool_bytes: u64,
+    pub bounce_bytes: u64,
+    pub state_bytes: u64,
+    pub kv_bytes: u64,
+}
+
 /// Estimate post-pool per-rank device VRAM KV page capacity after unspilled `async_transfers`
 /// device reserves and `Capacity::DEVICE_POOL` growth (under `preferred_kv_tokens` and
 /// `pool_vram_limit`), so guarded `KvCacheExtend::Auto` and the discrete host-RAM waterfall
@@ -1197,9 +1239,12 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
     discrete_host_avail: u64,
     host_ram_total: u64,
     options: &LoadOptions,
+    mut report: Option<&mut CacheEstimate>,
 ) -> Result<u64> {
+    // The loader can retry with fewer active requests. A preview must explain a failed fit.
+    let best_effort = report.is_none();
     if cores.is_empty() || available.len() != cores.len() || integrated.len() != cores.len() {
-        return Ok(0);
+        return if best_effort { Ok(0) } else { Err(invalid("invalid cache planning geometry")) };
     }
     let mut est_avail = available.to_vec();
     let mut device_pool_names: Vec<String> = cores[0]
@@ -1214,7 +1259,14 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
             .as_ref()
             .is_some_and(|exec| !exec.async_transfers.is_empty())
     });
-    let execution_rows = 1 + active.saturating_mul(width);
+    let execution_rows = execution_row_count(active, width)?;
+    if let Some(detail) = report.as_deref_mut() {
+        *detail = CacheEstimate {
+            execution_rows,
+            ranks: cores.iter().map(|_| RankCacheEstimate::default()).collect(),
+            ..Default::default()
+        };
+    }
     let min_kv_reserve = if has_async_transfers || !device_pool_names.is_empty() {
         let mut reserve_vec = Vec::with_capacity(cores.len());
         for core in cores.iter() {
@@ -1262,14 +1314,22 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
                 is_int,
             );
             *avail = avail.saturating_sub(planned.device_reserve);
+            if let Some(detail) = &mut report {
+                let rank = &mut detail.ranks[idx];
+                rank.async_device_reserve_bytes = planned.device_reserve;
+                rank.host_pool_cap_bytes = planned.host_cap;
+                rank.host_pool_bytes = planned.host_pool_bytes;
+                rank.bounce_bytes = planned.bounce_bytes;
+            }
         }
     }
     if !device_pool_names.is_empty() {
-        let Ok(per_pool_bounds) = collect_device_pool_bounds(cores, &device_pool_names) else {
-            return Ok(0);
+        let per_pool_bounds = match collect_device_pool_bounds(cores, &device_pool_names) {
+            Err(_) if best_effort => return Ok(0),
+            result => result?,
         };
         let preferred_tokens = preferred_kv_tokens(options, true);
-        let preferred_reserve = compute_preferred_kv_reserve(
+        let preferred_reserve = match compute_preferred_kv_reserve(
             cores,
             &est_avail,
             &min_pool_reserve,
@@ -1282,9 +1342,11 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
             ceiling,
             preferred_tokens,
             |_, _| Some(0),
-        )
-        .unwrap_or_else(|_| min_kv_reserve.clone());
-        let Ok(pools) = size_local_device_pools(
+        ) {
+            Err(_) if best_effort => min_kv_reserve.clone(),
+            result => result?,
+        };
+        let pools = match size_local_device_pools(
             &device_pool_names,
             &per_pool_bounds,
             &est_avail,
@@ -1294,8 +1356,9 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
             None,
             None,
             options.pool_vram_limit,
-        ) else {
-            return Ok(0);
+        ) {
+            Err(_) if best_effort => return Ok(0),
+            result => result.map_err(DevicePoolFitError::into_error)?,
         };
         let total_pools: u64 = pools
             .sizes
@@ -1304,12 +1367,31 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
         for avail in &mut est_avail {
             *avail = avail.saturating_sub(total_pools);
         }
+        if let Some(detail) = &mut report {
+            detail.device_pools = device_pool_names.into_iter().enumerate().map(|(i, name)| {
+                DevicePoolEstimate {
+                    name,
+                    minimum_bytes: pools.minimums[i],
+                    maximum_bytes: per_pool_bounds[i].per_rank.iter().map(|p| p.1).min().unwrap_or(0),
+                    bytes: pools.sizes[i],
+                }
+            }).collect();
+        }
     }
-    Ok(
-        capacities(cores, &est_avail, active, width, page_tokens, ceiling, |_, _| Some(0))
-            .map(|(_, pages, _)| pages)
-            .unwrap_or(0),
-    )
+    let (_, pages, snapshots) = match capacities(
+        cores, &est_avail, active, width, page_tokens, ceiling, |_, _| Some(0),
+    ) {
+        Err(_) if best_effort => return Ok(0),
+        result => result?,
+    };
+    if let Some(detail) = report {
+        detail.snapshot_rows = snapshots;
+        for (rank, core) in detail.ranks.iter_mut().zip(cores) {
+            rank.state_bytes = row_backing_bytes(core, execution_rows)?;
+            rank.kv_bytes = bytes(core, 1, pages)?;
+        }
+    }
+    Ok(pages)
 }
 
 /// Returns true when at least one `Capacity::KV_PAGES` allocation can spill past `device_pages`
@@ -4121,6 +4203,7 @@ impl NativeModel {
                 discrete_avail,
                 discrete_total,
                 options,
+                None,
             )?
         } else {
             auto_floor_pages
@@ -4366,18 +4449,7 @@ impl NativeModel {
                 Err(DevicePoolFitError::Insufficient { .. }) if can_decline_locally => {
                     return Ok(CacheSizing::CandidateFits(false));
                 }
-                Err(DevicePoolFitError::Insufficient {
-                    pool_name,
-                    min_pool,
-                    chosen,
-                }) => {
-                    return Err(invalid(format!(
-                        "device pool {pool_name} requires at least {} MiB, but only {} MiB are available",
-                        min_pool >> 20,
-                        chosen >> 20,
-                    )));
-                }
-                Err(DevicePoolFitError::Fatal(err)) => return Err(err),
+                Err(error) => return Err(error.into_error()),
             };
             agreed_pools = if probe {
                 local_pools.clone()
@@ -5106,7 +5178,7 @@ pub(super) fn cache_geometry(
 mod codec_layout_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{
         format::{Allocation, Context, Memory},
         protobuf::wire::Sizing,
@@ -5512,7 +5584,7 @@ mod tests {
         assert!(page_ceiling(KvCacheLimit::Context, false, 1, 64, &contract).is_err());
     }
 
-    fn core(row_bytes: u64, page_bytes: u64, maximum_pages: u64) -> Core {
+    pub(in crate::runtime_core) fn core(row_bytes: u64, page_bytes: u64, maximum_pages: u64) -> Core {
         Core {
             resources: std::collections::HashMap::new(),
             events: vec![],
@@ -6130,11 +6202,7 @@ mod tests {
         // No async transfer channels -> zero device reserve and zero host cap.
         assert_eq!(
             async_transfer_device_reserve(&p, 256 * gib, 512 * gib, 1, None, false),
-            AsyncTransferBudget {
-                device_reserve: 0,
-                host_reserve: 0,
-                host_cap: 0,
-            }
+            AsyncTransferBudget::default()
         );
 
         let channel = |name: &str, max_host: u64, alignment: u32| AsyncTransfer {
@@ -7153,7 +7221,7 @@ SwapTotal:              0 kB
     #[test]
     fn policy_waterfalls_refine_unified_disk_promotion_and_thresholds() {
         use super::super::policy::{
-            DiscreteHostMemoryRequest, EmbeddingProfile, UnifiedMemoryRequest,
+            DiscreteHostMemoryRequest, UnifiedMemoryRequest,
             plan_discrete_host_memory, plan_unified_memory,
         };
         use crate::engram::{Index, Plane, Planes, Storage, Table};
@@ -7191,21 +7259,15 @@ SwapTotal:              0 kB
 
         // 1. Unified-memory waterfall (`plan_unified_memory` -> `engram_host_plan_from_resolved`
         //    -> `refine_engram_plan`):
-        let smallest_uni = crate::engram::smallest_logical_table_promo_bytes(
-            std::slice::from_ref(&group),
-            false,
+        let (uni_profile, queue_bytes) = super::super::model::embedding_profile(
+            std::slice::from_ref(&group), true, staging_bytes, true, &auto_opts,
         )
         .unwrap();
-        assert_eq!(smallest_uni, 10 * gib_u64 + 512 * mib_u64);
-        let uni_profile = EmbeddingProfile {
-            has_tables: true,
-            has_scale_planes: true,
-            has_prefetch_mailboxes: true,
-            weight_bytes,
-            scale_bytes,
-            smallest_table_weight_bytes: smallest_uni,
-            staging_and_queue_bytes: staging_bytes + prefetch_queue_bytes,
-        };
+        assert_eq!(uni_profile.smallest_table_weight_bytes, 10 * gib_u64 + 512 * mib_u64);
+        assert_eq!(uni_profile.weight_bytes, weight_bytes);
+        assert_eq!(uni_profile.scale_bytes, scale_bytes);
+        assert_eq!(queue_bytes, prefetch_queue_bytes);
+        assert_eq!(uni_profile.staging_and_queue_bytes, staging_bytes + prefetch_queue_bytes);
 
         // 1a. Partial surplus (18 GiB above KV): promotes 1/2 tables (10.5 GiB), clamps leftover
         //     row cache to 1 GiB unified cap, defers row cache, and reports exact next threshold
@@ -7368,21 +7430,15 @@ SwapTotal:              0 kB
 
         // 2. Discrete-GPU waterfall (`plan_discrete_host_memory` -> `engram_host_plan_from_resolved`
         //    -> `refine_engram_plan`):
-        let smallest_disc = crate::engram::smallest_logical_table_promo_bytes(
-            std::slice::from_ref(&group),
-            true,
+        let (disc_profile, queue_bytes) = super::super::model::embedding_profile(
+            std::slice::from_ref(&group), true, staging_bytes, false, &auto_opts,
         )
         .unwrap();
-        assert_eq!(smallest_disc, 10 * gib_u64);
-        let disc_profile = EmbeddingProfile {
-            has_tables: true,
-            has_scale_planes: true,
-            has_prefetch_mailboxes: true,
-            weight_bytes,
-            scale_bytes,
-            smallest_table_weight_bytes: smallest_disc,
-            staging_and_queue_bytes: staging_bytes + prefetch_queue_bytes,
-        };
+        assert_eq!(disc_profile.smallest_table_weight_bytes, 10 * gib_u64);
+        assert_eq!(disc_profile.weight_bytes, weight_bytes);
+        assert_eq!(disc_profile.scale_bytes, scale_bytes);
+        assert_eq!(queue_bytes, prefetch_queue_bytes);
+        assert_eq!(disc_profile.staging_and_queue_bytes, staging_bytes + prefetch_queue_bytes);
         // 64 GiB free - 40 GiB HOST_POOL = 24 GiB for embeddings -> promotes L1 (10 GiB weights)
         // + keeps scales resident (1 GiB), clamps leftover ~12.9 GiB row cache to 4 GiB discrete cap,
         // and reports weight-only next threshold (30 GiB).
@@ -9244,6 +9300,45 @@ Threads:\t48
     }
 
     #[test]
+    fn preview_reports_pool_and_capacity_failures_while_load_can_retry() {
+        let check = |cores: &[Core], available: u64, message: &str| {
+            let estimate = |report| estimate_post_pool_vram_kv_pages(
+                cores, &vec![available; cores.len()], &[], &vec![false; cores.len()],
+                1, 1, 64, 64, 128, None, 0, 0, &LoadOptions::default(), report,
+            );
+            assert_eq!(estimate(None).unwrap(), 0);
+            let mut report = CacheEstimate::default();
+            let error = estimate(Some(&mut report)).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        };
+        let pooled = |alignment| {
+            let mut rank = core(65536, 65536, 4096);
+            rank.allocations.push(Allocation {
+                name: "transfer".into(),
+                memory: Memory::Device,
+                alignment,
+                sizing: Some(Sizing {
+                    capacity: 2,
+                    unit_bytes: 1 << 20,
+                    minimum: 16,
+                    maximum: 64,
+                    ..Default::default()
+                }),
+                nbytes: 0,
+                address: Some(0x8000_0000),
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+            });
+            rank
+        };
+        check(&[pooled(65536), pooled(131072)], 1 << 30, "disagree on device pool");
+        check(&[pooled(65536)], 12 << 20, "device pool transfer requires at least");
+        check(&[core(65536, 65536, 4096)], 0, "exceed available memory");
+    }
+
+    #[test]
     fn post_pool_vram_estimate_accounts_for_device_pool_growth_on_long_context_cores() {
         use super::super::policy::{
             DiscreteHostMemoryRequest, EmbeddingProfile, discrete_auto_kv_floor_pages,
@@ -9304,6 +9399,7 @@ Threads:\t48
         // `estimate_post_pool_vram_kv_pages` must report ~2048 pages (< 4096 floor), causing
         // `plan_discrete_host_memory` to reserve 8 GiB of host RAM ahead of HOST_POOL & embeddings.
         let large_pool_core = make_pooled_core(60);
+        let mut report = CacheEstimate::default();
         let post_pool_tight = estimate_post_pool_vram_kv_pages(
             std::slice::from_ref(&large_pool_core),
             &[40 * gib],
@@ -9318,8 +9414,14 @@ Threads:\t48
             64 * gib,
             128 * gib,
             &options,
+            Some(&mut report),
         )
         .unwrap();
+        let pools = report.device_pools;
+        assert_eq!(pools.len(), 1);
+        assert!(pools[0].bytes > pools[0].minimum_bytes);
+        assert!(pools[0].bytes <= pools[0].maximum_bytes);
+        assert_eq!(report.ranks[0].kv_bytes, post_pool_tight * 4 * 1024 * 1024);
         assert!(
             post_pool_tight < floor,
             "DEVICE_POOL growth down to 128K must drop post-pool KV ({post_pool_tight}) below 256K floor ({floor})"
@@ -9378,6 +9480,7 @@ Threads:\t48
             64 * gib,
             128 * gib,
             &options,
+            None,
         )
         .unwrap();
         assert!(

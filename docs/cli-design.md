@@ -60,7 +60,7 @@ offline without importing PyTorch, probing GPUs, or reading `config.toml`.
 
 See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 
-- Serving & diagnostics: `run`, `download`, `inspect`, `doctor`, `parallax`
+- Serving & diagnostics: `run`, `plan`, `download`, `inspect`, `doctor`, `parallax`
   (alias `worker`).
 - Coding agent (Linux only; non-Linux platforms reject it): `code` (interactive
   TUI) and `code exec` (single non-interactive turn). Requires unprivileged
@@ -633,6 +633,80 @@ reasoning-effort vocabulary with its served default, come from core metadata
   and prefix-cache stages that run alongside mapped-host weight loading replay
   in canonical stage order after `Load weights` completes with a
   ` · overlapped` detail suffix and their original measured elapsed times.
+
+### Serving plans
+
+`flare plan CORE [--json]` previews a single-host launch on the visible GPUs.
+Use the same placement, memory and policy settings as `flare run` to compare
+automatic placement with an explicit choice. The parser rejects options for
+launching peers, granting trust, configuring API credentials or media directories,
+advertising the server and changing startup diagnostics.
+
+```sh
+flare plan model.safetensors
+flare plan model.safetensors --gpus 0,1 --max-concurrency 4 --json
+```
+
+The command accepts local paths, installed `MODEL[@VERSION]` names and cached
+Hub repositories. It keeps the installed version, checks signed metadata and
+uses the same isolated hardware probe and deployment selector as `flare run`.
+Use `--offline` to skip online publisher checks. By default, planning verifies
+signed metadata. `--verify-weights` also reads and hashes stored payload data.
+Planning never downloads a core, changes the default version, grants execution
+trust, creates serving contexts or starts a listener. Use `flare download` for
+a missing core and `flare orbit run CORE --dry-run` for multi-host placement.
+
+The report identifies the core, its publisher, and the cached Hub revision and
+commit when recorded. It describes the selected deployment, other deployments
+the selector considered, and why they ranked lower or failed a constraint.
+Pinning a deployment bypasses that comparison. GPU ordinals follow rank order.
+For automatic placement across multiple GPUs, `used_nvlink_clique` reports
+whether all selected GPUs have direct NVLink connections. The value is null
+when the planner did not make that choice.
+
+The serving section shows the scheduler, bind address, idle sleep level, wake
+policy and prefix-cache offload settings. The CLI and config lines list
+overrides. JSON includes the source of each reported option in
+`setting_sources`. Credentials, private directory names and pool addresses
+are omitted.
+
+For payload cores, the pre-context feasibility check estimates concurrency,
+speculative verification widths, embedding storage and cache capacity. Use
+`--json` to compare the following values across runs.
+
+- `deployment_candidates` gives the selector's outcome and reason for each
+  candidate it evaluated.
+- `memory_limit` records the requested setting or `null` for automatic sizing.
+  Each entry in `ranks` gives the memory snapshot, fixed weights, effective
+  `occupied_limit_bytes` and remaining cache and pool budget for that GPU.
+  Integrated ranks share the occupied limit. A free-memory reserve appears
+  as headroom and leaves `occupied_limit_bytes` null.
+  `estimates.memory` gives the reserves, host
+  allocations and embedding budget used in the calculation. Its
+  `embedding_promotion` field gives the number of complete tables in RAM and
+  the next cache budget that would allow another table to fit.
+- `estimates.cache` gives execution and snapshot rows, device pool bounds and
+  sizes per rank, and per-rank KV, state and transfer bytes. Snapshot rows
+  alias KV storage. On unified memory the async device reserve already
+  includes host pools and bounce buffers.
+- `estimates.device_kv_tokens` counts shared logical pages once across all
+  ranks, including draft storage. The KV preference guides device pool
+  sizing. The minimum takes precedence when it exceeds that preference.
+  `estimates.host_kv_tokens` estimates extra capacity assuming compatible
+  host-backed CUDA virtual memory. On discrete GPUs, the host budget reserves
+  prefix-cache and input storage, fixed mappings and mandatory embedding
+  allocations before sizing KV extension and transfer pools. An explicit row
+  cache size or a request to keep scales in RAM reserves that space even with
+  automatic table placement. If a smaller transfer pool frees GPU memory for
+  KV pages, the preview uses the revised page count to estimate host KV and
+  the remaining budget for embedding tables.
+
+Graph upload, host allocation limits, table promotion and memory use by other
+processes can change the final sizes. A failed pool or cache calculation
+stops the preview. Legacy cores report placement after basic option and device
+checks. They skip payload-specific cache, concurrency and speculative graph
+validation. Use `flare inspect` to read prepared limits on a machine without a
+compatible GPU.
 
 ### 5.3 `flare inspect`
 

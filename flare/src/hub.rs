@@ -2187,6 +2187,23 @@ pub struct InstalledHubCore {
 }
 
 impl InstalledHubCore {
+    pub fn repository(&self) -> &str {
+        &self.origin.repository
+    }
+
+    pub fn revision(&self) -> &str {
+        &self.origin.revision
+    }
+
+    pub fn commit(&self) -> &str {
+        &self.origin.commit
+    }
+
+    /// Tensor-parallel sizes recorded at acquisition, independent of local readiness.
+    pub fn tensor_parallel_sizes(&self) -> &[u32] {
+        &self.origin.sizes
+    }
+
     /// Read cached acquisition provenance for an inventory entry.
     pub fn read(
         store: &flare_helios::core::cache::Root,
