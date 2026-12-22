@@ -86,6 +86,10 @@ pub struct Hello {
     /// triggering the legacy whole-file content-addressed blob check.
     #[serde(default)]
     pub sparse_transfer: bool,
+    /// The sender supports `Grant.rendezvous_token`, writes a private ephemeral token file for
+    /// `flare run --rendezvous-token-file`, and pins rank zero to `Grant.rendezvous`.
+    #[serde(default)]
+    pub rendezvous_auth: bool,
 }
 
 impl Hello {
@@ -381,6 +385,8 @@ struct Log {
     core_lease: Option<CacheEntry>,
     /// Shared staging-directory lock held when a rank runs directly from `staging/orbit`.
     staging_lease: Option<cache::Lease>,
+    /// Ephemeral `0600` rendezvous token file unlinked when the rank exits or is dropped.
+    rendezvous_token: Option<super::phase2::EphemeralTokenFile>,
 }
 
 const RETAINED_BYTES: usize = 64 << 10;
@@ -579,6 +585,7 @@ impl Group {
         log.pins = None;
         log.core_lease = None;
         log.staging_lease = None;
+        log.rendezvous_token = None;
         *self.sleep_state.lock().unwrap() = GroupSleepState::Awake;
     }
 
@@ -1548,6 +1555,7 @@ impl Agent {
                 pins: None,
                 core_lease: None,
                 staging_lease: None,
+                rendezvous_token: None,
             }),
         });
         self.groups.lock().unwrap().push(group.clone());
@@ -2345,6 +2353,7 @@ impl Agent {
             roce_hairpin: true,
             sleep: true,
             sparse_transfer: true,
+            rendezvous_auth: true,
         })
     }
 
@@ -4775,6 +4784,50 @@ fn core_file_size(path: &Path) -> Result<u64, Failure> {
     Ok(info.len())
 }
 
+/// Reject wildcard, flag-like, malformed, or zero-port rendezvous addresses before invoking `flare run`.
+fn validate_grant_rendezvous(address: &str) -> Result<(), Failure> {
+    let Some((host, port_str)) = address.rsplit_once(':') else {
+        return Err("grant rendezvous lacks a port".into());
+    };
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(format!("grant rendezvous host {host:?} is invalid").into());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("grant rendezvous port {port_str:?} is invalid"))?;
+    if port == 0 {
+        return Err("grant rendezvous port must be non-zero".into());
+    }
+    let unbracketed = if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.is_empty() {
+            return Err(format!("grant rendezvous host {host:?} is invalid").into());
+        }
+        inner
+    } else if host.contains(':') || host.contains('[') || host.contains(']') {
+        return Err(format!("grant rendezvous host {host:?} is invalid").into());
+    } else {
+        host
+    };
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        let is_wildcard = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+            }
+        };
+        if is_wildcard {
+            return Err(format!(
+                "grant rendezvous address {address:?} must specify a concrete IP, not a wildcard"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
     let (grant, owner) = agent.grant_with_signer(&request["grant"])?;
     let rank = request["rank"].as_u64().ok_or("request lacks rank")? as usize;
@@ -4882,21 +4935,29 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
         command.arg(core_path);
     }
     command.arg("--core-cache").arg(&agent.core_cache);
+    let mut rendezvous_token_file: Option<super::phase2::EphemeralTokenFile> = None;
     if !grant.single_host {
-        let port = grant
-            .rendezvous
-            .rsplit_once(':')
-            .map(|(_, port)| port)
-            .ok_or("grant rendezvous lacks a port")?;
+        validate_grant_rendezvous(&grant.rendezvous)?;
         command
             .arg("--rank")
             .arg(rank.to_string())
             .arg("--rendezvous")
-            .arg(if rank == 0 {
-                format!("0.0.0.0:{port}")
-            } else {
-                grant.rendezvous.clone()
-            });
+            .arg(&grant.rendezvous);
+        if let Some(token_hex) = grant.rendezvous_token.as_deref() {
+            let token_bytes = super::unhex32(token_hex)?;
+            let token_dir = agent.dir.root.join("rendezvous");
+            let ephemeral = super::phase2::EphemeralTokenFile::create_named(
+                &token_dir,
+                &token_bytes,
+                "rendezvous-token",
+                "rendezvous token",
+            )?;
+            command.arg("--rendezvous-token-file").arg(ephemeral.path());
+            rendezvous_token_file = Some(ephemeral);
+        }
+        if let Some(digest) = expected_envelope {
+            command.arg("--expected-envelope").arg(hex(&digest));
+        }
     }
     if grant.roce_ring && grant.roce_chain {
         return Err("grant selects both ring and chain".into());
@@ -5091,6 +5152,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             pins: Some(pins),
             core_lease,
             staging_lease,
+            rendezvous_token: rendezvous_token_file,
         }),
     });
     groups.push(group.clone());
@@ -6685,6 +6747,7 @@ pub mod tests {
             roce_hairpin: true,
             sleep: true,
             sparse_transfer: true,
+            rendezvous_auth: true,
         }
     }
 
@@ -6771,6 +6834,7 @@ pub mod tests {
                 roce_hairpin: false,
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -7251,7 +7315,7 @@ pub mod tests {
         let command = lines.iter().find(|l| l.starts_with("run ")).unwrap();
         assert!(
             command.contains(
-                "--rank 0 --rendezvous 0.0.0.0:29800 \
+                "--rank 0 --rendezvous 127.0.0.1:29800 \
                  --max-concurrency 2 --port 8001 --publisher-keys"
             ),
             "{command}"
@@ -7384,6 +7448,7 @@ pub mod tests {
                 roce_hairpin: false,
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -7557,6 +7622,7 @@ pub mod tests {
                 pins: None,
                 core_lease: None,
                 staging_lease: None,
+                rendezvous_token: None,
             }),
             metrics: Mutex::new(None),
             sleep_state: Mutex::new(GroupSleepState::Awake),
@@ -7916,6 +7982,7 @@ pub mod tests {
                 roce_hairpin: false,
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -8023,6 +8090,7 @@ pub mod tests {
                 transfer_fabric: Some(fabric::plan(&nodes, &records, ring, false, false, false).unwrap()),
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             };
@@ -8229,6 +8297,7 @@ pub mod tests {
                 roce_hairpin: false,
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -8446,6 +8515,7 @@ pub mod tests {
                 roce_hairpin: false,
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now().saturating_sub(120),
                 expires: now().saturating_sub(1),
             },
@@ -8558,6 +8628,7 @@ pub mod tests {
                 transfer_fabric: None,
                 single_host: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -8646,6 +8717,7 @@ exit 0
                     roce_chain,
                     roce_hairpin: true,
                     spec_digest: None,
+                    rendezvous_token: None,
                     transfer_fabric: None,
                     single_host: false,
                     issued: now(),
@@ -9166,6 +9238,7 @@ exit 0
                     roce_chain: false,
                     roce_hairpin: false,
                     spec_digest: None,
+                    rendezvous_token: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -9338,6 +9411,7 @@ exit 0
                 roce_chain: false,
                 roce_hairpin: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -9452,6 +9526,7 @@ exit 0
                 issued: now(),
                 expires: now() + 60,
                 spec_digest: None,
+                rendezvous_token: None,
             },
         )
         .unwrap();
@@ -9610,6 +9685,7 @@ exit 0
                 pins: None,
                 core_lease: None,
                 staging_lease: None,
+                rendezvous_token: None,
             }),
             metrics: Mutex::new(None),
             sleep_state: Mutex::new(GroupSleepState::Awake),
@@ -9697,6 +9773,7 @@ exit 0
                     pins: None,
                     core_lease: None,
                     staging_lease: None,
+                    rendezvous_token: None,
                 }),
                 metrics: Mutex::new(None),
                 sleep_state: Mutex::new(state),
@@ -9837,6 +9914,7 @@ exit 0
                 pins: None,
                 core_lease: None,
                 staging_lease: None,
+                rendezvous_token: None,
             }),
             metrics: Mutex::new(None),
             sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
@@ -9922,6 +10000,7 @@ exit 0
                     pins: None,
                     core_lease: None,
                     staging_lease: None,
+                    rendezvous_token: None,
                 }),
                 metrics: Mutex::new(None),
                 sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
@@ -10175,6 +10254,7 @@ exit 0
                     pins: None,
                     core_lease: None,
                     staging_lease: None,
+                    rendezvous_token: None,
                 }),
                 metrics: Mutex::new(None),
                 sleep_state: Mutex::new(state),
@@ -10341,6 +10421,7 @@ exit 0
                 pins: None,
                 core_lease: None,
                 staging_lease: None,
+                rendezvous_token: None,
             }),
             metrics: Mutex::new(None),
             sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
@@ -10394,6 +10475,7 @@ exit 0
                     pins: None,
                     core_lease: None,
                     staging_lease: None,
+                    rendezvous_token: None,
                 }),
                 metrics: Mutex::new(None),
                 sleep_state: Mutex::new(GroupSleepState::Sleeping(2)),
@@ -10544,6 +10626,7 @@ exit 0
                 roce_chain: false,
                 roce_hairpin: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -10624,6 +10707,7 @@ exit 0
                 roce_chain: false,
                 roce_hairpin: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -10837,6 +10921,7 @@ exit 0
                 roce_chain: false,
                 roce_hairpin: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -10915,6 +11000,7 @@ exit 0
                 roce_chain: false,
                 roce_hairpin: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -11193,6 +11279,7 @@ exit 0
                     roce_chain: false,
                     roce_hairpin: false,
                     spec_digest: None,
+                    rendezvous_token: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -11440,6 +11527,7 @@ exit 0
             roce_chain: false,
             roce_hairpin: false,
             spec_digest: None,
+            rendezvous_token: None,
             issued: now(),
             expires: now() + 60,
         };
@@ -11550,6 +11638,7 @@ exit 0
                 roce_chain: false,
                 roce_hairpin: false,
                 spec_digest: None,
+                rendezvous_token: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -11808,6 +11897,7 @@ exit 0
                     roce_chain: false,
                     roce_hairpin: false,
                     spec_digest: None,
+                    rendezvous_token: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -12029,6 +12119,7 @@ exit 0
                     roce_chain: false,
                     roce_hairpin: false,
                     spec_digest: None,
+                    rendezvous_token: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -12399,6 +12490,7 @@ exit 0
                     roce_chain: false,
                     roce_hairpin: false,
                     spec_digest: None,
+                    rendezvous_token: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -12715,6 +12807,7 @@ exit 0
                     roce_chain: false,
                     roce_hairpin: false,
                     spec_digest: None,
+                    rendezvous_token: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -13271,6 +13364,7 @@ exit 0
             ),
             single_host: false,
             spec_digest: None,
+            rendezvous_token: None,
             issued: now(),
             expires: now() + 60,
         };
@@ -13391,6 +13485,7 @@ exit 0
             ),
             single_host: false,
             spec_digest: None,
+            rendezvous_token: None,
             issued: now(),
             expires: now() + 60,
         };
@@ -13435,5 +13530,207 @@ exit 0
         let mut got_fabric = Vec::new();
         peer_fabric.body().read_to_end(&mut got_fabric).unwrap();
         assert_eq!(got_fabric, expected_slice);
+    }
+
+    #[test]
+    fn agent_run_provisions_ephemeral_token_pins_rendezvous_and_passes_expected_envelope() {
+        let harness = harness(70);
+        let mut session = pair_accept_first(&harness);
+        let script = r#"#!/bin/sh
+echo "ARGV:$@"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--rendezvous-token-file" ]; then
+    echo "TOKEN_PATH:$arg"
+    echo "TOKEN_MODE:$(stat -c '%a' "$arg")"
+    echo "TOKEN_VALUE:$(cat "$arg")"
+  fi
+  prev="$arg"
+done
+exit 0
+"#;
+        let name = cache::binary_name(script.as_bytes());
+        put(&mut session, "binary", &name, script.as_bytes(), None);
+        let token = [0x9du8; 32];
+        let token_hex = hex(&token);
+        let envelope = [0x3cu8; 32];
+        let envelope_hex = hex(&envelope);
+        let peer_key = Key::from_seed(&[71; 32]).unwrap();
+        let grant = Signed::sign(
+            &harness.controller,
+            &Grant {
+                group: "auth-group".into(),
+                name: "auth-group".into(),
+                core: Core {
+                    export: "export".into(),
+                    length: 13,
+                    files: vec!["model.safetensors".into()],
+                    source: None,
+                    envelope_digest: envelope,
+                    tensor_parallel: None,
+                    deployment_id: None,
+                },
+                members: vec![
+                    Member {
+                        rank: 0,
+                        name: "root".into(),
+                        public_key: peer_key.public().to_hex(),
+                        address: "10.0.0.10:29900".into(),
+                        gpus: vec![],
+                        rank_bytes: None,
+                    },
+                    Member {
+                        rank: 1,
+                        name: harness.agent.name.clone(),
+                        public_key: harness.agent.key.public().to_hex(),
+                        address: harness.address.clone(),
+                        gpus: vec![],
+                        rank_bytes: None,
+                    },
+                ],
+                rendezvous: "10.0.0.10:29812".into(),
+                serving: vec![],
+                rank_zero: vec![],
+                roce_ring: false,
+                transfer_fabric: None,
+                single_host: false,
+                roce_chain: false,
+                roce_hairpin: false,
+                spec_digest: None,
+                rendezvous_token: Some(token_hex.clone()),
+                issued: now(),
+                expires: now() + 60,
+            },
+        )
+        .unwrap();
+        session
+            .request(frame::RUN, &run_request(&grant, 1, &name))
+            .unwrap();
+        let (lines, code) = collect(&mut session);
+        assert_eq!(code, 0, "{lines:?}");
+        let argv = lines.iter().find(|l| l.starts_with("ARGV:")).unwrap();
+        assert!(argv.contains("--rendezvous 10.0.0.10:29812"), "{argv}");
+        assert!(!argv.contains("0.0.0.0:"), "{argv}");
+        assert!(
+            argv.contains(&format!("--expected-envelope {envelope_hex}")),
+            "{argv}"
+        );
+        let token_mode = lines.iter().find(|l| l.starts_with("TOKEN_MODE:")).unwrap();
+        assert_eq!(token_mode, "TOKEN_MODE:600");
+        let token_val = lines.iter().find(|l| l.starts_with("TOKEN_VALUE:")).unwrap();
+        assert_eq!(token_val, &format!("TOKEN_VALUE:{token_hex}"));
+        let token_path = lines
+            .iter()
+            .find_map(|l| l.strip_prefix("TOKEN_PATH:"))
+            .unwrap();
+        assert!(
+            Path::new(token_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("rendezvous-token-")),
+            "unexpected token filename: {token_path}"
+        );
+        // Ephemeral token file must be unlinked once the group exits.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Path::new(token_path).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !Path::new(token_path).exists(),
+            "token file {token_path} was not removed after group exit"
+        );
+
+        // Rank zero also receives `--expected-envelope`, concrete `--rendezvous`, and the token file.
+        let mut rank0_session = connect(&harness, &harness.controller);
+        let core_file = harness.temp.path().join("rank0.safetensors");
+        fs::write(&core_file, b"stub-core-data").unwrap();
+        let rank0_grant = Signed::sign(
+            &harness.controller,
+            &Grant {
+                group: "auth-group-r0".into(),
+                name: "auth-group-r0".into(),
+                core: Core {
+                    export: "export".into(),
+                    length: 14,
+                    files: vec!["rank0.safetensors".into()],
+                    source: Some(Source {
+                        public_key: harness.agent.key.public().to_hex(),
+                        path: core_file.to_string_lossy().into_owned(),
+                    }),
+                    envelope_digest: envelope,
+                    tensor_parallel: None,
+                    deployment_id: None,
+                },
+                members: vec![
+                    Member {
+                        rank: 0,
+                        name: harness.agent.name.clone(),
+                        public_key: harness.agent.key.public().to_hex(),
+                        address: harness.address.clone(),
+                        gpus: vec![],
+                        rank_bytes: None,
+                    },
+                    Member {
+                        rank: 1,
+                        name: "peer".into(),
+                        public_key: peer_key.public().to_hex(),
+                        address: "10.0.0.11:29900".into(),
+                        gpus: vec![],
+                        rank_bytes: None,
+                    },
+                ],
+                rendezvous: "10.0.0.10:29812".into(),
+                serving: vec![],
+                rank_zero: vec![],
+                roce_ring: false,
+                transfer_fabric: None,
+                single_host: false,
+                roce_chain: false,
+                roce_hairpin: false,
+                spec_digest: None,
+                rendezvous_token: Some(token_hex.clone()),
+                issued: now(),
+                expires: now() + 60,
+            },
+        )
+        .unwrap();
+        rank0_session
+            .request(frame::RUN, &run_request(&rank0_grant, 0, &name))
+            .unwrap();
+        let (r0_lines, r0_code) = collect(&mut rank0_session);
+        assert_eq!(r0_code, 0, "{r0_lines:?}");
+        let r0_argv = r0_lines.iter().find(|l| l.starts_with("ARGV:")).unwrap();
+        assert!(
+            r0_argv.contains(&format!("--expected-envelope {envelope_hex}")),
+            "{r0_argv}"
+        );
+        assert!(r0_argv.contains("--rendezvous 10.0.0.10:29812"), "{r0_argv}");
+    }
+
+    #[test]
+    fn validate_grant_rendezvous_rejects_wildcards_zero_ports_and_flags() {
+        for bad in [
+            "0.0.0.0:29800",
+            "[::]:29800",
+            "[::ffff:0.0.0.0]:29800",
+            "10.0.0.1:0",
+            "host:0",
+            "-flag:29800",
+            ":29800",
+            "10.0.0.1",
+            "fe80::1:29800",
+            "10.0.0.1 :29800",
+        ] {
+            assert!(
+                validate_grant_rendezvous(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        for good in ["10.0.0.1:29800", "[fd00::1]:29800", "spark-0:29800"] {
+            assert!(
+                validate_grant_rendezvous(good).is_ok(),
+                "expected acceptance for {good:?}"
+            );
+        }
     }
 }

@@ -743,7 +743,9 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
     let progress = StartupProgress::silent();
     let err = thread::scope(|scope| {
         let peer = scope.spawn(move || {
-            let mut stream = TcpStream::connect(&address).unwrap();
+            let mut stream = ControlSocket(flare_helios::execution::RankStream::Tcp(
+                TcpStream::connect(&address).unwrap(),
+            ));
             let v4_join = serde_json::json!({
                 "version": 4,
                 "rank": 1,
@@ -772,7 +774,7 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
             .expect("v4 Join must be rejected by v5 root")
             .to_string()
     });
-    assert!(err.contains("incompatible protocol"), "{err}");
+    assert!(err.contains("incompatible serving bootstrap version"), "{err}");
 }
 
 #[test]
@@ -833,7 +835,8 @@ fn pinned_peer_requires_a_plan_after_local_verification() {
     let (mut progress, observed) = StartupProgress::observed();
     thread::scope(|scope| {
         let root = scope.spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let mut socket = ControlSocket(flare_helios::execution::RankStream::Tcp(socket));
             let join: Join = read(&mut socket).unwrap();
             assert_eq!(join.rank, 1);
             let verified = observed.snapshot().unwrap();
