@@ -368,30 +368,60 @@ fn prepare_inference_inner(
         .tools
         .as_ref()
         .map(|t| (t.kind, t.wrapping_newlines as usize, t.tag_separator.clone()));
+    let has_deferred_tools = request.tools.iter().any(|tool| tool.defer_loading);
+    let activated_deferred = if has_deferred_tools {
+        request.activated_deferred_tools()
+    } else {
+        std::collections::HashSet::new()
+    };
     let allows_any_tools = match &request.tool_choice {
         ToolChoice::None => false,
         ToolChoice::Allowed { tools, .. } => !tools.is_empty(),
         ToolChoice::Auto | ToolChoice::Required | ToolChoice::Named(_) => true,
     };
-    let selected_tool = |tool: &super::inference::Tool| match &request.tool_choice {
-        ToolChoice::Named(name) => tool.native_name() == *name,
-        ToolChoice::Allowed { tools, .. } => {
-            let native = tool.native_name();
-            tools.iter().any(|allowed| allowed == &native)
+    let selected_tool = |tool: &super::inference::Tool| {
+        if !has_deferred_tools {
+            return match &request.tool_choice {
+                ToolChoice::Named(name) => tool.native_name() == *name,
+                ToolChoice::Allowed { tools, .. } => {
+                    let native = tool.native_name();
+                    tools.iter().any(|allowed| allowed == &native)
+                }
+                ToolChoice::None => false,
+                ToolChoice::Auto | ToolChoice::Required => true,
+            };
         }
-        ToolChoice::None => false,
-        ToolChoice::Auto | ToolChoice::Required => true,
+        let native = tool.native_name();
+        let active = !tool.defer_loading
+            || activated_deferred.contains(native.as_str())
+            || matches!(&request.tool_choice, ToolChoice::Named(name) if name == &native);
+        if !active {
+            return false;
+        }
+        match &request.tool_choice {
+            ToolChoice::Named(name) => native == *name,
+            ToolChoice::Allowed { tools, .. } => tools.iter().any(|allowed| allowed == &native),
+            ToolChoice::None => false,
+            ToolChoice::Auto | ToolChoice::Required => true,
+        }
     };
-    if let Some(out) = output.as_mut()
-        && let ToolChoice::Allowed { tools, .. } = &request.tool_choice
-    {
-        out.content.tools.retain(|entry| {
-            entry
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                .is_some_and(|name| tools.iter().any(|allowed| allowed == name))
-        });
+    if let Some(out) = output.as_mut() {
+        if has_deferred_tools && request.tool_choice != ToolChoice::None {
+            out.content.tools = request
+                .tools
+                .iter()
+                .filter(|tool| selected_tool(tool))
+                .map(|tool| tool_definition_value(tool, frontend.prompt_encoder(), false))
+                .collect();
+        } else if let ToolChoice::Allowed { tools, .. } = &request.tool_choice {
+            out.content.tools.retain(|entry| {
+                entry
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| tools.iter().any(|allowed| allowed == name))
+            });
+        }
     }
     let has_active_strict_tool = allows_any_tools
         && request
@@ -734,6 +764,176 @@ fn prepare_inference_inner(
     })
 }
 
+fn tool_definition_value(
+    tool: &super::inference::Tool,
+    encoder: crate::frontend::PromptEncoder,
+    include_defer_loading: bool,
+) -> Value {
+    let base = match tool
+        .namespace_description
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        Some(prefix) => format!("{prefix}\n{}", tool.description),
+        None => tool.description.clone(),
+    };
+    let description = if let Some(grammar) = &tool.grammar {
+        format!(
+            "{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}",
+            grammar.syntax, grammar.source
+        )
+    } else {
+        base
+    };
+    let mut function = serde_json::json!({
+        "name": tool.native_name(),
+        "description": description,
+        "parameters": tool.parameters,
+    });
+    // TMLv0 distinguishes absent parameters from an empty object schema.
+    if !tool.declared_parameters && encoder == crate::frontend::PromptEncoder::TmlV0 {
+        function.as_object_mut().unwrap().remove("parameters");
+    }
+    if include_defer_loading {
+        function["defer_loading"] = Value::Bool(true);
+    }
+    serde_json::json!({"type": "function", "function": function})
+}
+
+fn format_updated_tool_schemas(tools: &[Value]) -> String {
+    let schemas = tools
+        .iter()
+        .map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            serde_json::to_string(function).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("### Updated Tool Schemas\n\n{schemas}")
+}
+
+fn append_message_text(message: &mut Value, section: &str) -> Result<()> {
+    match &mut message["content"] {
+        Value::String(text) => {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(section);
+        }
+        Value::Array(parts) => {
+            parts.push(serde_json::json!({"type": "text", "text": section}));
+        }
+        Value::Null => {
+            message["content"] = Value::String(section.to_owned());
+        }
+        _ => return Err("system message content must be text".into()),
+    }
+    Ok(())
+}
+
+fn message_text_content(content: &Value) -> Result<String> {
+    match content {
+        Value::String(text) => Ok(text.clone()),
+        Value::Array(parts) => Ok(parts
+            .iter()
+            .map(|part| {
+                if part["type"] != "text" {
+                    return Err("system message content must be text".into());
+                }
+                part["text"]
+                    .as_str()
+                    .ok_or_else(|| "system message content must be text".into())
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join("\n\n")),
+        _ => Err("system message content must be text".into()),
+    }
+}
+
+fn lower_tool_additions(
+    normalized: &mut Vec<Value>,
+    request: &super::inference::Request,
+    encoder: crate::frontend::PromptEncoder,
+) -> Result<()> {
+    use crate::frontend::ToolAdditionFormat;
+    if !normalized
+        .iter()
+        .any(|message| message.get("_tool_additions").is_some())
+    {
+        return Ok(());
+    }
+    let emit_additions = !matches!(request.tool_choice, ToolChoice::None | ToolChoice::Named(_));
+    let tools_by_name: std::collections::HashMap<String, &super::inference::Tool> =
+        if emit_additions {
+            request
+                .tools
+                .iter()
+                .filter(|tool| tool.defer_loading)
+                .map(|tool| (tool.native_name(), tool))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+    let mut seen = std::collections::HashSet::<&str>::new();
+    let mut index = 0usize;
+    while index < normalized.len() {
+        let Some(names) = normalized[index]
+            .as_object_mut()
+            .and_then(|object| object.remove("_tool_additions"))
+        else {
+            index += 1;
+            continue;
+        };
+        let names = names
+            .as_array()
+            .ok_or("internal _tool_additions must be an array")?;
+        let selected: Vec<Value> = if !emit_additions {
+            Vec::new()
+        } else {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|name| tools_by_name.get_key_value(name))
+                .filter(|(canonical, _)| seen.insert(canonical.as_str()))
+                .map(|(_, tool)| tool_definition_value(tool, encoder, false))
+                .collect()
+        };
+        if selected.is_empty() {
+            let empty_content = normalized[index]["content"] == ""
+                || normalized[index]["content"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty);
+            if empty_content {
+                normalized.remove(index);
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        match encoder.tool_addition_format() {
+            ToolAdditionFormat::SystemTools => {
+                normalized[index]["tools"] = Value::Array(selected);
+            }
+            ToolAdditionFormat::SystemReminder => {
+                let section = format_updated_tool_schemas(&selected);
+                append_message_text(&mut normalized[index], &section)?;
+                if index > 0 {
+                    let body = message_text_content(&normalized[index]["content"])?;
+                    normalized[index]["role"] = Value::String("user".into());
+                    normalized[index]["content"] =
+                        Value::String(format!("<system-reminder>\n{body}\n</system-reminder>"));
+                }
+            }
+            ToolAdditionFormat::InlineSystemText => {
+                let section = format_updated_tool_schemas(&selected);
+                append_message_text(&mut normalized[index], &section)?;
+            }
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 /// Lowers a request into the normalized messages and options its prompt encoder
 /// renders, or selects its raw prompt.
 pub(super) fn template_inputs<'a>(
@@ -763,6 +963,8 @@ pub(super) fn template_inputs<'a>(
         ),
         Input::Raw(prompts) => (vec![], Some(&prompts[index / request.choices])),
     };
+    let encoder = frontend.prompt_encoder();
+    lower_tool_additions(&mut normalized, request, encoder)?;
     frontend.normalize_inline_system_messages(&mut normalized)?;
     let mut options = opts.template.clone();
     let mut system_schema = None;
@@ -825,32 +1027,26 @@ pub(super) fn template_inputs<'a>(
     if request.tool_choice == ToolChoice::None {
         options.insert("tools".into(), Value::Array(vec![]));
     } else if !request.tools.is_empty() {
-        options.insert("tools".into(), Value::Array(request.tools.iter().filter(|tool| {
-            match &request.tool_choice {
-                ToolChoice::Named(name) => tool.native_name() == *name,
-                _ => true,
-            }
-        }).map(|tool| {
-            let base = match tool
-                .namespace_description
-                .as_deref()
-                .filter(|s| !s.is_empty())
-            {
-                Some(prefix) => format!("{prefix}\n{}", tool.description),
-                None => tool.description.clone(),
-            };
-            let description = if let Some(grammar) = &tool.grammar {
-                format!("{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}", grammar.syntax, grammar.source)
-            } else {
-                base
-            };
-            let mut function = serde_json::json!({"name":tool.native_name(), "description":description, "parameters":tool.parameters});
-            // TMLv0 distinguishes absent parameters from an empty object schema.
-            if !tool.declared_parameters && frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0 {
-                function.as_object_mut().unwrap().remove("parameters");
-            }
-            serde_json::json!({"type":"function", "function":function})
-        }).collect()));
+        let native_defer = encoder.renders_deferred_tool_flag();
+        options.insert(
+            "tools".into(),
+            Value::Array(
+                request
+                    .tools
+                    .iter()
+                    .filter(|tool| match &request.tool_choice {
+                        ToolChoice::Named(name) => tool.native_name() == *name,
+                        _ => native_defer || !tool.defer_loading,
+                    })
+                    .map(|tool| {
+                        let include_defer = native_defer
+                            && tool.defer_loading
+                            && !matches!(&request.tool_choice, ToolChoice::Named(_));
+                        tool_definition_value(tool, encoder, include_defer)
+                    })
+                    .collect(),
+            ),
+        );
     }
     if !options.contains_key("add_generation_prompt")
         && requests_continuation(options.get("continue_final_message"))
@@ -1200,6 +1396,7 @@ mod tests {
             parameters,
             raw_parameters: None,
             declared_parameters: true,
+            defer_loading: false,
             strict: true,
             custom: false,
             grammar: None,
