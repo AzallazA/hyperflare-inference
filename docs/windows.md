@@ -1,8 +1,9 @@
 # Native Windows serving
 
 Flare builds on Windows 11 x64 and ARM64 (`x86_64-pc-windows-msvc`,
-`aarch64-pc-windows-msvc`) to serve prepared `.safetensors` cores matching an
-SM120 or SM121 GPU. The loader accepts payload format version 2 cores and
+`aarch64-pc-windows-msvc`) to serve prepared `.safetensors` cores matching a
+supported GPU (`SM120` or `SM121` by default, or recipe-declared `SM80`, `SM86`,
+or `SM89`). The loader accepts payload format version 2 cores and
 signed format-4/format-6 logical-resource containers
 ([runtime core design](runtime-core-design.md)); loading logical-resource
 containers on Windows is not qualified.
@@ -13,9 +14,10 @@ host-architecture Microsoft Visual C++ Redistributable; release `flare.exe`
 binaries link the static C runtime (`+crt-static`), and the desktop client
 bundles its runtime files.
 
-On WDDM SM89 devices with one copy engine, expert offload uses two queued-frame
-kernels from the signed model core. Export the SM89 offload deployment with
-Ignition on a CUDA preparation host. The same core can serve on Linux and Windows.
+On WDDM discrete Ampere and Ada devices (`SM80`, `SM86`, and `SM89`) with one
+copy engine, expert offload uses two queued-frame kernels from the signed model
+core. Export the offload deployment with Ignition on a CUDA preparation host.
+The same core can serve on Linux and Windows.
 
 ## Build from Linux
 
@@ -140,15 +142,18 @@ the pool size to the core. A zero-byte host pool serves from disk.
 An explicit `--pool-ram` uses the configured limit and surfaces a registration
 failure at the attempted size.
 
-### Queued uploads on discrete Ada GPUs
+### Queued uploads on discrete Ampere and Ada GPUs
 
-When an SM89 WDDM adapter reports one asynchronous copy engine and the rank has
-expert offload enabled, a queued frame uploads request inputs and embedding rows
-from mapped host staging with CUDA kernels. One GPU thread waits for the host
-reader to publish the exact staging generation before the row copy runs. This
-keeps the copy engine available for the preceding frame's expert transfers
-while both model graphs are queued. On these ranks Flare reads completion
-records in mapped host memory after the frame's return event completes.
+When an `SM80`, `SM86`, or `SM89` WDDM adapter reports one asynchronous copy
+engine and the rank has expert offload enabled, a queued frame uploads request
+inputs and embedding rows from mapped host staging with CUDA kernels from the
+`queued_upload` module on Ampere (`SM80`/`SM86`) or the `queued_upload_sm89`
+module on Ada (`SM89`, preserving two-way compatibility with existing Helios
+builds). One GPU thread waits for the host reader to publish the
+exact staging generation before the row copy runs. This keeps the copy engine
+available for the preceding frame's expert transfers while both model graphs
+are queued. On these ranks Flare reads completion records in mapped host memory
+after the frame's return event completes.
 
 ### Unified memory, WDDM commit limit, and virtual addresses
 
