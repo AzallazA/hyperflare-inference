@@ -106,6 +106,9 @@ const MAX_FORK_LANE_ROWS_FINISHED: usize = 4;
 /// the lane meets it; the newest card and failed rows keep their detail, so a lane can exceed the
 /// target by those cards.
 const MAX_FORK_LANE_LINES_RUNNING: usize = 14;
+/// Columns the footer reserves for the model name when the row cannot also hold the right-hand
+/// status segments. The name takes the full id whenever the row has slack beyond this floor.
+const FOOTER_MODEL_FLOOR_CHARS: usize = 26;
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -261,8 +264,9 @@ pub enum ToolCardState {
 pub struct ToolWorkerLane {
     pub fork_id: String,
     pub worker_index: u32,
-    pub backend: String,
     pub running: bool,
+    /// The worker's model round is in its reasoning phase, from the fork's `WorkerThinking` events.
+    pub thinking: bool,
     pub succeeded: bool,
     pub summary: String,
     pub tools: Vec<ToolActivityItem>,
@@ -289,6 +293,8 @@ pub struct ToolActivityItem {
 pub struct ForkWorkerCard {
     pub worker_index: u32,
     pub label: String,
+    /// The worker's model round is in its reasoning phase, from the fork's `WorkerThinking` events.
+    pub thinking: bool,
     pub tools: Vec<ToolActivityItem>,
 }
 
@@ -297,7 +303,6 @@ pub struct ForkWorkerCard {
 pub struct ForkActivityItem {
     pub fork_id: String,
     pub kind: ForkKind,
-    pub backend: String,
     pub workers: Vec<ForkWorkerCard>,
     pub running: bool,
     pub succeeded: usize,
@@ -932,7 +937,7 @@ impl TuiState {
                 fork_id,
                 kind,
                 labels,
-                backend,
+                ..
             } => {
                 if !fork_id.starts_with("btw-") {
                     self.finish_streaming_assistant();
@@ -977,8 +982,8 @@ impl TuiState {
                                 tool.worker = Some(ToolWorkerLane {
                                     fork_id: fork_id.clone(),
                                     worker_index: worker_idx as u32,
-                                    backend: backend.clone(),
                                     running: true,
+                                    thinking: false,
                                     succeeded: false,
                                     summary: String::new(),
                                     tools: Vec::new(),
@@ -995,13 +1000,13 @@ impl TuiState {
                     .map(|(idx, label)| ForkWorkerCard {
                         worker_index: idx as u32,
                         label,
+                        thinking: false,
                         tools: Vec::new(),
                     })
                     .collect();
                 self.transcript.push(TranscriptItem::Fork(ForkActivityItem {
                     fork_id,
                     kind,
-                    backend,
                     workers,
                     running: true,
                     succeeded: 0,
@@ -1011,7 +1016,20 @@ impl TuiState {
                     summary: String::new(),
                 }));
             }
-            AgentEvent::WorkerTurnCompleted { .. } => {}
+            AgentEvent::WorkerThinking {
+                fork_id,
+                worker_index,
+                active,
+            } => {
+                self.set_worker_thinking(&fork_id, worker_index, active);
+            }
+            AgentEvent::WorkerTurnCompleted {
+                fork_id,
+                worker_index,
+                ..
+            } => {
+                self.set_worker_thinking(&fork_id, worker_index, false);
+            }
             AgentEvent::WorkerToolCall {
                 fork_id,
                 worker_index,
@@ -1020,6 +1038,7 @@ impl TuiState {
                 name,
                 arguments_json,
             } => {
+                self.set_worker_thinking(&fork_id, worker_index, false);
                 if let Some(tools) =
                     self.find_worker_tools_mut(&fork_id, worker_index, Some(label))
                 {
@@ -1115,6 +1134,7 @@ impl TuiState {
                         && worker.fork_id == fork_id
                     {
                         worker.running = false;
+                        worker.thinking = false;
                         worker.succeeded = succeeded > 0;
                         worker.summary = summary.clone();
                         matched_attached = true;
@@ -1128,6 +1148,9 @@ impl TuiState {
                         .find(|item| matches!(item, TranscriptItem::Fork(f) if f.fork_id == fork_id))
                 {
                     fork.running = false;
+                    for worker in &mut fork.workers {
+                        worker.thinking = false;
+                    }
                     fork.succeeded = succeeded;
                     fork.total = total;
                     fork.winner_index = winner_index;
@@ -1263,6 +1286,33 @@ impl TuiState {
         }));
     }
 
+    /// Sets the thinking indicator of one worker, on the card that currently owns it: an attached
+    /// `ToolWorkerLane` of a parent tool card or a worker lane of a standalone fork card.
+    fn set_worker_thinking(&mut self, fork_id: &str, worker_index: u32, thinking: bool) {
+        for item in self.transcript.iter_mut().rev() {
+            match item {
+                TranscriptItem::Tool(tool) => {
+                    if let Some(worker) = tool.worker.as_mut()
+                        && worker.fork_id == fork_id
+                        && worker.worker_index == worker_index
+                    {
+                        worker.thinking = thinking;
+                        return;
+                    }
+                }
+                TranscriptItem::Fork(fork) if fork.fork_id == fork_id => {
+                    if let Some(worker) =
+                        fork.workers.iter_mut().find(|w| w.worker_index == worker_index)
+                    {
+                        worker.thinking = thinking;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn find_worker_tools_mut(
         &mut self,
         fork_id: &str,
@@ -1301,6 +1351,7 @@ impl TuiState {
                 fork.workers.push(ForkWorkerCard {
                     worker_index,
                     label,
+                    thinking: false,
                     tools: Vec::new(),
                 });
                 return fork.workers.last_mut().map(|w| &mut w.tools);
@@ -1676,12 +1727,12 @@ impl TuiState {
                             width: inner_width,
                             spinner,
                             compact: false,
-                            worker_header: Some((
-                                worker.backend.as_str(),
-                                worker.running,
-                                worker.succeeded,
-                                worker.summary.as_str(),
-                            )),
+                            worker_header: Some(WorkerHeader {
+                                running: worker.running,
+                                succeeded: worker.succeeded,
+                                thinking: worker.running && worker.thinking,
+                                summary: worker.summary.as_str(),
+                            }),
                             diff_rows: MAX_CARD_DIFF_ROWS,
                             shell_tail_lines: MAX_LIVE_SHELL_TAIL_LINES,
                             palette: p,
@@ -1709,8 +1760,8 @@ impl TuiState {
                         lines.push(Line::default());
                     }
                 } else {
-                    // A single-worker standalone fork folds into this card, so the card carries
-                    // the worker backend and, until its own result lands, the fork's outcome.
+                    // A single-worker standalone fork folds into this card, so the card carries the
+                    // fork's outcome until its own result lands.
                     let folded = folded_fork(&self.transcript, index);
                     let mut card = Vec::new();
                     render_tool_block(
@@ -1720,13 +1771,12 @@ impl TuiState {
                             width: inner_width,
                             spinner,
                             compact: false,
-                            worker_header: folded.map(|f| {
-                                (
-                                    f.backend.as_str(),
-                                    f.running,
-                                    f.succeeded > 0,
-                                    f.summary.as_str(),
-                                )
+                            worker_header: folded.map(|f| WorkerHeader {
+                                running: f.running,
+                                succeeded: f.succeeded > 0,
+                                thinking: f.running
+                                    && f.workers.iter().any(|w| w.thinking),
+                                summary: f.summary.as_str(),
                             }),
                             diff_rows: MAX_CARD_DIFF_ROWS,
                             shell_tail_lines: MAX_LIVE_SHELL_TAIL_LINES,
@@ -2530,38 +2580,7 @@ impl TuiState {
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let p = self.palette;
-        let mut left_spans: Vec<Span<'static>> = vec![
-            Span::styled(
-                " FLARE ",
-                Style::default()
-                    .fg(p.badge_fg())
-                    .bg(p.cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" / CODE ", Style::default().fg(p.cyan)),
-            Span::styled(
-                clamp_display(&self.model_id, 26),
-                Style::default().fg(p.text),
-            ),
-        ];
-        if let Some(effort) = self.active_reasoning_effort() {
-            left_spans.push(Span::styled(
-                format!(" · effort {effort}"),
-                Style::default().fg(p.cyan),
-            ));
-        }
-        if self.spec_grammar_badge && area.width >= 92 {
-            left_spans.push(Span::styled(
-                " [SPEC+GRAMMAR]",
-                Style::default().fg(p.purple),
-            ));
-        }
-        if area.width >= 100 {
-            left_spans.push(Span::styled(
-                format!(" · {}", clamp_display(&self.repo_name, 18)),
-                Style::default().fg(p.muted),
-            ));
-        }
+        let total_w = area.width as usize;
 
         let mut right_spans: Vec<Span<'static>> = Vec::new();
         if self.working {
@@ -2606,10 +2625,70 @@ impl TuiState {
                 right_spans.push(Span::styled(metrics_text, Style::default().fg(p.muted)));
             }
         }
+        let right_width: usize = right_spans.iter().map(|s| s.content.chars().count()).sum();
+        // The left group is padded by at least one column and the right group is preceded by a
+        // space, so the model name budget leaves those two columns for the separation.
+        let right_reserve = if right_spans.is_empty() {
+            0
+        } else {
+            right_width + 2
+        };
+
+        let mut left_spans: Vec<Span<'static>> = vec![
+            Span::styled(
+                " FLARE ",
+                Style::default()
+                    .fg(p.badge_fg())
+                    .bg(p.cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" / CODE ", Style::default().fg(p.cyan)),
+        ];
+        let mut left_tail_spans: Vec<Span<'static>> = Vec::new();
+        if let Some(effort) = self.active_reasoning_effort() {
+            left_tail_spans.push(Span::styled(
+                format!(" · effort {effort}"),
+                Style::default().fg(p.cyan),
+            ));
+        }
+        if self.spec_grammar_badge && area.width >= 92 {
+            left_tail_spans.push(Span::styled(
+                " [SPEC+GRAMMAR]",
+                Style::default().fg(p.purple),
+            ));
+        }
+        if area.width >= 100 {
+            left_tail_spans.push(Span::styled(
+                format!(" · {}", clamp_display(&self.repo_name, 18)),
+                Style::default().fg(p.muted),
+            ));
+        }
+
+        // Every left segment except the model name has fixed content, so the model name takes the
+        // columns those segments and the right group leave behind. It keeps
+        // FOOTER_MODEL_FLOOR_CHARS columns while the row can hold that floor and shrinks below it
+        // only when the fixed segments alone fill the row.
+        let fixed_left_width: usize = left_spans
+            .iter()
+            .chain(left_tail_spans.iter())
+            .map(|s| s.content.chars().count())
+            .sum();
+        let row_left_for_model = total_w.saturating_sub(fixed_left_width).max(1);
+        let model_floor = self
+            .model_id
+            .chars()
+            .count()
+            .min(FOOTER_MODEL_FLOOR_CHARS)
+            .min(row_left_for_model);
+        let model_slack = total_w.saturating_sub(fixed_left_width + right_reserve);
+        let model_budget = model_slack.max(model_floor).min(row_left_for_model);
+        left_spans.push(Span::styled(
+            clamp_display(&self.model_id, model_budget),
+            Style::default().fg(p.text),
+        ));
+        left_spans.extend(left_tail_spans);
 
         let left_width: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
-        let right_width: usize = right_spans.iter().map(|s| s.content.chars().count()).sum();
-        let total_w = area.width as usize;
 
         let mut all = left_spans;
         if left_width + right_width + 2 <= total_w {
@@ -3021,6 +3100,17 @@ fn render_thinking_block(
     }
 }
 
+/// The worker a parent tool card heads on its own header row: whether the worker's fork still
+/// runs, whether that fork succeeded, whether the worker's model is in its reasoning phase, and the
+/// fork's summary.
+#[derive(Clone, Copy)]
+struct WorkerHeader<'a> {
+    running: bool,
+    succeeded: bool,
+    thinking: bool,
+    summary: &'a str,
+}
+
 /// What a tool card is drawn with: the geometry every card shares, whether it is a compact row, the
 /// worker metadata it heads, and how many diff / live shell tail rows it may preview.
 struct CardLayout<'a> {
@@ -3029,9 +3119,8 @@ struct CardLayout<'a> {
     spinner: &'a str,
     /// Header row plus failure or spill-log line only, with no diff body and no live shell tail.
     compact: bool,
-    /// Attached worker `(backend, running, succeeded, summary)` whose workspace and outcome this
-    /// card carries on its header row.
-    worker_header: Option<(&'a str, bool, bool, &'a str)>,
+    /// Worker whose activity and outcome this card carries on its header row.
+    worker_header: Option<WorkerHeader<'a>>,
     /// Diff rows the preview may take, so a caller that owns a row budget keeps the whole card
     /// inside it with one `… N more diff lines` row instead of two elision markers.
     diff_rows: usize,
@@ -3078,20 +3167,21 @@ fn render_tool_block(lines: &mut Vec<Line<'static>>, layout: &CardLayout<'_>, to
         }
     });
 
-    // An attached worker names its workspace backend and, while this card still shows a spinner of
-    // its own, the outcome reported when the fork finished.
+    // While this card still shows a spinner of its own, the row reports the attached worker's
+    // reasoning phase and, once its fork finished, the outcome the fork reported.
     let mut fork_tail: Vec<Span<'static>> = Vec::new();
-    if let Some((backend, running, succeeded, summary)) = worker_header {
-        fork_tail.push(Span::styled(
-            format!(" ({backend})"),
-            Style::default().fg(p.muted),
-        ));
-        if matches!(tool.state, ToolCardState::Running) && !running {
-            let (text, color) = if succeeded {
+    if let Some(worker) = worker_header
+        && matches!(tool.state, ToolCardState::Running)
+    {
+        if worker.thinking {
+            fork_tail.push(thinking_indicator(spinner, p));
+        }
+        if !worker.running {
+            let (text, color) = if worker.succeeded {
                 (
                     format!(
                         " ✓ {}",
-                        clamp_display(summary, width.saturating_sub(28).max(16))
+                        clamp_display(worker.summary, width.saturating_sub(28).max(16))
                     ),
                     p.green,
                 )
@@ -3099,7 +3189,7 @@ fn render_tool_block(lines: &mut Vec<Line<'static>>, layout: &CardLayout<'_>, to
                 (
                     format!(
                         " ✗ {}",
-                        clamp_display(summary, width.saturating_sub(28).max(16))
+                        clamp_display(worker.summary, width.saturating_sub(28).max(16))
                     ),
                     p.red,
                 )
@@ -3638,8 +3728,7 @@ fn commit_rows<B: Backend>(
 
 /// Returns the single-worker fork that renders beneath the tool card at `tool_index`, when that
 /// card is the `scout`, `audit`, or `modify` call that spawned it. Such a fork needs no badge or
-/// lane header of its own: the card already names the task and carries the fork's backend and
-/// outcome.
+/// lane header of its own: the card already names the task and carries the fork's outcome.
 fn folded_fork(transcript: &[TranscriptItem], tool_index: usize) -> Option<&ForkActivityItem> {
     let Some(TranscriptItem::Tool(tool)) = transcript.get(tool_index) else {
         return None;
@@ -3658,8 +3747,18 @@ fn folded_fork(transcript: &[TranscriptItem], tool_index: usize) -> Option<&Fork
     (fork.workers.len() == 1 && tool.name == parent_tool).then_some(fork)
 }
 
+/// The purple italic `{spinner} Thinking…` indicator a fork badge, worker lane header, or
+/// worker-backed tool card shows while that worker's model round is in its reasoning phase. It
+/// carries the leading separator column so a row appends it without extra spacing logic.
+fn thinking_indicator(spinner: &str, p: Palette) -> Span<'static> {
+    Span::styled(
+        format!(" {spinner} Thinking…"),
+        Style::default().fg(p.purple).add_modifier(Modifier::ITALIC),
+    )
+}
+
 /// Status text and color for a fork: a spinner and worker count while it runs, otherwise a `✓` or
-/// `✗` with the fork's summary.
+/// `✗` with the fork's summary. Includes a leading uncolored separator space after the badge pill.
 fn fork_status(fork: &ForkActivityItem, width: usize, spinner: &str, p: Palette) -> (String, Color) {
     if fork.running {
         (format!(" {spinner} running ({} worker(s))", fork.total), p.cyan)
@@ -3707,7 +3806,7 @@ fn render_fork_block(
             format!(" {} ", fork.kind.label().to_ascii_uppercase())
         };
         let (status, status_color) = fork_status(fork, width, spinner, p);
-        lines.push(Line::from(vec![
+        let mut badge_row = vec![
             Span::raw(margin.to_owned()),
             Span::styled(
                 badge_label,
@@ -3716,9 +3815,12 @@ fn render_fork_block(
                     .bg(badge_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!(" ({})", fork.backend), Style::default().fg(p.muted)),
             Span::styled(status, Style::default().fg(status_color)),
-        ]));
+        ];
+        if fork.running && fork.workers.iter().any(|worker| worker.thinking) {
+            badge_row.push(thinking_indicator(spinner, p));
+        }
+        lines.push(Line::from(badge_row));
     }
 
     let nested_width = width.saturating_sub(4).max(16);
@@ -3730,18 +3832,30 @@ fn render_fork_block(
             } else {
                 ""
             };
-            lines.push(Line::from(vec![
+            let thinking =
+                (fork.running && worker.thinking).then(|| thinking_indicator(spinner, p));
+            let thinking_width = thinking
+                .as_ref()
+                .map_or(0, |span| span.content.chars().count());
+            let mut lane_header = vec![
                 Span::raw(margin.to_owned()),
                 Span::styled("  ├─ ", Style::default().fg(p.track)),
                 Span::styled(
-                    clamp_display(&worker.label, nested_width.saturating_sub(12).max(12)),
+                    clamp_display(
+                        &worker.label,
+                        nested_width.saturating_sub(12 + thinking_width).max(12),
+                    ),
                     Style::default().fg(p.text).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     winner_tag.to_owned(),
                     Style::default().fg(p.green).add_modifier(Modifier::BOLD),
                 ),
-            ]));
+            ];
+            if let Some(thinking) = thinking {
+                lane_header.push(thinking);
+            }
+            lines.push(Line::from(lane_header));
         }
         render_worker_lane_window(
             lines,
@@ -6545,7 +6659,6 @@ mod tests {
         ForkActivityItem {
             fork_id: "fork-1".into(),
             kind,
-            backend: "overlayfs".into(),
             workers,
             running,
             succeeded: 0,
@@ -6560,6 +6673,7 @@ mod tests {
         ForkWorkerCard {
             worker_index,
             label: format!("task {}: refactor parse_config", worker_index + 1),
+            thinking: false,
             tools,
         }
     }
@@ -6746,8 +6860,8 @@ mod tests {
             "the only header names the task: {header}"
         );
         assert!(
-            header.contains("(overlayfs)"),
-            "the folded header names the worker workspace: {header}"
+            !header.contains("overlayfs"),
+            "the folded header carries no workspace backend label: {header}"
         );
         assert!(
             !screen.contains("MODIFY"),
@@ -6804,12 +6918,150 @@ mod tests {
             "the card result replaces the fork outcome on one line: {header}"
         );
         assert!(
-            header.contains("(overlayfs)"),
-            "the folded header still names the worker workspace: {header}"
+            !header.contains("overlayfs"),
+            "the folded header carries no workspace backend label once the result lands: {header}"
         );
         assert!(
             !done.contains("merged 1/1 tasks"),
             "a patched card must not repeat the fork summary"
+        );
+    }
+
+    #[test]
+    fn folded_worker_card_shows_thinking_until_the_worker_leaves_its_reasoning_phase() {
+        let mut state = sample_state();
+        start_modify_fork(&mut state);
+
+        state.apply_agent_event(AgentEvent::WorkerThinking {
+            fork_id: "fork-1".into(),
+            worker_index: 0,
+            active: true,
+        });
+        let thinking = render_screen(&mut state, 120, 30);
+        let header = thinking
+            .lines()
+            .find(|row| row.contains("Modify"))
+            .expect("the parent tool card heads the fork");
+        assert!(
+            header.contains("⠋ Thinking…"),
+            "the folded card reports the worker's reasoning phase: {header}"
+        );
+
+        state.apply_agent_event(AgentEvent::WorkerThinking {
+            fork_id: "fork-1".into(),
+            worker_index: 0,
+            active: false,
+        });
+        let settled = render_screen(&mut state, 120, 30);
+        assert!(
+            !settled.contains("Thinking…"),
+            "the indicator clears when the worker's model stops reasoning: {settled}"
+        );
+
+        // A tool call clears the indicator even when the worker never reported leaving reasoning.
+        state.apply_agent_event(AgentEvent::WorkerThinking {
+            fork_id: "fork-1".into(),
+            worker_index: 0,
+            active: true,
+        });
+        state.apply_agent_event(AgentEvent::WorkerToolCall {
+            fork_id: "fork-1".into(),
+            worker_index: 0,
+            label: "task 1: Refactor parse_config".into(),
+            call_id: "r-1".into(),
+            name: "read".into(),
+            arguments_json: r#"{"path":"src/lib.rs"}"#.into(),
+        });
+        let after_call = render_screen(&mut state, 120, 30);
+        assert!(
+            !after_call.contains("Thinking…"),
+            "a worker tool call clears the indicator: {after_call}"
+        );
+
+        // A completed worker turn clears it as well.
+        state.apply_agent_event(AgentEvent::WorkerThinking {
+            fork_id: "fork-1".into(),
+            worker_index: 0,
+            active: true,
+        });
+        state.apply_agent_event(AgentEvent::WorkerTurnCompleted {
+            fork_id: "fork-1".into(),
+            worker_index: 0,
+            prompt_tokens: 900,
+            reused_tokens: 800,
+            parent_prefix_tokens: 800,
+            output_tokens: 60,
+        });
+        let after_turn = render_screen(&mut state, 120, 30);
+        assert!(
+            !after_turn.contains("Thinking…"),
+            "a completed worker turn clears the indicator: {after_turn}"
+        );
+    }
+
+    #[test]
+    fn attached_worker_cards_show_thinking_only_for_the_reasoning_worker() {
+        let mut state = sample_state();
+        for (call_id, question) in [
+            ("s-1", "Inspect the parser"),
+            ("s-2", "Inspect the planner"),
+        ] {
+            state.apply_agent_event(AgentEvent::ToolCall {
+                call_id: call_id.into(),
+                name: "scout".into(),
+                arguments_json: format!(r#"{{"question":"{question}"}}"#),
+            });
+        }
+        state.apply_agent_event(AgentEvent::ForkStarted {
+            fork_id: "fork-2".into(),
+            kind: ForkKind::Scout,
+            labels: vec![
+                "task 1: Inspect the parser".into(),
+                "task 2: Inspect the planner".into(),
+            ],
+            backend: "overlayfs".into(),
+        });
+        state.apply_agent_event(AgentEvent::WorkerThinking {
+            fork_id: "fork-2".into(),
+            worker_index: 1,
+            active: true,
+        });
+
+        let screen = render_screen(&mut state, 120, 40);
+        let thinking_rows: Vec<&str> = screen
+            .lines()
+            .filter(|row| row.contains("Thinking…"))
+            .collect();
+        assert_eq!(
+            thinking_rows.len(),
+            1,
+            "only the reasoning worker's card shows the indicator: {screen}"
+        );
+        assert!(
+            thinking_rows[0].contains("Inspect the planner"),
+            "the indicator sits on the reasoning worker's own card: {}",
+            thinking_rows[0]
+        );
+        assert!(
+            !thinking_rows[0].contains("Inspect the parser"),
+            "the sibling worker's card stays unmarked: {}",
+            thinking_rows[0]
+        );
+
+        // Fork completion clears the indicator even if no turn-completed event arrived.
+        state.apply_agent_event(AgentEvent::ForkCompleted {
+            fork_id: "fork-2".into(),
+            kind: ForkKind::Scout,
+            succeeded: 2,
+            total: 2,
+            winner_index: None,
+            conflicts: Vec::new(),
+            summary: "both scouts returned".into(),
+        });
+        let done = render_screen(&mut state, 120, 40);
+        assert!(
+            !done.contains("Thinking…"),
+            "a completed fork clears the indicator: {done}"
         );
     }
 
@@ -6832,6 +7084,119 @@ mod tests {
         assert!(
             !rows[0].contains("task 1:"),
             "a multi-worker badge row carries no lane label"
+        );
+        assert!(
+            !rows[0].contains("overlayfs"),
+            "a badge row carries no workspace backend label: {}",
+            rows[0]
+        );
+    }
+
+    #[test]
+    fn multi_worker_fork_card_marks_only_the_reasoning_lane() {
+        let mut fork = fork_of(
+            ForkKind::Audit,
+            vec![
+                lane(0, vec![fork_tool_row("c0", 0, false)]),
+                lane(1, vec![fork_tool_row("c1", 0, false)]),
+            ],
+            true,
+        );
+        fork.workers[1].thinking = true;
+
+        let rows = fork_card_rows(&fork);
+        assert!(
+            rows[0].contains("running (2 worker(s))"),
+            "the badge row keeps its worker count: {}",
+            rows[0]
+        );
+        assert!(
+            rows[0].contains("⠋ Thinking…"),
+            "the badge row reports that a worker is reasoning: {}",
+            rows[0]
+        );
+        let lane_headers: Vec<&String> = rows.iter().filter(|row| row.contains("├─")).collect();
+        assert_eq!(lane_headers.len(), 2, "every lane keeps its header");
+        assert!(
+            !lane_headers[0].contains("Thinking…"),
+            "a lane whose model is not reasoning shows no indicator: {}",
+            lane_headers[0]
+        );
+        assert!(
+            lane_headers[1].contains("⠋ Thinking…"),
+            "the reasoning lane shows its indicator: {}",
+            lane_headers[1]
+        );
+
+        // The indicator matches the main thread's thinking row: purple and italic, and the status
+        // span after the colored badge pill keeps an uncolored leading separator cell.
+        let mut lines = Vec::new();
+        render_fork_block(&mut lines, "  ", 100, &fork, "⠋", false, None, FLARE_DARK);
+        assert_eq!(lines[0].spans[1].style.bg, Some(FLARE_DARK.gold));
+        assert_eq!(lines[0].spans[2].style.bg, None);
+        assert!(
+            lines[0].spans[2].content.starts_with(' '),
+            "running fork status must keep an uncolored gap after the badge pill: {:?}",
+            lines[0].spans
+        );
+        for line in &lines {
+            for span in line
+                .spans
+                .iter()
+                .filter(|s| s.content.contains("Thinking…"))
+            {
+                assert_eq!(span.style.fg, Some(FLARE_DARK.purple));
+                assert!(span.style.add_modifier.contains(Modifier::ITALIC));
+            }
+        }
+
+        // A fork that is no longer running drops the indicator even if a lane flag lingers, and
+        // both succeeded and failed status spans keep the uncolored gap after the badge pill.
+        fork.running = false;
+        fork.succeeded = 2;
+        fork.summary = "2/2 workers passed".into();
+        let finished = fork_card_rows(&fork);
+        assert!(
+            !finished.iter().any(|row| row.contains("Thinking…")),
+            "a finished fork shows no reasoning indicator: {finished:?}"
+        );
+        for (succeeded, prefix) in [(2, " ✓ "), (0, " ✗ ")] {
+            fork.succeeded = succeeded;
+            let mut status_lines = Vec::new();
+            render_fork_block(
+                &mut status_lines,
+                "  ",
+                100,
+                &fork,
+                "⠋",
+                false,
+                None,
+                FLARE_DARK,
+            );
+            assert_eq!(status_lines[0].spans[1].style.bg, Some(FLARE_DARK.gold));
+            assert_eq!(status_lines[0].spans[2].style.bg, None);
+            assert!(
+                status_lines[0].spans[2].content.starts_with(prefix),
+                "finished fork status must keep an uncolored gap after the badge pill: {:?}",
+                status_lines[0].spans
+            );
+        }
+    }
+
+    #[test]
+    fn multi_worker_fork_without_reasoning_shows_no_thinking_indicator() {
+        let fork = fork_of(
+            ForkKind::Audit,
+            vec![
+                lane(0, vec![fork_tool_row("c0", 0, false)]),
+                lane(1, vec![fork_tool_row("c1", 0, false)]),
+            ],
+            true,
+        );
+        let rows = fork_card_rows(&fork);
+        assert!(
+            !rows.iter().any(|row| row.contains("Thinking…")),
+            "a running fork whose workers are not reasoning shows no indicator: {rows:?}"
         );
     }
 
@@ -7299,7 +7664,7 @@ mod tests {
                 "parallel {tool_name} must reconcile with single-task card treatment without duplicate badge/lane headers: {pair_rows:?}"
             );
             assert!(
-                pair_rows.iter().any(|r| r.contains("Task alpha") && r.contains("(overlayfs)")),
+                pair_rows.iter().any(|r| r.contains("Task alpha")),
                 "task 1 header must stay visible: {pair_rows:?}"
             );
             assert!(
@@ -7307,8 +7672,12 @@ mod tests {
                 "task 1 must keep its own independent scroll window: {pair_rows:?}"
             );
             assert!(
-                pair_rows.iter().any(|r| r.contains("Task beta") && r.contains("(overlayfs)")),
+                pair_rows.iter().any(|r| r.contains("Task beta")),
                 "task 2 header must stay visible: {pair_rows:?}"
+            );
+            assert!(
+                !pair_rows.iter().any(|r| r.contains("overlayfs")),
+                "no {tool_name} header carries a workspace backend label: {pair_rows:?}"
             );
             assert!(
                 pair_rows.iter().any(|r| r.contains("beta-stream-24")),
@@ -8120,6 +8489,52 @@ mod tests {
         ));
         let rendered = render_screen(&mut state, 100, 24);
         assert!(rendered.contains("· effort turbo"), "footer: {rendered}");
+    }
+
+    /// A row with slack shows the whole model id next to the effort and the repository name.
+    #[test]
+    fn footer_shows_the_whole_model_id_when_the_row_has_room() {
+        let mut state = sample_state();
+        state.show_telemetry = false;
+        state.reasoning_efforts = vec!["low".into(), "high".into(), "max".into()];
+        state.default_reasoning_effort = "high".into();
+        let rendered = render_screen(&mut state, 120, 30);
+        assert!(
+            rendered.contains("deepseek-ai/DeepSeek-V4.1-Flash · effort high"),
+            "footer cut the model name on a 120-column row: {rendered}"
+        );
+    }
+
+    /// The telemetry group keeps its own columns while the model id grows into the rest of the row.
+    #[test]
+    fn footer_model_id_and_telemetry_share_a_wide_row() {
+        let mut state = sample_state();
+        for width in [140u16, 200] {
+            let rendered = render_screen(&mut state, width, 40);
+            assert!(
+                rendered.contains("deepseek-ai/DeepSeek-V4.1-Flash"),
+                "footer cut the model name at {width} columns: {rendered}"
+            );
+            assert!(
+                rendered.contains("tok/s"),
+                "footer dropped telemetry at {width} columns: {rendered}"
+            );
+        }
+    }
+
+    /// A full row still elides the model id and keeps the telemetry group it cannot show in full.
+    #[test]
+    fn footer_elides_the_model_id_when_the_row_is_full() {
+        let mut state = sample_state();
+        let rendered = render_screen(&mut state, 80, 24);
+        assert!(
+            rendered.contains("deepseek-ai/DeepSeek-V4.1…"),
+            "footer did not elide the model name at 80 columns: {rendered}"
+        );
+        assert!(
+            rendered.contains("tok/s"),
+            "footer starved telemetry at 80 columns: {rendered}"
+        );
     }
 
     #[test]
