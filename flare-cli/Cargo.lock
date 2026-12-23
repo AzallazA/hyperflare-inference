@@ -1097,6 +1097,7 @@ dependencies = [
  "futures-util",
  "gif",
  "httpdate",
+ "hyper-util",
  "image-webp",
  "io-uring",
  "libc",
