@@ -1076,6 +1076,12 @@ fn format_engram_startup_summary(summary: &EngramStartupSummary) -> String {
     }
 }
 impl NativeModel {
+    pub(super) fn host_memory_class(&self) -> super::policy::DeviceMemoryClass {
+        super::policy::most_conservative_memory_class(
+            self.ranks.iter().map(|rank| rank.memory_class),
+        )
+    }
+
     /// Load as [`NativeModel::load`] does, sizing caches through `agree`.
     ///
     /// # Safety
@@ -1373,7 +1379,7 @@ impl NativeModel {
         devices: &[i32],
         progress: &StartupProgress,
         agree: &mut dyn CacheAgreement,
-        active: usize,
+        mut active: usize,
         phase: crate::startup::Phase,
     ) -> Result<ControlFlow<Self, usize>> {
         progress.check_cancelled()?;
@@ -1381,9 +1387,9 @@ impl NativeModel {
             prepared,
             peer_readers,
             mut engram,
-            engram_tokens,
+            mut engram_tokens,
             has_scale_planes,
-            staging_bytes,
+            mut staging_bytes,
         } = catalog.stage(devices, phase)?;
         let LoadCatalog {
             core_envelope_digest,
@@ -1498,18 +1504,28 @@ impl NativeModel {
                 },
                 None,
             );
-            let before_contexts = if matches!(
-                options.memory_limit,
-                Some(super::MemoryLimit::Bytes(_) | super::MemoryLimit::Fraction(_))
-            ) {
-                Some(
+            // Only occupied limits charge context creation. Discover the device memory class
+            // before taking the baseline when shared unified-memory automatic limits can apply.
+            let before_contexts = match options.memory_limit {
+                Some(super::MemoryLimit::Bytes(_) | super::MemoryLimit::Fraction(_)) => Some(
                     devices
                         .iter()
                         .map(|&device| NativeResources::memory_before_context(device))
                         .collect::<Result<Vec<_>>>()?,
-                )
-            } else {
-                None
+                ),
+                None if cores.iter().any(|c| {
+                    super::device_memory::probe_device_memory_class(true, c.architecture)
+                        == super::policy::DeviceMemoryClass::UnifiedShared
+                }) =>
+                {
+                    let caps = NativeResources::visible_device_capabilities(devices)?;
+                    caps.iter()
+                        .any(|cap| {
+                            cap.memory_class == super::policy::DeviceMemoryClass::UnifiedShared
+                        })
+                        .then(|| caps.into_iter().map(|cap| cap.memory).collect())
+                }
+                _ => None,
             };
             let reserve_codec_partition = options.prefix_cache.enabled()
                 && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;
@@ -1522,7 +1538,7 @@ impl NativeModel {
                 )?);
             }
             if let Some(reason) = options.embedding_share_requirement(
-                model.ranks.iter().any(|rank| rank.integrated),
+                model.ranks.iter().any(|rank| rank.is_unified()),
             ) {
                 if options.embedding_table_share_from_config {
                     // Sharing is qualified on discrete GPUs only; a host-wide key must not
@@ -1574,8 +1590,35 @@ impl NativeModel {
                 .map(NativeResources::pci_bus_id)
                 .collect::<Result<Vec<_>>>()?;
             agree.after_gpu_init(&pci_bus_ids)?;
+            let host_class = model.host_memory_class();
+            if options.max_concurrency.is_none() && active > 1 {
+                let local_cap = (active as u64).min(
+                    super::policy::automatic_concurrency_ceiling(
+                        host_class,
+                        options.memory_limit,
+                        active as u64,
+                    ),
+                ) as usize;
+                let agreed_cap = if model.cluster.is_some() {
+                    agree.caches((1, local_cap as u64))?.1 as usize
+                } else {
+                    local_cap
+                };
+                let capped = agreed_cap.clamp(1, active);
+                if capped < active {
+                    active = capped;
+                    for core in cores.iter_mut() {
+                        super::selection::reduce_batch_catalog(
+                            core,
+                            active,
+                            codec_gpu_module.as_deref(),
+                        )?;
+                    }
+                    (engram_tokens, staging_bytes) = embedding_geometry(&engram, cores)?;
+                }
+            }
             let has_engram = !engram.is_empty();
-            let any_integrated = model.ranks.iter().any(|rank| rank.integrated);
+            let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
             let initial = match before_contexts {
                 Some(initial) => initial,
                 None => model
@@ -1597,7 +1640,7 @@ impl NativeModel {
                 let fixed_model_bytes = cores
                     .iter()
                     .zip(&model.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .try_fold(0u64, |acc, (core, _)| {
                         Ok::<u64, crate::Error>(
                             acc.saturating_add(super::memory::fixed_bytes(core, true)?),
@@ -1606,7 +1649,7 @@ impl NativeModel {
                 let min_device_pool_bytes = cores
                     .iter()
                     .zip(&model.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .try_fold(0u64, |acc, (core, _)| {
                         Ok::<u64, crate::Error>(
                             acc.saturating_add(super::memory::min_device_pool_bytes(core)?),
@@ -1615,14 +1658,14 @@ impl NativeModel {
                 let min_free = initial
                     .iter()
                     .zip(&model.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .map(|(m, _)| m.free)
                     .min()
                     .unwrap_or(0);
                 let min_total = initial
                     .iter()
                     .zip(&model.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .map(|(m, _)| m.total)
                     .min()
                     .unwrap_or(0);
@@ -1632,19 +1675,22 @@ impl NativeModel {
                     .as_u64()
                     .unwrap_or(0);
                 let rank_integrated: Vec<bool> =
-                    model.ranks.iter().map(|r| r.integrated).collect();
+                    model.ranks.iter().map(|r| r.is_unified()).collect();
                 let draft_page_offset = super::memory::draft_page_offset(&prepared);
                 let kv_concurrency_bytes = unified_kv_priority_bytes(
                     cores,
                     &rank_integrated,
+                    host_class,
+                    options.memory_limit,
                     options.kv_cache_limit,
                     options.max_concurrency,
-                    prepared_active,
+                    active,
                     context_tokens,
                     prepared.cache.page_tokens as u64,
                     draft_page_offset,
                 );
                 match super::policy::plan_unified_memory(super::policy::UnifiedMemoryRequest {
+                    memory_class: host_class,
                     memory: super::memory::MemorySnapshot {
                         free: min_free,
                         total: min_total,
@@ -1682,7 +1728,7 @@ impl NativeModel {
                 let wddm_non_local_budget = model
                     .ranks
                     .iter()
-                    .filter(|r| !r.integrated)
+                    .filter(|r| !r.is_unified())
                     .filter_map(|rank| {
                         rank.wddm_adapter
                             .get_or_init(|| super::wddm::Adapter::open(rank.device))
@@ -1704,7 +1750,7 @@ impl NativeModel {
                     !has_kv_planes && raw_page_tokens == 0 && prepared.cache.page_tokens == 0;
                 let page_width = prepared.cache.page_tokens as u64;
                 let page_tokens = if zero_kv { 0 } else { raw_page_tokens };
-                let active_slots = options.max_concurrency.unwrap_or(prepared_active) as u64;
+                let active_slots = options.max_concurrency.unwrap_or(active) as u64;
                 let context_tokens = model.server_config["max_sequence_tokens"]
                     .as_u64()
                     .unwrap_or(0);
@@ -1735,7 +1781,8 @@ impl NativeModel {
                 let ceiling = if !zero_kv && context_tokens > 0 && page_width > 0 {
                     match super::memory::page_ceiling(
                         options.kv_cache_limit,
-                        false,
+                        super::policy::DeviceMemoryClass::Discrete,
+                        options.memory_limit,
                         context_tokens,
                         active_slots,
                         &prepared,
@@ -1747,7 +1794,8 @@ impl NativeModel {
                         {
                             super::memory::page_ceiling(
                                 options.kv_cache_limit,
-                                false,
+                                super::policy::DeviceMemoryClass::Discrete,
+                                options.memory_limit,
                                 context_tokens,
                                 1,
                                 &prepared,
@@ -1785,7 +1833,7 @@ impl NativeModel {
                     options.kv_cache_extend,
                 );
                 let rank_integrated: Vec<bool> =
-                    model.ranks.iter().map(|r| r.integrated).collect();
+                    model.ranks.iter().map(|r| r.is_unified()).collect();
                 let os_reserve = flare_selene::offload::host_reserve_bytes(host.total);
                 let host_avail_pinned = {
                     let base = host
@@ -1804,13 +1852,18 @@ impl NativeModel {
                     super::memory::headroom(&model.server_config, Some(&prepared))?;
                 let est_avail: Vec<u64> = cores
                     .iter()
+                    .zip(&model.ranks)
                     .zip(&initial)
-                    .map(|(core, snap)| {
+                    .map(|((core, rank), snap)| {
                         let fixed = super::memory::fixed_bytes(core, false).unwrap_or(0);
                         super::memory::limited_budget(
                             *snap,
                             0,
-                            options.memory_limit,
+                            super::policy::ServingMemoryBudget::for_device(
+                                options.memory_limit,
+                                rank.memory_class,
+                                snap.total,
+                            ),
                             default_headroom,
                             false,
                             fixed,
@@ -2262,7 +2315,7 @@ impl NativeModel {
                 && !options.prefix_cache.enabled()
                 && model.cluster().is_none()
                 && model.ranks.len() == 1
-                && !model.ranks[0].integrated
+                && !model.ranks[0].is_unified()
                 && super::selection::fixed_batch_staging(
                     cores[0].execution.as_ref().unwrap(),
                     &prepared,
@@ -2579,11 +2632,26 @@ impl NativeModel {
                     };
                     if slots != prepared_active {
                         model.server_config["max_active"] = slots.into();
+                        let class_cap = super::policy::automatic_concurrency_ceiling(
+                            host_class,
+                            options.memory_limit,
+                            prepared_active as u64,
+                        ) as usize;
+                        let summary = if options.max_concurrency.is_none()
+                            && slots == class_cap
+                            && class_cap < prepared_active
+                        {
+                            let effective_class =
+                                host_class.with_memory_limit(options.memory_limit);
+                            format!(
+                                "automatic {slots} of {prepared_active} for {effective_class} memory class"
+                            )
+                        } else {
+                            format!("automatic {slots} of {prepared_active} for KV cache")
+                        };
                         stage_progress
                             .phase("Select concurrency", None)
-                            .finish(format!(
-                                "automatic {slots} of {prepared_active} for KV cache"
-                            ));
+                            .finish(summary);
                     }
                     stage_progress.check_cancelled()?;
                     model.prepare_offload(
@@ -2878,7 +2946,7 @@ impl NativeModel {
                 .filter(|(_, rank)| *rank == 0)
                 .map(|(shared, _)| shared.cache_bytes())
                 .sum();
-            let any_integrated = model.ranks.iter().any(|rank| rank.integrated);
+            let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
             if let Some(warning) = super::memory::read_process_vm_swap().and_then(|vm_swap| {
                 super::memory::engram_swap_warning(vm_swap, engram_cache_bytes, any_integrated)
             }) {
@@ -3248,7 +3316,7 @@ impl NativeModel {
             .cluster
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
-        let integrated = self.ranks.iter().any(|rank| rank.integrated);
+        let integrated = self.ranks.iter().any(|rank| rank.is_unified());
         struct PhaseScanObserver(crate::startup::PhaseReporter);
         impl crate::offload::ScanObserver for PhaseScanObserver {
             fn start(&self, label: &str, total: usize) {
@@ -3886,15 +3954,19 @@ fn validate_peer_memory(cores: &[Core], peers: &[protobuf::wire::PeerMemory]) ->
 
 /// Compute the unified-memory KV bytes prioritized ahead of automatic embedding promotion.
 ///
-/// Maps `KvCacheLimit::Memory` to `KvCacheLimit::Concurrency` so unified-memory runs retain
+/// Maps `KvCacheLimit::Memory` (and `KvCacheLimit::Auto` on `UnifiedDedicated`) to
+/// `KvCacheLimit::Concurrency` at the class-capped concurrency so unified-memory runs retain
 /// `concurrency * max_sequence_tokens + draft_pages` KV priority instead of collapsing `Uncapped`
-/// to zero. When `KvCacheLimit::Tokens(_)` fails at `prepared_active` while `max_concurrency` is
-/// omitted, retries at `active = 1` (mirroring `size_caches` automatic concurrency step-down); if
-/// sizing still fails, reserves `u64::MAX` so doomed runs do not eagerly promote embeddings.
+/// to zero, while `KvCacheLimit::Auto` on `UnifiedShared` reserves its bounded shared KV ceiling.
+/// When `KvCacheLimit::Tokens(_)` fails at `active_slots` while `max_concurrency` is omitted,
+/// retries at `active = 1` (mirroring `size_caches` automatic concurrency step-down); if sizing
+/// still fails, reserves `u64::MAX` so doomed runs do not eagerly promote embeddings.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn unified_kv_priority_bytes(
     cores: &[Core],
     rank_integrated: &[bool],
+    memory_class: super::policy::DeviceMemoryClass,
+    memory_limit: Option<super::MemoryLimit>,
     kv_cache_limit: KvCacheLimit,
     max_concurrency: Option<usize>,
     prepared_active: usize,
@@ -3905,15 +3977,26 @@ pub(super) fn unified_kv_priority_bytes(
     if context_tokens == 0 || page_tokens == 0 {
         return 0;
     }
-    let active_slots = max_concurrency.unwrap_or(prepared_active) as u64;
-    let effective_limit = if kv_cache_limit == KvCacheLimit::Memory {
-        KvCacheLimit::Concurrency
-    } else {
-        kv_cache_limit
+    let active_slots = match max_concurrency {
+        Some(explicit) => explicit as u64,
+        None => super::policy::automatic_concurrency_ceiling(
+            memory_class,
+            memory_limit,
+            prepared_active as u64,
+        ),
+    };
+    let effective_class = memory_class.with_memory_limit(memory_limit);
+    let effective_limit = match kv_cache_limit {
+        KvCacheLimit::Memory => KvCacheLimit::Concurrency,
+        KvCacheLimit::Auto if effective_class != super::policy::DeviceMemoryClass::UnifiedShared => {
+            KvCacheLimit::Concurrency
+        }
+        other => other,
     };
     let ceiling = match super::memory::page_ceiling_for_draft(
         effective_limit,
-        true,
+        memory_class,
+        memory_limit,
         context_tokens,
         active_slots,
         page_tokens,
@@ -3926,7 +4009,8 @@ pub(super) fn unified_kv_priority_bytes(
         {
             match super::memory::page_ceiling_for_draft(
                 effective_limit,
-                true,
+                memory_class,
+                memory_limit,
                 context_tokens,
                 1,
                 page_tokens,
@@ -5057,9 +5141,13 @@ mod identity_tests {
                 total: total_ram,
             };
             let loaded = fixed_model.max(initial_free.saturating_sub(memory.free));
-            let budget =
-                super::super::memory::limited_budget(memory, loaded, limit, headroom, true, 0)
-                    .unwrap();
+            let policy = super::super::policy::ServingMemoryBudget::for_device(
+                limit,
+                super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+                memory.total,
+            );
+            let budget = super::super::memory::limited_budget(memory, loaded, policy, headroom, true, 0)
+                .unwrap();
             budget / page_bytes
         };
 
@@ -5729,6 +5817,8 @@ mod identity_tests {
         let auto_bytes = unified_kv_priority_bytes(
             &cores,
             &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+            None,
             KvCacheLimit::Auto,
             None,
             prepared_active,
@@ -5739,6 +5829,8 @@ mod identity_tests {
         let memory_bytes = unified_kv_priority_bytes(
             &cores,
             &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+            None,
             KvCacheLimit::Memory,
             None,
             prepared_active,
@@ -5748,6 +5840,51 @@ mod identity_tests {
         );
         assert_eq!(auto_bytes, 32 * gib);
         assert_eq!(memory_bytes, auto_bytes);
+
+        // Dedicated unified cap (`C_max = 8`): a `prepared_active = 32` core reserves at most
+        // `8 * context` (64 GiB here, clamped by 32,768 virtual pages = 128 GiB) instead of `32 * context`.
+        let dedicated_32_bytes = unified_kv_priority_bytes(
+            &cores,
+            &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+            None,
+            KvCacheLimit::Auto,
+            None,
+            32,
+            context_tokens,
+            page_tokens,
+            0,
+        );
+        assert_eq!(dedicated_32_bytes, 64 * gib);
+
+        // Shared unified cap (`C_max = 4`, `context + 3 * 32 Ki = 224 Ki` tokens = 3,584 pages = 14 GiB),
+        // promoted to `8 * context` (64 GiB) when `--memory-limit greedy` is specified.
+        let shared_32_bytes = unified_kv_priority_bytes(
+            &cores,
+            &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedShared,
+            None,
+            KvCacheLimit::Auto,
+            None,
+            32,
+            context_tokens,
+            page_tokens,
+            0,
+        );
+        assert_eq!(shared_32_bytes, 14 * gib);
+        let greedy_32_bytes = unified_kv_priority_bytes(
+            &cores,
+            &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedShared,
+            Some(super::super::MemoryLimit::Greedy),
+            KvCacheLimit::Auto,
+            None,
+            32,
+            context_tokens,
+            page_tokens,
+            0,
+        );
+        assert_eq!(greedy_32_bytes, 64 * gib);
 
         // Feeding `plan_unified_memory` with 50 GiB available after fixed weights and 48 GiB
         // embedding tables keeps 32 GiB reserved for KV under `--kv-cache-limit memory` (18 GiB
@@ -5762,6 +5899,7 @@ mod identity_tests {
             staging_and_queue_bytes: 64 * mib,
         };
         let mem_plan = plan_unified_memory(UnifiedMemoryRequest {
+            memory_class: super::super::policy::DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 50 * gib,
                 total: 128 * gib,
@@ -5790,6 +5928,8 @@ mod identity_tests {
         let stepdown_bytes = unified_kv_priority_bytes(
             &cores,
             &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+            None,
             KvCacheLimit::Tokens(std::num::NonZeroU64::new(128).unwrap()),
             None,
             prepared_active,
@@ -5804,6 +5944,8 @@ mod identity_tests {
         let explicit_doomed = unified_kv_priority_bytes(
             &cores,
             &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+            None,
             KvCacheLimit::Tokens(std::num::NonZeroU64::new(128).unwrap()),
             Some(4),
             prepared_active,
@@ -5818,6 +5960,8 @@ mod identity_tests {
         let mtp_doomed = unified_kv_priority_bytes(
             &cores,
             &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+            None,
             KvCacheLimit::Tokens(std::num::NonZeroU64::new(128).unwrap()),
             None,
             prepared_active,
@@ -5827,6 +5971,7 @@ mod identity_tests {
         );
         assert_eq!(mtp_doomed, u64::MAX);
         let doomed_plan = plan_unified_memory(UnifiedMemoryRequest {
+            memory_class: super::super::policy::DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 50 * gib,
                 total: 128 * gib,
@@ -5851,6 +5996,8 @@ mod identity_tests {
             unified_kv_priority_bytes(
                 &cores,
                 &integrated,
+                super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+                None,
                 KvCacheLimit::Auto,
                 None,
                 prepared_active,
