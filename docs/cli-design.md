@@ -84,8 +84,9 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   configuration loader, stores interactive TUI preferences in
   `~/.config/flare-code/config.toml`, and persists per-repository session
   transcripts in `~/.local/share/flare-code/sessions/`.
-- Trust & model cache: `trust revoke`, `models` (`list`, `inspect`, `download`
-  aliasing `flare download`, `downloads`, `select`, `remove`, `gc`);
+- Use `trust revoke` to manage publisher trust. The `models` commands are
+  `search` (alias `discover`), `list`, `inspect`, `download` (alias for
+  `flare download`), `downloads`, `select`, `remove`, and `gc`.
   `--core-cache` accepts aliases `--model-cache` and `--package-cache`.
 - Multi-host (Unix only; Windows rejects them): `agent` (`install` with
   mutually exclusive `--join-code` / `--accept-first`, `pair [--accept-mdns]`,
@@ -512,6 +513,83 @@ hosts running with a nonzero embedding row cache, startup also warns on stderr
 when `/proc/self/status` reports `VmSwap >= 1 MiB` after catalog load finishes.
 TP ranks agree on a shared backable capacity. Runtime memory flags are absent
 from `ignition export` and `debug-serve`.
+
+### Searching for published cores
+
+```sh
+flare models search
+flare models search qwen --platform gb10
+flare models search --platform gb202 --tp 2
+flare models search --platform gb202 --tp 2 --topology multi-host
+flare models search --platform gb300 --tp 2 --topology single-host
+flare models search --gpus 1,2
+flare models search --platform gb10 --tensor-parallel 4
+flare models search qwen --all --json
+```
+
+`flare models search [QUERY]` (alias `flare models discover`) searches the
+public Hugging Face catalog used by the Windows app. The catalog searches
+repository names for `flare` and `hyperflare` and queries each
+[model card tag](signing.md#make-a-core-discoverable-on-hugging-face)
+separately. Each search returns up to 500 repositories. Flare combines
+successful searches, removes duplicates and matches the query against any
+part of the repository ID, ignoring case. It keeps up to 50 matches ranked
+by downloads before filtering by GPU. Use `flare models list` for the local
+cache.
+
+By default, search uses the GPU platform detection from `flare download`
+and shows single-GPU deployments. Use `--platform` to choose a target
+without probing the host or `--gpus` to select visible GPU ordinals on one
+platform. If detection cannot select one platform, browsing shows all
+matches. An explicit TP request requires a detected or selected platform.
+
+`--tensor-parallel N` (alias `--tp N`) requests exactly N ranks. With
+`--gpus`, N defaults to the number of selected GPUs. An explicit N overrides
+that count. Selecting multiple local GPUs requests a single-host deployment.
+With one or no GPU indices and N greater than one, the platform sets the
+default layout. Use `--topology single-host` or `--topology multi-host` to
+choose a layout explicitly. Multi-host searches require at least two ranks
+and accept at most one local GPU index.
+
+| Selected platform | Default TP2 search target |
+|---|---|
+| `gb10`, `ga10b`, `gb10b` | Two hosts with one integrated GPU each |
+| `gb300` | Two hosts with one GB300 each, including DGX Station searches |
+| Other platforms, including `gb202` RTX cards | Two GPUs on one host |
+
+For example, on a DGX Station with GB300 at ordinal 0 and two GB202 cards
+at ordinals 1 and 2, `--gpus 1,2` searches for local TP2. `--gpus 0 --tp 2`
+searches for a two-host GB300 deployment. On a host with two GB300 GPUs,
+`--gpus 0,1` searches for local TP2. Search does not check peer
+availability, transport support, local capacity or memory fit.
+
+For TP1, search checks the platform revision or its `-tp1` fallback. For
+larger N, it checks the platform revision and, if no matching deployment
+is listed, the exact `<platform>-tp<N>` revision when present. To download
+a match on a separate revision, select it with `ORG/MODEL@REVISION`.
+Search checks each deployment's rank files against the
+[exporter's naming convention](signing.md#make-a-core-discoverable-on-hugging-face).
+Use `--all` to include other matches and see why they were excluded. If
+neither revision confirms a match, the CLI favors a revision listing the
+requested rank count with uncertain layout or platform. An unreadable
+revision leaves availability unknown even if the other revision lists
+only incompatible builds.
+
+`--json` reports `platform`, `tensor_parallel` and `topology` (null without a
+target), whether results are `filtered`, whether `single_gpu_only` is active,
+the number of matches `hidden` and a `models` array. Each entry gives the
+repository `id`, the target's `published_build` status (`single_gpu`,
+`single_host`, `multi_host`, `unavailable` or `unknown`), a `reason` and the
+`deployments` observed on the target revision. Each deployment lists
+its ID, rank count, platform and topology. An unknown platform or topology
+is null. A different platform's `revision` may supply display metadata.
+When the Hub reports an update time for the displayed revision, the terminal
+shows its UTC date as `Hub updated YYYY-MM-DD`. JSON preserves the full
+timestamp in `revision_updated_at` or an empty string if unavailable.
+`revision_bytes` sums the sizes of all files on that revision when available.
+Search reads unverified metadata only. It neither downloads core payloads
+nor grants publisher trust. Use [`flare plan`](#serving-plans) to estimate
+memory needs after downloading a core.
 
 ### Downloading published cores
 

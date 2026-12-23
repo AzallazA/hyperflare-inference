@@ -86,7 +86,7 @@ pub enum Command {
         #[command(subcommand)]
         command: TrustCommand,
     },
-    /// List, inspect, and manage locally prepared models.
+    /// Search Hugging Face for prepared cores and manage local models.
     Models(CacheArgs),
     /// Monitor live Parallax expert-movement and persistent-worker telemetry.
     #[command(alias = "worker")]
@@ -145,6 +145,14 @@ pub struct CacheArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum CacheCommand {
+    /// Search Hugging Face for published Flare cores.
+    ///
+    /// Search up to 50 matching repositories ranked by downloads. With no
+    /// options, show single-GPU builds for the detected platform or all
+    /// matches if detection is ambiguous. Hub metadata cannot establish
+    /// publisher trust or memory fit.
+    #[command(visible_alias = "discover")]
+    Search(ModelSearch),
     /// List local models, versions, and storage usage.
     List(CacheList),
     /// Show details for a local model, version, or core.
@@ -159,6 +167,45 @@ pub enum CacheCommand {
     Remove(CacheRemove),
     /// Free unused model storage.
     Gc(CacheGc),
+}
+
+#[derive(Debug, Args)]
+pub struct ModelSearch {
+    /// Match part of the repository ID, ignoring case. Omit to browse popular cores.
+    pub query: Option<String>,
+
+    /// Check builds for this GPU platform without probing local GPUs.
+    #[arg(long, ignore_case = true, conflicts_with = "gpus",
+        value_parser = PossibleValuesParser::new(flare_helios::core::naming::PLATFORMS)
+            .map(|value| value.to_ascii_lowercase()))]
+    pub platform: Option<String>,
+
+    /// Select visible GPU indices on one platform. Multiple indices request local TP.
+    /// Defaults TP to the number selected.
+    #[arg(long, value_name = "N[,N...]", value_delimiter = ',', action = clap::ArgAction::Set,
+        value_parser = clap::value_parser!(i32).range(0..))]
+    pub gpus: Vec<i32>,
+
+    /// Match exactly N ranks. For N > 1, integrated GPUs and GB300 default to
+    /// multi-host. Other platforms default to single-host.
+    #[arg(long, visible_alias = "tp", value_name = "N")]
+    pub tensor_parallel: Option<std::num::NonZeroU32>,
+
+    /// Override the default layout for a tensor-parallel search.
+    #[arg(long, value_parser = PossibleValuesParser::new(["single-host", "multi-host"])
+        .map(|layout| match layout.as_str() {
+            "multi-host" => flare::catalog::Topology::MultiHost,
+            _ => flare::catalog::Topology::SingleHost,
+        }))]
+    pub topology: Option<flare::catalog::Topology>,
+
+    /// Include repositories with unknown or unavailable builds for this target.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Print search results as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2025,6 +2072,54 @@ mod tests {
         assert!(!default_run.bypass_performance_check);
         let bypassed = run(&["flare", "run", "model.safetensors", "--bypass-performance-check"]);
         assert!(bypassed.bypass_performance_check);
+    }
+
+    #[test]
+    fn model_search_accepts_browsing_and_validates_the_target_platform() {
+        let parse = |args: &[&str]| {
+            let Command::Models(models) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected models");
+            };
+            let CacheCommand::Search(search) = models.command else {
+                panic!("expected search");
+            };
+            search
+        };
+        let browse = parse(&["flare", "models", "search"]);
+        assert!(browse.query.is_none() && browse.platform.is_none());
+        assert!(!browse.all && !browse.json);
+
+        let search = parse(&[
+            "flare",
+            "models",
+            "discover",
+            "Qwen",
+            "--platform",
+            "GB10",
+            "--all",
+            "--json",
+        ]);
+        assert_eq!(search.query.as_deref(), Some("Qwen"));
+        assert_eq!(search.platform.as_deref(), Some("gb10"));
+        assert!(search.all && search.json);
+        let selected = parse(&["flare", "models", "search", "--gpus", "1,2", "--tp=2"]);
+        assert_eq!(selected.gpus, [1, 2]);
+        assert_eq!(selected.tensor_parallel.unwrap().get(), 2);
+        let target = parse(&[
+            "flare", "models", "search", "--platform", "GB300", "--tensor-parallel", "4",
+        ]);
+        assert_eq!(target.platform.as_deref(), Some("gb300"));
+        assert_eq!(target.tensor_parallel.unwrap().get(), 4);
+        for invalid in [
+            &["--tp", "0"][..],
+            &["--gpus", "-1"],
+            &["--platform", "gb10", "--gpus", "1"],
+        ] {
+            assert!(Cli::try_parse_from(["flare", "models", "search"].iter().chain(invalid)).is_err());
+        }
+        assert!(
+            Cli::try_parse_from(["flare", "models", "search", "--platform", "gb10-tp1"]).is_err()
+        );
     }
 
     #[test]

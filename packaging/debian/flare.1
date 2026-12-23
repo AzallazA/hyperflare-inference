@@ -40,7 +40,16 @@ multi-host serving groups.
 Manage remembered publisher trust.
 .TP
 .B models
-List, inspect, and manage locally prepared models.
+Search Hugging Face for prepared cores and manage local models.
+Use \fBflare models search\fR [\fIQUERY\fR] to find single-GPU builds for
+the detected platform, or specify \fB\-\-platform\fR \fINAME\fR.
+Use \fB\-\-gpus\fR \fI0,1\fR to select two local GPUs on one platform.
+Use \fB\-\-tensor\-parallel\fR \fIN\fR (alias \fB\-\-tp\fR) to search for
+N ranks. Selecting multiple GPUs requests a single host. Otherwise, for
+N greater than one, integrated GPUs and GB300 default to N hosts.
+Use \fB\-\-topology\fR \fIsingle\-host\fR or \fImulti\-host\fR to
+override the platform default.
+Use \fB\-\-all\fR to include repositories with unknown or unavailable builds.
 .TP
 .B parallax
 Monitor live expert-movement and persistent-worker telemetry from a serving
