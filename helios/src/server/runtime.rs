@@ -105,6 +105,20 @@ fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     hasher.finish()
 }
 
+/// Escapes a caller-supplied prefix-cache salt when it collides with a reserved
+/// internal namespace prefix, matching `Prompt::derive_cache_salt` for text prompts.
+pub(crate) fn escape_raw_cache_salt(salt: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
+    let salt = salt.filter(|s| !s.is_empty())?;
+    if salt.starts_with(SPEECH_CACHE_SALT_PREFIX) || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
+    {
+        Some(std::borrow::Cow::Owned(format!(
+            "{RAW_CACHE_SALT_ESCAPE_PREFIX}{salt}"
+        )))
+    } else {
+        Some(std::borrow::Cow::Borrowed(salt))
+    }
+}
+
 impl Prompt {
     pub(crate) fn cache_salt(&self) -> Option<&str> {
         self.cache_salt.as_deref().filter(|s| !s.is_empty())
@@ -117,13 +131,10 @@ impl Prompt {
     /// without allocating.
     pub(crate) fn derive_cache_salt(&self) -> Option<String> {
         if self.data.language_index.is_none() && self.data.audio_reference.is_none() {
-            return self
-                .cache_salt()
-                .filter(|salt| {
-                    salt.starts_with(SPEECH_CACHE_SALT_PREFIX)
-                        || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
-                })
-                .map(|salt| format!("{RAW_CACHE_SALT_ESCAPE_PREFIX}{salt}"));
+            return match escape_raw_cache_salt(self.cache_salt()) {
+                Some(std::borrow::Cow::Owned(escaped)) => Some(escaped),
+                _ => None,
+            };
         }
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -1343,6 +1354,11 @@ pub struct WakeReport {
 
 enum AdminCommand {
     CacheReset(mpsc::SyncSender<Result<crate::execution::CacheResetReport>>),
+    EvictPrefixBranch {
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+        reply: Option<mpsc::SyncSender<Result<crate::execution::CacheEvictionReport>>>,
+    },
     Sleep {
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
@@ -1966,7 +1982,7 @@ impl ModelRuntime {
         let worker_input_store = input_store.clone();
         let config = Arc::new(config);
         let (sender, receiver) = mpsc::sync_channel(queue_capacity);
-        let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+        let (admin_tx, admin_rx) = mpsc::sync_channel(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let healthy = Arc::new(AtomicBool::new(false));
@@ -2520,6 +2536,34 @@ impl ModelRuntime {
     /// Evict all unpinned GPU prefix-cache checkpoints and notify any attached host store.
     pub fn reset_cache(&self) -> Result<crate::execution::CacheResetReport> {
         self.admin_request(AdminCommand::CacheReset)
+    }
+    /// Eagerly evict unpinned GPU prefix-cache checkpoints along the branch(es) matching
+    /// `histories` strictly beyond `retain_up_to_tokens` and notify any attached host store.
+    pub fn evict_prefix_branch(
+        &self,
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+    ) -> Result<crate::execution::CacheEvictionReport> {
+        self.admin_request(|reply| AdminCommand::EvictPrefixBranch {
+            histories,
+            retain_up_to_tokens,
+            reply: Some(reply),
+        })
+    }
+    /// Fire-and-forget variant of [`Self::evict_prefix_branch`] used by abort/cancel cleanup paths.
+    pub fn evict_prefix_branch_detached(
+        &self,
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+    ) {
+        if !self.healthy() || histories.is_empty() {
+            return;
+        }
+        let _ = self.admin_tx.send(AdminCommand::EvictPrefixBranch {
+            histories,
+            retain_up_to_tokens,
+            reply: None,
+        });
     }
     /// Drain native execution and Selene transfers, evict GPU KV, and release VMM physical backing.
     pub fn sleep(
@@ -3455,6 +3499,36 @@ impl<'a> Worker<'a> {
                 self.flush_store_evictions();
                 self.update_metrics();
                 let _ = reply.send(result);
+                Ok(())
+            }
+            AdminCommand::EvictPrefixBranch {
+                histories,
+                retain_up_to_tokens,
+                reply,
+            } => {
+                if self.sleeping_level().is_some() {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheEvictionReport::default()));
+                    }
+                    return Ok(());
+                }
+                // Reap any recently dropped cancellation flags so cancelled branch
+                // requests unpin their checkpoints before branch eviction runs.
+                if self.drain_and_reap()?.is_break() {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheEvictionReport::default()));
+                    }
+                    return Ok(());
+                }
+                let _ = self.poll_kv_migration(executor)?;
+                let result = self
+                    .scheduler
+                    .evict_prefix_branch(&histories, retain_up_to_tokens);
+                self.flush_store_evictions();
+                self.update_metrics();
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                }
                 Ok(())
             }
             AdminCommand::Sleep {
