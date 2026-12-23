@@ -1511,6 +1511,7 @@ impl NativeResources {
             owner.load_payload(files, &core, &phase, 1)?;
             owner.prepare_kernels(files, &core, &phase, None, false)?;
             owner.prepare_graphs(files, &core, &phase)?;
+            owner.init_single_rank_grammar_delivery(&core)?;
             owner.functions.clear();
         }
         phase.finish("");
@@ -3125,39 +3126,57 @@ impl NativeResources {
             }
             if let Some(execution) = core.execution.as_ref()
                 && let Some(gd) = execution.grammar_delivery.as_ref()
+                && !self.events.contains_key(&gd.ready_event)
             {
-                let event = *self
-                    .events
-                    .get(&gd.ready_event)
-                    .ok_or_else(|| invalid("grammar delivery ready_event missing"))?
-                    as usize;
-                let req_cap = protobuf::size(execution.max_active)?
-                    .checked_next_power_of_two()
-                    .ok_or_else(|| invalid("execution max_active overflow"))?;
-                let completion_cap = crate::execution::resolve_completion_token_capacity(
-                    execution.completion_token_capacity,
-                );
-                let descriptor = crate::grammar_delivery::Descriptor {
-                    mailbox_buffer: gd.mailbox_buffer.clone(),
-                    row_mask_index_buffer: gd.row_mask_index_buffer.clone(),
-                    masks_buffer: gd.masks_buffer.clone(),
-                    ready_event: gd.ready_event.clone(),
-                    max_packed_rows: gd.max_packed_rows as usize,
-                    mask_words: gd.mask_words as usize,
-                    commit_token_capacity: gd.commit_token_capacity as usize,
-                    readiness_interval: gd.readiness_interval.map(|v| v as usize),
-                };
-                let controller = crate::grammar_delivery::Controller::new(
-                    descriptor,
-                    req_cap,
-                    completion_cap,
-                    self.execution_context() as usize,
-                    self.device,
-                )?;
-                self.grammar_delivery = Some(crate::grammar_delivery::Binding { controller, event });
+                return Err(invalid("grammar delivery ready_event missing"));
             }
         }
         Ok(())
+    }
+
+    pub(in crate::runtime_core) fn resolve_grammar_delivery_event(
+        &self,
+        core: &Core,
+    ) -> Result<Option<(crate::grammar_delivery::Descriptor, usize, usize, usize)>> {
+        let Some(execution) = core.execution.as_ref() else {
+            return Ok(None);
+        };
+        let Some(gd) = execution.grammar_delivery.as_ref() else {
+            return Ok(None);
+        };
+        let event = *self
+            .events
+            .get(&gd.ready_event)
+            .ok_or_else(|| invalid("grammar delivery ready_event missing"))?
+            as usize;
+        let req_cap = protobuf::size(execution.max_active)?
+            .checked_next_power_of_two()
+            .ok_or_else(|| invalid("execution max_active overflow"))?;
+        let completion_cap = crate::execution::resolve_completion_token_capacity(
+            execution.completion_token_capacity,
+        );
+        let descriptor = crate::grammar_delivery::Descriptor {
+            mailbox_buffer: gd.mailbox_buffer.clone(),
+            row_mask_index_buffer: gd.row_mask_index_buffer.clone(),
+            masks_buffer: gd.masks_buffer.clone(),
+            ready_event: gd.ready_event.clone(),
+            max_packed_rows: gd.max_packed_rows as usize,
+            mask_words: gd.mask_words as usize,
+            commit_token_capacity: gd.commit_token_capacity as usize,
+            readiness_interval: gd.readiness_interval.map(|v| v as usize),
+        };
+        Ok(Some((descriptor, req_cap, completion_cap, event)))
+    }
+
+    pub(super) fn bind_grammar_delivery(&mut self, binding: crate::grammar_delivery::Binding) {
+        self.grammar_delivery = Some(binding);
+    }
+
+    pub(in crate::runtime_core) fn init_single_rank_grammar_delivery(
+        &mut self,
+        core: &Core,
+    ) -> Result<()> {
+        attach_grammar_delivery_ranks(std::slice::from_mut(self), std::slice::from_ref(core), false)
     }
 
     /// True when at least one graph contains a Copy Engine `Node::Copy` targeting `Memory::Peer`.
@@ -3949,6 +3968,68 @@ fn drain_rank_execution(
         return false;
     }
     sync_context()
+}
+
+pub(in crate::runtime_core) fn attach_grammar_delivery_ranks(
+    ranks: &mut [NativeResources],
+    cores: &[Core],
+    is_remote_peer: bool,
+) -> Result<()> {
+    if ranks.is_empty() {
+        return Ok(());
+    }
+    if ranks.len() != cores.len() {
+        return Err(invalid("grammar_delivery rank count differs from its cores"));
+    }
+    // Release any controller bound during an earlier batch-sizing probe before rebinding.
+    for rank in ranks.iter_mut().rev() {
+        rank.release_grammar_delivery();
+    }
+    let Some((descriptor, req_cap, completion_cap, rank0_event)) =
+        ranks[0].resolve_grammar_delivery_event(&cores[0])?
+    else {
+        return Ok(());
+    };
+    if is_remote_peer {
+        if ranks.len() != 1 {
+            return Err(invalid(
+                "remote peer grammar_delivery requires exactly one local rank",
+            ));
+        }
+        let controller = crate::grammar_delivery::Controller::new_peer(
+            descriptor,
+            req_cap,
+            completion_cap,
+            ranks[0].execution_context() as usize,
+            ranks[0].device,
+        )?;
+        ranks[0].bind_grammar_delivery(crate::grammar_delivery::Binding {
+            controller,
+            rank: 0,
+            event: rank0_event,
+        });
+        return Ok(());
+    }
+    let world = ranks.len();
+    let controller = crate::grammar_delivery::Controller::new_with_world(
+        descriptor,
+        req_cap,
+        completion_cap,
+        world,
+        ranks[0].execution_context() as usize,
+        ranks[0].device,
+    )?;
+    for (rank_idx, (rank, core)) in ranks.iter_mut().zip(cores.iter()).enumerate() {
+        let (_, _, _, event) = rank
+            .resolve_grammar_delivery_event(core)?
+            .ok_or_else(|| invalid("rank missing grammar_delivery descriptor"))?;
+        rank.bind_grammar_delivery(crate::grammar_delivery::Binding {
+            controller: std::sync::Arc::clone(&controller),
+            rank: rank_idx,
+            event,
+        });
+    }
+    Ok(())
 }
 
 impl NativeResources {

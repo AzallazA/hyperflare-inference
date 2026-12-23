@@ -313,19 +313,37 @@ fn validate_persistent_worker_topology(
     Ok(())
 }
 
-fn validate_grammar_delivery_topology(
-    cores: &[Core],
-    cluster: Option<&ClusterRank>,
-) -> Result<()> {
-    let has_grammar_delivery = cores.iter().any(|core| {
-        core.execution
+/// Validates that all local ranks in a loaded single-host core agree on `grammar_delivery`
+/// descriptor geometry and per-graph flags. Multi-host cross-rank agreement is enforced at
+/// `HELLO` via `wire::layout` because each remote host loads only its local rank.
+fn validate_grammar_delivery_topology(cores: &[Core]) -> Result<()> {
+    let Some(first) = cores.first() else {
+        return Ok(());
+    };
+    let expected = first
+        .execution
+        .as_ref()
+        .and_then(|execution| execution.grammar_delivery.as_ref());
+    let expected_graphs: Vec<bool> = first
+        .execution
+        .as_ref()
+        .map(|execution| execution.graphs.iter().map(|g| g.grammar_delivery).collect())
+        .unwrap_or_default();
+    for core in &cores[1..] {
+        let actual = core
+            .execution
             .as_ref()
-            .is_some_and(|execution| execution.grammar_delivery.is_some())
-    });
-    if has_grammar_delivery && (cores.len() > 1 || cluster.is_some()) {
-        return Err(invalid(
-            "grammar_delivery is only supported on single-rank cores",
-        ));
+            .and_then(|execution| execution.grammar_delivery.as_ref());
+        let actual_graphs: Vec<bool> = core
+            .execution
+            .as_ref()
+            .map(|execution| execution.graphs.iter().map(|g| g.grammar_delivery).collect())
+            .unwrap_or_default();
+        if actual != expected || actual_graphs != expected_graphs {
+            return Err(invalid(
+                "grammar_delivery configuration must match across all tensor-parallel ranks",
+            ));
+        }
     }
     Ok(())
 }
@@ -734,7 +752,7 @@ impl LoadCatalog {
             Files::validate(&files, core)?;
         }
         validate_persistent_worker_topology(&cores, cluster.as_ref())?;
-        validate_grammar_delivery_topology(&cores, cluster.as_ref())?;
+        validate_grammar_delivery_topology(&cores)?;
         let roce = transports
             .into_iter()
             .zip(&cores)
@@ -1227,9 +1245,15 @@ impl NativeModel {
         self.parallel(cores, files, |rank, core, files| unsafe {
             rank.prepare_graphs(files, core, &phase)
         })?;
+        self.attach_grammar_delivery(cores)?;
         let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
         phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
         Ok(())
+    }
+
+    fn attach_grammar_delivery(&mut self, cores: &[Core]) -> Result<()> {
+        let is_remote_peer = self.cluster.as_ref().is_some_and(|c| c.rank > 0);
+        super::attach_grammar_delivery_ranks(&mut self.ranks, cores, is_remote_peer)
     }
 
     /// The smallest graph set belongs to every candidate. Its measured CUDA footprint
@@ -5697,7 +5721,7 @@ mod identity_tests {
     }
 
     #[test]
-    fn grammar_delivery_topology_rejects_multi_rank_topologies() {
+    fn grammar_delivery_topology_validates_local_multi_rank_agreement() {
         let make_core = |gd: Option<protobuf::wire::GrammarDelivery>| Core {
             resources: std::collections::HashMap::new(),
             events: vec![],
@@ -5725,46 +5749,43 @@ mod identity_tests {
             commit_token_capacity: 8,
             readiness_interval: None,
         };
+        let mut mismatched_gd = replicated_gd.clone();
+        mismatched_gd.max_packed_rows = 16;
 
         // Single-rank cores accept grammar_delivery.
-        validate_grammar_delivery_topology(&[make_core(Some(replicated_gd.clone()))], None)
-            .unwrap();
+        validate_grammar_delivery_topology(&[make_core(Some(replicated_gd.clone()))]).unwrap();
 
         // Multi-rank cores without grammar_delivery continue to succeed.
-        validate_grammar_delivery_topology(&[make_core(None), make_core(None)], None).unwrap();
+        validate_grammar_delivery_topology(&[make_core(None), make_core(None)]).unwrap();
 
-        // Single-host multi-GPU TP rejects grammar_delivery on rank 0 or peer ranks.
-        assert!(validate_grammar_delivery_topology(
-            &[make_core(Some(replicated_gd.clone())), make_core(None)],
-            None,
-        )
-        .is_err());
-        assert!(validate_grammar_delivery_topology(
-            &[make_core(None), make_core(Some(replicated_gd.clone()))],
-            None,
-        )
-        .is_err());
+        // Single-host multi-GPU TP accepts matching grammar_delivery on all ranks.
+        validate_grammar_delivery_topology(&[
+            make_core(Some(replicated_gd.clone())),
+            make_core(Some(replicated_gd.clone())),
+        ])
+        .unwrap();
 
-        // Multi-host cluster rejects grammar_delivery on every rank.
-        let rank0 = ClusterRank {
-            world: 2,
-            rank: 0,
-            export_id: "cluster-export".into(),
-        };
-        let rank1 = ClusterRank {
-            world: 2,
-            rank: 1,
-            export_id: "cluster-export".into(),
-        };
-        validate_grammar_delivery_topology(&[make_core(None)], Some(&rank0)).unwrap();
-        assert!(validate_grammar_delivery_topology(
-            &[make_core(Some(replicated_gd.clone()))],
-            Some(&rank0),
-        )
-        .is_err());
+        // Single-host multi-GPU TP rejects asymmetric or mismatched grammar_delivery across ranks.
         assert!(
-            validate_grammar_delivery_topology(&[make_core(Some(replicated_gd))], Some(&rank1))
-                .is_err()
+            validate_grammar_delivery_topology(&[
+                make_core(Some(replicated_gd.clone())),
+                make_core(None),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_grammar_delivery_topology(&[
+                make_core(None),
+                make_core(Some(replicated_gd.clone())),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_grammar_delivery_topology(&[
+                make_core(Some(replicated_gd)),
+                make_core(Some(mismatched_gd)),
+            ])
+            .is_err()
         );
     }
 
