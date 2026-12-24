@@ -166,11 +166,9 @@ lists without copying accumulated contents while preserving Hugging Face
 spacing, Unicode, key order, and float formatting (following Transformers
 `utils/chat_template_utils.py` at revision
 `4cc2aa84301c9aa210b5513dab9fefae03981f6e`, Apache-2.0, with MiniJinja 2.24.0
-as a dev reference). Four exact deployed templates are upgraded in memory using
-SHA-256-guarded insertion patches in `helios/src/frontend/templates.rs`
-(`qwen38.patch.json`, `step5.patch.json`, `kimi3.patch.json`, and
-`kimi3_legacy.patch.json`, the Kimi K3 patches inserting
-`{%- mark ns.segments | length -%}`); Helios embeds no upstream template text.
+as a dev reference). Chat templates loaded with boundary marks enabled must
+include message-boundary mark annotations (`{%- mark -%}` or
+`{%- mark expression -%}`); Helios embeds no upstream template text.
 
 The Jinja renderer tracks which output bytes originate from request strings and
 object keys (`RenderedPrompt::ordinary`), propagating ordinary ranges through
@@ -192,11 +190,14 @@ inside `RenderedPrompt::ordinary`.
 
 `Frontend::encode`, `decode`, and `incremental_decoder` wrap Hugging Face's
 Rust `tokenizers` crate (preserving incomplete UTF-8 across chunks). Verify CPU
-parity and template throughput with:
+parity and template throughput (passing `--chat-template` with the annotated
+template under `FLARE_TEST_TEMPLATE_DIR` when the checkpoint snapshot's upstream
+template is unannotated) with:
 
 ```sh
 cargo run --manifest-path helios/Cargo.toml --features frontend,test-tools --bin test_frontend -- \
-  /absolute/path/to/model/snapshot tests/frontend/qwen38.json
+  /absolute/path/to/model/snapshot tests/frontend/qwen38.json \
+  --chat-template "$FLARE_TEST_TEMPLATE_DIR/qwen38/chat_template.jinja"
 cargo bench --manifest-path helios/Cargo.toml --features frontend --bench template -- \
   NAME=/absolute/path/to/chat_template.jinja
 ```
@@ -306,12 +307,15 @@ uint8 antialias implementation at `cf30153c4c131c8164ee7798e5022d810682e2cb`
 (license: [licenses/PyTorch.txt](licenses/PyTorch.txt)), preserving PyTorch's
 adaptive coefficient precision and intermediate uint8 rounding (`llm-multimodal`
 at `f0985ef65967615db2c79279aa07818499301bfd` uses Pillow precision and serves
-only as an interface reference). Qualify exact CPU image parity with:
+only as an interface reference). Qualify exact CPU image parity (passing
+`--chat-template` with the annotated template under `FLARE_TEST_TEMPLATE_DIR`
+when the checkpoint snapshot's upstream template is unannotated) with:
 
 ```sh
 cargo test --manifest-path helios/Cargo.toml --features images --offline
 cargo run --manifest-path helios/Cargo.toml --features images,test-tools --offline \
-  --bin test_images -- "$SNAPSHOT" tests/frontend/qwen38_images.json
+  --bin test_images -- "$SNAPSHOT" tests/frontend/qwen38_images.json \
+  --chat-template "$FLARE_TEST_TEMPLATE_DIR/qwen38/chat_template.jinja"
 ```
 Area-budget reference fixtures in `tests/frontend/gemma4_images.json` pin Transformers
 `5.23.0`, PyTorch `2.14.1+cu132`, Torchvision `0.29.1+cu132`, and
